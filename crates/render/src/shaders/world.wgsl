@@ -173,7 +173,7 @@ fn widen_thin_scaled(
     let least = THIN_PIXELS * pixel * depth / max(scale, 1e-6);
     let size = (2.0 * extent) * object_scale;
     let thin = (size > vec3<f32>(0.0)) & (size < vec3<f32>(least));
-    if dot(select(vec3<f32>(0.0), vec3<f32>(1.0), thin), vec3<f32>(1.0)) < 2.0 {
+    if dot(vec3<f32>(thin), vec3<f32>(1.0)) < 2.0 {
         return world;
     }
     var widened = world.xyz;
