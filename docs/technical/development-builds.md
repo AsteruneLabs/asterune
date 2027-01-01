@@ -51,7 +51,7 @@ Four optimized profiles are configured in the workspace:
 | `studio` | Distributed Studio builds (`build-studio.mjs`) | `dist` with `limited` debug info for workspace crates so crash report backtraces include full function paths, inlined frames, and source lines |
 | `shipping` | Exported game player (`build-player.mjs`) | `dist` with fat LTO, 1 codegen unit, split and stripped symbols |
 
-`release` recompiles only modified codegen units, so a one-line edit in `asterune-game-core` rebuilds the Astra benchmark in seconds rather than minutes, at a small runtime cost compared to `dist`. `build-server.mjs` and `build-android.mjs` use `dist` for release builds, `build-studio.mjs` uses `studio`, and `--debug` selects `dev`.
+`release` recompiles only modified codegen units, so a one-line edit in `asterune-game-core` rebuilds the Astra benchmark in seconds rather than minutes, at a small runtime cost compared to `dist`. `build-server.mjs` and `build-android.mjs` use `dist` for release builds, `build-studio.mjs` uses `studio`, and `--debug` selects `dev`. `build-player.mjs --quick` uses `release`.
 
 ## Linker and target directory
 

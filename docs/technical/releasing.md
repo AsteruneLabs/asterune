@@ -15,15 +15,16 @@ The release workflows publish Asterune builds, release notes, and crates. Mainta
 
 1. Trigger **Release branch** (`release-branch.yml`) with the target release (for example, `26.2`). It branches `release/26.2` from `main` at `26.2.0-beta.1` and opens a pull request advancing `main` to `26.3.0-dev`. Merge that pull request. Release numbering matches the year the branch is cut: `main` at `26.4.0-dev` cut in January 2027 must be cut as `27.1` (the workflow rejects mismatches).
 2. Land fixes on `main` first, then cherry-pick them onto `release/26.2`.
-3. For each beta, add `releases/notes/26.2.0-beta.1.md` on the release branch (see [Release notes](#release-notes)) and push the tag:
+3. Before each tag, start **Build Player Templates** (`player-templates.yml`) by hand on the release branch and wait for it to pass. Only runs started by hand test exported games on the fully optimized player; the release build compiles that player without running it.
+4. For each beta, add `releases/notes/26.2.0-beta.1.md` on the release branch (see [Release notes](#release-notes)) and push the tag:
 
    ```sh
    git tag v26.2.0-beta.1 && git push origin v26.2.0-beta.1
    ```
 
    **Release** (`release.yml`) verifies that the tag matches the branch version and that the release notes file exists (`asterune-release check-tag`), builds every target, publishes a GitHub prerelease, and updates the Beta channel manifest. For subsequent betas, bump the branch version with `node engine/scripts/set-version.mjs 26.2.0-beta.2` and commit.
-4. For the stable release, set the version to `26.2.0`, add `releases/notes/26.2.0.md`, commit, and push tag `v26.2.0`. The workflow creates a **draft** GitHub release. Inspect it on GitHub and publish it; publishing triggers **Manifest** (`manifest.yml`), which updates the Stable channel.
-5. Patch releases (`26.2.1`) follow step 4 on the same release branch.
+5. For the stable release, set the version to `26.2.0`, add `releases/notes/26.2.0.md`, commit, and push tag `v26.2.0`. The workflow creates a **draft** GitHub release. Inspect it on GitHub and publish it; publishing triggers **Manifest** (`manifest.yml`), which updates the Stable channel.
+6. Patch releases (`26.2.1`) follow steps 3 and 5 on the same release branch.
 
 ### Release notes
 
