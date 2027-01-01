@@ -139,6 +139,9 @@ mod unix {
         if !READY.set(ready) {
             return;
         }
+        // Binds libgcc's lazy symbols now: doing it in the handler saves the
+        // AVX-512 registers too, which overflows the signal stack.
+        backtrace::trace(|_| true);
         let mut previous = Vec::new();
         for signal in SIGNALS {
             // Safety: plain libc calls on zeroed, then filled-in, structures.
