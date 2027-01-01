@@ -20,7 +20,7 @@ Use `cargo check` instead of `cargo build` when checking types and borrow-checke
 
 ## Memory and concurrency during builds and tests
 
-Cargo builds with all logical CPUs minus two (`jobs = -2` in `.cargo/config.toml`) and serializes linking to one `mold` invocation at a time (`MOLD_JOBS = "1"`). Plain `cargo test` runs eight tests concurrently per test binary. Nextest runs one process per logical CPU (`test-threads = "num-cpus"`), with up to eight concurrent GPU tests, isolating Studio process-wide state between tests. Engine and Studio test processes run with `RAYON_NUM_THREADS=2` so concurrent test processes do not each spawn a thread pool sized to the full CPU count.
+Cargo builds with all logical CPUs minus two (`jobs = -2` in `.cargo/config.toml`; CI sets `CARGO_BUILD_JOBS=default` to use them all) and serializes linking to one `mold` invocation at a time (`MOLD_JOBS = "1"`). Plain `cargo test` runs eight tests concurrently per test binary. Nextest runs one process per logical CPU (`test-threads = "num-cpus"`), with up to eight concurrent GPU tests, isolating Studio process-wide state between tests. Engine and Studio test processes run with `RAYON_NUM_THREADS=2` so concurrent test processes do not each spawn a thread pool sized to the full CPU count.
 
 Run the Studio suite with `cargo nextest run -p asterune-studio --lib`. On memory-constrained machines, pass `--build-jobs 2` to limit compiler parallelism or `--test-threads 4` to limit test processes. Keep `target/` on disk if the system temporary directory is RAM-backed.
 
@@ -51,7 +51,7 @@ Four optimized profiles are configured in the workspace:
 | `studio` | Distributed Studio builds (`build-studio.mjs`) | `dist` with `limited` debug info for workspace crates so crash report backtraces include full function paths, inlined frames, and source lines |
 | `shipping` | Exported game player (`build-player.mjs`) | `dist` with fat LTO, 1 codegen unit, split and stripped symbols |
 
-`release` recompiles only modified codegen units, so a one-line edit in `asterune-game-core` rebuilds the Astra benchmark in seconds rather than minutes, at a small runtime cost compared to `dist`. `build-server.mjs` and `build-android.mjs` use `dist` for release builds, `build-studio.mjs` uses `studio`, and `--debug` selects `dev`. `build-player.mjs --quick` uses `release`.
+`release` recompiles only modified codegen units, so a one-line edit in `asterune-game-core` rebuilds the Astra benchmark in seconds rather than minutes, at a small runtime cost compared to `dist`. `build-server.mjs` and `build-android.mjs` use `dist` for release builds, `build-studio.mjs` uses `studio`, and `--debug` selects `dev`. `--quick` builds use `release`.
 
 ## Linker and target directory
 

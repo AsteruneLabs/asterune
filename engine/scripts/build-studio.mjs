@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { run } from "./_run.mjs";
-import { writeLicenses } from "./_licenses.mjs";
+import { buildQuickPrograms } from "./_quick.mjs";
+import { LICENSES_FILE, writeLicenses } from "./_licenses.mjs";
 import { stageShaderCompiler } from "./_shader-compiler.mjs";
 import {
   expectedCompatibility,
@@ -25,8 +26,10 @@ const valueOf = (flag) => {
   return index >= 0 ? args[index + 1] : null;
 };
 const profile = args.includes("--debug") ? "debug" : "release";
+const quick = profile === "release" && args.includes("--quick");
 const templatesRoot = path.resolve(valueOf("--templates") ?? path.join(root, "player-templates"));
 const outRoot = path.resolve(valueOf("--out") ?? path.join(root, "dist", "studio"));
+const packaged = valueOf("--studio");
 const required = (valueOf("--require") ?? ALL_TARGETS.join(",")).split(",").map((key) => key.trim()).filter(Boolean);
 for (const target of required) {
   if (!ALL_TARGETS.includes(target)) {
@@ -98,7 +101,7 @@ if (problems.length > 0) {
   process.exit(1);
 }
 
-const cargoProfile = profile === "release" ? "studio" : "dev";
+const cargoProfile = quick ? "release" : profile === "release" ? "studio" : "dev";
 const cargoArgs = ["build", "-p", "asterune-studio", "--bin", "asterune-studio", "--profile", cargoProfile];
 const debugInfo = [];
 if (cargoProfile === "studio" && process.platform === "linux") {
@@ -106,10 +109,13 @@ if (cargoProfile === "studio" && process.platform === "linux") {
 } else if (cargoProfile === "studio" && process.platform === "darwin") {
   debugInfo.push("--config", `profile.studio.split-debuginfo="packed"`);
 }
-await run("cargo", [...cargoArgs, ...debugInfo], { cwd: repo });
+if (quick && !packaged) await buildQuickPrograms(repo);
+else if (!packaged) await run("cargo", [...cargoArgs, ...debugInfo], { cwd: repo });
 
 const executable = process.platform === "win32" ? "asterune-studio.exe" : "asterune-studio";
-const built = path.join(repo, "target", cargoProfile === "dev" ? "debug" : cargoProfile);
+const built = packaged
+  ? path.resolve(packaged)
+  : path.join(repo, "target", cargoProfile === "dev" ? "debug" : cargoProfile);
 await fs.rm(outRoot, { recursive: true, force: true });
 await fs.mkdir(outRoot, { recursive: true });
 await fs.copyFile(path.join(built, executable), path.join(outRoot, executable));
@@ -124,12 +130,17 @@ if (process.platform === "win32") {
   await fs.chmod(path.join(outRoot, executable), 0o755);
 }
 
-await writeLicenses({
-  repo,
-  program: "studio",
-  target: playerTarget(process.platform, process.arch),
-  directory: outRoot,
-});
+if (packaged) {
+  await fs.copyFile(path.join(built, LICENSES_FILE), path.join(outRoot, LICENSES_FILE));
+} else {
+  await writeLicenses({
+    repo,
+    program: "studio",
+    target: playerTarget(process.platform, process.arch),
+    directory: outRoot,
+    quick,
+  });
+}
 
 await fs.cp(path.join(root, "packages"), path.join(outRoot, "packages"), { recursive: true });
 await fs.cp(path.join(root, "content", "materials"), path.join(outRoot, "materials"), { recursive: true });

@@ -26,13 +26,15 @@ const scopes = {
   audio: packages("asterune-audio"),
   bridge: packages("asterune-bridge"),
   all: ["--workspace"],
+  rest: ["--workspace", ...[...engine, ...studio].flatMap((name) => ["--exclude", name]), "--tests"],
 };
 
 const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
-  console.log(`Usage: node engine/scripts/test.mjs [engine|studio|document|shared|server|player|audio|bridge|all] [options] [-- nextest arguments]
+  console.log(`Usage: node engine/scripts/test.mjs [engine|studio|rest|document|shared|server|player|audio|bridge|all] [options] [-- nextest arguments]
 
-No scope runs engine and Studio. "all" runs every crate in the workspace in one pass.
+No scope runs engine and Studio. "all" runs every crate in the workspace in one pass,
+and "rest" every crate that the engine and Studio scopes leave out.
 "document" builds and tests the editor model without the renderer or windowing.
   --cpu       Run CPU tests only (same binaries as a full run)
   --list      List the selected tests

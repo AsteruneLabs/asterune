@@ -80,7 +80,7 @@ Build the web player template on any platform with `clang`, `rustup target add w
 node engine/scripts/build-player.mjs --web
 ```
 
-`build-player.mjs` and `build-server.mjs` stage templates under `engine/player-templates/` and `engine/server-templates/` and support `--debug` (used by Debug exports) and `--out <directory>`. `build-player.mjs --quick` skips whole-program optimization, debug symbols, and hiding local paths; use it to test exports, not for players you ship.
+`build-player.mjs` and `build-server.mjs` stage templates under `engine/player-templates/` and `engine/server-templates/` and support `--debug` (used by Debug exports) and `--out <directory>`. `build-player.mjs`, `build-server.mjs`, and `build-studio.mjs` also take `--quick`, which builds the player, the server, and Studio in one Cargo run so they share every engine crate. It skips whole-program optimization, debug symbols, and hiding local paths, and it uses the compact script bindings of development builds; use it to test exports, not for programs you ship.
 
 ### Astra templates per preset
 
@@ -96,14 +96,14 @@ Release templates compile under the `shipping` Cargo profile with whole-program 
 
 Windows player templates and Studio include Microsoft's `dxcompiler.dll`, which `engine/scripts/_shader-compiler.mjs` downloads and verifies. PCs without a Vulkan driver run on Direct3D 12, whose built-in shader compiler rejects some engine shaders.
 
-The [Build Player Templates workflow](../../.github/workflows/player-templates.yml) compiles all supported targets, tests exported fixture clients and servers, and uploads `player-templates` and `server-templates` artifacts. Runs for pushes and pull requests build players with `--quick`; start the workflow by hand for templates to ship. Package Studio with downloaded templates using:
+The [Build Player Templates workflow](../../.github/workflows/player-templates.yml) compiles the supported targets and runs an exported game on each; the exported server is tested on Linux. Runs for pushes and pull requests build with `--quick`, and pull requests leave out Intel Macs. They start from the last build of `main`: `.github/actions/setup` restores its `target/`, and `scripts/source_times.py` gives unchanged sources their old modification times so Cargo rebuilds only crates that differ. Start the workflow by hand for templates to ship: that run uploads `player-templates` and `server-templates` artifacts. Package Studio with downloaded templates using:
 
 ```sh
 node engine/scripts/build-studio.mjs --templates /path/to/player-templates \
   --server-templates /path/to/server-templates
 ```
 
-Output defaults to `engine/dist/studio/`. All five player targets are required by default; pass `--require linux-x86_64` to narrow requirements for local builds. Server templates are optional. Release players omit `dev-tools`; local Cargo builds can enable them with `--features dev-tools`.
+Output defaults to `engine/dist/studio/`. All five player targets are required by default; pass `--require linux-x86_64` to narrow requirements for local builds, or `--studio <directory>` to package a Studio that is already built. Server templates are optional. Release players omit `dev-tools`; local Cargo builds can enable them with `--features dev-tools`.
 
 ## Export profiles and verification
 
