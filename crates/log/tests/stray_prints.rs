@@ -25,6 +25,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     ("crates/build/src/native.rs", "build-script directives"),
     (
+        "crates/build/src/native/sdk_archive.rs",
+        "an unpacked SDK that could not be removed, on the command line",
+    ),
+    (
         "crates/astra-project/src/bundled.rs",
         "build-script directives",
     ),
