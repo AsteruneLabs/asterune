@@ -313,6 +313,10 @@ mod unix {
     const WALK_MS: i64 = 2_000;
 
     fn in_child(fd: c_int, pc: Option<usize>, walk: fn(c_int, Option<usize>)) {
+        // Written first: a walk that fails must not lose it.
+        if let Some(pc) = pc {
+            write_frame(fd, pc);
+        }
         // Safety: async-signal-safe calls. The child, this thread alone,
         // takes no signal of its own (a fault ends it, dumping no core) and
         // ends without running anything of the process's.
@@ -351,27 +355,27 @@ mod unix {
 
     fn write_stack(fd: c_int, pc: Option<usize>) {
         let mut depth = 0;
+        let mut below_fault = false;
         // Safety: this thread's own stack, walked once (the first crash
-        // only); the closure only stores into atomics.
+        // only); the closure only stores into atomics and writes to `fd`.
         unsafe {
             backtrace::trace_unsynchronized(|frame| {
-                FRAMES[depth].store(frame.ip() as usize, Ordering::Relaxed);
+                let ip = frame.ip() as usize;
+                if below_fault {
+                    // One at a time: a walk cut short keeps what it found.
+                    write_frame(fd, ip);
+                } else {
+                    FRAMES[depth].store(ip, Ordering::Relaxed);
+                    below_fault = pc == Some(ip);
+                }
                 depth += 1;
                 depth < DEPTH
             });
         }
-        let walked = |index: usize| FRAMES[index].load(Ordering::Relaxed);
-        let from = pc.and_then(|pc| (0..depth).find(|&index| walked(index) == pc));
-        let from = match (from, pc) {
-            (Some(index), _) => index,
-            (None, Some(pc)) => {
-                write_frame(fd, pc);
-                0
+        if !below_fault {
+            for frame in &FRAMES[..depth] {
+                write_frame(fd, frame.load(Ordering::Relaxed));
             }
-            (None, None) => 0,
-        };
-        for index in from..depth {
-            write_frame(fd, walked(index));
         }
     }
 
@@ -480,8 +484,7 @@ mod unix {
         #[test]
         fn stack_walk_fault_terminates_only_child() {
             use std::os::fd::AsRawFd;
-            fn faults(fd: std::ffi::c_int, pc: Option<usize>) {
-                super::write_frame(fd, pc.unwrap_or_default());
+            fn faults(fd: std::ffi::c_int, _pc: Option<usize>) {
                 // Safety: none; it is the fault this test is about.
                 unsafe { std::ptr::without_provenance_mut::<u8>(16).write_volatile(1) };
                 super::write_frame(fd, 2);
@@ -564,13 +567,13 @@ mod unix {
                     .iter()
                     .take(5)
                     .any(|frame| frame.contains("fault_here")),
-                "{backtrace:#?}"
+                "{backtrace:#?}\n{text}"
             );
             assert!(
                 backtrace
                     .iter()
                     .any(|frame| frame.contains("segfault_report_includes_backtrace")),
-                "{backtrace:#?}"
+                "{backtrace:#?}\n{text}"
             );
             let mut other = asterune_telemetry::crash::parse(
                 "crash-native.log",
