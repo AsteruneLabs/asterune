@@ -94,6 +94,8 @@ node engine/scripts/build-player.mjs --preset standard-3d  # player-templates/<t
 
 Release templates compile under the `shipping` Cargo profile with whole-program optimization, stripped paths, and debug symbols extracted to an adjacent `symbols/` directory (copied into each export's `BuildInfo/`). Descriptor `features` list `volume` (volume playback) and `key-slot` (sealed builds); older templates lacking these features trigger a rebuild warning during preflight.
 
+Windows player templates and Studio include Microsoft's `dxcompiler.dll`, which `engine/scripts/_shader-compiler.mjs` downloads and verifies. PCs without a Vulkan driver run on Direct3D 12, whose built-in shader compiler rejects some engine shaders.
+
 The [Build Player Templates workflow](../../.github/workflows/player-templates.yml) compiles all supported targets, tests exported fixture clients and servers, and uploads `player-templates` and `server-templates` artifacts. Runs for pushes and pull requests build players with `--quick`; start the workflow by hand for templates to ship. Package Studio with downloaded templates using:
 
 ```sh

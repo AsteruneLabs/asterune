@@ -227,6 +227,15 @@ impl Template {
         {
             caveats.push("Rebuild this template to include its third-party license notices");
         }
+        if self.source == TemplateSource::Staged
+            && self.descriptor.product == Product::Client
+            && self.descriptor.target == ExportTarget::WindowsX86_64.key()
+            && !asterune_platform::fs::is_file(
+                self.player.with_file_name(super::build::SHADER_COMPILER),
+            )
+        {
+            caveats.push("Rebuild this template to include the DirectX shader compiler");
+        }
         if self.descriptor.product == Product::Client
             && !feature::ALL
                 .iter()
