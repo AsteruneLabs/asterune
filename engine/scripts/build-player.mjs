@@ -33,7 +33,9 @@ const outRoot =
     ? path.resolve(args[outIndex + 1])
     : path.join(root, "player-templates");
 
-const cargoProfile = check ? "dev" : web ? (profile === "release" ? "web" : "dev") : profile === "release" ? "shipping" : "dev";
+const quick = args.includes("--quick");
+const cargoProfile = check || profile === "debug" ? "dev" : quick ? "release" : web ? "web" : "shipping";
+const linkTimeOptimized = cargoProfile === "web" || cargoProfile === "shipping";
 const features = web ? webFeatures(composition.features) : composition.features;
 const cargoArgs = [
   check ? "check" : "build",
@@ -47,27 +49,25 @@ const cargoArgs = [
 ];
 if (web) cargoArgs.push(...webCargoArgs);
 const env = { ...process.env };
-if (profile === "release") {
+if (profile === "release" && !quick) {
   hideLocalPaths(env, repo);
   // RUSTFLAGS replaces the flags in .cargo/config.toml, including this one.
   if (!web && process.platform === "win32") env.RUSTFLAGS += " -Clink-arg=/STACK:8388608";
 }
-if (web) webEnvironment(env, { release: profile === "release" });
+if (web) webEnvironment(env, { release: check || linkTimeOptimized });
 if (check) env.RUSTFLAGS = [env.RUSTFLAGS, "-Dwarnings"].filter(Boolean).join(" ");
 await run("cargo", cargoArgs, { cwd: repo, env });
 if (check) process.exit(0);
 
 const binary = playerBinary(target);
-const outputDir = web
-  ? path.join(repo, "target", WEB_TRIPLE, profile === "release" ? "web" : "debug")
-  : path.join(repo, "target", profile === "release" ? "shipping" : "debug");
+const outputDir = path.join(repo, "target", ...(web ? [WEB_TRIPLE] : []), cargoProfile === "dev" ? "debug" : cargoProfile);
 const built = path.join(outputDir, binary);
 const stagedDir = preset === "full" ? path.join(outRoot, target) : path.join(outRoot, target, preset);
 const staged = path.join(stagedDir, binary);
 await fs.mkdir(stagedDir, { recursive: true });
 if (web) {
-  const release = profile === "release";
-  await fs.rename(await stageWebProgram({ repo, root, built, directory: stagedDir, start: "start.js", release }), staged);
+  const program = await stageWebProgram({ repo, root, built, directory: stagedDir, start: "start.js", release: linkTimeOptimized });
+  await fs.rename(program, staged);
   const fonts = path.join(repo, "crates", "text", "assets", "fonts", "fallback");
   await fs.cp(fonts, path.join(stagedDir, "fonts"), { recursive: true });
 } else {
@@ -109,5 +109,7 @@ console.log(
 );
 if (profile === "debug") {
   console.warn("[build-player] this is a debug player; a normal export will not use it");
+} else if (quick) {
+  console.warn("[build-player] this player is for testing exports; build without --quick for one to ship");
 }
 console.log(`[build-player] Studio finds it through ASTERUNE_PLAYER_TEMPLATES=${outRoot}, or beside its executable as player-templates/`);

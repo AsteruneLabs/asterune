@@ -80,7 +80,7 @@ Build the web player template on any platform with `clang`, `rustup target add w
 node engine/scripts/build-player.mjs --web
 ```
 
-`build-player.mjs` and `build-server.mjs` stage templates under `engine/player-templates/` and `engine/server-templates/` and support `--debug` (used by Debug exports) and `--out <directory>`.
+`build-player.mjs` and `build-server.mjs` stage templates under `engine/player-templates/` and `engine/server-templates/` and support `--debug` (used by Debug exports) and `--out <directory>`. `build-player.mjs --quick` skips whole-program optimization, debug symbols, and hiding local paths; use it to test exports, not for players you ship.
 
 ### Astra templates per preset
 
@@ -94,7 +94,7 @@ node engine/scripts/build-player.mjs --preset standard-3d  # player-templates/<t
 
 Release templates compile under the `shipping` Cargo profile with whole-program optimization, stripped paths, and debug symbols extracted to an adjacent `symbols/` directory (copied into each export's `BuildInfo/`). Descriptor `features` list `volume` (volume playback) and `key-slot` (sealed builds); older templates lacking these features trigger a rebuild warning during preflight.
 
-The [Build Player Templates workflow](../../.github/workflows/player-templates.yml) compiles all supported targets, tests exported fixture clients and servers, and uploads `player-templates` and `server-templates` artifacts. Package Studio with downloaded templates using:
+The [Build Player Templates workflow](../../.github/workflows/player-templates.yml) compiles all supported targets, tests exported fixture clients and servers, and uploads `player-templates` and `server-templates` artifacts. Runs for pushes and pull requests build players with `--quick`; start the workflow by hand for templates to ship. Package Studio with downloaded templates using:
 
 ```sh
 node engine/scripts/build-studio.mjs --templates /path/to/player-templates \
