@@ -49,6 +49,8 @@ if (web) cargoArgs.push(...webCargoArgs);
 const env = { ...process.env };
 if (profile === "release") {
   hideLocalPaths(env, repo);
+  // RUSTFLAGS replaces the flags in .cargo/config.toml, including this one.
+  if (!web && process.platform === "win32") env.RUSTFLAGS += " -Clink-arg=/STACK:8388608";
 }
 if (web) webEnvironment(env, { release: profile === "release" });
 if (check) env.RUSTFLAGS = [env.RUSTFLAGS, "-Dwarnings"].filter(Boolean).join(" ");
