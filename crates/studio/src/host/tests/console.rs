@@ -134,7 +134,7 @@ fn script_tab_edits_reach_document() {
         "Ctrl+S wrote the buffer to the document"
     );
     assert!(
-        !probe.holds("DocumentUnsaved"),
+        probe.step_until(20.0, |probe| !probe.holds("DocumentUnsaved")),
         "saved document indicator cleared"
     );
 

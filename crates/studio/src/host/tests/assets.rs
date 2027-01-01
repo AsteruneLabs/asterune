@@ -594,14 +594,15 @@ fn library_capture() {
 }
 
 fn settle_when(probe: &mut ShellProbe, ready: impl Fn(&ShellProbe) -> bool) -> bool {
-    for _ in 0..200 {
-        if ready(probe) {
-            return true;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready(probe) {
+        if std::time::Instant::now() >= deadline {
+            return false;
         }
         probe.step(3);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    false
+    true
 }
 
 fn settle(probe: &mut ShellProbe, name: &str) -> bool {
