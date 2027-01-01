@@ -1,0 +1,143 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local Subject = require("@studio-internal/shell/Subject")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local SettingsCatalog = require("./SettingsCatalog")
+local Specs = require("./SettingsSpecs")
+
+local tr = I18n.tr
+
+local SettingInspect = {}
+
+export type Parts = {
+	read context: () -> SettingsCatalog.Context,
+	read openPage: (page: string) -> (),
+}
+
+type Row = { [string]: unknown }
+
+function SettingInspect.subject(page: string, id: string): string
+	return `setting:{page}:{id}`
+end
+
+local function find(parts: Parts, subject: string): SettingsCatalog.Match?
+	local parsed = Subject.parse(subject)
+	local name = if parsed and parsed.kind == "setting" then parsed.name else nil
+	if not name then
+		return nil
+	end
+	local page, id = string.match(name, "^([^:]+):(.+)$")
+	if not page or not id then
+		return nil
+	end
+	for _, entry in SettingsCatalog.entries(parts.context()) do
+		if entry.page.id == page and entry.spec.id == id then
+			return entry
+		end
+	end
+	return nil
+end
+
+local function shown(value: unknown, spec: Specs.Spec): string
+	local format = spec.format
+	if format then
+		return format(value)
+	elseif type(value) == "boolean" then
+		return if value then tr("settings.agents.on") else tr("settings.agents.off")
+	end
+	for _, option in spec.options or {} do
+		if option.id == value then
+			return option.label
+		end
+	end
+	return if value == nil then "" else tostring(value)
+end
+
+local function valueRow(spec: Specs.Spec): Row?
+	local editable = spec.write ~= nil and spec.disabled ~= true
+	local base: Row = { name = "value", label = spec.title or spec.id, doc = spec.hint, readOnly = not editable }
+	local kind = spec.kind
+	if kind == "switch" then
+		base.kind = "bool"
+		base.value = spec.value == true
+	elseif kind == "slider" or kind == "number" then
+		base.kind = "number"
+		base.value = spec.value
+		base.min = spec.min
+		base.max = spec.max
+		base.step = spec.step
+		base.unit = spec.unit
+	elseif (kind == "select" or kind == "segmented" or kind == "tiles") and spec.options then
+		local items: { { id: string, label: string } } = {}
+		for _, option in spec.options do
+			items[#items + 1] = { id = option.id, label = option.label }
+		end
+		base.kind = "select"
+		base.value = spec.value
+		base.options = items
+	elseif kind == "text" then
+		base.kind = "string"
+		base.value = if type(spec.value) == "string" then spec.value else ""
+	elseif kind == "fact" then
+		base.kind = "text"
+		base.value = spec.detail or shown(spec.value, spec)
+		base.readOnly = true
+	else
+		return nil
+	end
+	return base
+end
+
+function SettingInspect.page(parts: Parts, subject: string): Inspector.Page?
+	local entry = find(parts, subject)
+	if not entry then
+		return nil
+	end
+	local spec = entry.spec
+	local rows: { Row } = {}
+	local value = valueRow(spec)
+	if value then
+		rows[#rows + 1] = value
+	end
+	if spec.default ~= nil and spec.kind ~= "fact" then
+		rows[#rows + 1] = {
+			name = "default", label = tr("inspector.setting.default"), kind = "text", readOnly = true,
+			value = shown(spec.default, spec),
+			action = if spec.write and spec.value ~= spec.default
+				then { id = "reset", label = tr("common.actions.reset") }
+				else nil,
+		}
+	end
+	rows[#rows + 1] = {
+		name = "page", label = tr("inspector.setting.where"), kind = "text", readOnly = true,
+		value = if entry.section.title then `{entry.page.label} › {entry.section.title}` else entry.page.label,
+		action = { id = "open", label = tr("common.actions.open") },
+	}
+	return {
+		subject = subject,
+		title = spec.title or spec.id,
+		kind = tr("common.labels.settings"),
+		icon = spec.icon or entry.page.icon or "gear",
+		detail = spec.hint,
+		groups = {
+			{ name = "Setting", label = tr("inspector.setting.setting"), icon = "gear", properties = rows },
+		},
+		onChange = function(name: string, changed: unknown)
+			local write = spec.write
+			if name == "value" and write then
+				write(changed)
+			end
+		end,
+		onAction = function(_name: string, action: string)
+			local write = spec.write
+			if action == "reset" and write then
+				write(spec.default)
+			elseif action == "open" then
+				parts.openPage(entry.page.id)
+			end
+		end,
+	}
+end
+
+return table.freeze(SettingInspect)

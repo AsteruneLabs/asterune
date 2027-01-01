@@ -1,0 +1,105 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local LineageHost = require("@studio-internal/host/generated/LineageHost")
+local Lineage = require("@studio-internal/features/lineage/Lineage")
+
+local Result = Runtime.Result
+
+local staleLinks: { LineageHost.Link } = {
+	{ subject = "instance:7", label = "Probe", relation = "lighting", class = "Object" },
+	{ subject = "asset://Bakes/Crate.bake", label = "Crate.bake", relation = "bake", class = nil },
+}
+local derivedList: { LineageHost.Derived } = {
+	{ id = 7, source = 3, relation = "piece" },
+	{ id = 9, source = 3, relation = "piece" },
+	{ id = 12, source = 4, relation = "copy" },
+}
+local asked = { stale = 0, derived = 0 }
+local host: LineageHost.Client = {
+	of = function(_subject: string) return Result.err({ kind = "Unavailable" }) end,
+	stale = function()
+		asked.stale += 1
+		return Result.ok(table.clone(staleLinks))
+	end,
+	derived = function()
+		asked.derived += 1
+		return Result.ok(table.clone(derivedList))
+	end,
+	refresh = function(_subjects: { string }?) return Result.ok({ queued = 0 }) end,
+	digest = function()
+		local stale, derived = {}, {}
+		for _, link in staleLinks do
+			table.insert(stale, link.subject)
+		end
+		for _, entry in derivedList do
+			table.insert(derived, `{entry.id}:{entry.source}:{entry.relation}`)
+		end
+		return Result.ok({ stale = table.concat(stale, ","), derived = table.concat(derived, ",") })
+	end,
+}
+local outlined: { { stale: { number }, derived: { number } } } = {}
+local scope = Runtime.Scope.new("lineage spec")
+local lineage = Lineage.layer.build({
+	host = host,
+	commands = Commands.registry(),
+	notify = function() end,
+	outline = function(stale: { number }, derived: { number })
+		table.insert(outlined, { stale = stale, derived = derived })
+	end,
+}, scope).service
+
+local marks = lineage.marks()
+assert(marks[7] == "stale", "stale wins over derived")
+assert(marks[9] == "derived" and marks[12] == "derived")
+assert(marks[3] == nil, "a source is not marked")
+lineage.marks()
+assert(asked.stale == 1 and asked.derived == 1, "read once until something changes")
+assert(lineage.isStale("asset://Bakes/Crate.bake") and not lineage.isStale("asset://Bakes/Other.bake"))
+
+assert(lineage.fixes("lineage.refresh", nil), "Bring Up to Date while anything is stale")
+assert(lineage.fixes("lighting.bake", "instance:7"), "a bake of the stale Object")
+assert(not lineage.fixes("lighting.bake", "instance:9"), "not of a fresh one")
+assert(not lineage.fixes("fracture.apply", "instance:7"), "other tools fix nothing")
+
+assert(#outlined == 0 and not lineage.showing(), "nothing outlined until asked")
+lineage.show(true)
+assert(lineage.showing() and #outlined == 1)
+local first = outlined[1]
+assert(#first.stale == 1 and first.stale[1] == 7, "the stale Object")
+assert(#first.derived == 2 and first.derived[1] == 9 and first.derived[2] == 12, "the derived, in order")
+
+local heard = 0
+lineage.subscribe(scope, function()
+	heard += 1
+end)
+lineage.staleChanged()
+assert(heard == 0 and #outlined == 1, "the same stale list tells no one")
+lineage.marks()
+assert(asked.stale == 2 and asked.derived == 1, "it asked only for the stale list and kept the rest")
+
+table.remove(staleLinks, 1)
+lineage.staleChanged()
+assert(heard == 1, "a different stale list is heard")
+assert(#outlined == 2 and #outlined[2].stale == 0 and #outlined[2].derived == 3,
+	"a change outlines again: the rebuilt one is only derived now")
+assert(not lineage.fixes("lighting.bake", "instance:7"))
+
+lineage.show(false)
+assert(#outlined == 3 and #outlined[3].stale == 0 and #outlined[3].derived == 0, "hiding clears the outline")
+lineage.marks()
+local stales, deriveds = asked.stale, asked.derived
+lineage.changed()
+assert(#outlined == 3, "hidden, a change draws nothing")
+assert(heard >= 2, "any other change is heard")
+lineage.marks()
+assert(asked.stale == stales and asked.derived == deriveds, "a change that leaves both lists keeps them")
+
+table.remove(derivedList, 1)
+lineage.changed()
+assert(lineage.marks()[7] == nil, "a changed derived list is read again")
+assert(asked.stale == stales and asked.derived == deriveds + 1, "only the list that moved")
+
+scope:close()
+print("lineage_feature: cases passed")

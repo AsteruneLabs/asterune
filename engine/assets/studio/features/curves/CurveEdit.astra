@@ -1,0 +1,355 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Document = require("@studio-internal/shell/Document")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local I18n = require("@studio-internal/i18n/I18n")
+local CurvesHost = require("@studio-internal/host/generated/CurvesHost")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local CurveEdit = {}
+
+export type Curve = CurvesHost.CurveDescription
+
+export type Drag = {
+	read id: number,
+	read index: number,
+	read part: string,
+	read from: { number },
+	read x: number,
+	read y: number,
+	moved: boolean,
+}
+
+export type State = {
+	editing: boolean,
+	id: number?,
+	point: number?,
+	drag: Drag?,
+}
+
+export type Shell = {
+	read edit: (Document.Command) -> boolean,
+	read make: (Document.Command) -> number?,
+	read select: ({ number }) -> (),
+	read selection: () -> { number },
+	read viewport: () -> { read x: number, read y: number },
+	read held: { read ctrl: boolean, read alt: boolean },
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read host: CurvesHost.Client,
+}
+
+export type Service = {
+	read state: () -> State,
+	read curve: () -> Curve?,
+	read pressed: (x: number, y: number) -> boolean,
+	read moved: (x: number, y: number) -> boolean,
+	read released: () -> boolean,
+	read setEditing: (on: boolean) -> (),
+	read target: () -> (Curve?, number?),
+	read selectPoint: (index: number) -> (),
+	read addPoint: () -> (),
+	read removePoint: () -> (),
+	read setClosed: (closed: boolean) -> (),
+	read setType: (kind: string) -> (),
+	read smooth: () -> (),
+	read sweep: (profile: string) -> (),
+	read scatter: (spacing: number?) -> (),
+	read water: () -> (),
+	read terrain: (mode: string) -> (),
+	read setPoint: (field: string, value: number) -> (),
+	read onChosen: (scope: Runtime.Scope, handler: () -> ()) -> (),
+}
+
+local REACH = 9
+local PROFILES = { "Road", "Pipe", "Rail", "Wall", "Fence" }
+local TERRAIN_MODES = { "Flatten", "Carve", "Raise", "Paint", "Tunnel" }
+local DRAG_THRESHOLD = 2
+
+function CurveEdit.handleAt(handles: { DocumentView.CurveHandle }, x: number, y: number): DocumentView.CurveHandle?
+	local best: DocumentView.CurveHandle? = nil
+	local nearest = REACH * REACH
+	for _, handle in handles do
+		local dx, dy = handle.x - x, handle.y - y
+		local distance = dx * dx + dy * dy
+		if distance < nearest or (distance == nearest and handle.part == "point") then
+			best, nearest = handle, distance
+		end
+	end
+	return best
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host = deps.shell, deps.host
+	local state: State = { editing = true, id = nil, point = nil, drag = nil }
+	local chosen: Runtime.Signal<nil> = Runtime.Signal.new("CurveEdit.chosen")
+	scope:add(function()
+		chosen:Destroy()
+	end)
+
+	local function curve(): Curve?
+		local primary = shell.selection()[1]
+		if not primary then
+			return nil
+		end
+		local answer = host.describe(primary)
+		return if answer.ok then answer.value else nil
+	end
+
+	local function target(): (Curve?, number?)
+		local current = curve()
+		if not current then
+			return nil, nil
+		end
+		local point = if state.id == current.id then state.point else nil
+		if point and point >= #current.points then
+			point = nil
+		end
+		return current, point
+	end
+
+	local function needsCurve(): Commands.Availability
+		if curve() then
+			return { kind = "ready" }
+		end
+		return { kind = "blocked", reason = tr("curves.messages.select_curve") }
+	end
+
+	local function template(): number?
+		return shell.selection()[2]
+	end
+
+	local function needsTemplate(): Commands.Availability
+		if curve() and template() then
+			return { kind = "ready" }
+		end
+		return { kind = "blocked", reason = tr("curves.messages.select_curve_and_template") }
+	end
+
+	local service: Service
+	service = {
+		state = function(): State
+			return state
+		end,
+		curve = curve,
+		pressed = function(x: number, y: number): boolean
+			if not state.editing or not curve() then
+				return false
+			end
+			local rect = shell.viewport()
+			local handle = CurveEdit.handleAt(DocumentView.curveHandles(), x - rect.x, y - rect.y)
+			if not handle then
+				return false
+			end
+			state = {
+				editing = true,
+				id = handle.id,
+				point = handle.index,
+				drag = {
+					id = handle.id,
+					index = handle.index,
+					part = handle.part,
+					from = handle.world,
+					x = x,
+					y = y,
+					moved = false,
+				},
+			}
+			Document.beginTransform(tr("curves.labels.move_point"))
+			chosen:Fire(nil)
+			return true
+		end,
+		moved = function(x: number, y: number): boolean
+			local drag = state.drag
+			if not drag then
+				return false
+			end
+			if not drag.moved then
+				if math.abs(x - drag.x) < DRAG_THRESHOLD and math.abs(y - drag.y) < DRAG_THRESHOLD then
+					return true
+				end
+				drag.moved = true
+			end
+			local plane = if shell.held.ctrl then "view" else "ground"
+			local world = DocumentView.curvePlace(x, y, drag.from, plane)
+			if world then
+				shell.edit({
+					command = "curve.movePoint",
+					id = drag.id,
+					index = drag.index,
+					part = drag.part,
+					position = world,
+					world = true,
+					broken = shell.held.alt,
+				})
+			end
+			return true
+		end,
+		released = function(): boolean
+			if not state.drag then
+				return false
+			end
+			state = { editing = state.editing, id = state.id, point = state.point, drag = nil }
+			Document.endTransform()
+			return true
+		end,
+		setEditing = function(on: boolean)
+			state.editing = on
+		end,
+		target = target,
+		selectPoint = function(index: number)
+			local current = curve()
+			if current and index >= 0 and index < #current.points then
+				state = { editing = state.editing, id = current.id, point = index, drag = nil }
+				chosen:Fire(nil)
+			end
+		end,
+		addPoint = function()
+			local current, point = target()
+			if not current then
+				return
+			end
+			local after = point or #current.points - 1
+			if shell.edit({ command = "curve.addPoint", id = current.id, after = after }) then
+				state = { editing = state.editing, id = current.id, point = after + 1, drag = nil }
+				chosen:Fire(nil)
+			end
+		end,
+		removePoint = function()
+			local current, point = target()
+			if not current then
+				return
+			end
+			local index = point or #current.points - 1
+			if shell.edit({ command = "curve.removePoint", id = current.id, index = index }) then
+				state = { editing = state.editing, id = current.id, point = math.max(index - 1, 0), drag = nil }
+				chosen:Fire(nil)
+			end
+		end,
+		setClosed = function(closed: boolean)
+			local current = curve()
+			if current then
+				shell.edit({ command = "curve.setClosed", id = current.id, closed = closed })
+			end
+		end,
+		setType = function(kind: string)
+			local current = curve()
+			if current then
+				shell.edit({ command = "curve.setType", id = current.id, type = kind })
+			end
+		end,
+		smooth = function()
+			local current = curve()
+			if current then
+				shell.edit({ command = "curve.smooth", id = current.id })
+			end
+		end,
+		sweep = function(profile: string)
+			local current = curve()
+			if current then
+				local made = shell.make({ command = "curve.sweep", id = current.id, profile = profile })
+				if made then
+					shell.select({ made })
+				end
+			end
+		end,
+		scatter = function(spacing: number?)
+			local current, copied = curve(), template()
+			if current and copied then
+				local made = shell.make({ command = "curve.scatter", id = current.id, template = copied, spacing = spacing })
+				if made then
+					shell.select({ made })
+				end
+			end
+		end,
+		water = function()
+			local current = curve()
+			if current then
+				local made = shell.make({ command = "curve.water", id = current.id })
+				if made then
+					shell.select({ made })
+				end
+			end
+		end,
+		terrain = function(mode: string)
+			local current = curve()
+			if current then
+				local made = shell.make({ command = "curve.terrain", id = current.id, mode = mode })
+				if made then
+					shell.select({ made })
+				end
+			end
+		end,
+		setPoint = function(field: string, value: number)
+			local current, point = target()
+			if not current then
+				return
+			end
+			local index = point or #current.points - 1
+			if field == "roll" then
+				shell.edit({ command = "curve.setPoint", id = current.id, index = index, roll = value })
+			elseif field == "scale" then
+				shell.edit({ command = "curve.setPoint", id = current.id, index = index, scale = value })
+			elseif field == "data" then
+				shell.edit({ command = "curve.setPoint", id = current.id, index = index, data = value })
+			end
+		end,
+		onChosen = function(lifetime: Runtime.Scope, handler: () -> ())
+			lifetime:connect(chosen, handler)
+		end,
+	}
+
+	local registry = deps.commands
+	Commands.action(registry, scope, { id = "curve.addPoint", title = mark("curves.labels.add_point"), icon = "plus" },
+		service.addPoint, needsCurve)
+	Commands.action(registry, scope, { id = "curve.removePoint", title = mark("curves.labels.delete_point"), icon = "class/trash" },
+		service.removePoint, needsCurve)
+	Commands.choice(registry, scope, { id = "curve.point", title = mark("curves.labels.select_point"), icon = "class/scribble" },
+		Schema.number(), service.selectPoint)
+	Commands.choice(registry, scope, { id = "curve.closed", title = mark("curves.labels.closed"), icon = "class/circle-dashed" },
+		Schema.boolean(), service.setClosed)
+	Commands.choice(registry, scope, { id = "curve.type", title = mark("curves.labels.type"), icon = "class/scribble" },
+		Schema.refine(Schema.string(), function(kind: string): boolean
+			return kind == "CatmullRom" or kind == "Bezier"
+		end, "CatmullRom or Bezier"), service.setType)
+	Commands.action(registry, scope, { id = "curve.smooth", title = mark("curves.labels.smooth"), icon = "terrain/smooth" },
+		service.smooth, needsCurve)
+	Commands.choice(registry, scope, { id = "curve.sweep", title = mark("curves.labels.sweep"), icon = "class/bridge" },
+		Schema.refine(Schema.string(), function(profile: string): boolean
+			return table.find(PROFILES, profile) ~= nil
+		end, "Road, Pipe, Rail, Wall or Fence"), service.sweep)
+	Commands.action(registry, scope, { id = "curve.scatter", title = mark("curves.labels.scatter"), icon = "class/circles-three" },
+		function() service.scatter(nil) end, needsTemplate)
+	Commands.action(registry, scope, { id = "curve.water", title = mark("curves.labels.water"), icon = "class/river" },
+		service.water, needsCurve)
+	Commands.choice(registry, scope, { id = "curve.terrain", title = mark("curves.labels.terrain"), icon = "class/mountains" },
+		Schema.refine(Schema.string(), function(mode: string): boolean
+			return table.find(TERRAIN_MODES, mode) ~= nil
+		end, "Flatten, Carve, Raise, Paint or Tunnel"), service.terrain)
+	Commands.choice(registry, scope, { id = "curve.roll", title = mark("curves.labels.roll"), icon = "class/path" },
+		Schema.number(), function(value: number) service.setPoint("roll", value) end)
+	Commands.choice(registry, scope, { id = "curve.scale", title = mark("curves.labels.scale"), icon = "class/path" },
+		Schema.number(), function(value: number) service.setPoint("scale", value) end)
+	Commands.choice(registry, scope, { id = "curve.data", title = mark("curves.labels.data"), icon = "class/path" },
+		Schema.number(), function(value: number) service.setPoint("data", value) end)
+	scope:add(function()
+		if state.drag then
+			Document.endTransform()
+		end
+	end)
+	return table.freeze(service)
+end
+
+CurveEdit.layer = Layer.make("curveEdit", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(CurveEdit)

@@ -1,0 +1,198 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local Subject = require("@studio-internal/shell/Subject")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local AnimationCommands = require("./AnimationCommands")
+
+local tr = I18n.tr
+
+local KeyInspect = {}
+
+type Row = { [string]: unknown }
+type Posed = { track: string, key: AnimationHost.Key }
+type Found = { marker: AnimationHost.Marker, poses: { Posed } }
+
+function KeyInspect.subject(keyframe: number): string
+	return `key:{keyframe}`
+end
+
+local function find(panel: AnimationCommands.Panel, subject: string): Found?
+	local parsed = Subject.parse(subject)
+	local id = if parsed and parsed.kind == "key" then parsed.id else nil
+	if not id then
+		return nil
+	end
+	local clip = panel.state.get().clip
+	local marker: AnimationHost.Marker? = nil
+	for _, candidate in clip.markers or {} do
+		if candidate.id == id then
+			marker = candidate
+		end
+	end
+	if not marker then
+		return nil
+	end
+	local poses: { Posed } = {}
+	for _, track in clip.tracks or {} do
+		for _, key in track.keys do
+			if key.keyframe == id then
+				poses[#poses + 1] = { track = track.name, key = key }
+			end
+		end
+	end
+	return { marker = marker, poses = poses }
+end
+
+function KeyInspect.chosen(panel: AnimationCommands.Panel): string?
+	local only: number? = nil
+	for id, on in panel.state.get().keys do
+		if on then
+			if only then
+				return nil
+			end
+			only = id
+		end
+	end
+	if not only then
+		return nil
+	end
+	local subject = KeyInspect.subject(only)
+	return if find(panel, subject) then subject else nil
+end
+
+local function names(entries: { AnimationHost.EnumEntry }?): { string }
+	local out: { string } = {}
+	for _, entry in entries or {} do
+		out[#out + 1] = entry.name
+	end
+	return out
+end
+
+local function valueOf(entries: { AnimationHost.EnumEntry }?, name: string): number?
+	for _, entry in entries or {} do
+		if entry.name == name then
+			return entry.value
+		end
+	end
+	return nil
+end
+
+local function shared<T>(poses: { Posed }, read: (AnimationHost.Key) -> T): T?
+	local first: T? = nil
+	for index, posed in poses do
+		local value = read(posed.key)
+		if index == 1 then
+			first = value
+		elseif value ~= first then
+			return nil
+		end
+	end
+	return first
+end
+
+local function turn(rotation: { number }): string
+	local x, y, z, w = rotation[1] or 0, rotation[2] or 0, rotation[3] or 0, rotation[4] or 1
+	local angle = math.deg(2 * math.acos(math.clamp(math.abs(w), 0, 1)))
+	local side = math.sqrt(x * x + y * y + z * z)
+	if angle < 0.05 or side < 1e-6 then
+		return tr("animation.inspect.rest")
+	end
+	local sign = if w < 0 then -1 else 1
+	for index, name in { "X", "Y", "Z" } do
+		local along = ({ x, y, z })[index] * sign / side
+		if math.abs(along) > 0.9999 then
+			return tr("animation.inspect.turn", {
+				angle = string.format("%.1f", angle),
+				axis = if along < 0 then `-{name}` else name,
+			})
+		end
+	end
+	local function axis(value: number): string
+		local text = string.format("%.2f", value * sign / side)
+		return if text == "-0.00" then "0.00" else text
+	end
+	return tr("animation.inspect.turn", {
+		angle = string.format("%.1f", angle),
+		axis = `({axis(x)}, {axis(y)}, {axis(z)})`,
+	})
+end
+
+function KeyInspect.page(panel: AnimationCommands.Panel, subject: string): Inspector.Page?
+	local found = find(panel, subject)
+	if not found then
+		return nil
+	end
+	local marker, poses = found.marker, found.poses
+	local clip = panel.state.get().clip
+	local ids: { number } = {}
+	for _, posed in poses do
+		ids[#ids + 1] = posed.key.pose
+	end
+	local style = shared(poses, function(key) return key.easingStyleName end)
+	local direction = shared(poses, function(key) return key.easingDirectionName end)
+	local timing: { Row } = {
+		{ name = "Name", label = tr("animation.inspect.cue"), kind = "string", value = marker.name },
+		{ name = "Time", label = tr("animation.inspect.time"), kind = "number", value = marker.time, min = 0 },
+		{ name = "Weight", label = tr("animation.inspect.weight"), kind = "number", min = 0, max = 1,
+			value = shared(poses, function(key) return key.weight end) },
+		{ name = "MaskWeight", label = tr("animation.inspect.mask_weight"), kind = "number", min = 0, max = 1,
+			value = shared(poses, function(key) return key.maskWeight end) },
+		{ name = "EasingStyle", label = tr("animation.inspect.easing_style"), kind = "select",
+			value = style, options = names(clip.easingStyles) },
+		{ name = "EasingDirection", label = tr("animation.inspect.easing_direction"), kind = "select",
+			value = direction, options = names(clip.easingDirections) },
+	}
+	local tracks: { Row } = {}
+	for _, posed in poses do
+		tracks[#tracks + 1] = {
+			name = `Pose_{posed.track}`, label = posed.track, kind = "text", readOnly = true,
+			value = turn(posed.key.rotation),
+		}
+	end
+	local first = poses[1]
+	local function ease(styleName: string?, directionName: string?)
+		panel.command({
+			name = "easing",
+			poses = ids,
+			style = if styleName then valueOf(clip.easingStyles, styleName) elseif first then first.key.easingStyle else nil,
+			direction = if directionName then valueOf(clip.easingDirections, directionName)
+				elseif first then first.key.easingDirection else nil,
+		})
+	end
+	return {
+		subject = subject,
+		title = marker.name,
+		kind = tr("animation.inspect.kind"),
+		icon = "key",
+		detail = tr("animation.inspect.at", { time = string.format("%.2f", marker.time), count = #poses }),
+		groups = {
+			{ name = "Keyframe", label = tr("animation.inspect.timing"), icon = "clock", properties = timing },
+			{ name = "KeyPoses", label = tr("animation.inspect.pose"), icon = "class/bone", properties = tracks },
+		},
+		onChange = function(name: string, value: unknown)
+			if name == "Name" and type(value) == "string" then
+				panel.select(marker.id)
+				panel.renameCue(value)
+			elseif name == "Time" and type(value) == "number" then
+				panel.select(marker.id)
+				panel.moveKeys(marker.id, math.max(value, 0))
+			elseif (name == "Weight" or name == "MaskWeight") and type(value) == "number" and #ids > 0 then
+				local amount = math.clamp(value, 0, 1)
+				panel.command({
+					name = "weights",
+					poses = ids,
+					weight = if name == "Weight" then amount else nil,
+					maskWeight = if name == "MaskWeight" then amount else nil,
+				})
+			elseif name == "EasingStyle" and type(value) == "string" and #ids > 0 then
+				ease(value, nil)
+			elseif name == "EasingDirection" and type(value) == "string" and #ids > 0 then
+				ease(nil, value)
+			end
+		end,
+	}
+end
+
+return table.freeze(KeyInspect)

@@ -1,0 +1,534 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Props = require(script.Parent:WaitForChild("Props"))
+local Types = require(script.Parent:WaitForChild("Types"))
+
+type Element = Types.Element
+
+export type EffectTargetName = "fill" | "text" | "image" | "layer"
+
+export type EffectProps = {
+	read key: (string | number)?,
+	read Name: string?,
+	read hostProps: Astrux.Props?,
+	read shader: (string | GuiShader)?,
+	read target: (EffectTargetName | Enum.EffectTarget)?,
+	read progress: number?,
+	read intensity: number?,
+	read speed: number?,
+	read scale: number?,
+	read seed: number?,
+	read origin: Vector2?,
+	read direction: Vector2?,
+	read color: Color?,
+	read color2: Color?,
+	read color3: Color?,
+	read overflow: number?,
+	read duration: number?,
+	read replay: number?,
+	read behindBlur: number?,
+	read enabled: boolean?,
+}
+
+export type Recipe = {
+	read source: string,
+	read target: EffectTargetName,
+	read overflow: number?,
+	read duration: number?,
+	read about: string,
+}
+
+local Effects = {}
+
+local catalogue: { [string]: Recipe } = {}
+
+local CONTOURS = [==[
+fn contour_height(p: vec2<f32>, size: vec2<f32>, t: f32, wave: vec2<f32>) -> f32 {
+    let q = p / max(size.y, 1.0);
+    let warp = vec2<f32>(
+        simplex(q * 0.8 + vec2<f32>(3.1, t * 0.015)),
+        simplex(q * 0.8 + vec2<f32>(t * 0.012, 7.7)),
+    );
+    var h = fbm(q * 0.95 + warp * 0.45 + vec2<f32>(t * 0.01, -t * 0.007) + params.seed, 3);
+    if (wave.y > 0.0) {
+        let band = (length(p) - wave.x) / (size.y * 0.07);
+        h += exp(-band * band) * sin(band * 2.4) * wave.y * 0.16;
+    }
+    return h;
+}
+
+fn contour_light(q: vec2<f32>, t: f32) -> vec4<f32> {
+    let a = vec2<f32>(-0.55 + sin(t * 0.07) * 0.12, -0.34 + cos(t * 0.05) * 0.08);
+    let b = vec2<f32>(0.62 + cos(t * 0.06 + 1.0) * 0.1, -0.08 + sin(t * 0.045 + 2.0) * 0.12);
+    let c = vec2<f32>(-0.05 + sin(t * 0.04 + 4.0) * 0.2, 0.55 + cos(t * 0.055 + 3.0) * 0.06);
+    let wa = exp(-dot(q - a, q - a) / 0.2);
+    let wb = exp(-dot(q - b, q - b) / 0.16);
+    let wc = exp(-dot(q - c, q - c) / 0.24);
+    let total = wa + wb + wc;
+    let tint = (params.color * wa + params.color2 * wb + params.color3 * wc) / max(total, 1e-4);
+    return vec4<f32>(tint, 1.0 - exp(-total * 1.5));
+}
+
+fn contour_sky(base: vec3<f32>, p: vec2<f32>, size: vec2<f32>, t: f32, pointer: vec2<f32>, wave: vec2<f32>, lift: f32) -> vec3<f32> {
+    let q = p / max(size.y, 1.0);
+    let dark = 1.0 - smoothstep(0.25, 0.6, luminance(base));
+    let light = contour_light(q + vec2<f32>(fbm(q * 0.7 + vec2<f32>(t * 0.01), 2)) * 0.12, t);
+    let glow_dark = mix(base, light.rgb * 0.7, light.a * 0.5);
+    let glow_light = mix(base, mix(light.rgb, vec3<f32>(1.0), 0.6), light.a * 0.55);
+    var rgb = mix(glow_light, glow_dark, dark);
+
+    let levels = 7.0;
+    let step_px = 1.5;
+    let h = contour_height(p, size, t, wave) * levels;
+    let hx = contour_height(p + vec2<f32>(step_px, 0.0), size, t, wave) * levels;
+    let hy = contour_height(p + vec2<f32>(0.0, step_px), size, t, wave) * levels;
+    let slope = max(length(vec2<f32>(hx - h, hy - h)) / step_px, 1e-5);
+    let nearest = round(h);
+    let away = abs(h - nearest) / slope;
+    let major = select(0.0, 1.0, abs(nearest % 4.0) < 0.5);
+    let width = 0.45 + major * 0.3;
+    let line = (1.0 - smoothstep(width, width + 1.0, away)) * (1.0 - smoothstep(0.2, 0.45, slope));
+
+    let near = pointer - p;
+    let spot = exp(-dot(near, near) / (320.0 * 320.0));
+    let strength = (0.03 + light.a * 0.12 + spot * 0.18) * (1.0 + major * 0.8) * mix(0.75, 1.0, dark) + lift;
+    let ink = mix(mix(light.rgb, vec3<f32>(0.05), 0.45), mix(light.rgb, vec3<f32>(1.0), 0.6), dark);
+    rgb = mix(rgb, ink, clamp(line * strength, 0.0, 1.0));
+
+    let corner = length(p / max(size * 0.5, vec2<f32>(1.0)));
+    rgb *= mix(1.0, mix(0.97, 0.82, dark), smoothstep(0.55, 1.45, corner));
+    return rgb + vec3<f32>((hash12(p + size * 1.37) - 0.5) * (1.5 / 255.0));
+}
+]==]
+Effects.CONTOURS = CONTOURS
+
+catalogue.contours = {
+	about = "Soft light in its three colours under slowly drifting contour lines.",
+	target = "fill",
+	source = CONTOURS .. [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let rgb = contour_sky(input.base.rgb, input.local, input.size, time(), input.pointer, vec2<f32>(0.0), 0.0);
+    return vec4<f32>(rgb, input.base.a);
+}
+]==],
+}
+
+catalogue.shimmer = {
+	about = "A band of light sweeping across, over and over.",
+	target = "fill",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let dir = normalize(params.direction + vec2<f32>(1e-4, 0.0));
+    let span = abs(dot(input.size, abs(dir))) + 1.0;
+    let along = dot(input.local, dir) / span;
+    let sweep = fract(time() * 0.4) * 2.6 - 1.3;
+    let width = 0.12 * params.scale;
+    let band = exp(-pow((along - sweep) / width, 2.0));
+    let lit = mix(input.base.rgb, params.color, clamp(band * params.intensity * 0.55, 0.0, 1.0));
+    return vec4<f32>(lit, input.base.a);
+}
+]==],
+}
+
+catalogue.glow = {
+	about = "A soft halo of Color around its box (give it Overflow).",
+	target = "fill",
+	overflow = 24,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let reach = max(18.0 * params.scale, 1.0);
+    let outside = remap(input.distance, -1.0, 1.0);
+    let halo = glow(input.distance, reach) * outside * params.intensity * 0.8;
+    return over(input.base, vec4<f32>(params.color, clamp(halo, 0.0, 1.0)));
+}
+]==],
+}
+
+catalogue.pulse = {
+	about = "A halo of Color that breathes in and out.",
+	target = "fill",
+	overflow = 24,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let breath = 0.55 + 0.45 * sin(time() * PI);
+    let reach = 18.0 * params.scale * (0.7 + 0.3 * breath);
+    let outside = remap(input.distance, -1.0, 1.0);
+    let halo = glow(input.distance, reach) * outside * params.intensity * breath * 0.85;
+    return over(input.base, vec4<f32>(params.color, clamp(halo, 0.0, 1.0)));
+}
+]==],
+}
+
+catalogue.aurora = {
+	about = "Slow flowing light in its three colours.",
+	target = "fill",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let aspect = input.size.x / max(input.size.y, 1.0);
+    let p = vec2<f32>(input.uv.x * aspect, input.uv.y) * 2.2 / max(params.scale, 0.05);
+    let t = time() * 0.12;
+    let a = fbm(p + vec2<f32>(t, -t * 0.7) + params.seed, 4);
+    let b = fbm(p * 1.6 - vec2<f32>(t * 0.5, t) + a * 1.5, 4);
+    let first = mix_oklab(params.color, params.color2, smoothstep(0.3, 0.7, a));
+    let lit = mix_oklab(first, params.color3, smoothstep(0.4, 0.8, b) * 0.85);
+    return vec4<f32>(mix(input.base.rgb, lit, clamp(params.intensity, 0.0, 1.0)), input.base.a);
+}
+]==],
+}
+
+catalogue.grain = {
+	about = "Still film grain over it.",
+	target = "fill",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let noise = hash12(floor(input.pixel / max(params.scale, 0.5)) + params.seed * 13.0) - 0.5;
+    return vec4<f32>(input.base.rgb + vec3<f32>(noise * 0.09 * params.intensity), input.base.a);
+}
+]==],
+}
+
+catalogue.foil = {
+	about = "Iridescent foil that tilts with the pointer.",
+	target = "fill",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    var tilt = vec2<f32>(0.0);
+    if (input.pointer.x < 1e5) {
+        tilt = clamp(input.pointer / max(input.size, vec2<f32>(1.0)), vec2<f32>(-1.0), vec2<f32>(1.0));
+    }
+    let along = dot(input.uv - vec2<f32>(0.5) + tilt * 0.35, normalize(vec2<f32>(1.0, 0.6)));
+    let hue = fract(along * 1.4 * params.scale + params.seed * 0.37);
+    let rainbow = hsv_to_rgb(vec3<f32>(hue, 0.5, 1.0));
+    let sheen = pow(0.5 + 0.5 * sin(along * TAU * 2.5), 6.0);
+    let lit = input.base.rgb * mix(vec3<f32>(1.0), rainbow * 1.25, 0.6) + vec3<f32>(sheen * 0.3);
+    return vec4<f32>(mix(input.base.rgb, lit, clamp(params.intensity, 0.0, 1.0)), input.base.a);
+}
+]==],
+}
+
+catalogue.spotlight = {
+	about = "Light that follows the pointer across it, brightest at its edge.",
+	target = "fill",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    if (input.pointer.x > 1e5) {
+        return input.base;
+    }
+    let radius = 140.0 * params.scale;
+    let d = input.local - input.pointer;
+    let near = exp(-dot(d, d) / (radius * radius));
+    let rim = exp(-abs(input.distance + 1.0) * 0.9);
+    let light = near * (0.18 + rim * 0.6) * params.intensity;
+    return vec4<f32>(input.base.rgb + params.color * light, max(input.base.a, rim * near * params.intensity * 0.6));
+}
+]==],
+}
+
+catalogue.ripple = {
+	about = "A ring spreading from Origin, once (change Replay to play it again).",
+	target = "fill",
+	duration = 0.6,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let t = progress();
+    let centre = (params.origin - vec2<f32>(0.5)) * input.size;
+    let radius = ease_out(t) * length(input.size) * 1.1;
+    let disc = fill(length(input.local - centre) - radius);
+    let strength = disc * (1.0 - t) * 0.3 * params.intensity;
+    return vec4<f32>(mix(input.base.rgb, params.color, clamp(strength, 0.0, 1.0)), input.base.a);
+}
+]==],
+}
+
+catalogue.dissolve = {
+	about = "Appears out of noise with a glowing edge (a layer: the element and all in it).",
+	target = "layer",
+	duration = 0.9,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let n = value_noise(input.local / (18.0 * params.scale) + params.seed * 7.0) * 0.75
+        + hash12(floor(input.pixel / 2.0)) * 0.25;
+    let edge = ease_in_out(progress()) * 1.2 - 0.1;
+    let shown = smoothstep(n - 0.03, n + 0.03, edge);
+    let burn = (1.0 - smoothstep(0.0, 0.08, abs(edge - n))) * step(edge, 1.05);
+    let rgb = mix(input.base.rgb, params.color, clamp(burn * params.intensity, 0.0, 1.0));
+    return vec4<f32>(rgb, input.base.a * max(shown, burn * 0.9));
+}
+]==],
+}
+
+catalogue.wipe = {
+	about = "Uncovered along Direction with a soft edge (a layer).",
+	target = "layer",
+	duration = 0.6,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let dir = normalize(params.direction + vec2<f32>(1e-4, 0.0));
+    let span = abs(dot(input.size, abs(dir))) + 1.0;
+    let x = dot(input.local, dir) / span + 0.5;
+    let front = ease_in_out(progress()) * 1.3 - 0.15;
+    let shown = 1.0 - smoothstep(front - 0.15 * params.scale, front, x);
+    return vec4<f32>(input.base.rgb, input.base.a * shown);
+}
+]==],
+}
+
+catalogue.glass = {
+	about = "Refracting glass with a bright rim over what is behind it.",
+	target = "fill",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let coverage = fill(input.distance);
+    let lens = (input.uv - vec2<f32>(0.5)) * smoothstep(-24.0, 0.0, input.distance);
+    let behind = sample_behind_blurred(input.screen_uv - lens * 0.03 * params.intensity).rgb;
+    let tinted = mix(behind, input.color.rgb, input.color.a * 0.6);
+    let rim = exp(-abs(input.distance + 1.5) * 0.7) * (0.4 + 0.6 * (1.0 - input.uv.y));
+    return vec4<f32>(tinted + vec3<f32>(rim * 0.35 * params.intensity), coverage);
+}
+]==],
+}
+
+catalogue.chromatic = {
+	about = "Its colours split apart along Direction (a layer).",
+	target = "layer",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let offset = normalize(params.direction + vec2<f32>(1e-4, 0.0)) * 2.5 * params.intensity;
+    let r = sample_layer_px(input.pixel + offset);
+    let g = input.base;
+    let b = sample_layer_px(input.pixel - offset);
+    let alpha = max(max(r.a, g.a), b.a);
+    return vec4<f32>(r.r * r.a, g.g * g.a, b.b * b.a, 1.0) / max(alpha, 1e-4) * vec4<f32>(1.0, 1.0, 1.0, alpha);
+}
+]==],
+}
+
+catalogue.confetti = {
+	about = "Confetti in its three colours falling through it, once.",
+	target = "fill",
+	duration = 2.5,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let p = input.uv * input.size;
+    let pieces = confetti(p, elapsed(), 8.0 * params.scale);
+    let fade = 1.0 - smoothstep(0.75, 1.0, progress());
+    return over(pieces * vec4<f32>(1.0, 1.0, 1.0, fade * params.intensity), input.base);
+}
+]==],
+}
+
+catalogue.sparkle = {
+	about = "Twinkling stars across it.",
+	target = "fill",
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let stars = sparkles(input.local, 22.0 * params.scale, time() * 2.0, 0.4) * params.intensity;
+    let inside = fill(input.distance);
+    return over(vec4<f32>(params.color, clamp(stars * inside, 0.0, 1.0)), input.base);
+}
+]==],
+}
+
+catalogue.burst = {
+	about = "Sparks thrown from Origin in its three colours, once (give it Overflow).",
+	target = "fill",
+	overflow = 120,
+	duration = 1.6,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let origin = (params.origin - vec2<f32>(0.5)) * input.size;
+    let reach = max(input.size.x, input.size.y) * 0.7 * params.scale + 40.0;
+    let sparks = burst(input.local, origin, elapsed(), reach);
+    return over(sparks * vec4<f32>(1.0, 1.0, 1.0, params.intensity), input.base);
+}
+]==],
+}
+
+catalogue.border = {
+	about = "A ring of its three colours turning around its edge.",
+	target = "fill",
+	overflow = 2,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let width = 1.5 * params.scale;
+    let ring = fill(abs(input.distance + width * 0.5) - width * 0.5);
+    let turn = fract(atan2(input.local.y, input.local.x) / TAU + time() * 0.15);
+    let third = turn * 3.0;
+    var tint = mix_oklab(params.color, params.color2, smoothstep(0.0, 1.0, third));
+    if (third > 2.0) {
+        tint = mix_oklab(params.color3, params.color, smoothstep(2.0, 3.0, third));
+    } else if (third > 1.0) {
+        tint = mix_oklab(params.color2, params.color3, smoothstep(1.0, 2.0, third));
+    }
+    return over(vec4<f32>(tint, ring * params.intensity), input.base);
+}
+]==],
+}
+
+catalogue.pixelate = {
+	about = "Sharpens out of large pixels (a layer).",
+	target = "layer",
+	duration = 0.7,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let t = ease_out(progress());
+    let block = mix(24.0 * params.scale, 1.0, t);
+    let cell = (floor(input.local / block) + vec2<f32>(0.5)) * block;
+    let sampled = sample_layer_px(input.pixel - input.local + cell);
+    return vec4<f32>(sampled.rgb, sampled.a * smoothstep(0.0, 0.3, t + 0.05));
+}
+]==],
+}
+
+catalogue.focus = {
+	about = "Comes into focus out of a blur (a layer).",
+	target = "layer",
+	duration = 0.6,
+	source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let t = ease_out(progress());
+    let radius = (1.0 - t) * 10.0 * params.scale;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 12; i += 1) {
+        let angle = f32(i) * TAU / 12.0;
+        let taken = sample_layer_px(input.pixel + vec2<f32>(cos(angle), sin(angle)) * radius);
+        sum += vec4<f32>(taken.rgb * taken.a, taken.a);
+    }
+    sum = (sum + vec4<f32>(input.base.rgb * input.base.a, input.base.a)) / 13.0;
+    let rgb = sum.rgb / max(sum.a, 1e-4);
+    return vec4<f32>(rgb, sum.a * t);
+}
+]==],
+}
+
+local TARGETS: { [string]: Enum.EffectTarget } = {
+	fill = Enum.EffectTarget.Fill,
+	text = Enum.EffectTarget.Text,
+	image = Enum.EffectTarget.Image,
+	layer = Enum.EffectTarget.Layer,
+}
+
+local shaders: { [string]: GuiShader } = {}
+
+function Effects.names(): { string }
+	local names = {}
+	for name in catalogue do
+		table.insert(names, name)
+	end
+	table.sort(names)
+	return names
+end
+
+function Effects.recipe(name: string): Recipe?
+	return catalogue[name]
+end
+
+function Effects.define(name: string, recipe: Recipe)
+	assert(TARGETS[recipe.target], `effect "{name}" has no target called "{recipe.target}"`)
+	catalogue[name] = table.freeze(table.clone(recipe))
+	local made = shaders[name]
+	if made then
+		made.Source = recipe.source
+	end
+end
+
+function Effects.shader(name: string): GuiShader
+	local made = shaders[name]
+	if made then
+		return made
+	end
+	local recipe = catalogue[name]
+	assert(recipe, `no effect called "{name}" (UI.Effects.names() lists them)`)
+	local shader = Instance.new("GuiShader")
+	shader.Name = name
+	shader.Source = recipe.source
+	shaders[name] = shader
+	return shader
+end
+
+local OPTIONS: { [string]: boolean } = {
+	shader = true,
+	target = true,
+	progress = true,
+	intensity = true,
+	speed = true,
+	scale = true,
+	seed = true,
+	origin = true,
+	direction = true,
+	color = true,
+	color2 = true,
+	color3 = true,
+	overflow = true,
+	duration = true,
+	replay = true,
+	behindBlur = true,
+	enabled = true,
+}
+
+local function effectElement(props: EffectProps): Element
+	local native = Props.forward(props, OPTIONS)
+	local given = props.shader
+	local recipe = if type(given) == "string" then catalogue[given] else nil
+	if type(given) == "string" then
+		native.Shader = Effects.shader(given)
+	elseif given ~= nil then
+		native.Shader = given
+	end
+	local target = props.target or (recipe and recipe.target)
+	if target ~= nil then
+		native.Target = if type(target) == "string" then TARGETS[target] else target
+	end
+	local overflow = props.overflow or (recipe and recipe.overflow)
+	if overflow ~= nil then
+		native.Overflow = overflow
+	end
+	local duration = props.duration or (recipe and recipe.duration)
+	if duration ~= nil then
+		native.Duration = duration
+	end
+	native.Progress = props.progress
+	native.Intensity = props.intensity
+	native.Speed = props.speed
+	native.Scale = props.scale
+	native.Seed = props.seed
+	native.Origin = props.origin
+	native.Direction = props.direction
+	native.Color = props.color
+	native.Color2 = props.color2
+	native.Color3 = props.color3
+	native.Replay = props.replay
+	native.BehindBlur = props.behindBlur
+	native.Enabled = props.enabled
+	return Astrux.adopt("Effect", native, nil)
+end
+Effects.Effect = Astrux.view<<EffectProps>>("Effect", effectElement)
+
+function Effects.effect(props: (string | EffectProps)): Element
+	local given: EffectProps = if type(props) == "string" then { shader = props } else props
+	return effectElement({
+		key = given.key or "effect",
+		Name = given.Name or "Effect",
+		hostProps = Props.forward(given, OPTIONS),
+		shader = given.shader,
+		target = given.target,
+		progress = given.progress,
+		intensity = given.intensity,
+		speed = given.speed,
+		scale = given.scale,
+		seed = given.seed,
+		origin = given.origin,
+		direction = given.direction,
+		color = given.color,
+		color2 = given.color2,
+		color3 = given.color3,
+		overflow = given.overflow,
+		duration = given.duration,
+		replay = given.replay,
+		behindBlur = given.behindBlur,
+		enabled = given.enabled,
+	})
+end
+
+return Effects

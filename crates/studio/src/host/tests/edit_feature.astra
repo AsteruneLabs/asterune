@@ -1,0 +1,97 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Edit = require("@studio-internal/features/edit/Edit")
+local EditOperations = require("@studio-internal/features/edit/EditOperations")
+local Transport = require("@studio-internal/host/Transport")
+
+type Sent = { read name: string, read payload: unknown }
+
+local sent: { Sent } = {}
+local transport = Transport.over({
+	call = function(method: string, payload: unknown): (boolean, unknown)
+		assert(method == "document.command", `only document commands ({method})`)
+		local args = if type(payload) == "table" then payload.command else nil
+		local name = if type(args) == "table" then args.command else nil
+		assert(type(name) == "string", "a command, tagged")
+		table.insert(sent, { name = name, payload = args })
+		if name == "lock" then
+			return false, { code = "failed", message = "it is locked already" }
+		elseif name == "delete" then
+			return true, {
+				kind = "needsComponents",
+				message = "Collider needs Geometry",
+				neededBy = { "Collider" },
+				retry = { command = "removeComponentRows", rows = { { id = 4, name = "Geometry" } }, withDependents = true },
+			}
+		end
+		return true, { kind = "count", count = 1 }
+	end,
+	poll = function(): { unknown }
+		return {}
+	end,
+})
+
+type Toasted = { read text: string, read tone: string, read action: EditOperations.Action? }
+local toasts: { Toasted } = {}
+local selection: { number } = {}
+local commands = Commands.registry()
+local scope = Runtime.Scope.new("edit spec")
+Edit.layer.build({
+	shell = {
+		selection = function() return selection end,
+		moveStep = function() return 2 end,
+		toast = function(text: string, tone: "warning" | "info" | "error", action: EditOperations.Action?)
+			table.insert(toasts, { text = text, tone = tone, action = action })
+		end,
+		openDialog = function(_: string) end,
+		code = {
+			isRust = function() return false end,
+			chosen = function() return nil end,
+			newFolder = function(_: number) end,
+			insertModule = function(_: string?) end,
+		},
+	},
+	document = DocumentHost.client(transport),
+	commands = commands,
+}, scope)
+
+local function last(): Sent
+	return sent[#sent]
+end
+
+assert(commands.run("edit.insertClass", "ribbon", "PointLight"), "insert runs")
+local inserted = last()
+local payload = inserted.payload
+assert(inserted.name == "insert" and type(payload) == "table" and payload.class == "PointLight" and payload.snap == 2,
+	"the class, snapped to the move step")
+assert(commands.run("edit.insertObject", "ribbon", { command = "insertObject", recipe = "Wedge" }), "a drawn object")
+local object = last().payload
+assert(last().name == "insertObject" and type(object) == "table" and object.recipe == "Wedge", "its recipe")
+assert(not commands.run("edit.insertClass", "ribbon", 7), "a class is a name")
+
+assert(commands.run("edit.command", "ribbon", { command = "group" }), "group runs")
+assert(last().name == "group", "sent as itself")
+local count = #sent
+assert(not commands.run("edit.command", "ribbon", { command = "fly" }), "an edit the host does not make is refused")
+assert(not commands.run("edit.command", "ribbon", { command = "rename", id = 4 }), "and one missing what it needs")
+assert(#sent == count, "neither is sent")
+
+assert(commands.run("edit.command", "menu", { command = "lock" }), "lock runs")
+assert(toasts[#toasts].text == "it is locked already" and toasts[#toasts].tone == "error", "the host's words")
+assert(commands.run("edit.command", "menu", { command = "delete" }), "delete runs")
+local offer = toasts[#toasts]
+assert(offer.tone == "warning" and offer.text == "Collider needs Geometry", "what it would break")
+local action = offer.action
+assert(action, "with the way out")
+action.run()
+assert(last().name == "removeComponentRows", "taking it sends the host's retry")
+
+assert(not commands.run("edit.dropToFloor", "ribbon", nil), "nothing to drop")
+selection = { 4 }
+assert(commands.run("edit.dropToFloor", "ribbon", nil) and last().name == "dropToFloor", "dropped once chosen")
+
+scope:close()
+print("edit feature: cases passed")

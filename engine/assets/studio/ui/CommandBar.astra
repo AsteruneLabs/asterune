@@ -1,0 +1,825 @@
+--!strict
+
+local Text = game:GetService("Text")
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioTokens = require("./StudioTokens")
+local Fill = require("./Fill")
+local ProgressRing = require("./ProgressRing")
+
+local t = UI.tokens
+local m = StudioTokens.metrics
+
+local CommandBar = {}
+
+type Element = UI.Element
+type Report = UI.Report
+
+export type Building = { read progress: number?, read stage: string? }
+
+export type Props = {
+	document: string?,
+	dirty: boolean?,
+	commands: { string | UI.TabItem }?,
+	command: string?,
+	counts: { read info: number?, read warnings: number?, read errors: number? }?,
+	running: boolean?,
+	building: Building?,
+	rustGame: boolean?,
+	runDetail: string?,
+	ribbonCollapsed: boolean?,
+	searchKey: string?,
+	inboxChip: ((report: Report) -> Element)?,
+	onBack: ((anchor: Instance?) -> ())?,
+	onCommand: ((id: string) -> ())?,
+	onToggleRun: (() -> ())?,
+	onRunMenu: ((anchor: Instance?) -> ())?,
+	onProblems: (() -> ())?,
+	stale: number?,
+	onStale: (() -> ())?,
+	onSearch: (() -> ())?,
+	onSettings: (() -> ())?,
+	onCollaborate: (() -> ())?,
+	onToggleRibbon: (() -> ())?,
+}
+
+local SEARCH = 250
+local SEARCH_NARROW = 132
+local NAME_LEAST = 64
+local TAB_PAD_LEAST = 6
+local COMMANDS = { "Edit Mode", "Find", "Replace", "Format" }
+local POD_GAP = t.space.sm
+local CLUSTER_GAP = t.space.md
+local RIGHT_GUESS = 660
+local SEAMS = 2 * (t.size.hairline + CLUSTER_GAP)
+
+local function seam(key: string, order: number?): Element
+	return UI.Frame({
+		key = key,
+		Name = "Seam",
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(t.size.hairline, 18),
+		BackgroundColor = t.color.border,
+		BackgroundTransparency = 0,
+		CatchesPointer = false,
+	})
+end
+
+export type ProblemsProps = {
+	key: string?,
+	order: number?,
+	warnings: number,
+	errors: number,
+	onHint: Report,
+	onProblems: (() -> ())?,
+}
+
+local PROBLEMS_MOST = 999
+
+local function tally(value: number): string
+	return if value > PROBLEMS_MOST then `{I18n.number(PROBLEMS_MOST, 0)}+` else I18n.number(value, 0)
+end
+
+local Problems = Astrux.component<<ProblemsProps>>("CommandBar.Problems", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local edgeRef = Astrux.ref<<Stroke>>()
+	local enter, leave = UI.hinting(self, function(props)
+		local quiet = props.warnings == 0 and props.errors == 0
+		return {
+			label = I18n.tr("common.labels.problems"),
+			detail = if quiet then I18n.tr("shell.labels.all_scripts_compile_successfully") else nil,
+		}, props.onHint
+	end, anchor)
+
+	return function(props)
+		local warnings, errors = props.warnings, props.errors
+		local height = m.search.height
+
+		local function cell(key: string, glyph: string, hue: Color, value: number, order: number): Element
+			local raised = value > 0
+			return UI.Frame({
+				key = key,
+				Name = `Problems_{key}`,
+				LayoutOrder = order,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				BackgroundColor = UI.litColor(),
+				BackgroundTransparency = if raised then 0 else 1,
+				CornerRadius = math.max(t.radius.tight - 2, 3),
+				CatchesPointer = false,
+				children = {
+					UI.stack({ gap = t.space.xs + 1, align = "center" }),
+					UI.inset({ left = t.space.xs + 2, right = t.space.sm }),
+					if raised then UI.lit({ blur = 3 }) else nil,
+					UI.Icon({
+						key = "glyph",
+						name = glyph,
+						color = if raised then hue else t.color.textSubtle,
+						LayoutOrder = 1,
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+					}),
+					UI.Text({
+						key = "value",
+						Name = `Count_{key}`,
+						LayoutOrder = 2,
+						Text = tally(value),
+						TextSize = t.type.body - 1,
+						FontWeight = if raised then t.font.semibold else t.font.regular,
+						TextColor = if raised then hue else t.color.textSubtle,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+				},
+			})
+		end
+
+		return UI.Pressable({
+			Name = "ProblemsChip",
+			LayoutOrder = props.order,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 0, height),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = function()
+				leave()
+				local onProblems = props.onProblems
+				if onProblems then
+					onProblems()
+				end
+			end,
+			paint = function(state)
+				return {
+					BackgroundColor = if state.pressed
+						then t.color.surfacePressed
+						elseif state.hovered then UI.colors.mix(t.color.well, t.color.surfaceHover, 0.7)
+						else t.color.well,
+					BackgroundTransparency = 0,
+				}
+			end,
+			onState = function(state)
+				UI.followControlEdge(edgeRef, state)
+			end,
+			children = {
+				UI.stack({ gap = 2, align = "center" }),
+				UI.inset({ x = 2, y = 2 }),
+				UI.controlStroke(edgeRef),
+				cell("warnings", "warning", t.color.warning, warnings, 1),
+				cell("errors", "error", t.color.danger, errors, 2),
+			},
+		})
+	end
+end)
+
+export type StaleProps = { key: string?, order: number?, count: number, onHint: Report, onStale: (() -> ())? }
+
+local StaleChip = Astrux.component<<StaleProps>>("CommandBar.StaleChip", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local edgeRef = Astrux.ref<<Stroke>>()
+	local enter, leave = UI.hinting(self, function(props)
+		return { label = I18n.tr("lineage.actions.review_stale"), detail = I18n.tr("lineage.messages.stale_hint") }, props.onHint
+	end, anchor)
+
+	return function(props)
+		return UI.Pressable({
+			Name = "StaleChip",
+			LayoutOrder = props.order,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 0, m.search.height),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = function()
+				leave()
+				local onStale = props.onStale
+				if onStale then
+					onStale()
+				end
+			end,
+			paint = function(state)
+				return {
+					BackgroundColor = if state.pressed
+						then t.color.surfacePressed
+						elseif state.hovered then UI.colors.mix(t.color.well, t.color.surfaceHover, 0.7)
+						else t.color.well,
+					BackgroundTransparency = 0,
+				}
+			end,
+			onState = function(state)
+				UI.followControlEdge(edgeRef, state)
+			end,
+			children = {
+				UI.stack({ gap = t.space.xs + 1, align = "center" }),
+				UI.inset({ left = t.space.sm, right = t.space.sm }),
+				UI.controlStroke(edgeRef),
+				UI.Frame({
+					key = "dot",
+					LayoutOrder = 1,
+					Size = UDim2.fromOffset(7, 7),
+					BackgroundColor = t.color.warning,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.pill,
+					CatchesPointer = false,
+				}),
+				UI.Text({
+					key = "value",
+					Name = "StaleCount",
+					LayoutOrder = 2,
+					Text = I18n.tr("lineage.labels.stale_count", { count = props.count }),
+					TextSize = t.type.body - 1,
+					FontWeight = t.font.medium,
+					TextColor = t.color.textSoft,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+				}),
+			},
+		})
+	end
+end)
+
+export type RunProps = {
+	key: string?,
+	order: number?,
+	running: boolean?,
+	building: Building?,
+	rustGame: boolean?,
+	detail: string?,
+	onHint: Report,
+	onToggleRun: (() -> ())?,
+	onRunMenu: ((anchor: Instance?) -> ())?,
+}
+
+local RunButton = Astrux.component<<RunProps>>("CommandBar.RunButton", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local enter, leave = UI.hinting(self, function(props)
+		local building = props.building
+		local hint = if building
+			then { label = I18n.tr("playtest.actions.cancel_build"), detail = building.stage }
+			elseif props.rustGame and props.running ~= true then { label = I18n.tr("playtest.messages.rust_play_hint") }
+			else nil
+		return hint, props.onHint
+	end, anchor)
+
+	return function(props)
+		local building = props.building
+		local progress = if building then building.progress else nil
+		local running = props.running == true or building ~= nil
+		local detail = props.detail
+		local hue = if building then t.color.accent elseif running then t.color.danger else t.color.success
+		local ink = if building then t.color.accentText else t.color.danger
+		local label = if building
+			then (if progress
+				then I18n.tr("playtest.labels.building_percent", { percent = I18n.percent(progress) })
+				else I18n.tr("playtest.labels.building"))
+			elseif running then I18n.tr("common.actions.stop")
+			else I18n.tr("shell.actions.run")
+		local disc = if building
+			then ProgressRing.ProgressRing({
+				key = "disc",
+				Name = "RunRing",
+				size = 16,
+				thickness = 2,
+				progress = progress,
+				ink = hue,
+				icon = "stop",
+				iconSize = 8,
+			})
+			else UI.Frame({
+				key = "disc",
+				Name = "RunDisc",
+				Size = UDim2.fromOffset(16, 16),
+				BackgroundColor = hue,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.pill,
+				CatchesPointer = false,
+				children = {
+					UI.shadow({ key = "halo", color = hue, opacity = 0.25, blur = 0, spread = 2, cast = Vector2.zero }),
+					UI.Icon({
+						key = "glyph",
+						name = if running then "stop" else "play",
+						color = if t.look.light then Color.new(1, 1, 1) else t.color.ground,
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.new(0.5, if running then 0 else 1, 0.5, 0),
+						Size = UDim2.fromOffset(10, 10),
+					}),
+				},
+			})
+		local height = m.iconButton - 2
+		local function paint(state: UI.State): UI.Paint
+			return Fill.paint(state)
+		end
+		local capsule: { Element } = UI.lit()
+		if running then
+			capsule = Fill.onDecor(hue)
+		end
+		return UI.Frame({
+			Name = "RunState",
+			LayoutOrder = props.order,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = {
+				UI.stack({ gap = t.space.sm, align = "center" }),
+				UI.Frame({
+					key = "split",
+					Name = "RunSplit",
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 0, height),
+					BackgroundColor = if running then Fill.onColor(UI.restState(), hue) else UI.litColor(),
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.soft,
+					ClipsDescendants = true,
+					[Astrux.Ref] = anchor,
+					children = {
+						UI.stack({ gap = 0, align = "center" }),
+						capsule[1],
+						capsule[2],
+						capsule[3],
+						UI.Pressable({
+							key = "toggle",
+							Name = "RunToggle",
+							LayoutOrder = 1,
+							Size = UDim2.new(0, 0, 1, 0),
+							AutomaticSize = Enum.AutomaticSize.X,
+							onActivated = props.onToggleRun,
+							onHover = enter,
+							onHoverEnd = leave,
+							paint = paint,
+							deps = { running, building ~= nil },
+							children = {
+								UI.stack({ gap = t.space.sm, align = "center" }),
+								UI.inset({ left = 6, right = 10 }),
+								disc,
+								UI.Text({
+									key = "label",
+									Text = label,
+									TextSize = t.type.body - 1,
+									FontWeight = t.font.medium,
+									TextColor = if running then ink else t.color.text,
+									AutomaticSize = Enum.AutomaticSize.X,
+									Size = UDim2.new(0, 0, 1, 0),
+									TextYAlignment = Enum.TextYAlignment.Center,
+								}),
+							},
+						}),
+						UI.Frame({
+							key = "seam",
+							Name = "RunSeam",
+							LayoutOrder = 2,
+							Size = UDim2.fromOffset(1, height - 10),
+							BackgroundColor = if running then hue else t.color.borderStrong,
+							BackgroundTransparency = if running then 0.6 else 0.3,
+							CatchesPointer = false,
+						}),
+						UI.Pressable({
+							key = "menu",
+							Name = "RunMenu",
+							AccessibleName = I18n.tr("playtest.actions.play_options"),
+							LayoutOrder = 3,
+							Size = UDim2.new(0, 22, 1, 0),
+							onActivated = function()
+								local onRunMenu = props.onRunMenu
+								if onRunMenu then
+									onRunMenu(anchor.current)
+								end
+							end,
+							paint = paint,
+							deps = { running, building ~= nil },
+							children = {
+								UI.Icon({
+									key = "glyph",
+									name = "chevron-down",
+									color = if running then ink else t.color.textMuted,
+									AnchorPoint = Vector2.new(0.5, 0.5),
+									Position = UDim2.fromScale(0.5, 0.5),
+									Size = UDim2.fromOffset(12, 12),
+								}),
+							},
+						}),
+					},
+				}),
+				if detail
+					then UI.Text({
+						key = "detail",
+						Text = detail,
+						TextSize = t.type.micro,
+						TextColor = t.color.textSubtle,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+
+local function nameWidth(text: string): number
+	return math.ceil(Text:GetTextSize(text, t.type.body, t.font.semibold, Vector2.new(4096, 0)).X)
+end
+
+export type ProjectProps = {
+	key: string?,
+	document: string?,
+	nameRoom: number?,
+	dirty: boolean?,
+	onBack: ((anchor: Instance?) -> ())?,
+	onHint: Report,
+}
+
+local Project = Astrux.component<<ProjectProps>>("CommandBar.Project", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local enter, leave = UI.hinting(self, function(props)
+		local hint: UI.TooltipHint? = if props.dirty then { label = I18n.tr("shell.labels.unsaved_changes"), shortcut = "Ctrl+S" } else nil
+		if props.nameRoom then
+			local name = props.document or I18n.tr("common.labels.world")
+			hint = { label = name, detail = if hint then hint.label else nil, shortcut = if hint then hint.shortcut else nil }
+		end
+		return hint, props.onHint
+	end, anchor)
+
+	return function(props)
+		local onBack = props.onBack
+		local dirty = props.dirty == true
+		local nameRoom = props.nameRoom
+		return UI.Pressable({
+			Name = "ProjectButton",
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 0, m.iconButton),
+			CornerRadius = t.radius.soft,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = if onBack
+				then function()
+					onBack(anchor.current)
+				end
+				else nil,
+			paint = function(state)
+				return Fill.paint(state)
+			end,
+			children = {
+				UI.stack({ gap = t.space.xs + 2, align = "center" }),
+				UI.inset({ left = t.space.sm, right = t.space.sm }),
+				UI.Text({
+					key = "name",
+					LayoutOrder = 1,
+					Name = "DocumentName",
+					Text = props.document or I18n.tr("common.labels.world"),
+					TextSize = t.type.body,
+					FontWeight = t.font.semibold,
+					AutomaticSize = if nameRoom then Enum.AutomaticSize.None else Enum.AutomaticSize.X,
+					Size = UDim2.new(0, nameRoom or 0, 1, 0),
+					TextTruncate = if nameRoom then Enum.TextTruncate.AtEnd else nil,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				if dirty
+					then UI.Badge({
+						key = "dirty",
+						LayoutOrder = 2,
+						Name = "DocumentUnsaved",
+						BackgroundColor = t.color.ember,
+					})
+					else nil,
+				UI.Icon({
+					key = "menu",
+					LayoutOrder = 3,
+					name = "chevron-down",
+					color = t.color.textMuted,
+					Size = UDim2.fromOffset(12, 12),
+				}),
+			},
+		})
+	end
+end)
+
+local function searchWidth(fit: string): number
+	return if fit == "icon" then m.search.height elseif fit == "narrow" then SEARCH_NARROW else SEARCH
+end
+
+export type SearchProps = {
+	key: string?,
+	order: number?,
+	fit: ("wide" | "narrow" | "icon")?,
+	legend: string,
+	onSearch: (() -> ())?,
+	onHint: Report,
+}
+
+local SearchTrigger = Astrux.component<<SearchProps>>("CommandBar.SearchTrigger", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local edgeRef = Astrux.ref<<Stroke>>()
+	local enter, leave = UI.hinting(self, function(props)
+		return {
+			label = I18n.tr("shell.actions.search_commands"),
+			-- i18n: the prefixes (>, @, #) are typed as they are
+			detail = I18n.tr("shell.labels.commands_objects_text_scripts"),
+			shortcut = props.legend,
+		}, props.onHint
+	end, anchor)
+
+	return function(props)
+		local fit = props.fit or "wide"
+		local narrow = fit ~= "wide"
+		local bare = fit == "icon"
+		return UI.Pressable({
+			Name = "ProjectSearch",
+			LayoutOrder = props.order,
+			Size = UDim2.fromOffset(searchWidth(fit), m.search.height),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = function()
+				leave()
+				local onSearch = props.onSearch
+				if onSearch then
+					onSearch()
+				end
+			end,
+			paint = function(state)
+				return {
+					BackgroundColor = if state.pressed
+						then t.color.surfacePressed
+						elseif state.hovered then UI.colors.mix(t.color.well, t.color.surfaceHover, 0.7)
+						else t.color.well,
+					BackgroundTransparency = 0,
+				}
+			end,
+			onState = function(state)
+				UI.followControlEdge(edgeRef, state)
+			end,
+			children = {
+				UI.stack({ gap = t.space.sm, align = "center", justify = if bare then "center" else nil }),
+				if bare then nil else UI.inset({ left = 10, right = 4 }),
+				UI.controlStroke(edgeRef),
+				UI.Icon({
+					key = "icon",
+					Name = "SearchGlyph",
+					name = "search",
+					color = t.color.textMuted,
+					LayoutOrder = 1,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				if bare then nil else UI.Text({
+					key = "label",
+					Name = "SearchPrompt",
+					LayoutOrder = 2,
+					Text = if narrow then I18n.tr("common.actions.search") else I18n.tr("shell.actions.search_run_command"),
+					TextSize = t.type.body - 1,
+					TextColor = t.color.textSubtle,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				if narrow
+					then nil
+					else UI.Keycap({
+						key = "cap",
+						Name = "SearchKeycap",
+						LayoutOrder = 3,
+						legend = props.legend,
+						Size = UDim2.fromOffset(0, 20),
+					}),
+			},
+		})
+	end
+end)
+
+local NARROW = 1080
+
+CommandBar.CommandBar = Astrux.component<<Props>>("CommandBar", function(self)
+	local tools = Astrux.ref<<GuiObject>>()
+	local own = Astrux.ref<<GuiObject>>()
+	local commands = Astrux.ref<<GuiObject>>()
+	local measured = self.state({ room = RIGHT_GUESS, need = 0, span = 0 })
+	local shown = SEARCH
+	-- Exclude space saved by compressed tabs from the next width request.
+	local tabsCloser = 0
+	local pending = false
+	local readHint, report = UI.tooltipTracking(self, own)
+	self.afterDraw(function()
+		pending = true
+	end)
+	local tabsStrip: GuiObject? = nil
+	local toolsWidth = 0
+	UI.LayoutReads.watch(self.scope, function()
+		local found = tools.current
+		local wide = if found then found.AbsoluteSize.X else 0
+		if not pending and wide == toolsWidth then
+			return nil
+		end
+		pending = false
+		toolsWidth = wide
+		local current = measured.get()
+		local roomWide, need, span = current.room, current.need, current.span
+		local host = tools.current
+		local row = own.current
+		if not host or not row or not host:IsDescendantOf(game) or not row:IsDescendantOf(game) then
+			return nil
+		end
+		local left = host.AbsolutePosition.X
+		local origin = row.AbsolutePosition.X
+		local found = host:FindFirstChild("ProjectSearch")
+		local search = if found and found:IsA("GuiObject") then found else nil
+		local room = if search
+			then math.floor(search.AbsoluteSize.X + left - SEARCH - origin - CLUSTER_GAP * 2)
+			else math.floor(left - origin - CLUSTER_GAP * 2) - (SEARCH - shown)
+		room = if room > 0 then room else roomWide
+		local cluster = commands.current
+		local tabs = tabsStrip
+		if cluster and (not tabs or not tabs:IsDescendantOf(cluster)) then
+			local strip = cluster:FindFirstChild("Tabs", true)
+			tabs = if strip and strip:IsA("GuiObject") then strip else nil
+			tabsStrip = tabs
+		end
+		local wanted = if tabs and cluster
+			then math.ceil(tabs.AbsolutePosition.X + tabs.AbsoluteSize.X - cluster.AbsolutePosition.X)
+			else need
+		local name = if cluster then cluster:FindFirstChild("DocumentName", true) else nil
+		if tabs and name and name:IsA("TextLabel") then
+			wanted += math.max(0, nameWidth(name.Text) - math.floor(name.AbsoluteSize.X))
+		end
+		if tabs then
+			wanted += tabsCloser
+		end
+		local width = row.AbsoluteSize.X
+		width = if width > 0 then width else span
+		if math.abs(room - roomWide) >= 1 or math.abs(wanted - need) >= 1 or math.abs(width - span) >= 1 then
+			return function()
+				measured.set({ room = room, need = wanted, span = width })
+			end
+		end
+		return nil
+	end)
+
+	return function(props)
+		local counts = props.counts or { info = 0, warnings = 0, errors = 0 }
+		local hint = readHint()
+		local size = measured.get()
+		local roomWide, need, span = size.room, size.need, size.span
+		-- Ignore spacing recovered by collapsing the box to avoid resize feedback.
+		local over = need - roomWide + (if shown == searchWidth("icon") then SEAMS else 0)
+		local fit: "wide" | "narrow" | "icon" = if over > SEARCH - SEARCH_NARROW
+			then "icon"
+			elseif over > 0 or (span > 0 and span < NARROW) then "narrow"
+			else "wide"
+		shown = searchWidth(fit)
+		local room = roomWide + (SEARCH - shown)
+		local items = props.commands or COMMANDS
+		local nameRoom: number? = nil
+		local tabPad = UI.TAB_CELL_PAD
+		if fit == "icon" and need > room and #items > 0 then
+			local short = need - room
+			local edges = 2 * #items
+			tabPad = math.max(TAB_PAD_LEAST, UI.TAB_CELL_PAD - math.ceil(short / edges))
+			short -= (UI.TAB_CELL_PAD - tabPad) * edges
+			local full = nameWidth(props.document or I18n.tr("common.labels.world"))
+			local least = math.min(full, NAME_LEAST)
+			if short > 0 and full > least then
+				nameRoom = math.max(least, full - short)
+			end
+		end
+		tabsCloser = (UI.TAB_CELL_PAD - tabPad) * 2 * #items
+		local pod: { Element } = {
+			UI.stack({ flow = "rowReverse", gap = POD_GAP, align = "center" }),
+			UI.IconButton({
+				key = "settings",
+				Name = "SettingsButton",
+				label = I18n.tr("common.labels.settings"),
+				icon = "gear",
+				kind = "ghost",
+				Size = UDim2.fromOffset(m.iconButton, m.iconButton),
+				onActivated = props.onSettings,
+			}),
+		}
+		local inboxChip = props.inboxChip
+		if inboxChip then
+			pod[#pod + 1] = inboxChip(report)
+		end
+		if props.onCollaborate then
+			pod[#pod + 1] = UI.IconButton({
+				key = "collaborate",
+				label = I18n.tr("common.actions.invite_people"),
+				icon = "person-add",
+				kind = "ghost",
+				Size = UDim2.fromOffset(m.iconButton, m.iconButton),
+				onActivated = props.onCollaborate,
+			})
+		end
+		return UI.Frame({
+			Name = "CommandBar",
+			Size = UDim2.fromScale(1, 1),
+			[Astrux.Ref] = own,
+			children = {
+				UI.Frame({
+					key = "left",
+					Name = "Commands",
+					Size = UDim2.new(0, room, 1, 0),
+					ClipsDescendants = true,
+					[Astrux.Ref] = commands,
+					children = {
+						UI.stack({ gap = CLUSTER_GAP, align = "center" }),
+						Project({
+							key = "project",
+							document = props.document,
+							nameRoom = nameRoom,
+							dirty = props.dirty,
+							onBack = props.onBack,
+							onHint = report,
+						}),
+						seam("seam-name"),
+						UI.Tabs({
+							key = "tabs",
+							items = items,
+							pad = tabPad,
+							value = props.command,
+							onChange = props.onCommand,
+							Size = UDim2.new(0, 0, 1, 0),
+							AutomaticSize = Enum.AutomaticSize.X,
+						}),
+					},
+				}),
+				UI.Frame({
+					key = "right",
+					Name = "ProjectTools",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.fromScale(1, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					[Astrux.Ref] = tools,
+					children = {
+						UI.stack({ flow = "rowReverse", gap = CLUSTER_GAP, align = "center" }),
+						UI.IconButton({
+							key = "ribbon-toggle",
+							Name = "RibbonToggle",
+							LayoutOrder = 1,
+							label = if props.ribbonCollapsed then I18n.tr("shell.actions.expand_ribbon") else I18n.tr("shell.actions.collapse_ribbon"),
+							AccessibleExpanded = if props.ribbonCollapsed then Enum.AccessibleExpanded.Collapsed else Enum.AccessibleExpanded.Expanded,
+							icon = if props.ribbonCollapsed then "chevron-down" else "chevron-up",
+							kind = "ghost",
+							Size = UDim2.fromOffset(m.iconButton, m.iconButton),
+							onActivated = props.onToggleRibbon,
+						}),
+						UI.Frame({
+							key = "account",
+							Name = "Account",
+							LayoutOrder = 2,
+							AutomaticSize = Enum.AutomaticSize.X,
+							Size = UDim2.new(0, 0, 1, 0),
+							children = { pod },
+						}),
+						if fit == "icon" then nil else seam("seam-c", 3),
+						SearchTrigger({
+							key = "search",
+							order = 4,
+							fit = fit,
+							legend = props.searchKey or "Ctrl+K",
+							onSearch = props.onSearch,
+							onHint = report,
+						}),
+						if fit == "icon" then nil else seam("seam-b", 5),
+						if (props.stale or 0) > 0
+							then StaleChip({ key = "stale", order = 6, count = props.stale or 0, onHint = report, onStale = props.onStale })
+							else nil,
+						Problems({
+							key = "problems",
+							order = 7,
+							warnings = counts.warnings or 0,
+							errors = counts.errors or 0,
+							onHint = report,
+							onProblems = props.onProblems,
+						}),
+						RunButton({
+							key = "run",
+							order = 8,
+							running = props.running,
+							building = props.building,
+							rustGame = props.rustGame,
+							onHint = report,
+							detail = props.runDetail,
+							onToggleRun = props.onToggleRun,
+							onRunMenu = props.onRunMenu,
+						}),
+					},
+				}),
+				UI.Tooltip({
+					key = "hint",
+					Name = "CommandHint",
+					state = hint,
+					flip = false,
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(CommandBar)

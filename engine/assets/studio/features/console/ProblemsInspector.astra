@@ -1,0 +1,678 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AsteruneUI = require("@asterune/ui")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local ProblemsCommands = require("./ProblemsCommands")
+local ProblemsError = require("./ProblemsError")
+local ProblemsState = require("./ProblemsState")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local AstraRules = require("@studio-internal/catalogs/AstraRules")
+local Editor = require("@studio-internal/features/editor/Editor")
+local EditorTheme = Editor.Theme
+local AstraSyntax = Editor.Syntax
+local tr = UI.tr
+
+local Memo = require("@studio-internal/ui/setup/Memo")
+local ToolButton = UI.ToolButton
+local t = UI.tokens
+
+local ProblemsInspector = {}
+
+local PAD = 12
+local ACTIONS = 44
+local CODE_LINE = 18
+local NUMBER = 30
+
+export type Props = {
+	read key: string,
+	read AnchorPoint: Vector2,
+	read Position: UDim2,
+	read Size: UDim2,
+	read entry: ProblemsState.Entry?,
+	read excerpt: (number, number) -> Runtime.Result<LanguageHost.Excerpt?, ProblemsError.Error>,
+	read stamp: number,
+	read onGo: (ProblemsState.Entry) -> (),
+	read onCopy: (string) -> (),
+	read onFix: (ProblemsCommands.Fix) -> (),
+	read onHint: AsteruneUI.Report,
+	read headless: boolean?,
+}
+type CodeRow = { read line: number?, read text: string }
+type CodeLook = {
+	read Name: string?, read marked: number?, read band: Color?, read from: number?,
+	read to: number?, read severity: string?,
+}
+
+local function hex(colour: Color): string
+	return string.format("#%02X%02X%02X", math.round(colour.R * 255), math.round(colour.G * 255), math.round(colour.B * 255))
+end
+
+local function escape(text: string): string
+	return (string.gsub(string.gsub(string.gsub(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"))
+end
+
+local function tint(severity: string): Color
+	if severity == "error" then
+		return t.color.danger
+	elseif severity == "warning" then
+		return t.color.warning
+	elseif severity == "hint" then
+		return t.color.textMuted
+	end
+	return t.color.info
+end
+
+local SEVERITY_NAME = { error = UI.mark("diagnostics.labels.error"), warning = UI.mark("diagnostics.labels.warning"), info = UI.mark("common.labels.information"), hint = UI.mark("diagnostics.labels.hint") }
+
+local SCAN_KINDS: { [string]: string } = {
+	keyword = "keyword",
+	global = "library",
+	string = "string",
+	number = "number",
+	comment = "comment",
+	member = "property",
+	plain = "plain",
+}
+
+local function richLines(texts: { string }, marked: number?, from: number?, to: number?, severity: string?): { string }
+	local scanned = AstraSyntax.scanAll(texts)
+	local markColour = hex(tint(severity or "error"))
+	local out: { string } = {}
+	for index, runs in scanned do
+		local parts: { string } = {}
+		local markFrom = if index == marked then from else nil
+		local markTo = if index == marked then (to or ((from or 1) + 1)) else nil
+		if markFrom and markTo and markTo <= markFrom then
+			markTo = markFrom + 1
+		end
+		for _, run in runs do
+			local kind = SCAN_KINDS[run.kind] or "plain"
+			if kind == "plain" and string.match(run.text, "^%s*[%u][%w_]*%s*$") then
+				kind = "type"
+			end
+			local colour = EditorTheme.kindHex(kind)
+			local first = run.column + 1
+			local last = first + #run.text
+			local function piece(a: number, b: number, lit: boolean)
+				if b <= a then
+					return
+				end
+				local text = escape(string.sub(run.text, a - first + 1, b - first))
+				if lit then
+					parts[#parts + 1] = `<mark color="{markColour}" transparency="0.72"><u><font color="{colour}">{text}</font></u></mark>`
+				else
+					parts[#parts + 1] = `<font color="{colour}">{text}</font>`
+				end
+			end
+			if markFrom and markTo and markFrom < last and markTo > first then
+				local a = math.max(first, markFrom)
+				local b = math.min(last, markTo)
+				piece(first, a, false)
+				piece(a, b, true)
+				piece(b, last, false)
+			else
+				piece(first, last, false)
+			end
+		end
+		if markFrom and markFrom > #texts[index] then
+			parts[#parts + 1] = `<mark color="{markColour}" transparency="0.6"> </mark>`
+		end
+		out[index] = table.concat(parts)
+	end
+	return out
+end
+
+function ProblemsInspector.richLine(text: string, from: number, to: number?, severity: string): string
+	local indent = #(string.match(text, "^%s*") or "")
+	local trimmed = string.sub(text, indent + 1)
+	return richLines({ trimmed }, 1, from - indent, if to then to - indent else nil, severity)[1] or ""
+end
+
+local function richProse(text: string): string
+	local colour = hex(t.color.accentText)
+	local out = string.gsub(escape(text), "`([^`]+)`", function(code: string)
+		return `<font face="mono" color="{colour}">{code}</font>`
+	end)
+	return out
+end
+
+local function heading(key: string, order: number, text: string): Astrux.Element
+	return UI.Label({
+		key = key,
+		Name = "InspectorHeading",
+		LayoutOrder = order,
+		Text = text,
+		Size = UDim2.new(1, 0, 0, 14),
+		TextYAlignment = Enum.TextYAlignment.Bottom,
+	})
+end
+
+local function prose(key: string, order: number, text: string, name: string?): Astrux.Element
+	return UI.Text({
+		key = key,
+		Name = name or "InspectorText",
+		LayoutOrder = order,
+		RichText = true,
+		Text = richProse(text),
+		TextSize = t.type.caption,
+		TextWrapped = true,
+		TextColor = t.color.textSoft,
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Size = UDim2.new(1, 0, 0, 0),
+	})
+end
+
+local function codeWell(key: string, order: number, rows: { CodeRow }, props: CodeLook?): Astrux.Element
+	local look: CodeLook = props or {}
+	local marked: number? = look.marked
+	local band = look.band or tint(look.severity or "error")
+	local children: { Astrux.Element } = {
+		UI.stack({ flow = "column", gap = 0 }),
+		UI.inset({ y = t.space.xs + 1 }),
+	}
+	local texts: { string } = {}
+	for index, row in rows do
+		texts[index] = row.text
+	end
+	local rich = richLines(texts, marked, look.from, look.to, look.severity)
+	for index, row in rows do
+		local number = row.line
+		local lit = index == marked
+		children[#children + 1] = UI.Frame({
+			key = `line{index}`,
+			Name = if lit then "ExcerptMarked" else "ExcerptLine",
+			LayoutOrder = index,
+			Size = UDim2.new(1, 0, 0, CODE_LINE),
+			BackgroundColor = band,
+			BackgroundTransparency = if lit then 0.88 else 1,
+			children = {
+				if lit
+					then UI.Frame({
+						key = "edge",
+						Size = UDim2.new(0, 2, 1, 0),
+						BackgroundColor = band,
+						BackgroundTransparency = 0.1,
+					})
+					else nil,
+				if number
+					then UI.Text({
+						key = "number",
+						Name = "ExcerptNumber",
+						Position = UDim2.fromOffset(4, 0),
+						Size = UDim2.new(0, NUMBER - 6, 1, 0),
+						Text = tostring(number),
+						TextSize = t.type.micro,
+						FontMono = true,
+						TextColor = if lit then t.color.textSoft else t.color.textSubtle,
+						TextXAlignment = Enum.TextXAlignment.Right,
+						TextYAlignment = Enum.TextYAlignment.Center,
+					})
+					else nil,
+				UI.Text({
+					key = "code",
+					Name = "ExcerptCode",
+					Position = UDim2.fromOffset(if number then NUMBER + 6 else 10, 0),
+					Size = UDim2.new(1, -(if number then NUMBER + 12 else 16), 1, 0),
+					RichText = true,
+					Text = rich[index] or "",
+					TextSize = t.type.micro + 1,
+					FontMono = true,
+					TextColor = EditorTheme.syntax.plain,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+	return UI.Frame({
+		key = key,
+		Name = look.Name or "InspectorCode",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor = EditorTheme.colors.canvas,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.cell,
+		ClipsDescendants = true,
+		children = { children },
+	})
+end
+
+local function example(key: string, order: number, pair: { bad: string, good: string }): Astrux.Element
+	local function side(label: string, colour: Color, code: string, at: number): Astrux.Element
+		local rows: { CodeRow } = {}
+		for _, text in string.split(code, "\n") do
+			rows[#rows + 1] = { text = (string.gsub(text, "\t", "    ")) }
+		end
+		return UI.Frame({
+			key = label,
+			LayoutOrder = at,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = {
+				UI.stack({ flow = "column", gap = 3 }),
+				UI.Frame({
+					key = "label",
+					LayoutOrder = 1,
+					Size = UDim2.new(1, 0, 0, 14),
+					children = {
+						UI.stack({ flow = "row", gap = 4, align = "center" }),
+						UI.Frame({
+							key = "dot",
+							LayoutOrder = 1,
+							Size = UDim2.fromOffset(6, 6),
+							BackgroundColor = colour,
+							BackgroundTransparency = 0,
+							CornerRadius = 3,
+						}),
+						UI.Text({
+							key = "text",
+							LayoutOrder = 2,
+							Text = label,
+							TextSize = t.type.micro,
+							FontWeight = t.font.medium,
+							TextColor = t.color.textMuted,
+							AutomaticSize = Enum.AutomaticSize.X,
+							Size = UDim2.new(0, 0, 1, 0),
+							TextYAlignment = Enum.TextYAlignment.Center,
+						}),
+					},
+				}),
+				codeWell("code", 2, rows, { Name = "InspectorExample" }),
+			},
+		})
+	end
+	return UI.Frame({
+		key = key,
+		Name = "InspectorExamples",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		children = {
+			UI.stack({ flow = "column", gap = t.space.sm }),
+			side(tr("diagnostics.labels.instead"), t.color.danger, pair.bad, 1),
+			side(tr("diagnostics.labels.write"), t.color.success, pair.good, 2),
+		},
+	})
+end
+
+local function Empty(): Astrux.Element
+	return UI.emptyState({
+		icon = "cursor",
+		title = tr("diagnostics.actions.select_diagnostic"),
+		text = tr("diagnostics.details.description"),
+		density = "compact",
+	}, { key = "empty", Name = "InspectorEmpty" })
+end
+
+local function fixButtons(entry: ProblemsState.Entry, apply: (ProblemsCommands.Fix) -> ()): Astrux.Element?
+	local fixes = entry.problem.fixes or {}
+	if #fixes == 0 then
+		return nil
+	end
+	local buttons: { Astrux.Element } = { UI.stack({ flow = "row", gap = t.space.xs, align = "center" }) }
+	for index, fix in fixes do
+		buttons[#buttons + 1] = UI.Button({
+			key = `fix{index}`,
+			Name = `InspectorFix_{fix.id}`,
+			LayoutOrder = index,
+			kind = if index == 1 then "secondary" else "ghost",
+			Text = fix.label,
+			TextSize = t.type.caption,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 28),
+			CornerRadius = t.radius.tight,
+			onActivated = function()
+				apply({ key = entry.key, id = fix.id })
+			end,
+		})
+	end
+	return UI.Frame({
+		key = "fixes",
+		Name = "InspectorFixes",
+		LayoutOrder = 3,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 28),
+		children = { buttons },
+	})
+end
+
+function ProblemsInspector.describe(entry: ProblemsState.Entry): { read title: string, read kind: string, read icon: string, read tint: Color }
+	local problem = entry.problem
+	local rule = AstraRules.get(problem.code)
+	local severity = if SEVERITY_NAME[problem.severity] then tr(SEVERITY_NAME[problem.severity]) else problem.severity
+	return { title = rule.title, kind = `{severity} · {problem.code}`, icon = rule.icon, tint = tint(problem.severity) }
+end
+
+ProblemsInspector.ProblemsInspector = Astrux.component<<Props>>("ProblemsInspector", function(self)
+	local memo = Memo.create<<Runtime.Result<LanguageHost.Excerpt?, ProblemsError.Error>?>>()
+
+	return function(props)
+		local entry = props.entry
+		local openExcerpt = props.excerpt
+		local excerptAnswer = memo(table.pack(if entry then entry.key else "", props.stamp), function(): Runtime.Result<LanguageHost.Excerpt?, ProblemsError.Error>?
+			if not entry or entry.group.kind == "instance" then
+				return nil
+			end
+			return openExcerpt(entry.group.id, entry.problem.line)
+		end)
+
+		local frame = {
+			key = props.key,
+			Name = "ProblemsInspector",
+			AnchorPoint = props.AnchorPoint,
+			Position = props.Position,
+			Size = props.Size,
+			BackgroundColor = UI.cardColor(),
+			BackgroundTransparency = if props.headless then 1 else 0,
+			CornerRadius = UI.cardRadius(),
+			ClipsDescendants = true,
+		}
+		local edge = if props.headless then nil else UI.cardDecor()[1]
+		if not entry then
+			return UI.Frame({ hostProps = frame, children = { edge, Empty() } })
+		end
+
+		local problem, group = entry.problem, entry.group
+		local go = props.onGo
+		local copy = props.onCopy
+		local rule = AstraRules.get(problem.code)
+		local colour = tint(problem.severity)
+		local order = 0
+		local function nextOrder(): number
+			order += 1
+			return order
+		end
+		local content: { Astrux.Element } = {
+			UI.stack({ flow = "column", gap = t.space.md }),
+			UI.inset({ x = PAD, top = PAD, bottom = PAD }),
+		}
+		local tags: { Astrux.Element } = {
+			UI.stack({ flow = "row", gap = 4, align = "center" }),
+			UI.Text({
+				key = "severity",
+				LayoutOrder = 1,
+				Text = if SEVERITY_NAME[problem.severity] then tr(SEVERITY_NAME[problem.severity]) else problem.severity,
+				TextSize = t.type.micro,
+				FontWeight = t.font.semibold,
+				TextColor = colour,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "dot",
+				LayoutOrder = 2,
+				Text = "·",
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "code",
+				Name = "InspectorCode",
+				LayoutOrder = 3,
+				Text = problem.code,
+				TextSize = t.type.micro,
+				FontMono = true,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		}
+		if rule.strict then
+			tags[#tags + 1] = UI.Text({
+				key = "strict",
+				LayoutOrder = 4,
+				Text = tr("diagnostics.labels.strict"),
+				TextSize = 10,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.accentText,
+				BackgroundColor = t.color.accentSoft,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.tight,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 15),
+				TextYAlignment = Enum.TextYAlignment.Center,
+				children = { UI.inset({ x = 5 }) },
+			})
+		end
+		content[#content + 1] = if props.headless then nil else UI.Frame({
+			key = "head",
+			Name = "InspectorHead",
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, 34),
+			children = {
+				UI.Frame({
+					key = "medallion",
+					Name = "InspectorSeverity",
+					Size = UDim2.fromOffset(34, 34),
+					BackgroundColor = colour,
+					BackgroundTransparency = 0.84,
+					CornerRadius = t.radius.soft,
+					children = {
+						UI.stroke({ key = "ring", color = colour, opacity = 0.35, thickness = t.size.hairline, align = "inside" }),
+						UI.Icon({
+							key = "icon",
+							name = rule.icon,
+							color = colour,
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.fromScale(0.5, 0.5),
+							Size = UDim2.fromOffset(16, 16),
+						}),
+					},
+				}),
+				UI.Text({
+					key = "title",
+					Name = "InspectorTitle",
+					Position = UDim2.fromOffset(44, 0),
+					Size = UDim2.new(1, -44, 0, 18),
+					Text = rule.title,
+					TextSize = t.type.body,
+					FontWeight = t.font.semibold,
+					TextColor = t.color.text,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.Frame({
+					key = "tags",
+					Position = UDim2.fromOffset(44, 19),
+					Size = UDim2.new(1, -44, 0, 15),
+					children = { tags },
+				}),
+			},
+		})
+		local messageColour = hex(t.color.accentText)
+		content[#content + 1] = UI.Text({
+			key = "message",
+			Name = "InspectorMessage",
+			LayoutOrder = nextOrder(),
+			RichText = true,
+			Text = (string.gsub(escape(problem.text), "'([^']*)'", function(name: string)
+				return `<font face="mono" color="{messageColour}">{name}</font>`
+			end)),
+			TextSize = t.type.body,
+			TextWrapped = true,
+			TextColor = t.color.text,
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Size = UDim2.new(1, 0, 0, 0),
+		})
+		content[#content + 1] = UI.Pressable({
+			key = "where",
+			Name = "InspectorWhere",
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, 24),
+			CornerRadius = t.radius.tight,
+			onActivated = function()
+				go(entry)
+			end,
+			paint = function(state)
+				return UI.fill(state)
+			end,
+			children = {
+				UI.stack({ flow = "row", gap = t.space.xs + 1, align = "center" }),
+				UI.inset({ x = t.space.xs }),
+				UI.Icon({
+					key = "glyph",
+					LayoutOrder = 1,
+					name = InsertCatalog.glyph(group.class, "code"),
+					color = InsertCatalog.tint(group.class) or t.color.icon,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				UI.Text({
+					key = "script",
+					LayoutOrder = 2,
+					Text = group.script,
+					TextSize = t.type.caption,
+					FontWeight = t.font.semibold,
+					TextColor = t.color.text,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.Text({
+					key = "line",
+					Name = "InspectorLine",
+					LayoutOrder = 3,
+					Text = if problem.property
+						then problem.property
+						else tr("diagnostics.messages.line_line_column_column", { line = problem.line, column = problem.column }),
+					TextSize = t.type.micro,
+					TextColor = t.color.accentText,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.Text({
+					key = "path",
+					LayoutOrder = 4,
+					Grow = 1,
+					Text = group.path,
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+		local excerpt = if excerptAnswer and excerptAnswer.ok then excerptAnswer.value else nil
+		if excerptAnswer and not excerptAnswer.ok then
+			content[#content + 1] = prose("excerpt-error", nextOrder(), ProblemsError.message(excerptAnswer.error), "InspectorExcerptError")
+		end
+		local rows: { CodeRow } = {}
+		local marked: number? = nil
+		for _, row in (excerpt and excerpt.lines) or {} do
+			rows[#rows + 1] = { line = row.line, text = (string.gsub(row.text, "\t", "    ")) }
+			if row.line == problem.line then
+				marked = #rows
+			end
+		end
+		if #rows == 0 and problem.lineText then
+			rows[1] = { line = problem.line, text = (string.gsub(problem.lineText, "\t", "    ")) }
+			marked = 1
+		end
+		if #rows > 0 then
+			local source = ""
+			for _, row in (excerpt and excerpt.lines) or {} do
+				if row.line == problem.line then
+					source = row.text
+				end
+			end
+			if source == "" then
+				source = problem.lineText or ""
+			end
+			local function widened(column: number): number
+				local before = string.sub(source, 1, column - 1)
+				local _, tabs = string.gsub(before, "\t", "")
+				return column + tabs * 3
+			end
+			content[#content + 1] = codeWell("excerpt", nextOrder(), rows, {
+				Name = "InspectorExcerpt",
+				marked = marked,
+				from = widened(problem.column),
+				to = if problem.endLine == problem.line then widened(problem.endColumn) else nil,
+				severity = problem.severity,
+			})
+		end
+		content[#content + 1] = heading("aboutHead", nextOrder(), tr("diagnostics.labels.description"))
+		content[#content + 1] = prose("about", nextOrder(), rule.about, "InspectorAbout")
+		content[#content + 1] = heading("fixHead", nextOrder(), tr("diagnostics.labels.recommended_fix"))
+		content[#content + 1] = prose("fix", nextOrder(), rule.fix, "InspectorFix")
+		if rule.example then
+			content[#content + 1] = example("example", nextOrder(), rule.example)
+		end
+
+		local report = props.onHint
+		return UI.Frame({ hostProps = frame, children = {
+			edge,
+			UI.ScrollArea({
+				key = "scroll",
+				Name = "InspectorScroll",
+				Size = UDim2.new(1, 0, 1, -ACTIONS),
+				ground = if props.headless then t.color.surface else UI.cardColor(),
+				children = { content },
+			}),
+			UI.Divider({
+				key = "rule",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.new(0, 0, 1, -ACTIONS),
+				BackgroundTransparency = 0.5,
+			}),
+			UI.Frame({
+				key = "actions",
+				Name = "InspectorActions",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.fromScale(0, 1),
+				Size = UDim2.new(1, 0, 0, ACTIONS),
+				children = {
+					UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+					UI.inset({ x = PAD - 2 }),
+					UI.Button({
+						key = "go",
+						Name = "InspectorGo",
+						LayoutOrder = 1,
+						kind = "primary",
+						Text = tr("diagnostics.actions.go_problem"),
+						TextSize = t.type.caption,
+						FontWeight = t.font.medium,
+						Size = UDim2.fromOffset(120, 28),
+						CornerRadius = t.radius.tight,
+						onActivated = function()
+							go(entry)
+						end,
+					}),
+					fixButtons(entry, props.onFix),
+					ToolButton({
+						key = "copy",
+						Name = "InspectorCopy",
+						kind = "secondary",
+						LayoutOrder = 2,
+						icon = "copy",
+						label = tr("common.actions.copy"),
+						size = 28,
+						hint = { label = tr("diagnostics.actions.copy_problem"), detail = tr("diagnostics.labels.diagnostic_message_rule_location") },
+						onHint = report,
+						onActivated = function()
+							do
+								local where = if problem.property
+									then `{group.path}.{problem.property}`
+									else `{group.path}:{problem.line}:{problem.column}`
+								copy(`{where}: {SEVERITY_NAME[problem.severity] or problem.severity} [{problem.code}] {problem.text}`)
+							end
+						end,
+					}),
+				},
+			}),
+		} })
+	end
+end)
+
+return table.freeze(ProblemsInspector)

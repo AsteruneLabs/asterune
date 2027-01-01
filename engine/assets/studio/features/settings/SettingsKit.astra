@@ -1,0 +1,1197 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Specs = require("./SettingsSpecs")
+local SettingsTiles = require("./SettingsTiles")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local Kit = {}
+
+type Spec = Specs.Spec
+type Section = Specs.Section
+type Context = Specs.Context
+
+Kit.PAD = UI.tokens.space.lg
+Kit.CONTROL = 200
+Kit.CAPTION = 22 + 8
+local FIELD_HEIGHT = 28
+
+local function text(props: { [string]: unknown }): Astrux.Element
+	local base: { [string]: unknown } = {
+		TextSize = t.type.caption,
+		TextColor = t.color.textMuted,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Center,
+	}
+	for field, value in props do
+		base[field] = value
+	end
+	return UI.Text(base)
+end
+
+Kit.text = text
+
+local function frame(props: { [string]: unknown }, children: { Astrux.Element? }?): Astrux.Element
+	local frameProps = table.clone(props)
+	frameProps.children = children
+	return UI.Frame(frameProps)
+end
+
+export type ControlContext = { read layer: string?, read copy: ((string, string?) -> ())?, read glyphs: boolean? }
+
+
+local function spoken(spec: Spec): string
+	return spec.title or ""
+end
+local function about(spec: Spec): string
+	return spec.hint or ""
+end
+
+local function switch(spec: Spec, on: boolean): Astrux.Element
+	return UI.Switch({
+		Name = spec.controlName or `Switch_{spec.id}`,
+		AccessibleName = spoken(spec),
+		AccessibleDescription = about(spec),
+		on = on,
+		disabled = spec.disabled,
+		onChange = function(next: boolean)
+			if spec.write then
+				spec.write(next)
+			end
+		end,
+	})
+end
+
+local function slider(spec: Spec, control: { value: number, min: number?, max: number?, step: number? }): Astrux.Element
+	local format = spec.format or function(value: unknown): string
+		return Specs.number(value, spec.decimals)
+	end
+	return frame({ Name = "SliderControl", Size = UDim2.fromScale(1, 1) }, {
+		UI.stack({ gap = 10, align = "center" }),
+		UI.Slider({
+			key = "slider",
+			Name = `Slider_{spec.id}`,
+			AccessibleName = spoken(spec),
+			AccessibleDescription = about(spec),
+			LayoutOrder = 1,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, 24),
+			min = control.min,
+			max = control.max,
+			step = control.step,
+			value = control.value,
+			disabled = spec.disabled,
+			onChange = function(next: number)
+				if spec.write then
+					spec.write(next)
+				end
+			end,
+		}),
+		text({
+			key = "value",
+			Name = `Value_{spec.id}`,
+			LayoutOrder = 2,
+			Size = UDim2.fromOffset(58, 20),
+			Text = format(spec.value),
+			FontWeight = t.font.medium,
+			TextColor = t.color.textSoft,
+			TextXAlignment = Enum.TextXAlignment.Right,
+		}),
+	})
+end
+
+local function select(spec: Spec, context: ControlContext, options: { Specs.Option }): Astrux.Element
+	return UI.Select({
+		Name = `Select_{spec.id}`,
+		AccessibleName = spoken(spec),
+		AccessibleDescription = about(spec),
+		Size = UDim2.new(1, 0, 0, t.size.md),
+		items = options,
+		value = if spec.value ~= nil then tostring(spec.value) else nil,
+		layer = context.layer,
+		disabled = spec.disabled,
+		onChange = function(next: string)
+			if spec.write then
+				spec.write(next)
+			end
+		end,
+	})
+end
+
+local function segmented(spec: Spec, options: { Specs.Option }): Astrux.Element
+	local items = {}
+	for _, option in options do
+		items[#items + 1] = { id = `{spec.id}:{option.id}`, label = option.label, icon = option.icon }
+	end
+	return UI.Segmented({
+		Name = `Segment_{spec.id}`,
+		AccessibleName = spoken(spec),
+		items = items,
+		value = `{spec.id}:{tostring(spec.value)}`,
+		onChange = function(chosen: string)
+			if spec.disabled then
+				return
+			end
+			local id = string.sub(chosen, #spec.id + 2)
+			for _, option in options do
+				if option.id == id and spec.write then
+					local typed: unknown = id
+					if type(spec.value) == "number" or type(spec.default) == "number" then
+						typed = tonumber(id) or id
+					elseif type(spec.value) == "boolean" or type(spec.default) == "boolean" then
+						typed = id == "true"
+					end
+					spec.write(typed)
+				end
+			end
+		end,
+	})
+end
+
+local function clampNumber(spec: Spec, raw: string): number?
+	local n = Specs.parse(raw)
+	if not n then
+		return nil
+	end
+	if spec.min then
+		n = math.max(n, spec.min)
+	end
+	if spec.max then
+		n = math.min(n, spec.max)
+	end
+	return Specs.round(n, spec.decimals or 3)
+end
+
+local function field(name: string, value: string, label: string, props: { [string]: unknown }): Astrux.Element
+	local base: { [string]: unknown } = {
+		Name = name,
+		value = value,
+		Size = UDim2.new(1, 0, 0, FIELD_HEIGHT),
+		boxProps = { Name = `{name}Box`, AccessibleName = label },
+	}
+	for key, given in props do
+		base[key] = given
+	end
+	return UI.Field(base)
+end
+
+local function number(spec: Spec): Astrux.Element
+	return frame({ Name = "NumberControl", Size = UDim2.fromScale(1, 1) }, {
+		UI.stack({ gap = 8, align = "center", justify = "end" }),
+		frame({ key = "box", LayoutOrder = 1, Grow = 1, Size = UDim2.new(0, 0, 0, FIELD_HEIGHT) }, {
+			field(`Field_{spec.id}`, Specs.code(spec.value, spec.decimals or 3), spoken(spec), {
+				disabled = spec.disabled,
+				onSubmit = function(raw: string)
+					local n = clampNumber(spec, raw)
+					if n and spec.write then
+						spec.write(n)
+					end
+				end,
+			}),
+		}),
+		if spec.unit
+			then text({
+				key = "unit",
+				Name = "Unit",
+				LayoutOrder = 2,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 0, 20),
+				Text = spec.unit,
+				TextColor = t.color.textSubtle,
+			})
+			else nil,
+	})
+end
+
+local AXES = { "X", "Y", "Z" }
+
+local function vector(spec: Spec): Astrux.Element
+	local held: { number } = if type(spec.value) == "table" then Specs.numbers(spec.value) else { 0, 0, 0 }
+	local children: { Astrux.Element? } = { UI.stack({ gap = 8, align = "center", justify = "end" }) }
+	for index, axis in AXES do
+		children[#children + 1] = frame({ key = axis, LayoutOrder = index, Grow = 1, Size = UDim2.new(0, 0, 0, FIELD_HEIGHT) }, {
+			UI.stack({ gap = 5, align = "center" }),
+			text({
+				key = "axis",
+				LayoutOrder = 1,
+				Size = UDim2.fromOffset(8, FIELD_HEIGHT),
+				Text = axis,
+				FontWeight = t.font.semibold,
+				TextColor = UI.axis[axis],
+				TextXAlignment = Enum.TextXAlignment.Center,
+			}),
+			frame({ key = "box", LayoutOrder = 2, Grow = 1, Size = UDim2.new(0, 0, 0, FIELD_HEIGHT) }, {
+				field(`Field_{spec.id}_{axis}`, Specs.code(held[index] or 0, spec.decimals or 3), `{spoken(spec)} {axis}`, {
+					disabled = spec.disabled,
+					onSubmit = function(raw: string)
+						local n = clampNumber(spec, raw)
+						if n and spec.write then
+							local next = table.clone(held)
+							next[index] = n
+							spec.write(next)
+						end
+					end,
+				}),
+			}),
+		})
+	end
+	if spec.unit then
+		children[#children + 1] = text({
+			key = "unit",
+			Name = "Unit",
+			LayoutOrder = 4,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 0, 20),
+			Text = spec.unit,
+			TextColor = t.color.textSubtle,
+		})
+	end
+	return frame({ Name = "VectorControl", Size = UDim2.fromScale(1, 1) }, children)
+end
+
+local function tags(spec: Spec): Astrux.Element
+	local held: { string } = Specs.strings(spec.value)
+	local children: { Astrux.Element? } = { UI.stack({ gap = 6, align = "center", wrap = true }) }
+	for index, name in held do
+		children[#children + 1] = frame({
+			key = `tag-{name}`,
+			Name = `Tag_{spec.id}_{name}`,
+			LayoutOrder = index,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 24),
+			BackgroundColor = UI.colors.mix(t.color.surface, t.color.text, 0.08),
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.pill,
+		}, {
+			UI.stack({ gap = 2, align = "center" }),
+			UI.inset({ left = 10, right = 3 }),
+			text({
+				key = "label",
+				LayoutOrder = 1,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				Text = name,
+				FontMono = true,
+				TextColor = t.color.text,
+			}),
+			UI.IconButton({
+				key = "remove",
+				Name = `TagRemove_{spec.id}_{name}`,
+				LayoutOrder = 2,
+				label = tr("common.actions.remove"),
+				icon = "close",
+				kind = "ghost",
+				disabled = spec.disabled,
+				Size = UDim2.fromOffset(18, 18),
+				CornerRadius = t.radius.pill,
+				onActivated = function()
+					if spec.write then
+						local next = table.clone(held)
+						table.remove(next, index)
+						spec.write(next)
+					end
+				end,
+			}),
+		})
+	end
+	children[#children + 1] = frame({ key = `add-{#held}`, LayoutOrder = #held + 1, Size = UDim2.fromOffset(180, 24) }, {
+		field(`Field_{spec.id}`, "", spoken(spec), {
+			placeholder = spec.placeholder or tr("settings.game.add_name"),
+			disabled = spec.disabled,
+			mono = true,
+			Size = UDim2.new(1, 0, 0, 24),
+			onSubmit = function(raw: string)
+				local next = table.clone(held)
+				for piece in string.gmatch(raw, "[^,]+") do
+					local name = string.match(piece, "^%s*(.-)%s*$") or ""
+					if name ~= "" and not table.find(next, name) then
+						next[#next + 1] = name
+					end
+				end
+				if #next > #held and spec.write then
+					spec.write(next)
+				end
+			end,
+		}),
+	})
+	return frame({
+		Name = "Tags",
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, children)
+end
+
+local function link(spec: Spec, detail: string?): Astrux.Element
+	return frame({ Name = "Link", AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0) }, {
+		UI.stack({ gap = 6, align = "center" }),
+		if detail and detail ~= ""
+			then text({
+				key = "detail",
+				LayoutOrder = 1,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				Text = detail,
+				TextColor = t.color.textSoft,
+			})
+			else nil,
+		UI.Icon({
+			key = "chevron",
+			LayoutOrder = 2,
+			name = "chevron",
+			color = t.color.textSubtle,
+			Size = UDim2.fromOffset(14, 14),
+		}),
+	})
+end
+
+local function textField(spec: Spec): Astrux.Element
+	return field(`Field_{spec.id}`, if spec.value ~= nil then tostring(spec.value) else "", spoken(spec), {
+		placeholder = spec.placeholder,
+		disabled = spec.disabled,
+		onSubmit = function(raw: string)
+			if spec.write then
+				spec.write(raw)
+			end
+		end,
+	})
+end
+
+local function fact(spec: Spec, context: ControlContext, detail: string): Astrux.Element
+	return frame({ Name = "FactControl", Size = UDim2.fromScale(1, 1) }, {
+		UI.stack({ gap = 4, align = "center", justify = "end" }),
+		text({
+			key = "value",
+			Name = `Fact_{spec.id}`,
+			LayoutOrder = 1,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			Text = detail,
+			FontMono = spec.mono == true,
+			TextColor = t.color.textSoft,
+			TextXAlignment = Enum.TextXAlignment.Right,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}),
+		if spec.copy and context.copy
+			then UI.ToolButton({
+				key = "copy",
+				Name = `Copy_{spec.id}`,
+				LayoutOrder = 2,
+				icon = "copy",
+				hint = tr("common.actions.copy"),
+				onActivated = function()
+					if context.copy then context.copy(detail, spec.title) end
+				end,
+			})
+			else nil,
+	})
+end
+
+local function button(name: string, action: Specs.Action, order: number?): Astrux.Element
+	return UI.Button({
+		key = name,
+		Name = name,
+		LayoutOrder = order,
+		kind = action.kind or "secondary",
+		Text = action.label,
+		TextSize = t.type.caption,
+		FontWeight = t.font.medium,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, t.size.md),
+		disabled = action.disabled,
+		onActivated = action.run,
+		children = { UI.inset({ x = 12 }) },
+	})
+end
+
+Kit.button = button
+
+local function actions(spec: Spec, list: { Specs.Action }): Astrux.Element
+	local children: { Astrux.Element? } = { UI.stack({ gap = 6, align = "center", justify = "end" }) }
+	for index, action in list do
+		children[#children + 1] = button(`Action_{spec.id}_{index}`, action, index)
+	end
+	return frame({ Name = "ActionControl", AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0) }, children)
+end
+
+local function swatches(spec: Spec, options: { Specs.Swatch }): Astrux.Element
+	local children: { Astrux.Element? } = { UI.stack({ gap = 8, align = "center", wrap = true }) }
+	for index, swatch in options do
+		local chosen = spec.value == swatch.id
+		children[#children + 1] = UI.RingButton({
+			key = swatch.id,
+			Name = `Swatch_{spec.id}_{swatch.id}`,
+			label = swatch.label,
+			LayoutOrder = index,
+			Size = UDim2.fromOffset(30, 30),
+			CornerRadius = t.radius.pill,
+			fill = swatch.color,
+			chosen = chosen,
+			onActivated = function()
+				if spec.write then
+					spec.write(swatch.id)
+				end
+			end,
+			children = if chosen then {
+				UI.Icon({
+					key = "check",
+					name = "check",
+					color = t.color.white,
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(14, 14),
+				}),
+			} else nil,
+		})
+	end
+	return frame({
+		Name = "Swatches",
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, children)
+end
+
+local function presets(spec: Spec): Astrux.Element
+	local children: { Astrux.Element? } = { UI.stack({ gap = 6, align = "center", wrap = true }) }
+	for index, preset in spec.presets or {} do
+		local on = if preset.selected ~= nil then preset.selected == true else Specs.same(spec.value, preset.value)
+		children[#children + 1] = UI.Chip({
+			key = `preset-{index}`,
+			Name = `Preset_{spec.id}_{index}`,
+			LayoutOrder = index,
+			label = preset.label,
+			selected = on,
+			onActivated = function()
+				if spec.write and not spec.disabled then
+					spec.write(preset.value)
+				end
+			end,
+		})
+	end
+	return frame({
+		key = "presets",
+		Name = "Presets",
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, children)
+end
+
+Kit.TILE = SettingsTiles.metrics
+Kit.tilesWidth = SettingsTiles.width
+
+local WIDTHS: { [string]: number } = {
+	switch = 40,
+	slider = 250,
+	select = Kit.CONTROL,
+	number = 150,
+	vector = 300,
+	text = 260,
+	fact = 300,
+}
+
+local function resetButton(spec: Spec): Astrux.Element
+	return UI.ToolButton({
+		key = "reset",
+		Name = `Reset_{spec.id}`,
+		icon = "reset",
+		hint = tr("settings.general.reset_defaults"),
+		onActivated = function()
+			if spec.reset then
+				spec.reset()
+			elseif spec.write and spec.default ~= nil then
+				spec.write(spec.default)
+			end
+		end,
+	})
+end
+
+local function customRow(spec: Spec, order: number, render: (Context) -> Astrux.Element, context: Context): Astrux.Element
+	return frame({
+		key = spec.id,
+		Name = `Setting_{spec.id}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, spec.height or 0),
+		AutomaticSize = if spec.height then nil else Enum.AutomaticSize.Y,
+	}, {
+		if order > 1
+			then UI.Divider({
+				key = "seam",
+				Position = UDim2.fromOffset(Kit.PAD, 0),
+				Size = UDim2.new(1, -Kit.PAD * 2, 0, 1),
+				ZIndex = 2,
+			})
+			else nil,
+		render(context),
+	})
+end
+
+local function control(spec: Spec, context: ControlContext, presentation: Specs.Presentation): Astrux.Element?
+	if presentation.kind == "swatches" then
+		return swatches(spec, presentation.options)
+	elseif presentation.kind == "tags" then
+		return tags(spec)
+	elseif spec.below then
+		return nil
+	elseif presentation.kind == "switch" then
+		return switch(spec, presentation.on)
+	elseif presentation.kind == "slider" then
+		return slider(spec, presentation)
+	elseif presentation.kind == "select" then
+		return select(spec, context, presentation.options)
+	elseif presentation.kind == "segmented" then
+		return segmented(spec, presentation.options)
+	elseif presentation.kind == "number" then
+		return number(spec)
+	elseif presentation.kind == "vector" then
+		return vector(spec)
+	elseif presentation.kind == "text" then
+		return textField(spec)
+	elseif presentation.kind == "fact" then
+		return fact(spec, context, presentation.detail)
+	elseif presentation.kind == "action" then
+		return actions(spec, presentation.actions)
+	elseif presentation.kind == "tiles" then
+		return SettingsTiles.row(spec, presentation.options)
+	elseif presentation.kind == "link" then
+		return link(spec, presentation.detail)
+	elseif presentation.kind == "custom" then
+		return nil
+	else
+		return Runtime.absurd(presentation)
+	end
+end
+
+local function row(spec: Spec, order: number, context: ControlContext): Astrux.Element
+	local presentation = Specs.presentation(spec)
+	local below = spec.below == true or presentation.kind == "swatches" or presentation.kind == "tags"
+	local modified = Specs.modified(spec)
+	return UI.SettingRow({
+		key = spec.id,
+		Name = `Setting_{spec.id}`,
+		order = order,
+		fit = true,
+		inset = Kit.PAD,
+		title = spec.title or "",
+		hint = spec.hint,
+		modified = modified,
+		badge = spec.badge,
+		badgeTone = spec.badgeTone,
+		disabled = spec.disabled,
+		below = below,
+		control = control(spec, context, presentation),
+		controlWidth = spec.width or (if presentation.kind == "tiles" then Kit.tilesWidth(#presentation.options, spec.tileWidth) else nil) or WIDTHS[spec.kind] or 0,
+		controlHeight = if spec.kind == "tiles" then SettingsTiles.height else nil,
+		accessory = if modified then resetButton(spec) else nil,
+		under = if spec.presets then { presets(spec) } else nil,
+		icon = if context.glyphs then spec.icon or "" else nil,
+		onPress = if presentation.kind == "link" then spec.open else nil,
+		pressName = if presentation.kind == "link" then spec.controlName or `Open_{spec.id}` else nil,
+	})
+end
+
+export type PreferenceRowProps = {
+	key: string?, spec: Spec, order: number, layer: string?, copy: ((string, string?) -> ())?,
+	accent: Color, localeRevision: number, glyphs: boolean?,
+}
+
+local PreferenceRow = Astrux.component<<PreferenceRowProps>>("SettingsKit.PreferenceRow", function()
+	return function(props)
+		return row(props.spec, props.order, { layer = props.layer, copy = props.copy, glyphs = props.glyphs })
+	end
+end, { equal = function(before: PreferenceRowProps, after: PreferenceRowProps): boolean
+	if before.order ~= after.order or before.layer ~= after.layer or before.accent ~= after.accent
+		or before.localeRevision ~= after.localeRevision or before.copy ~= after.copy
+		or before.glyphs ~= after.glyphs then
+		return false
+	end
+	local a, b = before.spec, after.spec
+	local formatA, formatB = a.format, b.format
+	if formatA and formatB then
+		if formatA(a.value) ~= formatB(b.value) then
+			return false
+		end
+	elseif formatA ~= formatB then
+		return false
+	end
+	return a.id == b.id and a.kind == b.kind and a.title == b.title and a.hint == b.hint
+		and a.icon == b.icon and a.keywords == b.keywords and a.scope == b.scope and a.name == b.name
+		and a.min == b.min and a.max == b.max and a.step == b.step and a.unit == b.unit
+		and a.decimals == b.decimals and a.placeholder == b.placeholder and a.detail == b.detail
+		and a.mono == b.mono and a.copy == b.copy and a.below == b.below and a.disabled == b.disabled
+		and a.width == b.width and a.tileWidth == b.tileWidth and a.height == b.height
+		and a.badge == b.badge and a.badgeTone == b.badgeTone and a.controlName == b.controlName
+		and a.render == b.render and Runtime.Equal.deep(a.value, b.value) and Runtime.Equal.deep(a.default, b.default)
+		and Runtime.Equal.deep(a.options, b.options) and Runtime.Equal.deep(a.presets, b.presets)
+		and Runtime.Equal.deep(a.swatches, b.swatches) and Runtime.Equal.deep(a.action, b.action)
+		and Runtime.Equal.deep(a.actions, b.actions)
+end })
+
+function Kit.row(spec: Spec, order: number, context: ControlContext): Astrux.Element
+	if spec.scope and spec.name then
+		return PreferenceRow({
+			key = spec.id, spec = spec, order = order, layer = context.layer, copy = context.copy,
+			accent = t.color.accent, localeRevision = UI.I18n.revision(), glyphs = context.glyphs,
+		})
+	end
+	return row(spec, order, context)
+end
+
+local function pageRow(spec: Spec, order: number, context: Context, glyphs: boolean): Astrux.Element
+	if spec.kind == "custom" then
+		local presentation = Specs.presentation(spec)
+		if presentation.kind == "custom" and presentation.render then
+			return customRow(spec, order, presentation.render, context)
+		end
+	end
+	return Kit.row(spec, order, { layer = context.layer, copy = context.act.copy, glyphs = glyphs })
+end
+
+local function glyphed(rows: { Spec }): boolean
+	local any = false
+	for _, spec in rows do
+		if spec.kind == "custom" or spec.below or spec.kind == "tiles" then
+			return false
+		end
+		if spec.icon then
+			any = true
+		end
+	end
+	return any
+end
+
+local function factsOnly(rows: { Spec }): boolean
+	if #rows == 0 then
+		return false
+	end
+	for _, spec in rows do
+		if spec.kind ~= "fact" then
+			return false
+		end
+	end
+	return true
+end
+
+local FACT_NAMES = 0.34
+local FACT_LINE = 24
+
+local function factRow(spec: Spec, index: number, context: Context): Astrux.Element
+	local presentation = Specs.presentation(spec)
+	local detail = if presentation.kind == "fact" then presentation.detail else ""
+	local copy = if spec.copy and detail ~= "" then context.act.copy else nil
+	local hint = if spec.hint and spec.hint ~= "" then spec.hint else nil
+	return frame({
+		key = spec.id,
+		Name = `Setting_{spec.id}`,
+		LayoutOrder = index,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, {
+		UI.stack({ flow = "column", gap = 1, align = "stretch" }),
+		UI.inset({ left = 2, right = 2, top = 7, bottom = 7 }),
+		frame({ key = "line", LayoutOrder = 1, Size = UDim2.new(1, 0, 0, FACT_LINE) }, {
+			text({
+				key = "title",
+				Name = "FactTitle",
+				Size = UDim2.new(FACT_NAMES, -12, 1, 0),
+				Text = spec.title or "",
+				TextColor = t.color.textMuted,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+			frame({
+				key = "value",
+				Position = UDim2.fromScale(FACT_NAMES, 0),
+				Size = UDim2.new(1 - FACT_NAMES, 0, 1, 0),
+				ClipsDescendants = true,
+			}, {
+				UI.stack({ gap = 6, align = "center" }),
+				if detail ~= ""
+					then text({
+						key = "value",
+						Name = `Fact_{spec.id}`,
+						LayoutOrder = 1,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						Text = detail,
+						FontMono = spec.mono == true,
+						TextColor = t.color.text,
+						TextTruncate = Enum.TextTruncate.AtEnd,
+					})
+					else nil,
+				if spec.badge
+					then UI.Badge({ key = "badge", LayoutOrder = 2, label = spec.badge, tone = spec.badgeTone, soft = true })
+					else nil,
+				if copy
+					then UI.ToolButton({
+						key = "copy",
+						Name = `Copy_{spec.id}`,
+						LayoutOrder = 3,
+						icon = "copy",
+						hint = tr("common.actions.copy"),
+						onActivated = function() copy(detail, spec.title) end,
+					})
+					else nil,
+			}),
+		}),
+		if hint
+			then text({
+				key = "hint",
+				Name = "FactHint",
+				LayoutOrder = 2,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Text = hint,
+				TextSize = t.type.caption,
+				TextColor = t.color.textSubtle,
+				TextWrapped = true,
+				TextYAlignment = Enum.TextYAlignment.Top,
+			})
+			else nil,
+	})
+end
+
+local function rule(key: string, order: number): Astrux.Element
+	return frame({
+		key = key,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor = t.color.border,
+		BackgroundTransparency = 0.35,
+	})
+end
+
+function Kit.facts(key: string, order: number, rows: { Spec }, context: Context): Astrux.Element
+	local children: { Astrux.Element? } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }) }
+	for index, spec in rows do
+		children[#children + 1] = rule(`rule-{index}`, index * 2 - 1)
+		children[#children + 1] = factRow(spec, index * 2, context)
+	end
+	children[#children + 1] = rule("rule-end", #rows * 2 + 1)
+	return frame({
+		key = key,
+		Name = `Facts_{key}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, children)
+end
+
+function Kit.empty(key: string, title: string, hint: string?, order: number?): Astrux.Element
+	return frame({
+		key = key,
+		Name = `Empty_{key}`,
+		LayoutOrder = order or 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor = Kit.infoColor(),
+		BackgroundTransparency = 0,
+		CornerRadius = UI.cardRadius(),
+	}, {
+		UI.stack({ flow = "column", gap = 3, align = "center" }),
+		UI.inset({ x = Kit.PAD, y = 18 }),
+		text({
+			key = "title",
+			Name = "EmptyTitle",
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 18),
+			Text = title,
+			TextColor = t.color.textMuted,
+			FontWeight = t.font.medium,
+			TextXAlignment = Enum.TextXAlignment.Center,
+		}),
+		if hint
+			then text({
+				key = "hint",
+				Name = "EmptyHint",
+				LayoutOrder = 2,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Text = hint,
+				TextSize = t.type.caption,
+				TextColor = t.color.textSubtle,
+				TextWrapped = true,
+				TextXAlignment = Enum.TextXAlignment.Center,
+			})
+			else nil,
+	})
+end
+
+function Kit.infoColor(): Color
+	local surface = t.color.surface
+	if (surface.R + surface.G + surface.B) / 3 > 0.5 then
+		return UI.colors.mix(surface, t.color.text, 0.045)
+	end
+	return UI.colors.mix(t.color.well, surface, 0.3)
+end
+
+function Kit.info(key: string, order: number, children: { Astrux.Element? }, props: { Name: string? }?): Astrux.Element
+	local given: { Name: string? } = props or {}
+	local inner: { Astrux.Element? } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }) }
+	for _, child in children do
+		inner[#inner + 1] = child
+	end
+	return frame({
+		key = key,
+		Name = given.Name or `Info_{key}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor = Kit.infoColor(),
+		BackgroundTransparency = 0,
+		CornerRadius = UI.cardRadius(),
+	}, inner)
+end
+
+
+function Kit.caption(key: string, title: string, order: number, detail: (string | { Astrux.Element? })?): Astrux.Element
+	return UI.settingsCaption(key, title, order, detail)
+end
+
+function Kit.card(key: string, order: number, children: { Astrux.Element? }, props: { Name: string? }?): Astrux.Element
+	local given: { Name: string? } = props or {}
+	return UI.SettingsCard({
+		key = key,
+		Name = given.Name or `Card_{key}`,
+		LayoutOrder = order,
+		children = children,
+	})
+end
+
+function Kit.note(key: string, message: string, order: number, tone: string?): Astrux.Element
+	local loud = tone == "warning" or tone == "danger"
+	if not loud then
+		return frame({
+			key = key,
+			Name = `Note_{key}`,
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+		}, {
+			UI.inset({ left = 2, right = 2, top = 2 }),
+			text({
+				key = "text",
+				Name = "NoteText",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Text = message,
+				TextSize = t.type.caption,
+				TextColor = if tone == "success" then t.color.success
+					elseif tone == "accent" then t.color.accentText
+					else t.color.textSubtle,
+				TextWrapped = true,
+				TextYAlignment = Enum.TextYAlignment.Top,
+			}),
+		})
+	end
+	local color = if tone == "danger" then t.color.danger else t.color.warning
+	return frame({
+		key = key,
+		Name = `Note_{key}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor = UI.colors.mix(t.color.surface, color, 0.12),
+		BackgroundTransparency = 0,
+		CornerRadius = UI.cardRadius(),
+	}, {
+		UI.stack({ gap = 10, align = "start" }),
+		UI.inset({ x = 14, y = 10 }),
+		UI.Icon({
+			key = "icon",
+			LayoutOrder = 1,
+			name = "warning",
+			color = color,
+			Size = UDim2.fromOffset(16, 16),
+		}),
+		frame({
+			key = "lines",
+			LayoutOrder = 2,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+		}, {
+			text({
+				key = "text",
+				Name = "NoteText",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				Text = message,
+				TextColor = t.color.text,
+				TextWrapped = true,
+				TextYAlignment = Enum.TextYAlignment.Top,
+			}),
+		}),
+	})
+end
+
+local function advancedLink(key: string, anchor: string, order: number, context: Context): Astrux.Element
+	return frame({
+		key = "advanced",
+		Name = "AdvancedLinkRow",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, UI.TOOL_BUTTON),
+	}, {
+		UI.stack({ gap = 0, align = "center", justify = "end" }),
+		UI.ToolButton({
+			key = "link",
+			Name = `Advanced_{key}`,
+			label = tr("settings.advanced.more_in_advanced"),
+			chevron = "chevron",
+			onActivated = function()
+				local open = context.act.openAdvanced
+				if open then
+					open(anchor)
+				end
+			end,
+		}),
+	})
+end
+
+type SectionHeading = {
+	read id: string, read title: string?, read detail: (string | { Astrux.Element? })?,
+	read note: string?, read noteTone: string?,
+}
+
+export type SectionProps = SectionHeading & {
+	read rows: { Spec }?,
+	read render: (() -> Astrux.Element)?,
+}
+
+local function drawSection(
+	section: SectionHeading,
+	order: number,
+	prefix: string?,
+	render: (() -> Astrux.Element)?,
+	drawRows: () -> { Astrux.Element? },
+	link: Astrux.Element?,
+	facts: (() -> Astrux.Element)?
+): { Astrux.Element? }
+	local key = (prefix or "") .. section.id
+	local children: { Astrux.Element? } = {
+		UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+	}
+	if section.title then
+		children[#children + 1] = Kit.caption("caption", section.title, 1, section.detail)
+	end
+	if render then
+		children[#children + 1] = frame({
+			key = "body",
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+		}, { render() })
+	elseif facts then
+		children[#children + 1] = facts()
+	else
+		local rows = drawRows()
+		if #rows > 0 then
+			children[#children + 1] = Kit.card("card", 2, rows)
+		end
+	end
+	if section.note then
+		children[#children + 1] = Kit.note("note", section.note, 4, section.noteTone)
+	end
+	if link then
+		children[#children + 1] = link
+	end
+	return {
+		frame({
+			key = key,
+			Name = `Section_{section.id}`,
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+		}, children),
+	}
+end
+
+function Kit.section(section: SectionProps, order: number, context: ControlContext): { Astrux.Element? }
+	local specs = section.rows or {}
+	local glyphs = glyphed(specs)
+	return drawSection(section, order, nil, section.render, function()
+		local rows: { Astrux.Element? } = {}
+		for index, spec in specs do
+			rows[#rows + 1] = Kit.row(spec, index, { layer = context.layer, copy = context.copy, glyphs = glyphs })
+		end
+		return rows
+	end, nil)
+end
+
+function Kit.pageSection(section: Section, order: number, context: Context, prefix: string?): { Astrux.Element? }
+	local render = section.render
+	local draw = if render then function(): Astrux.Element return render(context) end else nil
+	local key = (prefix or "") .. section.id
+	local link = if section.advanced then advancedLink(key, section.advanced, 5, context) else nil
+	local specs = section.rows or {}
+	local glyphs = glyphed(specs)
+	local facts = if factsOnly(specs) then function(): Astrux.Element return Kit.facts("facts", 2, specs, context) end else nil
+	return drawSection(section, order, prefix, draw, function()
+		local rows: { Astrux.Element? } = {}
+		for index, spec in specs do
+			rows[#rows + 1] = pageRow(spec, index, context, glyphs)
+		end
+		return rows
+	end, link, facts)
+end
+
+export type Hero = {
+	key: string,
+	icon: string,
+	tint: Color?,
+	title: string,
+	detail: string?,
+	pill: Astrux.Element?,
+	trailing: { Astrux.Element? }?,
+	below: Astrux.Element?,
+	name: string?,
+}
+
+local HERO_GLYPH = 36
+
+function Kit.hero(spec: Hero, order: number?): Astrux.Element
+	local trailing: { Astrux.Element? } = { UI.stack({ gap = 8, align = "center", justify = "end" }) }
+	if spec.pill then
+		trailing[#trailing + 1] = spec.pill
+	end
+	for index, element in spec.trailing or {} do
+		trailing[#trailing + 1] = frame({
+			key = `trailing-{index}`,
+			LayoutOrder = 10 + index,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+		}, { UI.stack({ gap = 0, align = "center" }), element })
+	end
+	local head = frame({
+		key = "head",
+		Name = "HeroHead",
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, {
+		UI.stack({ gap = 14, align = "center" }),
+		UI.inset({ x = Kit.PAD, y = 16 }),
+		frame({
+			key = "glyph",
+			Name = "HeroGlyph",
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(HERO_GLYPH, HERO_GLYPH),
+			BackgroundColor = if spec.tint then UI.colors.mix(spec.tint, Kit.infoColor(), 0.75) else t.color.accentSoft,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.pill,
+		}, {
+			UI.Icon({
+				key = "icon",
+				name = spec.icon,
+				color = spec.tint or t.color.accentText,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(18, 18),
+			}),
+		}),
+		frame({
+			key = "lines",
+			LayoutOrder = 2,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+		}, {
+			UI.stack({ flow = "column", gap = 3, align = "stretch" }),
+			text({
+				key = "title",
+				Name = spec.name or "HeroTitle",
+				LayoutOrder = 1,
+				Size = UDim2.new(1, 0, 0, 20),
+				Text = spec.title,
+				TextSize = t.type.bodyStrong,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.text,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+			if spec.detail
+				then text({
+					key = "detail",
+					Name = "HeroDetail",
+					LayoutOrder = 2,
+					Size = UDim2.new(1, 0, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+					Text = spec.detail,
+					TextColor = t.color.textMuted,
+					TextWrapped = true,
+					TextYAlignment = Enum.TextYAlignment.Top,
+				})
+				else nil,
+		}),
+		frame({
+			key = "trailing",
+			LayoutOrder = 3,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 32),
+		}, trailing),
+	})
+	return Kit.info(spec.key, order or 1, {
+		head,
+		if spec.below
+			then frame({
+				key = "below",
+				LayoutOrder = 2,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+			}, { spec.below })
+			else nil,
+	}, { Name = `Hero_{spec.key}` })
+end
+
+export type PreviewProps = { key: string?, padX: number?, padY: number?, top: number?, bottom: number?, height: number?, ground: Color? }
+
+function Kit.preview(name: string, children: { Astrux.Element? }, props: PreviewProps?): Astrux.Element
+	local given: PreviewProps = props or {}
+	local inner: { Astrux.Element? } = {
+		UI.stroke({ key = "edge", color = t.color.border, opacity = 1, thickness = 1, align = "inside" }),
+		UI.inset({ x = given.padX or 12, y = given.padY or 10 }),
+	}
+	for _, child in children do
+		inner[#inner + 1] = child
+	end
+	return frame({
+		key = given.key or "preview",
+		Name = `{name}Frame`,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, {
+		UI.inset({ x = Kit.PAD, top = given.top or 14, bottom = given.bottom or 14 }),
+		frame({
+			key = "well",
+			Name = name,
+			Size = UDim2.new(1, 0, 0, given.height or 0),
+			AutomaticSize = if given.height then nil else Enum.AutomaticSize.Y,
+			BackgroundColor = given.ground or t.color.well,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.soft,
+			ClipsDescendants = true,
+		}, inner),
+	})
+end
+
+function Kit.keycaps(key: string, legends: { string }, order: number?, muted: boolean?): Astrux.Element
+	local children: { Astrux.Element? } = { UI.stack({ gap = 3, align = "center" }) }
+	for index, legend in legends do
+		children[#children + 1] = UI.Keycap({
+			key = `cap-{index}`,
+			LayoutOrder = index,
+			legend = legend,
+			TextColor = if muted then t.color.textSubtle else nil,
+		})
+	end
+	return frame({
+		key = key,
+		Name = "Keycaps",
+		LayoutOrder = order,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 0, 22),
+	}, children)
+end
+
+return Kit

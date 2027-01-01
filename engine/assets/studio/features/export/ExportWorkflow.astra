@@ -1,0 +1,303 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local ExportError = require("./ExportError")
+local ExportState = require("./ExportState")
+
+local Result = Runtime.Result
+local ExportWorkflow = {}
+
+type Error = ExportError.Error
+type Unit = Runtime.Unit
+type Outcome = Runtime.Result<Unit, Error>
+type Draft = ExportState.Draft
+type Edit = ExportState.Editing
+
+export type Requires = {
+	read host: ExportHost.Client,
+	read state: ExportState.Slice,
+	read report: (Error) -> (),
+	read reveal: (string) -> (),
+	read onTaskEnded: (Runtime.Scope, (ExportHost.TaskId, string?) -> ()) -> (),
+}
+
+local function scheduled(frames: number?): ExportState.Check
+	return { kind = "Scheduled", frames = frames or 12 }
+end
+
+local function edited(state: ExportState.Slice, current: Edit, apply: (ExportState.DraftFields) -> ())
+	state.edit(ExportState.revise(current.draft, apply), scheduled(nil))
+end
+
+local function targets(draft: Draft): { string }
+	return ExportState.targets(draft.saved, draft.chosen)
+end
+
+function ExportWorkflow.canBuild(current: Edit): boolean
+	local draft = current.draft
+	local signing = draft.saved.build.signing
+	if #targets(draft) == 0 or current.buildError or draft.saved.profilesProblem or (signing and not signing.defined) then
+		return false
+	end
+	local check = current.check
+	if check.kind == "Failed" then
+		return false
+	elseif check.kind == "Checked" then
+		for _, finding in check.preflight.findings do
+			if finding.severity == "error" then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+function ExportWorkflow.create(deps: Requires, scope: Runtime.Scope)
+	local host = deps.host
+	local state = deps.state
+	local get = state.reader.get
+	local detached: Draft? = nil
+	local scheduledCheck: ExportState.Check? = nil
+	local framesLeft = 0
+
+	host.onFolder(scope, function(event: ExportHost.ExportFolder)
+		local current = get()
+		if current.kind == "Editing" then
+			edited(state, current, function(next) next.directory = event.directory end)
+		end
+	end)
+
+	host.onPlayers(scope, function(_)
+		local current = get()
+		local saved = host.state()
+		if current.kind == "Editing" and saved.ok then
+			edited(state, current, function(next)
+				next.saved = saved.value
+				next.chosen = ExportState.chosen(saved.value)
+			end)
+		end
+	end)
+
+	host.onPreflight(scope, function(event: ExportHost.ExportPreflight)
+		local current = get()
+		if current.kind == "Editing" then
+			local check = current.check
+			if check.kind == "Running" and check.task == event.task then
+				state.edit(current.draft, { kind = "Checked", preflight = event.preflight }, current.report, current.buildError)
+			end
+		end
+	end)
+
+	deps.onTaskEnded(scope, function(task: ExportHost.TaskId, detail: string?)
+		local current = get()
+		if current.kind == "Editing" then
+			local check = current.check
+			if check.kind == "Running" and check.task == task then
+				local problem: Error = table.freeze({ kind = "CheckStopped", detail = detail })
+				state.edit(current.draft, { kind = "Failed", error = problem }, current.report, current.buildError)
+				deps.report(problem)
+			end
+		end
+	end)
+
+	host.onProgress(scope, function(event: ExportHost.ExportProgress)
+		local current = get()
+		if current.kind ~= "Running" or current.task ~= event.task then
+			return
+		end
+		local previous = current.progress
+		local finished = previous.finished
+		local target = event.target
+		if target and target ~= previous.current and previous.current then
+			finished = table.clone(finished)
+			table.insert(finished, previous.current)
+			finished = table.freeze(finished)
+		end
+		state.run(current.draft, {
+			step = event.step, targets = previous.targets, finished = finished, current = target or previous.current,
+		}, current.task)
+	end)
+
+	host.onDone(scope, function(event: ExportHost.ExportDone)
+		local current = get()
+		local draft = if current.kind == "Running" then current.draft else detached
+		detached = nil
+		if draft and draft.openFolder then
+			deps.reveal(event.outcome.directory)
+		end
+		if current.kind == "Running" then
+			state.finish(current.draft, event.outcome)
+		end
+	end)
+
+	host.onFailed(scope, function(event: ExportHost.ExportFailed)
+		detached = nil
+		local current = get()
+		local problem: Error = table.freeze({ kind = "BuildFailed", detail = event.error })
+		if current.kind == "Running" then
+			state.edit(current.draft, scheduled(nil), nil, problem)
+		end
+		deps.report(problem)
+	end)
+
+	local function open(): Outcome
+		local saved = try host.state() |> Result.mapError(ExportError.host)
+		state.edit(table.freeze({
+			saved = saved, chosen = ExportState.chosen(saved), page = "build", openFolder = saved.openFolder,
+		}), scheduled(nil))
+		return Result.ok(Result.unit)
+	end
+
+	local function close()
+		local current = get()
+		if current.kind == "Running" then
+			detached = current.draft
+		end
+		state.close()
+	end
+
+	local function tick()
+		local current = get()
+		if current.kind == "Editing" then
+			local check = current.check
+			if check.kind ~= "Scheduled" then
+				return
+			end
+			if scheduledCheck ~= check then
+				scheduledCheck = check
+				framesLeft = check.frames
+			end
+			if framesLeft > 0 then
+				framesLeft -= 1
+				return
+			end
+			local draft = current.draft
+			local next: ExportState.Check
+			local answer = host.check(targets(draft), draft.name or draft.saved.name)
+			if not answer.ok then
+				local problem = ExportError.host(answer.error)
+				next = { kind = "Failed", error = problem }
+				deps.report(problem)
+			elseif answer.value.kind == "started" then
+				next = { kind = "Running", task = answer.value.task }
+			else
+				next = { kind = "Checked", preflight = answer.value.preflight }
+			end
+			state.edit(draft, next, current.report, current.buildError)
+		elseif current.kind == "Preparing" then
+			local draft = current.draft
+			if current.frames > 1 then
+				state.prepare(draft, current.progress, current.frames - 1)
+				return
+			end
+			local answer = host.start(
+				current.progress.targets,
+				draft.name or draft.saved.name,
+				draft.directory or draft.saved.directory,
+				draft.saved.build.id,
+				nil,
+				draft.openFolder
+			)
+			if answer.ok then
+				state.run(draft, current.progress, answer.value.task)
+			else
+				local problem = ExportError.host(answer.error)
+				state.edit(draft, scheduled(nil), nil, problem)
+				deps.report(problem)
+			end
+		end
+	end
+
+	local function updateOptions(current: Edit, answer: Runtime.Result<ExportHost.State, ExportHost.Failure>, choose: boolean?, folder: boolean?): Outcome
+		local saved = try answer |> Result.mapError(ExportError.host)
+		edited(state, current, function(next)
+			next.saved = saved
+			if choose then next.chosen = ExportState.chosen(saved) end
+			if folder then next.directory = nil end
+		end)
+		return Result.ok(Result.unit)
+	end
+
+	return table.freeze({
+		open = open,
+		close = close,
+		tick = tick,
+		page = function(current: Edit, page: ExportState.Page): Outcome
+			local saved = current.draft.saved
+			if page == "history" then
+				saved = try host.state() |> Result.mapError(ExportError.host)
+			end
+			state.edit(ExportState.revise(current.draft, function(next)
+				next.page = page
+				next.saved = saved
+			end), current.check, nil, current.buildError)
+			return Result.ok(Result.unit)
+		end,
+		choose = function(current: Edit, key: string, selected: boolean)
+			edited(state, current, function(next)
+				local chosen = table.clone(next.chosen)
+				chosen[key] = selected
+				next.chosen = table.freeze(chosen)
+			end)
+		end,
+		build = function(current: Edit, id: string): Outcome
+			return updateOptions(current, host.setBuild(id), true)
+		end,
+		option = function(current: Edit, change: ExportHost.OptionChange): Outcome
+			return updateOptions(current, host.setOption(change))
+		end,
+		reset = function(current: Edit): Outcome
+			return updateOptions(current, host.resetOptions())
+		end,
+		folder = function(current: Edit, directory: string): Outcome
+			return updateOptions(current, host.setFolder(directory), false, true)
+		end,
+		name = function(current: Edit, name: string)
+			edited(state, current, function(next) next.name = if name == "" then nil else name end)
+		end,
+		openFolder = function(current: Edit, selected: boolean)
+			state.edit(ExportState.revise(current.draft, function(next) next.openFolder = selected end), current.check, current.report, current.buildError)
+		end,
+		check = function(current: Edit)
+			state.edit(current.draft, scheduled(0))
+		end,
+		cli = function(current: Edit): Runtime.Result<string, Error>
+			local draft = current.draft
+			local answer = try host.cli(targets(draft), draft.name or draft.saved.name) |> Result.mapError(ExportError.host)
+			return Result.ok(answer.command)
+		end,
+		writeProfiles = function(current: Edit): Outcome
+			return updateOptions(current, host.writeProfiles())
+		end,
+		report = function(path: string): Outcome
+			local report = try host.report(path) |> Result.mapError(ExportError.host)
+			local current = get()
+			if current.kind == "Editing" then
+				state.edit(current.draft, current.check, report, current.buildError)
+			elseif current.kind == "Finished" then
+				state.finish(current.draft, current.outcome, report)
+			end
+			return Result.ok(Result.unit)
+		end,
+		closeReport = function()
+			local current = get()
+			if current.kind == "Editing" then
+				state.edit(current.draft, current.check, nil, current.buildError)
+			elseif current.kind == "Finished" then
+				state.finish(current.draft, current.outcome, nil)
+			end
+		end,
+		again = function(draft: Draft): Outcome
+			local saved = try host.state() |> Result.mapError(ExportError.host)
+			state.edit(ExportState.revise(draft, function(next) next.saved = saved end), scheduled(nil))
+			return Result.ok(Result.unit)
+		end,
+		start = function(current: Edit)
+			local chosen = table.freeze(targets(current.draft))
+			state.prepare(current.draft, { step = "preparing", targets = chosen, finished = table.freeze({}) }, 3)
+		end,
+	})
+end
+
+return table.freeze(ExportWorkflow)

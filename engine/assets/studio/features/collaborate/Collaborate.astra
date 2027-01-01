@@ -1,0 +1,515 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local Layer = Runtime.Layer
+local mark, tr = I18n.mark, I18n.tr
+
+local Collaborate = {}
+
+export type State = CollaborateHost.CollaborateState
+export type Server = CollaborateHost.Server
+export type Live = CollaborateHost.Live
+export type Person = CollaborateHost.Person
+export type Clash = CollaborateHost.ClashRow
+
+export type Drafts = {
+	invite: string,
+	server: string,
+	name: string,
+	shareName: string,
+	deviceCode: string,
+	shareServer: string?,
+	role: string,
+	problem: string?,
+	memberQuery: string,
+	allMembers: boolean,
+	invitesOpen: { [string]: boolean },
+}
+
+export type PresenceFlags = {
+	read hideCamera: boolean,
+	read hidePointer: boolean,
+	read spotlight: boolean,
+	read following: boolean,
+	read followingId: number?,
+}
+
+export type Flyout = "collaborate" | "invite" | "chat" | "comments" | "branch" | "history"
+
+export type Place = "people" | "chat" | "comments" | "history" | "branches" | "merge" | "collaborate" | "settings"
+
+export type PanelTab = "people" | "chat" | "comments" | "history" | "merge"
+
+export type PanelSpec = { read id: string, read tab: PanelTab, read label: string, read icon: string }
+
+local PANELS: { PanelSpec } = {
+	{ id = "CollaboratePeople", tab = "people", label = I18n.mark("collaborate.labels.people"), icon = "people" },
+	{ id = "CollaborateChat", tab = "chat", label = I18n.mark("collaborate.social.chat"), icon = "chat" },
+	{ id = "CollaborateComments", tab = "comments", label = I18n.mark("collaborate.social.comments"), icon = "pin" },
+	{ id = "CollaborateHistory", tab = "history", label = I18n.mark("collaborate.history.history"), icon = "class/clock-counter-clockwise" },
+	{ id = "CollaborateMerge", tab = "merge", label = I18n.mark("collaborate.branch.merge_tab"), icon = "merge" },
+}
+Collaborate.PANELS = table.freeze(PANELS)
+
+function Collaborate.panelOf(id: string): PanelTab?
+	for _, panel in Collaborate.PANELS do
+		if panel.id == id then
+			return panel.tab
+		end
+	end
+	return nil
+end
+
+function Collaborate.panelId(tab: PanelTab): string
+	for _, panel in Collaborate.PANELS do
+		if panel.tab == tab then
+			return panel.id
+		end
+	end
+	return "CollaboratePeople"
+end
+
+export type Shell = {
+	read reveal: (panel: string) -> (),
+	read showing: (panel: string) -> boolean,
+	read hide: (panel: string) -> (),
+	read flyout: (kind: Flyout?, anchor: Instance?) -> (),
+	read toggleFlyout: (kind: Flyout, anchor: Instance?) -> (),
+	read openSettings: () -> (),
+	read copy: (string) -> (),
+	read openProject: (path: string) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+	read projectName: () -> string?,
+}
+
+export type Requires = {
+	read host: CollaborateHost.Client,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+}
+
+export type Service = {
+	read state: () -> State?,
+	read drafts: () -> Drafts,
+	read setDraft: (change: (Drafts) -> ()) -> (),
+	read typed: (field: string, draft: string) -> string,
+	read reads: (field: string, read: () -> string?) -> (),
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read refresh: () -> (),
+	read addServer: (url: string) -> string?,
+	read forgetServer: (url: string) -> string?,
+	read signIn: (url: string, provider: string) -> string?,
+	read signOut: (url: string) -> string?,
+	read linkDevice: (url: string) -> string?,
+	read claimDevice: (url: string, code: string) -> string?,
+	read inspectInvite: (link: string) -> string?,
+	read acceptInvite: (name: string?, provider: string?) -> string?,
+	read dismissInvite: () -> string?,
+	read refreshProjects: (url: string) -> string?,
+	read clone: (url: string, project: string) -> string?,
+	read dismiss: () -> string?,
+	read share: (url: string, name: string) -> string?,
+	read invite: (role: string, url: string?) -> string?,
+	read setRole: (url: string, account: number, role: string) -> string?,
+	read removeMember: (url: string, account: number) -> string?,
+	read revokeInvite: (url: string, id: string) -> string?,
+	read lock: (reason: string?) -> string?,
+	read resolve: (clashes: { number }, mine: boolean) -> string?,
+	read reconnect: () -> string?,
+	read copy: (text: string) -> (),
+	read flyout: (kind: Flyout?) -> (),
+	read toggleFlyout: (kind: Flyout, anchor: Instance?) -> (),
+	read openPanel: (tab: PanelTab) -> (),
+	read togglePanel: (tab: PanelTab) -> (),
+	read panelShown: (tab: PanelTab) -> boolean,
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+	read openPersonMenu: (id: number, anchor: Instance?, at: Vector2?) -> (),
+	read personEntries: (id: number) -> { MenuEntry.Entry },
+	read openPeopleMenu: (ids: { number }, anchor: Instance?, at: Vector2?) -> (),
+	read chatTab: () -> string,
+	read setChatTab: (tab: string) -> (),
+	read show: (place: string, person: number?) -> (),
+	read picked: () -> number?,
+	read openSettings: () -> (),
+	read admin: () -> boolean,
+	read bindPresence: (flags: () -> PresenceFlags) -> (),
+	read opened: () -> (),
+}
+
+function Collaborate.pill(live: Live): string
+	if live.readOnly then
+		return tr("collaborate.status.read_only", { reason = live.readOnly })
+	elseif live.status == "live" then
+		return if live.waiting > 0 then tr("collaborate.status.syncing", { count = live.waiting }) else tr("collaborate.status.live")
+	elseif live.status == "offline" then
+		return if live.waiting > 0
+			then tr("collaborate.status.offline_waiting", { count = live.waiting })
+			else tr("collaborate.status.offline")
+	elseif live.status == "refused" then
+		return tr("collaborate.status.refused")
+	end
+	return tr("collaborate.status.connecting")
+end
+
+function Collaborate.busy(state: State?, kind: string): boolean
+	if not state then
+		return false
+	end
+	for _, job in state.busy do
+		if string.sub(job, 1, #kind + 1) == `{kind}:` or job == kind then
+			return true
+		end
+	end
+	return false
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local host, shell = deps.host, deps.shell
+	local state: State? = nil
+	local drafts: Drafts = {
+		invite = "",
+		server = "",
+		name = "",
+		shareName = "",
+		deviceCode = "",
+		role = "member",
+		memberQuery = "",
+		allMembers = false,
+		invitesOpen = {},
+	}
+	local opening: string? = nil
+	local readers: { [string]: () -> string? } = {}
+	local listeners: { () -> () } = {}
+	local chatTab = "chat"
+	local picked: number? = nil
+	local presenceFlags: (() -> PresenceFlags)? = nil
+	local personEntries: (id: number) -> { MenuEntry.Entry }
+
+	local function changed()
+		for _, listener in table.clone(listeners) do
+			listener()
+		end
+		deps.region.mark()
+	end
+
+	local function adopt(next: State)
+		if Runtime.Equal.deep(next, state) then
+			return
+		end
+		state = next
+		local cloned = next.cloned
+		if cloned and cloned ~= opening then
+			opening = cloned
+			shell.openProject(cloned)
+		end
+		changed()
+	end
+
+	local function answer(result: Runtime.Result<State, CollaborateHost.Failure>): string?
+		if result.ok then
+			adopt(result.value)
+			return nil
+		end
+		return Transport.message(result.error)
+	end
+
+	local function refresh()
+		local _ = answer(host.state())
+	end
+
+	host.onChanged(scope, function(_: CollaborateHost.Changed)
+		refresh()
+	end)
+
+	local function personOf(id: number): Person?
+		local live = if state then state.live else nil
+		if live then
+			for _, who in live.people do
+				if who.id == id then
+					return who
+				end
+			end
+		end
+		return nil
+	end
+
+	function personEntries(id: number): { MenuEntry.Entry }
+		local following = if presenceFlags then presenceFlags().followingId == id else false
+		return {
+			MenuEntry.command(deps.commands, "collaborate.goTo", id, { key = "person-go-to" }),
+			MenuEntry.command(deps.commands, "collaborate.follow", id, {
+				key = "person-follow",
+				label = if following then tr("collaborate.presence.stop_following") else nil,
+				checked = following,
+			}),
+			MenuEntry.separator("person-rule"),
+			MenuEntry.command(deps.commands, "collaborate.message", id, { key = "person-message" }),
+			MenuEntry.command(deps.commands, "collaborate.profile", id, { key = "person-profile" }),
+		}
+	end
+
+	local service: Service
+	service = table.freeze({
+		state = function(): State?
+			if state == nil then
+				refresh()
+			end
+			return state
+		end,
+		drafts = function(): Drafts
+			return drafts
+		end,
+		setDraft = function(change: (Drafts) -> ())
+			local next = table.clone(drafts)
+			change(next)
+			drafts = next
+			changed()
+		end,
+		typed = function(field: string, draft: string): string
+			local read = readers[field]
+			local now = if read then read() else nil
+			return now or draft
+		end,
+		reads = function(field: string, read: () -> string?)
+			readers[field] = read
+		end,
+		subscribe = function(lifetime: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			lifetime:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		refresh = refresh,
+		addServer = function(url: string): string?
+			return answer(host.addServer(url))
+		end,
+		forgetServer = function(url: string): string?
+			return answer(host.forgetServer(url))
+		end,
+		signIn = function(url: string, provider: string): string?
+			return answer(host.signIn(url, provider))
+		end,
+		signOut = function(url: string): string?
+			return answer(host.signOut(url))
+		end,
+		linkDevice = function(url: string): string?
+			return answer(host.linkDevice(url))
+		end,
+		claimDevice = function(url: string, code: string): string?
+			return answer(host.claimDevice(url, code))
+		end,
+		inspectInvite = function(link: string): string?
+			return answer(host.inspectInvite(link))
+		end,
+		acceptInvite = function(name: string?, provider: string?): string?
+			return answer(host.acceptInvite(name, provider))
+		end,
+		dismissInvite = function(): string?
+			return answer(host.dismissInvite())
+		end,
+		refreshProjects = function(url: string): string?
+			return answer(host.refresh(url))
+		end,
+		clone = function(url: string, project: string): string?
+			return answer(host.clone(url, project, nil))
+		end,
+		dismiss = function(): string?
+			return answer(host.dismiss())
+		end,
+		share = function(url: string, name: string): string?
+			return answer(host.share(url, name))
+		end,
+		invite = function(role: string, url: string?): string?
+			return answer(host.invite(url, role, nil, nil))
+		end,
+		setRole = function(url: string, account: number, role: string): string?
+			return answer(host.setRole(url, account, role))
+		end,
+		removeMember = function(url: string, account: number): string?
+			return answer(host.removeMember(url, account))
+		end,
+		revokeInvite = function(url: string, id: string): string?
+			return answer(host.revokeInvite(url, id))
+		end,
+		lock = function(reason: string?): string?
+			return answer(host.lock(reason))
+		end,
+		resolve = function(clashes: { number }, mine: boolean): string?
+			return answer(host.resolve(clashes, mine))
+		end,
+		reconnect = function(): string?
+			return answer(host.reconnect())
+		end,
+		copy = function(text: string)
+			shell.copy(text)
+		end,
+		flyout = function(kind: Flyout?)
+			shell.flyout(kind, nil)
+		end,
+		toggleFlyout = function(kind: Flyout, anchor: Instance?)
+			shell.toggleFlyout(kind, anchor)
+		end,
+		openPanel = function(tab: PanelTab)
+			shell.flyout(nil, nil)
+			shell.reveal(Collaborate.panelId(tab))
+			changed()
+		end,
+		togglePanel = function(tab: PanelTab)
+			local id = Collaborate.panelId(tab)
+			if shell.showing(id) then
+				shell.hide(id)
+			else
+				shell.flyout(nil, nil)
+				shell.reveal(id)
+			end
+			changed()
+		end,
+		panelShown = function(tab: PanelTab): boolean
+			return shell.showing(Collaborate.panelId(tab))
+		end,
+		showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?)
+			shell.showMenu(entries, anchor, nil)
+		end,
+		opened = function()
+			local _ = host.dismiss()
+		end,
+		openPersonMenu = function(id: number, anchor: Instance?, at: Vector2?)
+			shell.showMenu(personEntries(id), anchor, at)
+		end,
+		personEntries = function(id: number): { MenuEntry.Entry }
+			return personEntries(id)
+		end,
+		openPeopleMenu = function(ids: { number }, anchor: Instance?, at: Vector2?)
+			if #ids == 1 then
+				shell.showMenu(personEntries(ids[1]), anchor, at)
+				return
+			end
+			local entries: { MenuEntry.Entry } = {}
+			for _, id in ids do
+				local who = personOf(id)
+				table.insert(entries, {
+					id = `person-{id}`,
+					label = if who then who.name else tostring(id),
+					submenu = true,
+					items = personEntries(id),
+				})
+			end
+			shell.showMenu(entries, anchor, at)
+		end,
+		chatTab = function(): string
+			return chatTab
+		end,
+		setChatTab = function(next: string)
+			if next ~= chatTab then
+				chatTab = next
+				changed()
+			end
+		end,
+		show = function(place: string, person: number?)
+			if place == "people" or place == "history" or place == "merge" then
+				if place == "people" then
+					picked = person
+				end
+				shell.flyout(nil, nil)
+				shell.reveal(Collaborate.panelId(if place == "history" then "history" elseif place == "merge" then "merge" else "people"))
+			elseif place == "chat" or place == "comments" then
+				chatTab = place
+				local id = Collaborate.panelId(if place == "comments" then "comments" else "chat")
+				if shell.showing(id) then
+					shell.flyout(nil, nil)
+					shell.reveal(id)
+				else
+					shell.flyout(if place == "comments" then "comments" else "chat", nil)
+				end
+			elseif place == "branches" then
+				shell.flyout("branch", nil)
+			elseif place == "settings" then
+				shell.flyout(nil, nil)
+				shell.openSettings()
+			else
+				shell.flyout("collaborate", nil)
+			end
+			changed()
+		end,
+		openSettings = function()
+			shell.openSettings()
+		end,
+		admin = function(): boolean
+			local now = state
+			local live = if now then now.live else nil
+			if live then
+				return live.role == "admin"
+			end
+			return false
+		end,
+		picked = function(): number?
+			return picked
+		end,
+		bindPresence = function(flags: () -> PresenceFlags)
+			presenceFlags = flags
+		end,
+	})
+
+	local function ready(): Commands.Availability
+		return Commands.ready
+	end
+	local function live(): Commands.Availability
+		if state and state.live then
+			return Commands.ready
+		end
+		return Commands.blocked(mark("collaborate.errors.not_shared"))
+	end
+	local function shareable(): Commands.Availability
+		if state and state.canShare then
+			return Commands.ready
+		end
+		return Commands.blocked(mark("collaborate.errors.already_shared"))
+	end
+	local function register(id: string, title: string, icon: string, available: () -> Commands.Availability, run: () -> ())
+		deps.commands.register(scope, { id = id, title = title, icon = icon, available = available, run = run }, Commands.nothing)
+	end
+	register("collaborate.people", mark("collaborate.labels.collaborate_panel"), "people", ready, function()
+		service.openPanel("people")
+	end)
+	register("collaborate.menu", mark("collaborate.labels.collaborate"), "people", ready, function()
+		shell.flyout("collaborate", nil)
+	end)
+	register("collaborate.settings", mark("collaborate.labels.collaborate_settings"), "gear", ready, shell.openSettings)
+	register("collaborate.share", mark("collaborate.actions.share"), "shared", shareable, function()
+		local name = shell.projectName()
+		if name and drafts.shareName == "" then
+			service.setDraft(function(next)
+				next.shareName = name
+			end)
+		end
+		shell.flyout("collaborate", nil)
+	end)
+	register("collaborate.invite", mark("collaborate.actions.invite"), "person-add", live, function()
+		local problem = service.invite(drafts.role, nil)
+		service.setDraft(function(next)
+			next.problem = problem
+		end)
+		shell.flyout("collaborate", nil)
+	end)
+	register("collaborate.reconnect", mark("collaborate.actions.reconnect"), "sync", live, function()
+		local _ = service.reconnect()
+	end)
+	return service
+end
+
+Collaborate.layer = Layer.make("collaborate", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Collaborate)

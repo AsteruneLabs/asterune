@@ -1,0 +1,299 @@
+--!strict
+
+local RuntimeLib = require("@asterune/runtime")
+local Sandbox = require("./PluginSandbox")
+local DocumentError = require("./PluginDocumentError")
+local Document = require("./PluginDocument")
+local PluginSignal = require("./PluginSignal")
+local PluginPreferences = require("./PluginPreferences")
+local PluginFiles = require("./PluginFiles")
+local PluginViewport = require("./PluginViewport")
+local PluginAssets = require("./PluginAssets")
+local PluginWork = require("./PluginWork")
+local Registrations = require("./PluginRegistrationTypes")
+local Registration = require("./PluginRegistration")
+local Generation = require("./PluginGenerationContext")
+
+local Api = {}
+
+export type Registry = Registrations.Registry
+
+function Api.registry(): Registry
+	return {
+		commands = {},
+		ribbons = {},
+		docks = {},
+		gizmos = {},
+		importers = {},
+		editors = {},
+		tools = {},
+		menus = {},
+		exporters = {},
+		openers = {},
+	}
+end
+
+Api.toVector = PluginViewport.toVector
+
+local function fail(message: string): never
+	error(message, 3)
+end
+
+export type File = PluginFiles.File
+Api.contents = PluginFiles.contents
+Api.file = PluginFiles.file
+
+export type Runtime = Generation.Runtime
+
+function Api.signal(runtime: Runtime): (PluginSignal.Signal, (...unknown) -> (), () -> boolean)
+	return PluginSignal.create(runtime.scope, runtime.subscriptions, runtime)
+end
+
+export type Drive = {
+	read fireDocument: (string?) -> (),
+	read sessionEnded: (number, string) -> (),
+	read listening: () -> boolean,
+	read fireChanges: (string?, { Document.HostChange }) -> (),
+	read fireSelection: () -> (),
+	read selection: () -> DocumentError.Outcome<{ Document.InstanceHandle }>,
+	read setRevision: (string?) -> (),
+	read refs: {
+		read make: (unknown) -> Document.InstanceHandle?,
+		read current: (unknown) -> number,
+		read isRef: (unknown) -> boolean,
+	},
+}
+
+function Api.create(runtime: Runtime)
+	local studio = runtime.studio
+	local subscriptions = runtime.subscriptions
+	local knownRevision: string? = nil
+
+	local function request(method: string, payload: unknown?): DocumentError.Outcome<unknown>
+		return Sandbox.invoke(runtime, runtime.channel, method, payload)
+	end
+
+	local function invoke(method: string, payload: unknown?): unknown
+		return DocumentError.read(request(method, payload))
+	end
+
+	local documentChanged, fireDocument, documentHeard = Api.signal(runtime)
+	local bridge: Document.Bridge = {
+		changed = documentChanged,
+		invoke = request,
+		signal = function(): (PluginSignal.Signal, (...unknown) -> ())
+			local made, fire = Api.signal(runtime)
+			return made, fire
+		end,
+
+		revision = function(): DocumentError.Outcome<string>
+			local current = knownRevision
+			if current then
+				return RuntimeLib.Result.ok(current)
+			end
+			local answer = try request("document.revision")
+			local revision = if type(answer) == "table" then answer.revision else nil
+			if type(revision) ~= "string" then
+				return RuntimeLib.Result.err(DocumentError.reply("document.revision"))
+			end
+			knownRevision = revision
+			return RuntimeLib.Result.ok(revision)
+		end,
+		invalidate = function()
+			knownRevision = nil
+		end,
+	}
+
+	local document, refs = Document.create(bridge)
+	local canRead = runtime.permissions.document ~= "none"
+
+	local observers: RuntimeLib.Signal<Document.Change, Document.Facts> = RuntimeLib.Signal.new("document observers")
+	runtime.scope:add(function()
+		observers:Destroy()
+	end)
+	refs.setObserver(function(
+		_: unknown,
+		handle: PluginSignal.ScopeHandle,
+		filter: unknown,
+		callback: (unknown) -> ()
+	): RuntimeLib.Result<RuntimeLib.Unit, PluginSignal.SubscriptionError | Document.FilterError>
+		local scope = try subscriptions.resolve(handle)
+		local terms = try refs.filter(filter)
+		scope:connect(observers, function(made: Document.Change, facts: Document.Facts)
+			local narrowed = refs.filtered(made, facts, terms)
+			if narrowed then
+				Sandbox.call(runtime, callback, narrowed)
+			end
+		end)
+		return RuntimeLib.Result.ok(RuntimeLib.Result.unit)
+	end)
+
+	local selectionChanged, fireSelection = Api.signal(runtime)
+	local selection = {}
+
+	function selection.get(_: unknown): DocumentError.Outcome<{ Document.InstanceHandle }>
+		local answer = try request("selection.get")
+		return refs.readList(answer, "selection.get")
+	end
+	function selection.set(_: unknown, instances: unknown): DocumentError.Outcome<RuntimeLib.Unit>
+		if type(instances) ~= "table" then
+			return RuntimeLib.Result.err(DocumentError.argument("selection:set", "a list of instances"))
+		end
+		local ids: { number } = {}
+		for index = 1, rawlen(instances) do
+			ids[index] = try refs.resolve(rawget(instances, index))
+		end
+		try request("selection.set", { ids = ids })
+		return RuntimeLib.Result.ok(RuntimeLib.Result.unit)
+	end
+	selection.changed = selectionChanged
+	table.freeze(selection)
+
+	local settingsChanged, fireSettings = Api.signal(runtime)
+	local settings, projectSettings, preferences = PluginPreferences.create({
+		invoke = invoke,
+		changed = settingsChanged,
+		fire = fireSettings,
+	})
+	runtime.settingsSchema = preferences.schema
+	local files = PluginFiles.create(invoke)
+
+	local viewport, hitFrom = PluginViewport.create({
+		invoke = invoke,
+		refs = refs,
+		canRead = canRead,
+		rect = studio.viewportRect,
+		snapStep = studio.snapStep,
+		cursor = function(cursor: string?)
+			runtime.cursor = cursor
+			runtime.defer(studio.refreshCursor)
+		end,
+	})
+	runtime.hitFrom = hitFrom
+
+	local assets = PluginAssets.create(invoke)
+
+	local registered = Registration.create(runtime)
+	local plugin = {
+		command = registered.command,
+		ribbon = registered.ribbon,
+		dock = registered.dock,
+		gizmo = registered.gizmo,
+		importer = registered.importer,
+		propertyEditor = registered.propertyEditor,
+		tool = registered.tool,
+		contextMenu = registered.contextMenu,
+		exporter = registered.exporter,
+		opener = registered.opener,
+		id = runtime.id,
+		name = runtime.name,
+		version = runtime.version,
+		document = document,
+		selection = selection,
+		settings = settings,
+		projectSettings = projectSettings,
+		files = files,
+		viewport = viewport,
+		assets = assets,
+	}
+
+	function plugin.scope(_: unknown, label: string?): PluginSignal.ScopeHandle
+		return subscriptions.make(label)
+	end
+
+	plugin.job = PluginWork.create(runtime, studio, function() return Api.signal(runtime) end)
+
+	function plugin.notify(_: unknown, message: unknown, options: unknown)
+		if type(message) ~= "string" then
+			return fail("plugin:notify takes a message (string)")
+		end
+		local given = if type(options) == "table" then options else {}
+		local requested = given.tone
+		local tone: Generation.Notification
+		if requested == "success" or requested == "warning" or requested == "error" then
+			tone = requested
+		elseif requested == nil or requested == "info" then
+			tone = "info"
+		else
+			return fail(`plugin:notify: tone must be "info", "success", "warning" or "error"`)
+		end
+		local action: Generation.NotificationAction? = nil
+		local rawAction = given.action
+		if type(rawAction) == "table" then
+			local label, run = rawAction.label, rawAction.run
+			if type(label) ~= "string" or type(run) ~= "function" then
+				return fail("plugin:notify: an action has a label and a run function")
+			end
+			action = { label = label, run = Sandbox.wrap(runtime, run, nil) }
+		end
+		runtime.print(if tone == "error" then "error" elseif tone == "warning" then "warning" else "info", message)
+		runtime.defer(function()
+			studio.notify(runtime, message, tone, action)
+		end)
+	end
+
+	function plugin.settingsSchema(_: unknown, spec: unknown)
+		preferences.declare(spec)
+		runtime.changed()
+	end
+
+	function plugin.onReload(_: unknown, keep: unknown)
+		if type(keep) ~= "function" then
+			return fail("plugin:onReload expects a function that returns the state to preserve")
+		end
+		local handlers = runtime.reloadHandlers
+		if handlers then
+			handlers[#handlers + 1] = keep
+		end
+	end
+
+	function plugin.reloaded(_: unknown): unknown
+		return runtime.handover
+	end
+
+	function plugin.onUnload(_: unknown, cleanup: unknown)
+		if type(cleanup) ~= "function" then
+			return fail("plugin:onUnload takes a function")
+		end
+		runtime.cleanups[#runtime.cleanups + 1] = cleanup
+	end
+
+	return table.freeze(plugin),
+		{
+			fireDocument = function(revision: string?)
+				knownRevision = revision
+				fireDocument()
+			end,
+			sessionEnded = function(serial: number, reason: string)
+				refs.sessionEnded(serial, reason)
+			end,
+			listening = function(): boolean
+				return documentHeard() or observers:Count() > 0
+			end,
+			fireChanges = function(revision: string?, records: { Document.HostChange })
+				knownRevision = revision
+				for _, record in records do
+					local made, facts = refs.change(record)
+					fireDocument(made)
+					observers:Fire(made, facts)
+				end
+			end,
+			fireSelection = function()
+				local selected = selection:get()
+				if selected.ok then
+					fireSelection(selected.value)
+				else
+					runtime.report(DocumentError.message(selected.error))
+				end
+			end,
+			selection = function(): DocumentError.Outcome<{ Document.InstanceHandle }>
+				return selection:get()
+			end,
+			setRevision = function(revision: string?)
+				knownRevision = revision
+			end,
+			refs = refs,
+		}
+end
+
+return table.freeze(Api)

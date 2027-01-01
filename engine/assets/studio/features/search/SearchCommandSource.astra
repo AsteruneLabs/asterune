@@ -1,0 +1,438 @@
+--!strict
+
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Search = StudioUI.search
+local tr = StudioUI.tr
+local SearchModel = require("./SearchModel")
+local Commands = require("@studio-internal/shell/Commands")
+local Desktop = require("@studio-internal/shell/Desktop")
+local StudioRibbon = require("@studio-internal/catalogs/ribbon/StudioRibbon")
+local ToolCatalog = require("@studio-internal/catalogs/ToolCatalog")
+local StudioShortcuts = require("@studio-internal/catalogs/StudioShortcuts")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local SceneSearch = require("@studio-internal/features/explorer/SceneSearch")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local SearchCommandSource = {}
+type Item = SearchModel.Item
+
+export type Requires = {
+	read shell: SearchModel.Shell,
+	read registry: Commands.Registry,
+	read switchTo: (string, string?) -> (() -> ()),
+	read commandTitle: (string) -> string,
+}
+
+local COMMAND_KEYS: { [string]: string } = {
+	viewFront = "camera",
+	viewRight = "camera",
+	viewTop = "camera",
+	projection = "perspective",
+	openScript = "code",
+	closeTab = "close",
+	places = "terrain",
+	redoAgain = "redo",
+	terrain = "terrain",
+	["mode.element1"] = "mesh",
+	["mode.element2"] = "mesh",
+	["mode.element3"] = "mesh",
+	keyPose = "key",
+	keyWholePose = "key-add",
+	playAnimation = "play",
+	previousFrame = "step-back",
+	nextFrame = "step-forward",
+	clipStart = "skip-start",
+	clipEnd = "skip-end",
+	autoKey = "autokey",
+	previousKeyframe = "step-back",
+	nextKeyframe = "step-forward",
+	clearOutput = "broom",
+	ribbon = "chevron-up",
+	fullscreen = "class/arrows-out",
+}
+local function anchor(shell: SearchModel.Shell): Instance?
+	return shell.screen:FindFirstChild("ProjectSearch", true) or shell.screen:FindFirstChild("EngineViewport", true)
+end
+
+
+local function toggleBadge(active: boolean?): (string?, string?)
+	if active == nil then
+		return nil, nil
+	end
+	return if active then tr("settings.agents.on") else tr("settings.agents.off"), if active then "accent" else nil
+end
+
+function SearchCommandSource.list(deps: Requires): { Item }
+	local shell = deps.shell
+	local scriptOpen = shell.scripts.current
+	local switchTo = deps.switchTo
+	local items: { Item } = {}
+	local seen: { [string]: boolean } = {}
+	local keys: { [string]: boolean } = {}
+	local titles: { [string]: boolean } = {}
+	local listed: { [string]: boolean } = {}
+	local function add(item: Item)
+		if seen[item.key] then
+			return
+		end
+		seen[item.key] = true
+		titles[item.title] = true
+		if item.shortcut then
+			keys[item.shortcut] = true
+		end
+		items[#items + 1] = item
+	end
+
+	local context = shell.ribbonContext()
+	local function addEntry(entry: StudioRibbon.Item, detail: string)
+		if entry.kind == "slider" or entry.kind == "segments" then
+			return
+		end
+		if entry.command then
+			listed[entry.command] = true
+		end
+		local run = entry.run
+		local command = if run and deps.registry.has(entry.id) then entry.id else nil
+		local keep: boolean? = nil
+		if entry.id == "insert" and not entry.run then
+			run = switchTo("insert")
+			keep = true
+		elseif not run and entry.onMenu then
+			local onMenu = entry.onMenu
+			run = function()
+				local host = anchor(shell)
+				if host then
+					onMenu(host)
+				end
+			end
+		end
+		local switch = entry.tone == "mode" and entry.active ~= nil and not entry.menu
+		local badge, tone = toggleBadge(if switch then entry.active == true else nil)
+		if entry.active == true and entry.tone ~= "mode" then
+			badge, tone = tr("shell.labels.current"), "accent"
+		end
+		add({
+			key = `ribbon:{entry.id}`,
+			title = entry.label,
+			detail = detail,
+			icon = entry.icon or "terminal",
+			tint = entry.tint,
+			shortcut = entry.shortcut,
+			badge = badge,
+			badgeTone = tone,
+			disabled = entry.disabled == true or run == nil,
+			reason = if entry.disabled then entry.why or entry.hint else nil,
+			score = 0,
+			verb = if keep then tr("common.actions.search_label") elseif entry.menu and not entry.run then tr("shell.actions.open_menu") else tr("common.actions.run"),
+			keep = keep,
+			command = command,
+			run = if command then nil else run,
+			keywords = entry.hint,
+		})
+	end
+	for _, tab in StudioRibbon.tabs(context) do
+		for _, group in StudioRibbon.groups(tab, context) do
+			for _, entry in group.items do
+				addEntry(entry, tr("shell.messages.tab_group", { tab = StudioRibbon.label(tab), group = group.label }))
+			end
+		end
+	end
+	local strip = tr("shell.messages.tab_group", { tab = tr("shell.labels.viewport"), group = tr("common.labels.tools") })
+	for _, entry in StudioRibbon.viewportItems(context) do
+		addEntry(entry, strip)
+	end
+
+	for _, menu in { { "Multiplayer", tr("common.labels.test") } } do
+		for _, entry in StudioRibbon.menu(menu[1], context) do
+			if not entry.label then
+				continue
+			end
+			add({
+				key = `menu:{menu[1]}:{entry.id}`,
+				title = tr("shell.messages.menu_entry", { menu = menu[2], entry = entry.label }),
+				detail = tr("shell.messages.menu_menu", { menu = menu[2] }),
+				icon = entry.icon or "terminal",
+				tint = entry.tint,
+				disabled = entry.disabled == true or entry.run == nil,
+				score = 0,
+				verb = tr("common.actions.run"),
+				run = entry.run or function() end,
+			})
+		end
+	end
+
+	for _, entry in shell.layout.panelEntries() do
+		if not entry.label then
+			continue
+		end
+		local panel = entry.label
+		local id = string.match(entry.id, "^dock%-panel%-(.+)$") or panel
+		local open = entry.checked == true
+		add({
+			key = `panel:{id}`,
+			title = if open then tr("shell.actions.hide_panel", { panel = panel }) else tr("shell.actions.show_panel", { panel = panel }),
+			detail = tr("shell.labels.window_panels"),
+			icon = entry.icon or "layout",
+			badge = if open then tr("shell.labels.shown") else nil,
+			score = 0,
+			verb = if open then tr("common.actions.hide") else tr("common.actions.show_label"),
+			run = entry.run,
+			disabled = entry.run == nil,
+			alternates = if open
+				then {
+					{
+						label = tr("shell.labels.bring_forward"),
+						keys = "Ctrl+Enter",
+						run = function()
+							shell.layout.reveal(panel)
+						end,
+					},
+				}
+				else nil,
+		})
+	end
+
+	local function layoutEntries(entries: { MenuEntry.Entry }, prefix: string)
+		for _, entry in entries do
+			if entry.items then
+				layoutEntries(entry.items, entry.label or "")
+			elseif entry.label and entry.run then
+				add({
+					key = `layout:{entry.id}`,
+					title = if prefix ~= ""
+						then tr("shell.messages.menu_entry", { menu = prefix, entry = entry.label })
+						elseif entry.id == "dock-focus" or string.find(entry.label, "…$")
+						then entry.label
+						else tr("shell.messages.layout_name", { name = entry.label }),
+					detail = tr("shell.labels.window_layout"),
+					icon = entry.icon or "layout",
+					badge = if entry.checked ~= nil then (if entry.checked then tr("settings.agents.on") else tr("settings.agents.off")) else nil,
+					badgeTone = if entry.checked then "accent" else nil,
+					score = 0,
+					verb = tr("common.actions.run"),
+					run = entry.run,
+				})
+			end
+		end
+	end
+	layoutEntries(shell.layout.layoutEntries(), "")
+
+	local selection = shell.selected()
+	local selected = #selection
+	local first = selection[1]
+	local row = if first then SceneSearch.row(first) else nil
+	local extras: { Item } = {
+		{
+			key = "bar:find",
+			title = tr("shell.actions.find_scripts"),
+			detail = tr("shell.actions.search_text_inside_every_script"),
+			icon = "class/text-aa",
+			shortcut = "Ctrl+F",
+			score = 0,
+			verb = tr("common.actions.search_label"),
+			keep = true,
+			run = switchTo("text"),
+		},
+		{
+			key = "bar:objects",
+			title = tr("shell.actions.go_object"),
+			detail = tr("shell.actions.search_place_objects"),
+			icon = "tree",
+			shortcut = "Ctrl+T",
+			score = 0,
+			verb = tr("common.actions.search_label"),
+			keep = true,
+			run = switchTo("objects"),
+		},
+		{
+			key = "bar:insert",
+			title = tr("shell.actions.insert_object"),
+			detail = tr("shell.actions.search_compatible_classes"),
+			icon = "plus",
+			score = 0,
+			verb = tr("common.actions.search_label"),
+			keep = true,
+			run = switchTo("insert"),
+		},
+		{
+			key = "bar:line",
+			title = tr("shell.actions.go_line_label"),
+			detail = if scriptOpen() then tr("shell.actions.search_open_script") else tr("shell.actions.open_script_first"),
+			icon = "line-numbers",
+			disabled = scriptOpen() == nil,
+			score = 0,
+			verb = tr("common.actions.search_label"),
+			keep = true,
+			run = switchTo("line"),
+		},
+		{
+			key = "bar:settings",
+			title = tr("shell.actions.open_settings"),
+			detail = tr("shell.labels.studio_preferences"),
+			icon = "gear",
+			score = 0,
+			verb = tr("common.actions.open"),
+			run = function()
+				shell.dialogs.openSettings()
+			end,
+		},
+		{
+			key = "bar:shortcuts",
+			title = tr("shell.labels.keyboard_shortcuts"),
+			detail = tr("shell.labels.studio_keyboard_shortcuts"),
+			icon = "keyboard",
+			score = 0,
+			verb = tr("common.actions.open"),
+			run = function()
+				shell.dialogs.openSettings("shortcuts")
+			end,
+		},
+		{
+			key = "bar:reveal",
+			title = tr("shell.actions.reveal_selection_explorer"),
+			detail = tr("shell.labels.selection"),
+			icon = "tree",
+			disabled = selected == 0,
+			score = 0,
+			verb = tr("common.actions.reveal"),
+			run = function()
+				shell.selection.reveal(table.clone(shell.selected()))
+			end,
+		},
+		{
+			key = "bar:copyPath",
+			title = tr("shell.actions.copy_selection_s_path"),
+			detail = if row then SceneSearch.path(row.id) else tr("shell.labels.selection"),
+			icon = "copy",
+			disabled = row == nil,
+			score = 0,
+			verb = tr("common.actions.copy_label"),
+			run = function()
+				if row then
+					Desktop.setClipboardText(SceneSearch.path(row.id))
+				end
+			end,
+		},
+		{
+			key = "bar:selectClass",
+			title = if row
+				then tr("shell.actions.select_every_class", { class = row.class })
+				else tr("shell.actions.select_everything_same_class"),
+			detail = tr("shell.labels.selection"),
+			icon = if row then InsertCatalog.glyph(row.class, "select-all") else "select-all",
+			tint = if row then InsertCatalog.tint(row.class) else nil,
+			disabled = row == nil,
+			score = 0,
+			verb = tr("common.actions.select_label"),
+			run = function()
+				if row then
+					shell.selection.selectLike("class", row.class)
+				end
+			end,
+		},
+		{
+			key = "bar:filterClass",
+			title = if row
+				then tr("shell.actions.show_every_class_explorer", { class = row.class })
+				else tr("shell.messages.filter_explorer_selection_s_class"),
+			detail = tr("shell.labels.explorer"),
+			icon = "filter",
+			disabled = row == nil,
+			score = 0,
+			verb = tr("common.actions.filter"),
+			run = function()
+				if row then
+					shell.selection.filter(Search.token("class", row.class))
+				end
+			end,
+		},
+		{
+			key = "bar:collapse",
+			title = tr("shell.actions.collapse_explorer"),
+			detail = tr("shell.labels.explorer"),
+			icon = "collapse",
+			score = 0,
+			verb = tr("common.actions.collapse"),
+			run = shell.selection.collapseAll(),
+		},
+		{
+			key = "bar:clearExplorer",
+			title = tr("shell.actions.clear_explorer_s_search"),
+			detail = if shell.selection.view().query ~= ""
+				then tr("shell.messages.explorer_query", { query = shell.selection.view().query })
+				else tr("shell.labels.explorer"),
+			icon = "close",
+			disabled = shell.selection.view().query == "",
+			score = 0,
+			verb = tr("common.actions.clear_label"),
+			run = function()
+				shell.selection.search("")
+			end,
+		},
+	}
+	for _, extra in extras do
+		add(extra)
+	end
+
+	for _, shortcut in StudioShortcuts.LIST do
+		local readable = StudioShortcuts.readable(shortcut.combo)
+		if keys[readable] or shortcut.anywhere or not deps.registry.has(shortcut.id) or not StudioShortcuts.shown(shortcut) then
+			continue
+		end
+		local id = shortcut.id
+		add({
+			key = `key:{id}`,
+			title = tr(shortcut.label),
+			detail = tr("shell.actions.group_keyboard", { group = tr(shortcut.group) }),
+			icon = COMMAND_KEYS[id] or "keyboard",
+			shortcut = if readable ~= "" then readable else nil,
+			score = 0,
+			verb = tr("common.actions.run"),
+			command = id,
+		})
+	end
+	for _, tool in ToolCatalog.TOOLS do
+		local command, target = tool.command, tool.target
+		local entry = deps.registry.describe(command)
+		if not entry then
+			continue
+		end
+		local title = tool.label or deps.commandTitle(entry.title)
+		if titles[title] then
+			continue
+		end
+		if target == nil then
+			listed[command] = true
+		end
+		local available = deps.registry.available(command, "palette", target)
+		add({
+			key = `tool:{tool.key}`,
+			title = title,
+			detail = tr("shell.messages.tab_group", { tab = tr("common.labels.tools"), group = ToolCatalog.groupLabel(tool.group) }),
+			icon = entry.icon or "toolbox",
+			shortcut = entry.shortcut,
+			disabled = available.kind ~= "ready",
+			reason = if available.kind == "blocked" then tr(available.reason) else nil,
+			score = 0,
+			verb = tr("common.actions.run"),
+			keywords = tool.keywords,
+			run = function()
+				deps.registry.run(command, "palette", target)
+			end,
+		})
+	end
+	for _, id in deps.registry.ids() do
+		local entry = deps.registry.describe(id)
+		local available = deps.registry.available(id, "palette", nil)
+		if entry and available.kind == "ready" and not seen[`key:{id}`] and not listed[id] then
+			add({
+				key = `registry:{id}`, command = id, title = deps.commandTitle(entry.title),
+				icon = entry.icon or "terminal", shortcut = entry.shortcut,
+				detail = tr("shell.labels.commands"), score = 0, verb = tr("common.actions.run"),
+			})
+		end
+	end
+	return items
+end
+
+
+return table.freeze(SearchCommandSource)

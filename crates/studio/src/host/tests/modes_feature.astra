@@ -1,0 +1,140 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Modes = require("@studio-internal/features/modes/Modes")
+
+local focused: { string } = {}
+local focusChanged = Runtime.Signal.new("spec focus")
+local function focus(subjects: { string })
+	focused = subjects
+	focusChanged:Fire()
+end
+local views: { string } = {}
+
+local scope = Runtime.Scope.new("modes spec")
+local registry = Commands.registry()
+local invalidate = Invalidate.coordinator()
+local modes = Modes.layer.build({
+	shell = {
+		focused = function() return focused end,
+		onFocus = function(lifetime: Runtime.Scope, handler: () -> ())
+			lifetime:connect(focusChanged, handler)
+		end,
+		suggestView = function(owner: string, view: number) table.insert(views, `{owner}+{view}`) end,
+		releaseView = function(owner: string) table.insert(views, `{owner}-`) end,
+	},
+	commands = registry,
+	region = invalidate.region("shell"),
+}, scope).service
+
+local function id(subject: string): number
+	return tonumber(string.match(subject, "^instance:(%d+)$")) or -1
+end
+local function shape(subject: string): boolean
+	local n = id(subject)
+	return n >= 1 and n <= 9
+end
+
+local log: { string } = {}
+local meshCards = { { name = "mode.Mesh", properties = { { name = "mode.size", kind = "number", value = 1 } } } }
+local meshOn, element = false, "Face"
+modes.register(scope, {
+	id = "mesh", label = "Mesh", icon = "mesh",
+	elements = { "Vertex", "Edge", "Face" },
+	element = function() return element end,
+	setElement = function(next: string) element = next end,
+	accepts = shape,
+	enter = function(subject: string): boolean
+		table.insert(log, `enter mesh {subject}`)
+		meshOn = true
+		return true
+	end,
+	exit = function()
+		table.insert(log, "exit mesh")
+		meshOn = false
+	end,
+	active = function() return meshOn end,
+	view = 38,
+	cards = function(): unknown
+		return meshCards
+	end,
+	onChange = function(name: string, value: unknown) table.insert(log, `change {name}={value}`) end,
+})
+local paintOn = false
+modes.register(scope, {
+	id = "paint", label = "Paint", icon = "brush",
+	accepts = shape,
+	enter = function(): boolean
+		paintOn = true
+		return true
+	end,
+	exit = function() paintOn = false end,
+	active = function() return paintOn end,
+	own = true,
+})
+local curveOn = false
+modes.register(scope, {
+	id = "curve", label = "Points", icon = "curve",
+	accepts = function(subject: string): boolean return id(subject) >= 20 end,
+	enter = function(): boolean
+		curveOn = true
+		return true
+	end,
+	exit = function() curveOn = false end,
+	active = function() return curveOn end,
+	auto = true,
+})
+
+local function active(): string?
+	local mode = modes.active()
+	return if mode then mode.id else nil
+end
+
+assert(registry.available("mode.toggle", "test", nil).kind == "blocked", "nothing chosen: no mode to enter")
+focus({ "instance:3" })
+local offered = modes.available(nil)
+assert(#offered == 2 and offered[1].id == "mesh" and offered[2].id == "paint", "a shape's modes, the first Tab's")
+assert(active() == nil and #log == 0, "a shape does not enter a mode by itself")
+
+assert(registry.run("mode.toggle", "test", nil), "Tab runs")
+assert(active() == "mesh" and log[1] == "enter mesh instance:3", "Tab enters the first mode for the focused Object")
+assert(views[1] == "mode+38", "its view is suggested")
+assert(registry.run("mode.element1", "test", nil) and element == "Vertex", "Alt+1 picks its first element")
+assert(registry.available("mode.element4", "test", nil).kind == "blocked", "it has no fourth element")
+
+assert(rawequal(modes.cards(), meshCards), "its cards lead the Inspector")
+assert(modes.change("mode.size", 4) and log[#log] == "change mode.size=4", "its rows reach it")
+assert(not modes.change("Renderable.Color", 4), "other rows are not its")
+
+assert(registry.run("mode.enter", "test", "paint") and active() == "paint", "entering another mode")
+assert(log[#log] == "exit mesh" and not meshOn, "leaves the one entered")
+assert(views[#views] == "mode-", "and releases its view")
+
+assert(registry.run("mode.exit", "test", nil) and active() == nil and not paintOn, "Esc leaves")
+assert(modes.cards() == nil, "no mode, no cards")
+assert(registry.available("mode.exit", "test", nil).kind == "blocked", "nothing to leave")
+
+paintOn = true
+assert(active() == "paint", "a brush picked up by its feature is the mode")
+paintOn = false
+assert(active() == nil, "and put down is not")
+
+assert(modes.enter("mesh"))
+focus({ "asset://Materials/Rust" })
+assert(active() == "mesh", "an asset chosen beside it keeps the mode")
+focus({ "instance:21" })
+assert(not meshOn and log[#log] == "exit mesh", "a Curve chosen ends mesh editing")
+assert(active() == "curve" and curveOn, "and its points mode starts by itself")
+
+assert(modes.exit() and not curveOn)
+focus({ "instance:21", "asset://X" })
+assert(active() == nil, "left with Esc, it stays left for that Curve")
+focus({ "instance:22" })
+assert(active() == "curve", "another Curve starts it again")
+
+assert(registry.run("mode.toggle", "test", nil) and active() == nil, "Tab leaves the mode entered")
+
+scope:close()
+print("modes feature: cases passed")

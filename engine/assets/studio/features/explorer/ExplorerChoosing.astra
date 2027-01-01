@@ -1,0 +1,161 @@
+--!strict
+
+local ExplorerTypes = require("./ExplorerTypes")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local Selection = require("@studio-internal/features/selection/Selection")
+local Transport = require("@studio-internal/host/Transport")
+
+local ExplorerChoosing = {}
+
+type Row = ExplorerTypes.Row
+
+export type Choosing = {
+	read chosen: () -> { Row },
+	read set: (ids: { Row }) -> (),
+	read selectRow: (id: Row, order: { Row }) -> (),
+	read selectComponent: (owner: Row, name: string) -> (),
+}
+
+local function range(order: { Row }, from: Row, to: Row): { Row }?
+	local first, last
+	for index, row in order do
+		if row == from then
+			first = index
+		end
+		if row == to then
+			last = index
+		end
+	end
+	if not first or not last then
+		return nil
+	end
+	if first > last then
+		first, last = last, first
+	end
+	return table.move(order, first, last, 1, {})
+end
+
+local function toggled<T>(ids: { T }, id: T): { T }
+	local next: { T } = {}
+	local removed = false
+	for _, held in ids do
+		if held == id then
+			removed = true
+		else
+			table.insert(next, held)
+		end
+	end
+	if not removed then
+		table.insert(next, id)
+	end
+	return next
+end
+
+function ExplorerChoosing.create(
+	shell: ExplorerTypes.Shell, selection: Selection.Service, notify: (Notice.Notice) -> (), letGo: () -> ()
+): Choosing
+	local anchor: Row? = nil
+
+	local function chosen(): { Row }
+		return Selection.toNumbers(selection.state.ids())
+	end
+
+	local function focusRows(): { Selection.ComponentRow }
+		return selection.state.snapshot().componentFocus
+	end
+
+	local function reported(answer: Runtime.Result<Runtime.Unit, Selection.Failure>)
+		if not answer.ok then
+			notify(Notice.make(Transport.message(answer.error), "error"))
+		end
+	end
+
+	local function set(ids: { Row })
+		reported(selection.set(Selection.fromNumbers(ids)))
+	end
+
+	local function focus(rows: { Selection.ComponentRow }, targets: { Row })
+		reported(selection.focus(rows, Selection.fromNumbers(targets)))
+	end
+
+	local function targets(): { Row }
+		local out: { Row } = {}
+		local owners: { [Row]: true } = {}
+		for _, row in focusRows() do
+			owners[Selection.toNumbers({ row.id })[1]] = true
+		end
+		for _, id in chosen() do
+			if not owners[id] then
+				table.insert(out, id)
+			end
+		end
+		return out
+	end
+
+	local function selectComponent(owner: Row, name: string)
+		if shell.referencePick.armed() then
+			shell.referencePick.clicked(owner)
+			return
+		end
+		local ownerId = Selection.fromNumbers({ owner })[1]
+		if not ownerId then
+			return
+		end
+		local rows = focusRows()
+		if shell.held().ctrl and #rows > 0 then
+			local next: { Selection.ComponentRow } = {}
+			local removed = false
+			for _, row in rows do
+				if row.id == ownerId and row.name == name then
+					removed = true
+				else
+					table.insert(next, row)
+				end
+			end
+			if not removed then
+				table.insert(next, { id = ownerId, name = name })
+			end
+			if #next == 0 then
+				set(targets())
+			else
+				focus(next, targets())
+			end
+			return
+		end
+		focus({ { id = ownerId, name = name } }, {})
+	end
+
+	local function selectRow(id: Row, order: { Row })
+		if shell.referencePick.armed() then
+			shell.referencePick.clicked(id)
+			return
+		end
+		letGo()
+		local held = shell.held()
+		local from = anchor
+		if held.shift and from then
+			local ids = range(order, from, id)
+			if ids then
+				set(ids)
+				return
+			end
+		end
+		local rows = focusRows()
+		if held.ctrl and #rows > 0 then
+			focus(rows, toggled(targets(), id))
+			return
+		end
+		anchor = id
+		set(if held.ctrl then toggled(chosen(), id) else { id })
+	end
+
+	return table.freeze({
+		chosen = chosen,
+		set = set,
+		selectRow = selectRow,
+		selectComponent = selectComponent,
+	})
+end
+
+return table.freeze(ExplorerChoosing)

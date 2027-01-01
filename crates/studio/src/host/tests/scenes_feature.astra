@@ -1,0 +1,208 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local ScenesCommands = require("@studio-internal/features/scenes/ScenesCommands")
+local ScenesState = require("@studio-internal/features/scenes/ScenesState")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local Result = Runtime.Result
+local host = ProjectHost.client(Transport.over(nil))
+local client = table.clone(host)
+local wrote = false
+local cancelled = false
+local opened: string? = nil
+local start: string? = nil
+local notices: { Notice.Notice } = {}
+local refreshes = 0
+
+local function place(key: string, starts: boolean, current: boolean, loaded: boolean?, dirty: boolean?, package: string?): ProjectHost.Scene
+	return table.freeze({
+		key = key, kind = "scene", class = "Folder", package = package, editable = true, beside = nil, picture = nil,
+		name = key, summary = "", tags = {}, start = starts,
+		current = current, pending = false, loaded = loaded or current, dirty = dirty or false,
+		uses = {}, usedBy = {}, cycle = false,
+	})
+end
+
+local renamed: string? = nil
+local unsaved = false
+local saves = 0
+local deleted: string? = nil
+local described: string? = nil
+local fake: ProjectHost.Client = {
+	manifest = function()
+		return Result.ok({ name = "Game", path = nil, projectId = nil, dirty = unsaved, scene = "here", sceneName = nil, game = "Game", sources = false })
+	end,
+	save = function()
+		saves += 1
+		unsaved = false
+		return Result.ok(Result.unit)
+	end,
+	saveInBackground = client.saveInBackground,
+	scenes = client.scenes, scenesDigest = client.scenesDigest, loading = client.loading, addScene = client.addScene,
+	reload = client.reload, closeScene = client.closeScene, renameScene = client.renameScene,
+	scenePreview = client.scenePreview, storeAs = client.storeAs,
+	makeScene = client.makeScene, sceneOverrides = client.sceneOverrides, revertOverride = client.revertOverride,
+	applyOverride = client.applyOverride, sceneDependencies = client.sceneDependencies,
+	openBeside = client.openBeside, closeBeside = client.closeBeside, editInContext = client.editInContext, finishInContext = client.finishInContext,
+	onLoading = client.onLoading, onSceneOpened = client.onSceneOpened, onScenesChanged = client.onScenesChanged, onScenePreview = client.onScenePreview,
+	findReferences = function(key)
+		return Result.ok({ key = key, references = { { file = "scenes/here/Crate.json", line = 3, how = "instance" } } })
+	end,
+	setSceneAbout = function(key, title, summary, tags)
+		described = `{key}|{title}|{summary}|{table.concat(tags, ",")}`
+		return Result.ok(Result.unit)
+	end,
+	deleteScene = function(key)
+		deleted = key
+		return Result.ok(Result.unit)
+	end,
+	renameScenes = function(moves)
+		local done = {}
+		for _, move in moves do
+			renamed = `{renamed or ""}{move.from}->{move.to};`
+			table.insert(done, { from = move.from, to = move.to, moved = {}, rewritten = { "scenes/here/Crate.json" },
+				strings = { { file = "Server/Boot.script.astra", line = 2, how = "text" } } })
+		end
+		return Result.ok(done)
+	end,
+	openScene = function(key)
+		assert(wrote, "flush before switching")
+		if key == "broken" then
+			return Result.ok({ switched = false, loading = false })
+		end
+		opened = key
+		return Result.ok({ switched = false, loading = true })
+	end,
+	cancelLoad = function()
+		cancelled = true
+		return Result.ok({ cancelled = true })
+	end,
+	setStartScene = function(key)
+		start = key
+		return Result.ok(Result.unit)
+	end,
+}
+
+local commands = Commands.registry()
+local scope = Runtime.Scope.new()
+local state = ScenesState.create(Invalidate.coordinator().region("places"))
+local said: { string } = {}
+local dialog: string? = nil
+local closedNow: { string } = {}
+local flows = ScenesCommands.register({
+	host = fake, commands = commands, desktop = DesktopHost.client(Transport.over(nil)),
+	writeBuffers = function() wrote = true end,
+	notify = function(notice) table.insert(notices, notice) end,
+	openDialog = function(name) dialog = name end,
+	say = function(text) table.insert(said, text) end,
+}, scope, state, function() refreshes += 1 end, function(key) table.insert(closedNow, key) end)
+
+local renaming, closing, deleting, describing = flows.renaming, flows.closing, flows.deleting, flows.describing
+assert(not commands.run("scenes.open", "test", "next"))
+state.replace({
+	game = { name = "Game", description = "", start = "here", root = "" },
+	scenes = {
+		place("here", true, true), place("next", false, false), place("broken", false, false),
+		place("@kit/props:Crate", false, false, nil, nil, "@kit/props"),
+	},
+	current = "here",
+})
+assert(not commands.run("scenes.open", "test", "here"))
+assert(commands.run("scenes.open", "test", "broken") and #notices == 1)
+assert(commands.run("scenes.open", "test", "next") and opened == "next")
+local loading = state.reader.get().loading
+assert(loading.kind == "Opening" and loading.key == "next")
+assert(commands.run("scenes.cancelLoad", "test", nil) and cancelled)
+state.settled("other")
+assert(state.reader.get().loading.kind == "Opening")
+state.settled("next")
+assert(state.reader.get().loading.kind == "Idle")
+assert(not commands.run("scenes.cancelLoad", "test", nil))
+local fresh = ScenesState.freshScene()
+local beforePark = state.reader.get()
+state.park("here", fresh)
+assert(beforePark.parked.here == nil and state.reader.get().parked.here == fresh)
+assert(state.takeParked("here") == fresh, "returning consumes the parked editor session")
+assert(state.reader.get().parked.here == nil)
+assert(state.takeParked("here") ~= fresh, "an absent entry starts a new editor session")
+assert(commands.run("scenes.setStart", "test", "next") and start == "next" and refreshes == 1)
+assert(commands.run("scenes.findReferences", "test", "next"))
+assert(#said == 2 and string.find(said[2], "scenes/here/Crate.json:3", 1, true), said[2])
+assert(commands.run("scenes.rename", "test", "here") and renaming.get() == "here")
+assert(not commands.run("scenes.rename", "test", "@kit/props:Crate"))
+assert(commands.run("scenes.rename", "test", "next") and dialog == "renameScene" and renaming.get() == "next")
+renaming.finish("props/next")
+assert(renamed == "next->props/next;" and refreshes == 2 and renaming.get() == nil)
+assert(#said == 3, "a string left for a person is listed")
+
+local saving = flows.saving
+unsaved = true
+assert(commands.run("scenes.rename", "test", "next"))
+renaming.finish("props/later")
+assert(dialog == "saveBeforeRename" and saving.pending() and renamed == "next->props/next;")
+saving.confirm()
+assert(saves == 1 and not saving.pending() and renamed == "next->props/next;next->props/later;" and refreshes == 3)
+unsaved = true
+assert(commands.run("scenes.rename", "test", "next"))
+renaming.finish("props/never")
+saving.cancel()
+saving.confirm()
+assert(saves == 1 and renamed == "next->props/next;next->props/later;", "a cancelled rename is gone")
+unsaved = false
+
+assert(not commands.run("scenes.delete", "test", "here"), "the open (and start) scene stays")
+assert(commands.run("scenes.delete", "test", "next") and dialog == "deleteScene" and deleting.get() == "next")
+assert(deleted == nil, "nothing is deleted before it is confirmed")
+deleting.confirm()
+assert(deleted == "next" and deleting.get() == nil and refreshes == 4)
+
+assert(commands.run("scenes.editAbout", "test", "next") and dialog == "sceneAbout")
+local about, current = describing.get()
+assert(about == "next" and current and current.title == "next")
+describing.save({ title = "next", summary = "Second", tags = { "map" } })
+assert(described == "next||Second|map", described)
+assert(commands.run("scenes.editAbout", "test", "next"))
+describing.save({ title = "The Next", summary = "", tags = {} })
+assert(described == "next|The Next||" and refreshes == 6)
+
+assert(table.concat(state.reader.get().order, ",") == "here")
+assert(not commands.run("scenes.close", "test", "here"), "the only open scene stays")
+local function opened(current: string, dirty: boolean)
+	state.replace({
+		game = { name = "Game", description = "", start = "here", root = "" },
+		scenes = { place("next", false, current == "next", true, dirty), place("here", true, current == "here", true) },
+		current = current,
+	})
+end
+opened("here", false)
+assert(table.concat(state.reader.get().order, ",") == "here,next", "a newly open scene goes last")
+opened("next", false)
+assert(table.concat(state.reader.get().order, ",") == "here,next", "switching keeps the order")
+assert(commands.run("scenes.close", "test", "here") and closedNow[1] == "here", "a saved scene closes at once")
+opened("next", true)
+assert(commands.run("scenes.close", "test", "next") and #closedNow == 1, "unsaved edits ask first")
+assert(dialog == "closeScene" and closing.get() == "next")
+closing.discard()
+assert(closedNow[2] == "next" and closing.get() == nil, "letting them go closes it")
+opened("next", false)
+local parkedHere = ScenesState.freshScene()
+state.park("here", parkedHere)
+state.renamed("here", "props/here")
+local renamedOrder = state.reader.get()
+assert(table.concat(renamedOrder.order, ",") == "props/here,next", table.concat(renamedOrder.order, ","))
+assert(renamedOrder.parked["props/here"] == parkedHere and renamedOrder.parked.here == nil)
+state.renamed("here", "props/here")
+assert(state.reader.get() == renamedOrder, "renaming again changes nothing")
+state.renamed("props/here", "here")
+state.forget("next")
+assert(table.concat(state.reader.get().order, ",") == "here")
+scope:close()
+assert(not commands.has("scenes.open"))
+
+print("scenes cases passed")

@@ -1,0 +1,421 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local I18n = require("@studio-internal/i18n/I18n")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local CollaborateHistory = require("./CollaborateHistory")
+local CollaborateLook = require("./CollaborateLook")
+
+local tr = UI.tr
+local t = UI.tokens
+local m = UI.metrics
+
+local CollaborateTimeline = {}
+
+export type Props = {
+	read key: string?,
+	read history: CollaborateHistory.Service,
+	read top: number?,
+}
+
+type Element = Astrux.Element
+
+local WHO: { { id: CollaborateHistory.Who, label: string, icon: string } } = {
+	{ id = "everyone", label = I18n.mark("collaborate.history.everyone"), icon = "people" },
+	{ id = "me", label = I18n.mark("collaborate.history.mine"), icon = "person" },
+	{ id = "object", label = I18n.mark("collaborate.history.this_object"), icon = "box" },
+}
+
+local function ago(ms: number, nowMs: number): string
+	return I18n.ago(math.max(0, (nowMs - ms) / 1000))
+end
+
+local function burstMenu(history: CollaborateHistory.Service, row: CollaborateHistory.Row): { MenuEntry.Entry }
+	local entries: { MenuEntry.Entry } = {
+		{ id = "history-preview", label = tr("collaborate.history.preview"), icon = "eye", run = function()
+			history.preview(row.lastSeq)
+		end },
+		{ id = "history-restore", label = tr("collaborate.history.restore_here"), icon = "reset", run = function()
+			history.restoreTo(row.lastSeq)
+		end },
+		{ id = "history-undo", label = tr("collaborate.history.undo_change"), icon = "undo", run = function()
+			history.undoBurst(row)
+		end },
+	}
+	if #row.instances > 0 then
+		table.insert(entries, MenuEntry.separator("history-sep"))
+		table.insert(entries, { id = "history-select", label = tr("collaborate.history.select_touched"), icon = "crosshair", run = function()
+			history.highlight(row)
+		end })
+	end
+	return entries
+end
+
+local function versionMenu(history: CollaborateHistory.Service, saved: CollaborateHistory.VersionRow): { MenuEntry.Entry }
+	return {
+		{ id = "history-preview", label = tr("collaborate.history.preview"), icon = "eye", run = function()
+			history.preview(saved.seq)
+		end },
+		{ id = "history-restore", label = tr("collaborate.history.restore_version"), icon = "reset", run = function()
+			history.restore(saved.seq, nil, nil)
+		end },
+		{ id = "history-view", label = tr("collaborate.history.compare"), icon = "class/square-half", run = function()
+			history.showVersion(saved.seq)
+		end },
+	}
+end
+
+local function more(history: CollaborateHistory.Service, name: string, entries: () -> { MenuEntry.Entry }): Element
+	local anchor = Astrux.ref<<GuiObject>>()
+	return CollaborateLook.glyph(name, 1, "more", tr("collaborate.history.more"), function()
+		history.menu(entries(), anchor.current)
+	end, { size = 24, ref = anchor })
+end
+
+local function burst(history: CollaborateHistory.Service, order: number, row: CollaborateHistory.Row, nowMs: number, lit: boolean): Element
+	local name = if row.agent then tr("collaborate.history.agent_of", { name = row.name }) else row.name
+	local detail = CollaborateHistory.summary(row)
+	if row.records > 0 then
+		detail = `{detail} · {tr("collaborate.history.objects", { count = row.records })}`
+	end
+	return CollaborateLook.item(`burst-{row.firstSeq}`, order, name, {
+		name = `TimelineBurst_{row.firstSeq}`,
+		lead = CollaborateLook.face("face", 1, row.name, row.colour, 24),
+		tags = {
+			CollaborateLook.label("when", 1, CollaborateLook.clock(row.last), "meta", { name = "TimelineWhen" }),
+		},
+		detail = detail,
+		lit = lit,
+		run = function()
+			history.preview(if lit then nil else row.lastSeq)
+		end,
+		tail = {
+			more(history, `TimelineMore_{row.firstSeq}`, function()
+				return burstMenu(history, row)
+			end),
+		},
+	})
+end
+
+local function version(history: CollaborateHistory.Service, order: number, saved: CollaborateHistory.VersionRow, nowMs: number, lit: boolean): Element
+	return CollaborateLook.item(`version-{saved.id}`, order, saved.name, {
+		name = `TimelineVersion_{saved.id}`,
+		lead = CollaborateLook.well("glyph", 1, "flag", t.color.accentText, 24),
+		tags = { CollaborateLook.badge("kind", 1, tr("collaborate.history.version_kind"), "brand") },
+		detail = tr("collaborate.history.saved_by", { name = saved.who, when = CollaborateLook.clock(saved.time) }),
+		lit = lit,
+		run = function()
+			history.preview(if lit then nil else saved.seq)
+		end,
+		tail = {
+			more(history, `TimelineVersionMore_{saved.id}`, function()
+				return versionMenu(history, saved)
+			end),
+		},
+	})
+end
+
+local function entryTime(entry: CollaborateHistory.Entry): number
+	return if entry.kind == "burst" then entry.row.last else entry.version.time
+end
+
+local function banner(history: CollaborateHistory.Service, seq: number, entries: { CollaborateHistory.Entry }, fetching: boolean): Element
+	local when: string? = nil
+	for _, entry in entries do
+		if entry.seq == seq then
+			when = if entry.kind == "version" then entry.version.name else `{CollaborateLook.day(entryTime(entry), os.time() * 1000)}, {CollaborateLook.clock(entryTime(entry))}`
+			break
+		end
+	end
+	local words = if fetching
+		then tr("collaborate.history.preview_loading")
+		else tr("collaborate.history.previewing", { when = when or tr("collaborate.history.after_entry", { seq = seq }) })
+	return CollaborateLook.notice("preview", 0, words, "accent", {
+		name = "HistoryPreviewBanner",
+		icon = if fetching then "sync" else "eye",
+		actions = if fetching
+			then {
+				CollaborateLook.button("HistoryPreviewCancel", 1, tr("common.actions.cancel"), function()
+					history.preview(nil)
+				end, { kind = "ghost" }),
+			}
+			else {
+				CollaborateLook.button("HistoryPreviewRestore", 1, tr("collaborate.history.restore_this"), function()
+					history.restoreTo(seq)
+				end, { kind = "primary", icon = "reset" }),
+				CollaborateLook.button("HistoryPreviewClose", 2, tr("collaborate.history.close_preview"), function()
+					history.preview(nil)
+				end, { kind = "ghost" }),
+			},
+	})
+end
+
+CollaborateTimeline.Timeline = Astrux.view<<Props>>("CollaborateTimeline.Timeline", function(props: Props)
+	local history = props.history
+	history.watch()
+	local view = history.state()
+	local nowMs = os.time() * 1000
+	local current = history.who()
+	local previewing = history.previewing()
+	local fetching = history.previewFetching()
+	local choices = {}
+	for _, each in WHO do
+		table.insert(choices, { id = each.id, name = `TimelineChip_who-{each.id}`, icon = each.icon, label = tr(each.label), hint = tr(each.label) })
+	end
+	local bar: { UI.BarItem } = {
+		{
+			id = "who",
+			kind = "choice",
+			name = "HistoryWho",
+			pinned = true,
+			value = current,
+			choices = choices,
+			onChoose = function(id: string)
+				for _, each in WHO do
+					if each.id == id then
+						history.setWho(each.id)
+					end
+				end
+			end,
+		},
+	}
+	local rows: { Element? } = {}
+	local shown = previewing or fetching
+	if shown then
+		rows[#rows + 1] = banner(history, shown, history.entries(), fetching ~= nil and previewing ~= fetching)
+	end
+	local entries = history.entries()
+	local day, hour = "", ""
+	local group: { Element? } = {}
+	local order = 1
+	local function flush()
+		if #group > 0 then
+			rows[#rows + 1] = CollaborateLook.list(`day-{order}`, order, group, { name = "TimelineEntries" })
+			order += 1
+			group = {}
+		end
+	end
+	for index, entry in entries do
+		local at = entryTime(entry)
+		local thisDay = CollaborateLook.day(at, nowMs)
+		local thisHour = CollaborateLook.hour(at)
+		if thisDay ~= day then
+			flush()
+			day, hour = thisDay, ""
+			rows[#rows + 1] = CollaborateLook.caption(`heading-{order}`, order, thisDay, if index == 1 then ago(at, nowMs) else nil)
+			order += 1
+		end
+		if thisHour ~= hour then
+			hour = thisHour
+			group[#group + 1] = CollaborateLook.hourRule(`hour-{index}`, index * 2 - 1, thisHour)
+		end
+		if entry.kind == "burst" then
+			group[#group + 1] = burst(history, index * 2, entry.row, nowMs, previewing == entry.row.lastSeq)
+		else
+			group[#group + 1] = version(history, index * 2, entry.version, nowMs, previewing == entry.version.seq)
+		end
+	end
+	flush()
+	if #entries == 0 then
+		rows[#rows + 1] = if view.asking
+			then CollaborateLook.empty("loading", order, "sync", tr("collaborate.history.loading"))
+			else CollaborateLook.empty("empty", order, "class/clock-counter-clockwise", tr("collaborate.history.empty"), tr("collaborate.history.empty_how"))
+	end
+	if view.more then
+		rows[#rows + 1] = CollaborateLook.button("TimelineOlder", order + 1, tr("collaborate.history.older"), function()
+			history.older()
+		end, { kind = "ghost", width = -1, icon = "chevron-down" })
+	end
+	local top = props.top or m.tabStrip
+	return UI.Frame({
+		key = props.key,
+		Name = "HistoryPanel",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor = t.color.surface,
+		BackgroundTransparency = 0,
+		children = {
+			UI.PanelBar({ key = "bar", Name = "HistoryBar", Position = UDim2.fromOffset(0, top), items = bar }),
+			UI.Frame({
+				key = "body",
+				Position = UDim2.fromOffset(0, top + m.bar),
+				Size = UDim2.new(1, 0, 1, -(top + m.bar)),
+				children = {
+					CollaborateLook.page("history", rows, {
+						name = "CollaborateTimeline",
+						gap = t.space.sm,
+						foot = {
+							UI.Field({
+								key = "save",
+								Name = "TimelineSaveVersion",
+								boxProps = { Name = "TimelineSaveVersionBox" },
+								value = history.draft(),
+								placeholder = tr("collaborate.history.version_placeholder"),
+								icon = "flag",
+								onSubmit = function(name: string)
+									local _ = history.saveVersion(name)
+								end,
+								onBlur = history.setDraft,
+								commitOnBlur = false,
+								Size = UDim2.new(1, 0, 0, CollaborateLook.FIELD),
+							}),
+						},
+					}),
+				},
+			}),
+		},
+	})
+end)
+
+export type VersionProps = { read key: string?, read history: CollaborateHistory.Service, read seq: number, read select: (id: number) -> () }
+
+local CHANGE_LABEL: { [string]: string } = {
+	changed = I18n.mark("collaborate.history.change_changed"),
+	removed = I18n.mark("collaborate.history.change_removed"),
+	added = I18n.mark("collaborate.history.change_added"),
+}
+
+local CHANGE_TONE: { [string]: UI.BadgeTone } = {
+	changed = "warning",
+	removed = "danger",
+	added = "success",
+}
+
+local INDENT = 14
+
+local function treeRow(props: VersionProps, order: number, row: CollaborateHistory.TreeRow): Element
+	local tag = CHANGE_LABEL[row.change]
+	local instance = row.instance
+	local depth = math.min(row.depth, 12)
+	local ink = if row.change == "added" then t.color.textMuted else nil
+	local children: { Element? } = {
+		UI.stack({ flow = "row", gap = 6, align = "center" }),
+		UI.inset({ left = 6 + depth * INDENT, right = 4 }),
+		UI.Icon({
+			key = "class",
+			Name = "VersionTreeGlyph",
+			name = InsertCatalog.glyph(row.class),
+			color = InsertCatalog.tint(row.class) or t.color.textMuted,
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(14, 14),
+		}),
+		CollaborateLook.label("name", 2, row.name, "body", { name = "VersionTreeName", ink = ink, height = 24 }),
+		CollaborateLook.label("class", 3, row.class, "meta", { height = 24 }),
+		UI.Frame({ key = "fill", LayoutOrder = 4, Grow = 1, Size = UDim2.fromOffset(0, 1) }),
+	}
+	if tag then
+		children[#children + 1] = UI.Frame({
+			key = "change",
+			Name = "VersionTreeChange",
+			LayoutOrder = 5,
+			Size = UDim2.fromOffset(0, 24),
+			AutomaticSize = Enum.AutomaticSize.X,
+			children = {
+				UI.stack({ flow = "row", align = "center" }),
+				CollaborateLook.badge("tag", 1, tr(tag), CHANGE_TONE[row.change]),
+			},
+		})
+	end
+	if row.change == "changed" or row.change == "removed" then
+		children[#children + 1] = CollaborateLook.glyph("VersionTreeRestore", 6, "reset", tr("collaborate.history.restore"), function()
+			props.history.restore(props.seq, { row.record }, row.name)
+		end, { size = 22 })
+	end
+	if instance then
+		children[#children + 1] = CollaborateLook.glyph("VersionTreeShow", 7, "crosshair", tr("collaborate.history.show"), function()
+			props.select(instance)
+		end, { size = 22 })
+	end
+	return UI.Frame({
+		key = `tree-{row.record}`,
+		Name = `TimelineLine_tree-{row.record}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 26),
+		BackgroundColor = if row.change == "same" then t.color.surfaceRaised else t.color.surfaceRaised,
+		BackgroundTransparency = if row.change == "same" then 1 else 0.4,
+		CornerRadius = t.radius.tight,
+		children = children,
+	})
+end
+
+CollaborateTimeline.Version = Astrux.view<<VersionProps>>("CollaborateTimeline.Version", function(props: VersionProps)
+	local view = props.history.version(props.seq)
+	local rows: { Element? } = {}
+	if not view or view.state == "fetching" then
+		rows[#rows + 1] = CollaborateLook.empty("loading", 1, "sync", tr("collaborate.history.loading"))
+	elseif view.state == "failed" then
+		rows[#rows + 1] = CollaborateLook.notice("failed", 1, view.error or tr("collaborate.history.failed"), "danger")
+	else
+		local changes = 0
+		for _, row in view.tree do
+			if row.change ~= "same" then
+				changes += 1
+			end
+		end
+		rows[#rows + 1] = CollaborateLook.card("summary", 1, {
+			CollaborateLook.row("head", 1, {
+				CollaborateLook.well("glyph", 1, "flag", t.color.accentText, 32),
+				CollaborateLook.column("words", 2, {
+					CollaborateLook.text("title", 1, tr("collaborate.history.after_entry", { seq = props.seq }), "title"),
+					CollaborateLook.text("summary", 2, tr("collaborate.history.differences", { count = changes + #view.others }), "muted"),
+				}, { grow = true, gap = 2 }),
+			}, { gap = 10 }),
+			CollaborateLook.button("VersionRestoreAll", 2, tr("collaborate.history.restore_version"), function()
+				props.history.restore(props.seq, nil, nil)
+			end, { kind = "primary", icon = "reset", width = -1 }),
+		}, { gap = 10 })
+		local tree: { Element? } = {}
+		for index, row in view.tree do
+			tree[#tree + 1] = treeRow(props, index, row)
+		end
+		rows[#rows + 1] = CollaborateLook.section("tree", 2, tr("collaborate.history.objects_heading"), {
+			CollaborateLook.column("rows", 1, tree, { gap = 1, name = "VersionTree" }),
+		})
+		if #view.others > 0 then
+			local others: { Element? } = {}
+			for index, other in view.others do
+				others[#others + 1] = CollaborateLook.item(`other-{index}`, index, other.label, {
+					lead = CollaborateLook.well("glyph", 1, if other.kind == "setting" then "gear" elseif other.kind == "text" then "code" else "folder", nil, 24),
+					detail = other.kind,
+				})
+			end
+			rows[#rows + 1] = CollaborateLook.section("others", 3, tr("collaborate.history.other_changes"), {
+				CollaborateLook.list("list", 1, others),
+			})
+		end
+	end
+	return CollaborateLook.page(props.key, rows, { name = "CollaborateVersion" })
+end)
+
+function CollaborateTimeline.historyCard(history: CollaborateHistory.Service, instance: number): unknown?
+	local fields = history.blame(instance)
+	if not fields or #fields == 0 then
+		return nil
+	end
+	local nowMs = os.time() * 1000
+	local rows = {}
+	for index, field in fields do
+		if index > 12 then
+			break
+		end
+		table.insert(rows, {
+			name = `CollaborateHistory.{field.field}`,
+			label = field.field,
+			kind = "text",
+			readOnly = true,
+			value = tr("collaborate.history.changed_by", { name = field.name, when = ago(field.time, nowMs) }),
+		})
+	end
+	table.insert(rows, {
+		name = "CollaborateHistory.timeline",
+		label = "",
+		kind = "text",
+		readOnly = true,
+		value = "",
+		action = { id = "timeline", label = tr("collaborate.history.show_timeline") },
+	})
+	return { name = "CollaborateHistory", label = tr("collaborate.history.card"), icon = "class/clock-counter-clockwise", collapsed = true, properties = rows }
+end
+
+return table.freeze(CollaborateTimeline)

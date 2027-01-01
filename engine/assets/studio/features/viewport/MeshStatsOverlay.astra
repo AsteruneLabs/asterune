@@ -1,0 +1,246 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local SetupIsland = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local ViewportOverlay = require("./ViewportOverlay")
+
+local I18n = UI.I18n
+local tr = UI.tr
+local t = UI.tokens
+
+local MeshStatsOverlay = {}
+
+export type Stats = DocumentView.MeshStats
+export type Controller = { read meshStats: IslandUI.Feed<Stats?> }
+export type Props = {
+	read key: string?,
+	read stats: Stats?,
+	read onLodMenu: ((Instance?) -> ())?,
+}
+export type IslandProps = { read key: string?, read controller: Controller, read onLodMenu: ((Instance?) -> ())? }
+
+export type Row = { read key: string, read text: string }
+
+local function count(value: number): string
+	return I18n.number(value, 0)
+end
+
+local function metres(value: number): string
+	return I18n.plain(value, if math.abs(value) < 10 then 2 else 1)
+end
+
+function MeshStatsOverlay.lodText(stats: Stats): string
+	local lod = stats.lod
+	if not lod then
+		return tr("shell.mesh_stats.lod_measuring")
+	elseif lod.disabled then
+		return tr("shell.mesh_stats.lod_off")
+	elseif lod.levels <= 1 then
+		return tr("shell.mesh_stats.lod_whole")
+	elseif lod.forced ~= nil then
+		return tr("shell.mesh_stats.lod_forced", { level = lod.level or lod.forced, levels = lod.levels })
+	elseif lod.level == nil then
+		return tr("shell.mesh_stats.lod_mixed", { levels = lod.levels })
+	end
+	return tr("shell.mesh_stats.lod_auto", { level = lod.level, levels = lod.levels })
+end
+
+function MeshStatsOverlay.rows(stats: Stats): { Row }
+	local rows: { Row } = {}
+	local function add(key: string, text: string)
+		table.insert(rows, table.freeze({ key = key, text = text }))
+	end
+	if stats.objects > 1 then
+		add("objects", tr("shell.mesh_stats.objects", { count = stats.objects }))
+	end
+	if stats.drawn.triangles ~= stats.full.triangles then
+		add("triangles", tr("shell.mesh_stats.drawn_of", {
+			drawn = count(stats.drawn.triangles), full = count(stats.full.triangles),
+		}))
+	else
+		add("triangles", tr("shell.mesh_stats.triangles", { count = count(stats.full.triangles) }))
+	end
+	add("vertices", tr("shell.mesh_stats.vertices", { count = count(stats.full.vertices) }))
+	local size = stats.size
+	if #size == 3 then
+		add("size", tr("shell.mesh_stats.size", { x = metres(size[1]), y = metres(size[2]), z = metres(size[3]) }))
+	end
+	add("materials", tr("shell.mesh_stats.materials", { count = stats.materials }))
+	add("memory", tr("shell.mesh_stats.memory", {
+		mesh = I18n.bytes(stats.full.bytes), textures = I18n.bytes(stats.textureBytes),
+	}))
+	add("collider", tr("shell.mesh_stats.collider", { kinds = I18n.list(stats.colliders) }))
+	local lightmap = stats.lightmap
+	if lightmap and #lightmap == 2 then
+		add("lightmap", tr("shell.mesh_stats.lightmap", { width = lightmap[1], height = lightmap[2] }))
+	end
+	return rows
+end
+
+function MeshStatsOverlay.same(a: Stats?, b: Stats?): boolean
+	if a == nil or b == nil then
+		return a == b
+	end
+	local function lodKey(stats: Stats): string
+		local lod = stats.lod
+		return if lod then `{lod.levels}/{lod.level or -1}/{lod.forced or -1}/{lod.disabled}` else "-"
+	end
+	return a.objects == b.objects
+		and a.full.triangles == b.full.triangles and a.full.vertices == b.full.vertices
+		and a.full.bytes == b.full.bytes and a.drawn.triangles == b.drawn.triangles
+		and a.materials == b.materials and a.textureBytes == b.textureBytes
+		and table.concat(a.size, ",") == table.concat(b.size, ",")
+		and table.concat(a.colliders, ",") == table.concat(b.colliders, ",")
+		and lodKey(a) == lodKey(b)
+		and (a.lightmap and table.concat(a.lightmap, ",") or "") == (b.lightmap and table.concat(b.lightmap, ",") or "")
+end
+
+local ROW = 16
+
+MeshStatsOverlay.MeshStatsOverlay = Astrux.component<<Props>>("MeshStatsOverlay.MeshStatsOverlay", function(self)
+	local open = self.state(false)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local readHint, report = CoreUI.tooltipTracking(self, hostRef)
+
+	return function(props: Props)
+		local stats = props.stats
+		if not stats then
+			return UI.Frame({ Name = "MeshStats", Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1 })
+		end
+		local expanded = open.get()
+		local summary: { string } = {}
+		local details: { Row } = {}
+		for _, row in MeshStatsOverlay.rows(stats) do
+			if row.key == "triangles" or row.key == "vertices" then
+				table.insert(summary, row.text)
+			else
+				table.insert(details, row)
+			end
+		end
+		local children: { Astrux.Element } = {
+			UI.stack({ flow = "column", gap = 0, align = "start" }),
+			UI.inset({ x = 3, y = 3 }),
+		}
+		if expanded then
+			local lines: { Astrux.Element } = {
+				UI.stack({ flow = "column", gap = 0, align = "start" }),
+				UI.inset({ x = 7, top = 3 }),
+			}
+			for index, row in details do
+				table.insert(lines, UI.Text({
+					key = row.key,
+					Name = `MeshStats_{row.key}`,
+					Text = row.text,
+					TextSize = t.type.micro,
+					TextColor = t.color.textMuted,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.fromOffset(0, ROW),
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					LayoutOrder = index,
+					CatchesPointer = false,
+				}))
+			end
+			table.insert(children, UI.Frame({
+				key = "details",
+				Name = "MeshStatsDetails",
+				AutomaticSize = Enum.AutomaticSize.XY,
+				Size = UDim2.fromOffset(0, 0),
+				BackgroundTransparency = 1,
+				CatchesPointer = false,
+				LayoutOrder = 0,
+				children = lines,
+			}))
+		end
+		table.insert(children, UI.Frame({
+			key = "line",
+			Name = "MeshStatsLine",
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, UI.TOOL_BUTTON),
+			BackgroundTransparency = 1,
+			LayoutOrder = 1,
+			children = {
+				UI.stack({ flow = "row", gap = 1, align = "center" }),
+				UI.ToolButton({
+					key = "triangles",
+					Name = "MeshStats_triangles",
+					tone = "readout",
+					icon = "mesh",
+					label = table.concat(summary, " · "),
+					LayoutOrder = 1,
+				}),
+				UI.ToolButton({
+					key = "lod",
+					Name = "MeshStats_Lod",
+					tone = "choice",
+					label = MeshStatsOverlay.lodText(stats),
+					chevron = true,
+					LayoutOrder = 2,
+					hint = { label = tr("shell.mesh_stats.force_lod"), side = "above" },
+					onHint = report,
+					onActivated = props.onLodMenu,
+				}),
+				UI.ToolButton({
+					key = "more",
+					Name = "MeshStats_More",
+					tone = "choice",
+					icon = if expanded then "chevron-down" else "chevron-up",
+					active = expanded,
+					LayoutOrder = 3,
+					hint = {
+						label = if expanded then tr("shell.mesh_stats.less") else tr("shell.mesh_stats.more"),
+						side = "above",
+					},
+					onHint = report,
+					onActivated = function()
+						open.set(not open.get())
+					end,
+				}),
+			},
+		}))
+		return UI.Frame({
+			Name = "MeshStatsLayer",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			CatchesPointer = false,
+			ZIndex = 24,
+			[Astrux.Ref] = hostRef,
+			children = {
+				UI.Glass({
+					key = "card",
+					Name = "MeshStats",
+					AnchorPoint = Vector2.new(0, 1),
+					Position = UDim2.new(0, ViewportOverlay.INSET, 1, -ViewportOverlay.INSET),
+					AutomaticSize = Enum.AutomaticSize.XY,
+					Size = UDim2.fromOffset(0, 0),
+					ZIndex = 24,
+					children = { children },
+				}),
+				UI.Tooltip({ key = "hint", Name = "MeshStatsHint", state = readHint(), ZIndex = 31 }),
+			},
+		})
+	end
+end)
+
+local function drawIsland(source: IslandProps, stats: Stats?): Astrux.Element
+	return MeshStatsOverlay.MeshStatsOverlay({ key = source.key, stats = stats, onLodMenu = source.onLodMenu })
+end
+
+local Body = SetupIsland.define<<IslandProps, Stats?>>("MeshStatsOverlay.Body")
+
+MeshStatsOverlay.Island = Astrux.view<<IslandProps>>("MeshStatsOverlay.Island", function(props: IslandProps)
+	return Body({
+		Name = "MeshStatsHost",
+		rootName = "MeshStatsRoot",
+		attach = props.controller.meshStats.attach,
+		source = props,
+		render = drawIsland,
+		redraw = false,
+	})
+end)
+
+return table.freeze(MeshStatsOverlay)

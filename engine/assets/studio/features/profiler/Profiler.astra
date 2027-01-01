@@ -1,0 +1,276 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Runtime = require("@asterune/runtime")
+local I18n = require("@studio-internal/i18n/I18n")
+local ProfilerMenus = require("./ProfilerMenus")
+local ProfilerModel = require("./ProfilerModel")
+local ProfilerSettings = require("./ProfilerSettings")
+local ProfilerSession = require("./ProfilerSession")
+local ProfilerNavigation = require("./ProfilerNavigation")
+local ProfilerCaptures = require("./ProfilerCaptures")
+
+local Layer = Runtime.Layer
+
+local Profiler = {}
+
+export type Panel = ProfilerModel.Panel
+export type Control = ProfilerModel.Control
+export type Timeline = ProfilerModel.Timeline
+export type Bucket = ProfilerModel.Bucket
+export type Range = ProfilerModel.Range
+export type Captures = ProfilerModel.Captures
+export type DetailKind = ProfilerModel.DetailKind
+export type CallMode = ProfilerModel.CallMode
+export type Settings = ProfilerModel.Settings
+export type Change = ProfilerModel.Change
+export type Flag = ProfilerModel.Flag
+export type View = ProfilerModel.View
+export type PanelNotice = ProfilerModel.PanelNotice
+export type Toast = ProfilerModel.Toast
+export type FunctionTarget = ProfilerModel.FunctionTarget
+export type Menu = ProfilerModel.Menu
+export type KeyPress = ProfilerModel.KeyPress
+export type Model = ProfilerModel.Model
+export type Shell = ProfilerModel.Shell
+export type Requires = ProfilerModel.Requires
+export type Island = ProfilerModel.Island
+export type Service = ProfilerModel.Service
+export type Request = ProfilerModel.Request
+
+Profiler.CATEGORIES = ProfilerSettings.CATEGORIES
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell = deps.shell
+	local session = ProfilerSession.create(deps)
+	local model, settings, changed, redraw, persist = session.model, session.settings, session.changed, session.redraw, session.persist
+	local navigation = ProfilerNavigation.create(session)
+	local captures = ProfilerCaptures.create(deps, scope, session, navigation.setSource)
+	local shownView: View = "frames"
+	local profiler: Service
+
+	local function viewing(view: View): boolean
+		return shownView == view and shell.showing()
+	end
+
+	local function showView(view: View)
+		if shownView ~= view then
+			shownView = view
+			deps.region.mark()
+		end
+		shell.reveal()
+	end
+
+	local function set(change: Change)
+		if not ProfilerSettings.apply(settings(), change) then
+			return
+		end
+		local field = change.kind
+		if field == "astra" or field == "scopes" or field == "intervalUs" or field == "historySeconds" then
+			session.sendControl(nil)
+		end
+		if field == "mode" then
+			model.query = ""
+		end
+		persist()
+		if ProfilerSettings.looksOnly(change) then
+			redraw()
+		else
+			changed()
+		end
+	end
+
+	local function followNewest()
+		model.follow = true
+		model.window = nil
+		model.selection = nil
+		model.frame = nil
+	end
+
+	profiler = {
+		island = session.island,
+		model = function(): (Model, Settings, Control)
+			return model, settings(), session.control()
+		end,
+		running = shell.running,
+		recording = function(): boolean
+			return session.control().recording
+		end,
+		request = session.request,
+		show = function()
+			showView("frames")
+			changed()
+		end,
+		viewing = viewing,
+		view = function(): View return shownView end,
+		showView = showView,
+		setHover = function(hovered: boolean)
+			model.hovered = hovered
+		end,
+		measure = session.measure,
+		onKey = navigation.onKey,
+		tick = function()
+			session.tick(viewing("frames"))
+		end,
+		measureGraph = function(width: number)
+			local rounded = math.floor(width)
+			if rounded ~= model.graphWidth and rounded > 0 then
+				model.graphWidth = rounded
+				changed()
+			end
+		end,
+		refresh = session.poll,
+		toggleRecording = function()
+			local recording = not session.control().recording
+			session.sendControl(recording)
+			if recording then
+				followNewest()
+				model.notice = nil
+			end
+			changed()
+			redraw()
+		end,
+		recordAndPlay = function()
+			if not session.control().recording then
+				session.sendControl(true)
+			end
+			followNewest()
+			if not shell.running() and not shell.building() then
+				shell.togglePlaytest()
+			end
+			changed()
+		end,
+		live = navigation.live,
+		pause = navigation.pause,
+		toggleFollow = navigation.toggleFollow,
+		clear = function()
+			session.adopt(deps.host.clear(nil))
+			model.follow = true
+			model.notice = nil
+			session.forgetView()
+		end,
+		setSource = navigation.setSource,
+		setBaseline = function(label: string?)
+			model.baseline = label
+			changed()
+		end,
+		selectRange = navigation.selectRange,
+		selectFrame = navigation.selectFrame,
+		inspectFrame = navigation.inspectFrame,
+		clearSelection = navigation.clearSelection,
+		step = navigation.step,
+		worst = navigation.worst,
+		zoom = navigation.zoom,
+		panTo = navigation.panTo,
+		setDetail = navigation.setDetail,
+		toggleOpen = function(key: string)
+			local open = session.openSet()
+			open[key] = if open[key] then nil else true
+			changed()
+		end,
+		setOpen = function(keys: { string }, open: boolean)
+			local opened = session.openSet()
+			for _, key in keys do
+				opened[key] = if open then true else nil
+			end
+			changed()
+		end,
+		collapseAll = function()
+			local now = settings()
+			if now.detail == "breakdown" then
+				model.openTracks = {}
+			else
+				model.openCalls[now.mode] = {}
+				model.seeded[now.mode] = true
+			end
+			changed()
+		end,
+		expandHot = function()
+			local mode = settings().mode
+			model.openCalls[mode] = {}
+			model.seeded[mode] = false
+			changed()
+		end,
+		setQuery = function(text: string)
+			if text ~= model.query then
+				model.query = text
+				changed()
+			end
+		end,
+		focus = function(key: string?)
+			model.focus = key
+			changed()
+		end,
+		openScript = function(source: string, line: number?)
+			if source == "" then
+				return
+			end
+			local chunk = string.gsub(source, "^[=@]", "")
+			shell.goTo(chunk, if line and line > 0 then line else 1)
+		end,
+		set = set,
+		toggle = function(flag: Flag)
+			set(ProfilerSettings.toggled(settings(), flag))
+		end,
+		toggleCategory = function(id: string)
+			local hidden = settings().hidden
+			hidden[id] = if hidden[id] then nil else true
+			persist()
+			redraw()
+		end,
+		showOnly = function(id: string?)
+			local now = settings()
+			now.hidden = {}
+			if id then
+				for _, other in ProfilerSettings.CATEGORIES do
+					if other ~= id then
+						now.hidden[other] = true
+					end
+				end
+			end
+			persist()
+			redraw()
+		end,
+		setGraphHeight = function(height: number, commit: boolean)
+			settings().graphHeight = math.clamp(math.floor(height), 96, 600)
+			if commit then
+				persist()
+			end
+			redraw()
+		end,
+		resetSettings = function()
+			session.replaceSettings(ProfilerSettings.defaults())
+			session.sendControl(nil)
+			persist()
+			changed()
+		end,
+		restore = function(saved: unknown)
+			session.replaceSettings(ProfilerSettings.decode(saved))
+			session.sendControl(nil)
+			changed()
+		end,
+		save = captures.save,
+		exportTrace = captures.exportTrace,
+		openCapture = captures.openCapture,
+		captures = captures.captures,
+		dismissNotice = function()
+			model.notice = nil
+			redraw()
+		end,
+		openMenu = function(menu: Menu, anchor: Instance?, at: Vector2?)
+			shell.showMenu(ProfilerMenus.build(menu, profiler, settings(), model), anchor, at)
+		end,
+	}
+	return profiler
+end
+
+Profiler.layer = Layer.make("profiler", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local service = create(deps, scope)
+	Commands.action(deps.commands, scope, { id = "profiler.show", title = I18n.mark("shell.labels.profiler"), icon = "class/chart-bar" },
+		service.show)
+	Commands.action(deps.commands, scope, { id = "profiler.record", title = I18n.mark("common.labels.record"), icon = "recording" },
+		service.toggleRecording)
+	return { service = service }
+end)
+
+return table.freeze(Profiler)

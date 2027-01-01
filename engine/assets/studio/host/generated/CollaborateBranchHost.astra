@@ -1,0 +1,504 @@
+--!strict
+
+-- Generated from crates/studio/src/host/collaborate_branch.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Creates and switches branch workspaces and reviews merges.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+export type BranchesView = {
+	-- The workspace this folder is on.
+	read current: string,
+	-- The workspace it was branched from, when it is a branch.
+	read parent: string?,
+	read branches: { BranchRow },
+	-- This person may make branches and merge.
+	read canBranch: boolean,
+	-- A branch being made (waiting for edits here to be confirmed, or for
+	-- the server).
+	read making: string?,
+	-- A branch being deleted.
+	read deleting: string?,
+	read error: string?,
+	read review: ReviewView?,
+}
+
+export type BranchRow = {
+	read name: string,
+	read parent: string?,
+	read forkSeq: number,
+	read seq: number,
+	read mergedSeq: number,
+	-- Entries since the fork or the last merge.
+	read changes: number,
+	-- Milliseconds since 1970.
+	read created: number,
+	-- This folder is on it.
+	read here: boolean,
+	-- True if this branch was created from the current workspace and can merge back into it.
+	read canMerge: boolean,
+	-- Only inactive branches with no users or child branches can be deleted.
+	read canDelete: boolean,
+	read people: { BranchPersonView },
+}
+
+export type BranchPersonView = {
+	read name: string,
+	read initials: string,
+	read colour: string,
+}
+
+export type ReviewView = {
+	read branch: string,
+	-- `fetching`, `ready` or `failed`.
+	read state: string,
+	read error: string?,
+	-- The branch's entry the review is of.
+	read seq: number,
+	read changes: { ChangeRow },
+	-- The merged result is showing in the viewport.
+	read after: boolean,
+	read accepted: number,
+	read clashes: number,
+}
+
+-- One change of the branch, as the Merge review lists it.
+export type ChangeRow = {
+	-- Stable within the review: what `toggle` names.
+	read key: string,
+	-- `created`, `deleted`, `moved`, `field`, `script`, `text`,
+	-- `setting`, `file` or `terrain`.
+	read kind: string,
+	read label: string,
+	-- The value before and after, a line count, or the path.
+	read detail: string?,
+	-- Both workspaces changed this item after branching.
+	read clash: boolean,
+	read accepted: boolean,
+	-- The object here (a new one's only while the merged result shows).
+	read instance: number?,
+	-- `added`, `removed` or `changed`: how the viewport tints it.
+	read tint: string,
+}
+
+export type Switched = {
+	-- The folder to open again (the window closes and reopens on it).
+	read path: string,
+}
+
+export type MergedView = {
+	-- Objects changed here.
+	read objects: number,
+	-- Other changes sent (other scenes, files, settings, scripts' text,
+	-- terrain).
+	read others: number,
+}
+
+export type Client = {
+	-- The project's workspaces, who is on each, and the Merge review.
+	read state: () -> Runtime.Result<BranchesView, Failure>,
+	-- Creates a branch from the current workspace after pending edits are confirmed.
+	read make: (name: string) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Points this folder at another workspace; the window is then opened again on it.
+	read switch: (name: string) -> Runtime.Result<Switched, Failure>,
+	-- Starts the Merge review of a branch of this workspace (`fetching` until `onChanged`).
+	read review: (name: string) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Accepts or skips one change or the entire review.
+	read toggle: (key: string?, accepted: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Toggles the viewport between the merge preview and the current workspace.
+	read show: (after: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Merges the changes taken as one undoable edit.
+	read merge: () -> Runtime.Result<MergedView, Failure>,
+	-- Deletes an inactive branch and its contents. The main workspace and current workspace are protected.
+	read delete: (name: string) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- From a branch: points this folder at the workspace it was branched from and opens the Merge review of this branch there.
+	read mergeIntoParent: () -> Runtime.Result<Switched, Failure>,
+	-- Ends the Merge review without merging.
+	read close: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The workspaces, who is on them, a branch being made or the Merge review changed: ask again.
+	read onChanged: (scope: Runtime.Scope, handler: (Runtime.Unit) -> ()) -> (),
+}
+
+local CollaborateBranchHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeBranchesView: (value: unknown) -> Decoded<BranchesView>
+local decodeBranchRow: (value: unknown) -> Decoded<BranchRow>
+local decodeBranchPersonView: (value: unknown) -> Decoded<BranchPersonView>
+local decodeReviewView: (value: unknown) -> Decoded<ReviewView>
+local decodeChangeRow: (value: unknown) -> Decoded<ChangeRow>
+local decodeSwitched: (value: unknown) -> Decoded<Switched>
+local decodeMergedView: (value: unknown) -> Decoded<MergedView>
+
+decodeBranchesView = function(value: unknown): Decoded<BranchesView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_current = value.current
+	if type(f_current) ~= "string" then
+		return invalid(".current", "expected a string")
+	end
+	local f_parent = value.parent
+	if f_parent ~= nil and type(f_parent) ~= "string" then
+		return invalid(".parent", "expected a string")
+	end
+	local f_branches = try within(list(value.branches, decodeBranchRow), ".branches")
+	local f_canBranch = value.canBranch
+	if type(f_canBranch) ~= "boolean" then
+		return invalid(".canBranch", "expected a boolean")
+	end
+	local f_making = value.making
+	if f_making ~= nil and type(f_making) ~= "string" then
+		return invalid(".making", "expected a string")
+	end
+	local f_deleting = value.deleting
+	if f_deleting ~= nil and type(f_deleting) ~= "string" then
+		return invalid(".deleting", "expected a string")
+	end
+	local f_error = value.error
+	if f_error ~= nil and type(f_error) ~= "string" then
+		return invalid(".error", "expected a string")
+	end
+	local f_review = if value.review == nil then nil else try within(decodeReviewView(value.review), ".review")
+	return Result.ok(table.freeze({ current = f_current, parent = f_parent, branches = f_branches, canBranch = f_canBranch, making = f_making, deleting = f_deleting, error = f_error, review = f_review }))
+end
+
+decodeBranchRow = function(value: unknown): Decoded<BranchRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_parent = value.parent
+	if f_parent ~= nil and type(f_parent) ~= "string" then
+		return invalid(".parent", "expected a string")
+	end
+	local f_forkSeq = value.forkSeq
+	if type(f_forkSeq) ~= "number" then
+		return invalid(".forkSeq", "expected a number")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_mergedSeq = value.mergedSeq
+	if type(f_mergedSeq) ~= "number" then
+		return invalid(".mergedSeq", "expected a number")
+	end
+	local f_changes = value.changes
+	if type(f_changes) ~= "number" then
+		return invalid(".changes", "expected a number")
+	end
+	local f_created = value.created
+	if type(f_created) ~= "number" then
+		return invalid(".created", "expected a number")
+	end
+	local f_here = value.here
+	if type(f_here) ~= "boolean" then
+		return invalid(".here", "expected a boolean")
+	end
+	local f_canMerge = value.canMerge
+	if type(f_canMerge) ~= "boolean" then
+		return invalid(".canMerge", "expected a boolean")
+	end
+	local f_canDelete = value.canDelete
+	if type(f_canDelete) ~= "boolean" then
+		return invalid(".canDelete", "expected a boolean")
+	end
+	local f_people = try within(list(value.people, decodeBranchPersonView), ".people")
+	return Result.ok(table.freeze({ name = f_name, parent = f_parent, forkSeq = f_forkSeq, seq = f_seq, mergedSeq = f_mergedSeq, changes = f_changes, created = f_created, here = f_here, canMerge = f_canMerge, canDelete = f_canDelete, people = f_people }))
+end
+
+decodeBranchPersonView = function(value: unknown): Decoded<BranchPersonView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_initials = value.initials
+	if type(f_initials) ~= "string" then
+		return invalid(".initials", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	return Result.ok(table.freeze({ name = f_name, initials = f_initials, colour = f_colour }))
+end
+
+decodeReviewView = function(value: unknown): Decoded<ReviewView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_branch = value.branch
+	if type(f_branch) ~= "string" then
+		return invalid(".branch", "expected a string")
+	end
+	local f_state = value.state
+	if type(f_state) ~= "string" then
+		return invalid(".state", "expected a string")
+	end
+	local f_error = value.error
+	if f_error ~= nil and type(f_error) ~= "string" then
+		return invalid(".error", "expected a string")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_changes = try within(list(value.changes, decodeChangeRow), ".changes")
+	local f_after = value.after
+	if type(f_after) ~= "boolean" then
+		return invalid(".after", "expected a boolean")
+	end
+	local f_accepted = value.accepted
+	if type(f_accepted) ~= "number" then
+		return invalid(".accepted", "expected a number")
+	end
+	local f_clashes = value.clashes
+	if type(f_clashes) ~= "number" then
+		return invalid(".clashes", "expected a number")
+	end
+	return Result.ok(table.freeze({ branch = f_branch, state = f_state, error = f_error, seq = f_seq, changes = f_changes, after = f_after, accepted = f_accepted, clashes = f_clashes }))
+end
+
+decodeChangeRow = function(value: unknown): Decoded<ChangeRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_key = value.key
+	if type(f_key) ~= "string" then
+		return invalid(".key", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_detail = value.detail
+	if f_detail ~= nil and type(f_detail) ~= "string" then
+		return invalid(".detail", "expected a string")
+	end
+	local f_clash = value.clash
+	if type(f_clash) ~= "boolean" then
+		return invalid(".clash", "expected a boolean")
+	end
+	local f_accepted = value.accepted
+	if type(f_accepted) ~= "boolean" then
+		return invalid(".accepted", "expected a boolean")
+	end
+	local f_instance = value.instance
+	if f_instance ~= nil and type(f_instance) ~= "number" then
+		return invalid(".instance", "expected a number")
+	end
+	local f_tint = value.tint
+	if type(f_tint) ~= "string" then
+		return invalid(".tint", "expected a string")
+	end
+	return Result.ok(table.freeze({ key = f_key, kind = f_kind, label = f_label, detail = f_detail, clash = f_clash, accepted = f_accepted, instance = f_instance, tint = f_tint }))
+end
+
+decodeSwitched = function(value: unknown): Decoded<Switched>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	return Result.ok(table.freeze({ path = f_path }))
+end
+
+decodeMergedView = function(value: unknown): Decoded<MergedView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_objects = value.objects
+	if type(f_objects) ~= "number" then
+		return invalid(".objects", "expected a number")
+	end
+	local f_others = value.others
+	if type(f_others) ~= "number" then
+		return invalid(".others", "expected a number")
+	end
+	return Result.ok(table.freeze({ objects = f_objects, others = f_others }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+CollaborateBranchHost.schema = table.freeze({
+	BranchesView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BranchesView>
+		return within(decodeBranchesView(value), at)
+	end),
+	BranchRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BranchRow>
+		return within(decodeBranchRow(value), at)
+	end),
+	BranchPersonView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BranchPersonView>
+		return within(decodeBranchPersonView(value), at)
+	end),
+	ReviewView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ReviewView>
+		return within(decodeReviewView(value), at)
+	end),
+	ChangeRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ChangeRow>
+		return within(decodeChangeRow(value), at)
+	end),
+	Switched = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Switched>
+		return within(decodeSwitched(value), at)
+	end),
+	MergedView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<MergedView>
+		return within(decodeMergedView(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CollaborateBranchHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<BranchesView, Failure>
+			local answer = transport.call("collaborateBranch.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<BranchesView> = within(decodeBranchesView(answer.value), "collaborateBranch.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		make = function(name: string): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateBranch.make", { name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateBranch.make")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		switch = function(name: string): Runtime.Result<Switched, Failure>
+			local answer = transport.call("collaborateBranch.switch", { name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Switched> = within(decodeSwitched(answer.value), "collaborateBranch.switch")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		review = function(name: string): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateBranch.review", { name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateBranch.review")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		toggle = function(key: string?, accepted: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateBranch.toggle", { key = key, accepted = accepted })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateBranch.toggle")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		show = function(after: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateBranch.show", { after = after })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateBranch.show")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		merge = function(): Runtime.Result<MergedView, Failure>
+			local answer = transport.call("collaborateBranch.merge", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<MergedView> = within(decodeMergedView(answer.value), "collaborateBranch.merge")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		delete = function(name: string): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateBranch.delete", { name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateBranch.delete")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		mergeIntoParent = function(): Runtime.Result<Switched, Failure>
+			local answer = transport.call("collaborateBranch.mergeIntoParent", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Switched> = within(decodeSwitched(answer.value), "collaborateBranch.mergeIntoParent")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		close = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateBranch.close", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateBranch.close")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onChanged = function(scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+			transport.subscribe("collaborateBranchChanged", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateBranchChanged")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(CollaborateBranchHost)

@@ -1,0 +1,409 @@
+--!strict
+
+local MarkdownData = require("./MarkdownData")
+
+local MarkdownText = {}
+
+local BACKSLASH = 92
+
+local ESCAPABLE: { [number]: boolean } = {}
+for byte in string.gmatch("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", ".") do
+	ESCAPABLE[string.byte(byte)] = true
+end
+table.freeze(ESCAPABLE)
+
+function MarkdownText.escapable(byte: number?): boolean
+	return byte ~= nil and ESCAPABLE[byte] == true
+end
+
+function MarkdownText.codepointAt(s: string, i: number): (number?, number)
+	local byte = string.byte(s, i)
+	if byte == nil then
+		return nil, i
+	end
+	if byte < 0x80 then
+		return byte, i + 1
+	end
+	local length = if byte >= 0xF0 then 4 elseif byte >= 0xE0 then 3 elseif byte >= 0xC0 then 2 else 1
+	if length > 1 then
+		local ok, code = pcall(utf8.codepoint, s, i)
+		if ok and type(code) == "number" then
+			return code, i + length
+		end
+	end
+	return byte, i + 1
+end
+
+function MarkdownText.codepointBefore(s: string, i: number): number?
+	if i <= 1 then
+		return nil
+	end
+	local start = i - 1
+	while start > 1 and start > i - 4 do
+		local byte = string.byte(s, start)
+		if byte == nil or byte < 0x80 or byte >= 0xC0 then
+			break
+		end
+		start -= 1
+	end
+	local code, after = MarkdownText.codepointAt(s, start)
+	if after == i then
+		return code
+	end
+	return string.byte(s, i - 1)
+end
+
+function MarkdownText.whitespace(code: number?): boolean
+	if code == nil then
+		return true
+	end
+	if code == 9 or code == 10 or code == 12 or code == 13 or code == 32 then
+		return true
+	end
+	return code >= 0x80 and MarkdownData.spaces[code] == true
+end
+
+function MarkdownText.punctuation(code: number?): boolean
+	if code == nil then
+		return false
+	end
+	local ranges = MarkdownData.punctuation
+	local low, high = 1, #ranges // 2
+	while low <= high do
+		local middle = (low + high) // 2
+		local first, last = ranges[middle * 2 - 1], ranges[middle * 2]
+		if code < first then
+			high = middle - 1
+		elseif code > last then
+			low = middle + 1
+		else
+			return true
+		end
+	end
+	return false
+end
+
+function MarkdownText.asciiSpace(byte: number?): boolean
+	return byte == 32 or byte == 9 or byte == 10 or byte == 11 or byte == 12 or byte == 13
+end
+
+function MarkdownText.spaceOrTab(byte: number?): boolean
+	return byte == 32 or byte == 9
+end
+
+function MarkdownText.trim(s: string): string
+	local first = string.find(s, "[^ \t\n\r]")
+	if first == nil then
+		return ""
+	end
+	local last = #s
+	while true do
+		local byte = string.byte(s, last)
+		if byte == 32 or byte == 9 or byte == 10 or byte == 13 then
+			last -= 1
+		else
+			break
+		end
+	end
+	return string.sub(s, first, last)
+end
+
+local REPLACEMENT = "\u{FFFD}"
+
+local function numeric(code: number): string
+	if code == 0 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF) then
+		return REPLACEMENT
+	end
+	return utf8.char(code)
+end
+
+function MarkdownText.entityAt(s: string, i: number): (string?, number)
+	if string.byte(s, i) ~= 38 then
+		return nil, i
+	end
+	local hex = string.match(s, "^&#[xX](%x+);", i)
+	if hex and #hex <= 6 then
+		return numeric(tonumber(hex, 16) or 0), i + 4 + #hex
+	end
+	local decimal = string.match(s, "^&#(%d+);", i)
+	if decimal and #decimal <= 7 then
+		return numeric(tonumber(decimal) or 0), i + 3 + #decimal
+	end
+	local name = string.match(s, "^&(%a%w*);", i)
+	if name and #name <= 32 then
+		local value = MarkdownData.entities[name]
+		if value then
+			return value, i + 2 + #name
+		end
+	end
+	return nil, i
+end
+
+function MarkdownText.unescape(s: string): string
+	if not string.find(s, "[\\&]") then
+		return s
+	end
+	local parts: { string } = {}
+	local i, n = 1, #s
+	local from = 1
+	while i <= n do
+		local byte = string.byte(s, i)
+		if byte == BACKSLASH and MarkdownText.escapable(string.byte(s, i + 1)) then
+			table.insert(parts, string.sub(s, from, i - 1))
+			table.insert(parts, string.sub(s, i + 1, i + 1))
+			i += 2
+			from = i
+		elseif byte == 38 then
+			local value, after = MarkdownText.entityAt(s, i)
+			if value then
+				table.insert(parts, string.sub(s, from, i - 1))
+				table.insert(parts, value)
+				i = after
+				from = i
+			else
+				i += 1
+			end
+		else
+			i += 1
+		end
+	end
+	table.insert(parts, string.sub(s, from))
+	return table.concat(parts)
+end
+
+local KEEP: { [number]: boolean } = {}
+for byte in string.gmatch(";/?:@&=+$,-_.!~*'()#", ".") do
+	KEEP[string.byte(byte)] = true
+end
+table.freeze(KEEP)
+
+function MarkdownText.normalizeUri(uri: string): string
+	local parts: { string } = {}
+	local i, n = 1, #uri
+	while i <= n do
+		local byte = string.byte(uri, i) or 0
+		if
+			(byte >= 48 and byte <= 57)
+			or (byte >= 65 and byte <= 90)
+			or (byte >= 97 and byte <= 122)
+			or KEEP[byte]
+		then
+			table.insert(parts, string.char(byte))
+		elseif byte == 37 and string.match(uri, "^%%%x%x", i) then
+			table.insert(parts, string.sub(uri, i, i + 2))
+			i += 2
+		else
+			table.insert(parts, string.format("%%%02X", byte))
+		end
+		i += 1
+	end
+	return table.concat(parts)
+end
+
+function MarkdownText.normalizeLabel(label: string): string
+	local inner = string.sub(label, 2, -2)
+	inner = MarkdownText.trim((string.gsub(inner, "[ \t\r\n]+", " ")))
+	local folded: { string } = {}
+	for _, code in utf8.codes(inner) do
+		if code < 0x80 then
+			table.insert(folded, string.lower(string.char(code)))
+		else
+			local character = utf8.char(code)
+			table.insert(folded, MarkdownData.folds[character] or character)
+		end
+	end
+	return table.concat(folded)
+end
+
+function MarkdownText.escapeHtml(s: string): string
+	return (
+		string.gsub(s, '[&<>"]', {
+			["&"] = "&amp;",
+			["<"] = "&lt;",
+			[">"] = "&gt;",
+			['"'] = "&quot;",
+		})
+	)
+end
+
+local function skipTagSpace(s: string, i: number): number
+	while MarkdownText.asciiSpace(string.byte(s, i)) do
+		i += 1
+	end
+	return i
+end
+
+function MarkdownText.openTag(s: string, i: number): (number?, string?)
+	local name = string.match(s, "^<(%a[%w%-]*)", i)
+	if not name then
+		return nil, nil
+	end
+	local at = i + 1 + #name
+	while true do
+		local spaced = skipTagSpace(s, at)
+		local attribute = string.match(s, "^[%a_:][%w_%.:%-]*", spaced)
+		if spaced == at or not attribute then
+			at = spaced
+			break
+		end
+		at = spaced + #attribute
+		local beforeValue = skipTagSpace(s, at)
+		if string.byte(s, beforeValue) == 61 then
+			local valueAt = skipTagSpace(s, beforeValue + 1)
+			local quote = string.byte(s, valueAt)
+			if quote == 34 or quote == 39 then
+				local close = string.find(s, string.char(quote), valueAt + 1, true)
+				if not close then
+					return nil, nil
+				end
+				at = close + 1
+			else
+				local unquoted = string.match(s, "^[^\"'=<>`\0-\32]+", valueAt)
+				if not unquoted then
+					return nil, nil
+				end
+				at = valueAt + #unquoted
+			end
+		end
+	end
+	if string.byte(s, at) == 47 then
+		at += 1
+	end
+	if string.byte(s, at) ~= 62 then
+		return nil, nil
+	end
+	return at + 1, name
+end
+
+function MarkdownText.closeTag(s: string, i: number): (number?, string?)
+	local name = string.match(s, "^</(%a[%w%-]*)", i)
+	if not name then
+		return nil, nil
+	end
+	local at = skipTagSpace(s, i + 2 + #name)
+	if string.byte(s, at) ~= 62 then
+		return nil, nil
+	end
+	return at + 1, name
+end
+
+local function special(s: string, i: number): number?
+	if string.sub(s, i, i + 3) == "<!--" then
+		if string.sub(s, i + 4, i + 4) == ">" then
+			return i + 5
+		elseif string.sub(s, i + 4, i + 5) == "->" then
+			return i + 6
+		end
+		local close = string.find(s, "-->", i + 4, true)
+		return if close then close + 3 else nil
+	elseif string.sub(s, i, i + 1) == "<?" then
+		local close = string.find(s, "?>", i + 2, true)
+		return if close then close + 2 else nil
+	elseif string.sub(s, i, i + 8) == "<![CDATA[" then
+		local close = string.find(s, "]]>", i + 9, true)
+		return if close then close + 3 else nil
+	elseif string.match(s, "^<!%a", i) then
+		local close = string.find(s, ">", i + 2, true)
+		return if close then close + 1 else nil
+	end
+	return nil
+end
+
+function MarkdownText.htmlAt(s: string, i: number): number?
+	local after = MarkdownText.openTag(s, i)
+	if after then
+		return after
+	end
+	after = MarkdownText.closeTag(s, i)
+	if after then
+		return after
+	end
+	return special(s, i)
+end
+
+function MarkdownText.componentTag(
+	s: string,
+	i: number
+): (number?, string?, { [string]: string | number | boolean }, boolean)
+	local props: { [string]: string | number | boolean } = {}
+	local name = string.match(s, "^<(%a[%w%-%.]*)", i)
+	if not name then
+		return nil, nil, props, false
+	end
+	local at = i + 1 + #name
+	while true do
+		local spaced = skipTagSpace(s, at)
+		local attribute = string.match(s, "^[%a_:][%w_%.:%-]*", spaced)
+		if not attribute then
+			at = spaced
+			break
+		end
+		if spaced == at then
+			return nil, nil, props, false
+		end
+		at = spaced + #attribute
+		local beforeValue = skipTagSpace(s, at)
+		if string.byte(s, beforeValue) ~= 61 then
+			props[attribute] = true
+			continue
+		end
+		local valueAt = skipTagSpace(s, beforeValue + 1)
+		local first = string.byte(s, valueAt)
+		if first == 34 or first == 39 then
+			local close = string.find(s, string.char(first), valueAt + 1, true)
+			if not close then
+				return nil, nil, props, false
+			end
+			props[attribute] = MarkdownText.unescape(string.sub(s, valueAt + 1, close - 1))
+			at = close + 1
+		elseif first == 123 then
+			local depth, j = 0, valueAt
+			while true do
+				local byte = string.byte(s, j)
+				if byte == nil then
+					return nil, nil, props, false
+				elseif byte == 123 then
+					depth += 1
+				elseif byte == 125 then
+					depth -= 1
+					if depth == 0 then
+						break
+					end
+				end
+				j += 1
+			end
+			local inner = MarkdownText.trim(string.sub(s, valueAt + 1, j - 1))
+			local quoted = string.match(inner, '^"(.*)"$') or string.match(inner, "^'(.*)'$")
+			if inner == "true" then
+				props[attribute] = true
+			elseif inner == "false" then
+				props[attribute] = false
+			elseif tonumber(inner) then
+				props[attribute] = tonumber(inner) or 0
+			elseif quoted then
+				props[attribute] = quoted
+			else
+				props[attribute] = inner
+			end
+			at = j + 1
+		else
+			local unquoted = string.match(s, "^[^\"'=<>`\0-\32]+", valueAt)
+			if not unquoted then
+				return nil, nil, props, false
+			end
+			props[attribute] = unquoted
+			at = valueAt + #unquoted
+		end
+	end
+	local closed = false
+	if string.byte(s, at) == 47 then
+		closed = true
+		at += 1
+	end
+	if string.byte(s, at) ~= 62 then
+		return nil, nil, props, false
+	end
+	return at + 1, name, props, closed
+end
+
+return table.freeze(MarkdownText)

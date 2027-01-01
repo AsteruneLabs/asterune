@@ -1,0 +1,331 @@
+--!strict
+
+-- Generated from crates/studio/src/host/image_view.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Inspects image channels, mip levels and pixel values with an optional UV overlay.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "missing" | "unreadable" | "refused" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", missing = "missing", unreadable = "unreadable", refused = "refused", failed = "failed" })
+
+export type Channel = "rgb" | "rgba" | "r" | "g" | "b" | "a"
+
+export type ImageSource = {
+	-- `asset://…`, `generated://<key>` or `viewport://frame`.
+	read source: string,
+	read label: string,
+}
+
+export type Shown = {
+	-- The interface image to draw.
+	read content: string,
+	read width: number,
+	read height: number,
+	-- The mip level's own size (0 while not yet known).
+	read sourceWidth: number,
+	read sourceHeight: number,
+	read mips: number,
+	read mip: number,
+	read hdr: boolean,
+	-- The UV layout over it, the same size.
+	read overlay: string?,
+	-- True when the image and UV layout are ready. Poll again while the slot displays its previous
+	-- contents.
+	read ready: boolean,
+}
+
+export type PixelValue = {
+	read x: number,
+	read y: number,
+	-- As stored: 0..1 for 8-bit images, linear for HDR.
+	read rgba: { number },
+	-- `#rrggbbaa`, for 8-bit images.
+	read hex: string?,
+}
+
+-- One material of a mesh: its faces and the picture its colour comes from.
+export type MeshMaterial = {
+	read index: number,
+	read faces: number,
+	-- Optional color map.
+	read texture: string?,
+}
+
+export type Client = {
+	-- Images other tools made, and the viewport, to show.
+	read sources: () -> Runtime.Result<{ ImageSource }, Failure>,
+	-- Shows a source as asked: the interface image to draw (made on a worker when large: ask again until ready).
+	read show: (source: string, slot: string, mip: number?, channel: Channel, exposure: number, tiled: boolean, uvs: number?, material: number?, faces: { number }?, edges: { { number } }?, vertices: { number }?, uvChannel: string?, uvScale: number?, limit: number?) -> Runtime.Result<Shown, Failure>,
+	-- One pixel's value, as stored.
+	read pixel: (source: string, mip: number?, x: number, y: number) -> Runtime.Result<PixelValue, Failure>,
+	-- A mesh's materials: faces and colour map each.
+	read materials: (id: number) -> Runtime.Result<{ MeshMaterial }, Failure>,
+	-- Captures the viewport as drawn now, as generated://viewport (a frame later).
+	read capture: () -> Runtime.Result<boolean, Failure>,
+	-- Lets the panel's pictures go.
+	read release: () -> Runtime.Result<Runtime.Unit, Failure>,
+}
+
+local ImageViewHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function boolean(value: unknown): Decoded<boolean>
+	if type(value) == "boolean" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a boolean")
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeChannel: (value: unknown) -> Decoded<Channel>
+local decodeImageSource: (value: unknown) -> Decoded<ImageSource>
+local decodeShown: (value: unknown) -> Decoded<Shown>
+local decodePixelValue: (value: unknown) -> Decoded<PixelValue>
+local decodeMeshMaterial: (value: unknown) -> Decoded<MeshMaterial>
+
+local ChannelValues: { [string]: Channel } = table.freeze({ ["rgb"] = "rgb", ["rgba"] = "rgba", ["r"] = "r", ["g"] = "g", ["b"] = "b", ["a"] = "a" })
+decodeChannel = function(value: unknown): Decoded<Channel>
+	local found = if type(value) == "string" then ChannelValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeImageSource = function(value: unknown): Decoded<ImageSource>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_source = value.source
+	if type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	return Result.ok(table.freeze({ source = f_source, label = f_label }))
+end
+
+decodeShown = function(value: unknown): Decoded<Shown>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_content = value.content
+	if type(f_content) ~= "string" then
+		return invalid(".content", "expected a string")
+	end
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_sourceWidth = value.sourceWidth
+	if type(f_sourceWidth) ~= "number" then
+		return invalid(".sourceWidth", "expected a number")
+	end
+	local f_sourceHeight = value.sourceHeight
+	if type(f_sourceHeight) ~= "number" then
+		return invalid(".sourceHeight", "expected a number")
+	end
+	local f_mips = value.mips
+	if type(f_mips) ~= "number" then
+		return invalid(".mips", "expected a number")
+	end
+	local f_mip = value.mip
+	if type(f_mip) ~= "number" then
+		return invalid(".mip", "expected a number")
+	end
+	local f_hdr = value.hdr
+	if type(f_hdr) ~= "boolean" then
+		return invalid(".hdr", "expected a boolean")
+	end
+	local f_overlay = value.overlay
+	if f_overlay ~= nil and type(f_overlay) ~= "string" then
+		return invalid(".overlay", "expected a string")
+	end
+	local f_ready = value.ready
+	if type(f_ready) ~= "boolean" then
+		return invalid(".ready", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ content = f_content, width = f_width, height = f_height, sourceWidth = f_sourceWidth, sourceHeight = f_sourceHeight, mips = f_mips, mip = f_mip, hdr = f_hdr, overlay = f_overlay, ready = f_ready }))
+end
+
+decodePixelValue = function(value: unknown): Decoded<PixelValue>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_x = value.x
+	if type(f_x) ~= "number" then
+		return invalid(".x", "expected a number")
+	end
+	local f_y = value.y
+	if type(f_y) ~= "number" then
+		return invalid(".y", "expected a number")
+	end
+	local f_rgba = try within(numbers(value.rgba), ".rgba")
+	local f_hex = value.hex
+	if f_hex ~= nil and type(f_hex) ~= "string" then
+		return invalid(".hex", "expected a string")
+	end
+	return Result.ok(table.freeze({ x = f_x, y = f_y, rgba = f_rgba, hex = f_hex }))
+end
+
+decodeMeshMaterial = function(value: unknown): Decoded<MeshMaterial>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	local f_faces = value.faces
+	if type(f_faces) ~= "number" then
+		return invalid(".faces", "expected a number")
+	end
+	local f_texture = value.texture
+	if f_texture ~= nil and type(f_texture) ~= "string" then
+		return invalid(".texture", "expected a string")
+	end
+	return Result.ok(table.freeze({ index = f_index, faces = f_faces, texture = f_texture }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+ImageViewHost.schema = table.freeze({
+	Channel = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Channel>
+		return within(decodeChannel(value), at)
+	end),
+	ImageSource = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ImageSource>
+		return within(decodeImageSource(value), at)
+	end),
+	Shown = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Shown>
+		return within(decodeShown(value), at)
+	end),
+	PixelValue = Runtime.Schema.make(function(value: unknown, at: string): Decoded<PixelValue>
+		return within(decodePixelValue(value), at)
+	end),
+	MeshMaterial = Runtime.Schema.make(function(value: unknown, at: string): Decoded<MeshMaterial>
+		return within(decodeMeshMaterial(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function ImageViewHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		sources = function(): Runtime.Result<{ ImageSource }, Failure>
+			local answer = transport.call("image.sources", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ ImageSource }> = within(list(answer.value, decodeImageSource), "image.sources")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		show = function(source: string, slot: string, mip: number?, channel: Channel, exposure: number, tiled: boolean, uvs: number?, material: number?, faces: { number }?, edges: { { number } }?, vertices: { number }?, uvChannel: string?, uvScale: number?, limit: number?): Runtime.Result<Shown, Failure>
+			local answer = transport.call("image.show", { source = source, slot = slot, mip = mip, channel = channel, exposure = exposure, tiled = tiled, uvs = uvs, material = material, faces = faces, edges = edges, vertices = vertices, uvChannel = uvChannel, uvScale = uvScale, limit = limit })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Shown> = within(decodeShown(answer.value), "image.show")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		pixel = function(source: string, mip: number?, x: number, y: number): Runtime.Result<PixelValue, Failure>
+			local answer = transport.call("image.pixel", { source = source, mip = mip, x = x, y = y })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<PixelValue> = within(decodePixelValue(answer.value), "image.pixel")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		materials = function(id: number): Runtime.Result<{ MeshMaterial }, Failure>
+			local answer = transport.call("image.materials", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ MeshMaterial }> = within(list(answer.value, decodeMeshMaterial), "image.materials")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		capture = function(): Runtime.Result<boolean, Failure>
+			local answer = transport.call("image.capture", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "image.capture")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		release = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("image.release", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "image.release")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(ImageViewHost)

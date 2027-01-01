@@ -1,0 +1,122 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Types = require("./TerrainTypes")
+local State = require("./TerrainState")
+local Pointer = require("./TerrainPointer")
+local Notice = require("./TerrainNotice")
+local tr = StudioUI.tr
+
+local TerrainRegion = {}
+
+local CELL = 1.0
+local CLEAR_WAIT = 4
+
+export type Region = {
+	read setBound: (which: string, value: number) -> (),
+	read act: (action: string) -> (),
+	read clear: () -> (),
+	read clearAll: (sure: boolean) -> (),
+	read tick: () -> (),
+}
+
+function TerrainRegion.create(state: State.Slice, context: Types.Context, selectRegion: () -> ()): Region
+	local model = state.draft
+	local host = context.host
+	local clearAt = 0
+
+	return table.freeze({
+		setBound = function(which: string, value: number)
+			local region = model.region
+			if not region then
+				return
+			end
+			if which == "bottom" then
+				region.min[2] = math.min(Pointer.snap(value, CELL), region.max[2] - CELL)
+			else
+				region.max[2] = math.max(Pointer.snap(value, CELL), region.min[2] + CELL)
+			end
+			context.overlays()
+			context.redraw()
+		end,
+		act = function(action: string)
+			if action == "paste" then
+				local info = model.info
+				if not (info and info.clipboard) then
+					context.notice(Notice.text(function() return tr("terrain.actions.copy_region_first") end))
+					return
+				end
+				if model.mode ~= "Region" or not model.engaged then
+					selectRegion()
+				end
+				model.pasting = true
+				context.notice(Notice.text(function()
+					return tr("terrain.messages.click_terrain_place_copy_press_key_cancel", { key = StudioUI.I18n.key("Esc") })
+				end))
+				return
+			end
+			local region = model.region
+			if not region then
+				return
+			end
+			local reply = host.region(
+				action, region.min, region.max, nil, nil, model.brush.material,
+				if action == "replace" then model.brush.from else nil,
+				1, "X", action ~= "copy" and action ~= "cut"
+			)
+			if not reply.ok then
+				context.notice(Notice.failure(reply.error))
+			else
+				local answer = reply.value
+				if answer.status == "queued" then
+					model.jobs[answer.task] = { box = nil, message = function() return tr("terrain.labels.region_updated") end }
+					context.notice(Notice.text(function() return tr("terrain.labels.updating_region") end))
+				elseif answer.status == "copied" then
+					context.notice(Notice.text(function() return tr("terrain.messages.region_copied") end))
+				elseif answer.status == "edited" then
+					if action == "cut" then
+						context.notice(Notice.text(function() return tr("terrain.messages.region_copied") end))
+					else
+						context.notice(Notice.text(function() return tr("terrain.labels.region_updated") end))
+					end
+				else
+					Runtime.absurd(answer)
+				end
+			end
+			context.refreshInfo()
+			context.redraw()
+		end,
+		clear = function()
+			state.setRegion(nil, nil)
+			model.pasting = false
+			context.overlays()
+			context.redraw()
+		end,
+		clearAll = function(sure: boolean)
+			if not model.clearArmed and not sure then
+				model.clearArmed = true
+				clearAt = os.clock()
+				context.redraw()
+				return
+			end
+			model.clearArmed = false
+			local cleared = host.clear()
+			if cleared.ok then
+				context.notice(Notice.text(function() return tr("terrain.messages.terrain_cleared_use_undo_restore") end))
+			else
+				context.notice(Notice.failure(cleared.error))
+			end
+			context.refreshInfo()
+			context.redraw()
+		end,
+		tick = function()
+			if model.clearArmed and os.clock() - clearAt > CLEAR_WAIT then
+				model.clearArmed = false
+				context.redraw()
+			end
+		end,
+	})
+end
+
+return table.freeze(TerrainRegion)

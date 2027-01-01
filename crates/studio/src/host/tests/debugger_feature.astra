@@ -1,0 +1,195 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Debugger = require("@studio-internal/features/debugger/Debugger")
+local DebuggerHost = require("@studio-internal/host/generated/DebuggerHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+
+local Result = Runtime.Result
+
+local function unavailable(): Runtime.Err<DebuggerHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+local function refused(): Runtime.Err<DebuggerHost.Failure>
+	return Result.err({ kind = "Rejected", code = "failed", message = "the host said no", details = nil })
+end
+
+local frames: { DebuggerHost.Frame } = {
+	{ index = 0, name = "[C] error", kind = "c", line = 0 },
+	{ index = 1, name = "spin", kind = "lua", line = 12, id = 7, scriptName = "Spinner" },
+}
+local paused: DebuggerHost.Paused = { process = "Server", reason = "breakpoint", id = 7, line = 12, frames = frames }
+
+local running = false
+local canPause = true
+local stopped: { DebuggerHost.Paused } = {}
+local revision = 1
+local watches: { string } = {}
+local events: { DebuggerHost.DebugEvent } = {}
+local controlled: { string } = {}
+local refuseToggle = false
+
+local function state(): DebuggerHost.DebugState
+	return {
+		revision = revision,
+		enabled = true,
+		canPause = canPause,
+		exceptions = "uncaught",
+		watches = table.clone(watches),
+		breakpoints = { { uid = "s7", id = 7, line = 12, enabled = true } },
+		running = running,
+		debugging = running,
+		processes = if running then { "Server" } else {},
+		paused = table.clone(stopped),
+		pausing = {},
+	}
+end
+
+local host: DebuggerHost.Client = table.freeze({
+	state = function(): Runtime.Result<DebuggerHost.DebugState, DebuggerHost.Failure>
+		return Result.ok(state())
+	end,
+	poll = function(): Runtime.Result<DebuggerHost.Poll, DebuggerHost.Failure>
+		local sent = events
+		events = {}
+		return Result.ok({ revision = revision, events = sent })
+	end,
+	toggle = function(_: number, _: number): Runtime.Result<boolean, DebuggerHost.Failure>
+		if refuseToggle then
+			return refused()
+		end
+		revision += 1
+		return Result.ok(false)
+	end,
+	set = unavailable,
+	remove = unavailable,
+	clear = unavailable,
+	enableAll = unavailable,
+	shift = unavailable,
+	setExceptions = unavailable,
+	setEnabled = unavailable,
+	setWatches = function(list: { string }): Runtime.Result<Runtime.Unit, DebuggerHost.Failure>
+		watches = table.clone(list)
+		revision += 1
+		return Result.ok(Result.unit)
+	end,
+	control = function(op: DebuggerHost.Control, process: string?): Runtime.Result<boolean, DebuggerHost.Failure>
+		table.insert(controlled, `{op}:{process or "-"}`)
+		return Result.ok(true)
+	end,
+	stack = unavailable,
+	scopes = function(_: string, frame: number): Runtime.Result<{ DebuggerHost.Scope }, DebuggerHost.Failure>
+		assert(frame == 1, `the first script frame is looked at ({frame})`)
+		return Result.ok({ { name = "Locals", reference = 10, count = 2 }, { name = "Upvalues", reference = 11, count = 1 } })
+	end,
+	variables = function(_: string, reference: number): Runtime.Result<{ DebuggerHost.Variable }, DebuggerHost.Failure>
+		if reference == 10 then
+			return Result.ok({
+				{ name = "speed", type = "number", value = "4", reference = 0 },
+				{ name = "part", type = "Instance", value = "Spinner", reference = 20 },
+			})
+		end
+		return refused()
+	end,
+	evaluate = function(_: string, _: number, expression: string): Runtime.Result<DebuggerHost.Shown, DebuggerHost.Failure>
+		return Result.ok({ type = "number", value = `{#expression}`, reference = 0 })
+	end,
+})
+
+local said: { Notice.Notice } = {}
+local opened: { string } = {}
+local marked: { string } = {}
+local revealed = 0
+local commands = Commands.registry()
+local scope = Runtime.Scope.new("debugger spec")
+local region = Invalidate.coordinator().region("shell")
+local built = Debugger.layer.build({
+	host = host,
+	commands = commands,
+	region = region,
+	shell = {
+		now = function() return 0 end,
+		running = function() return running end,
+		building = function() return false end,
+		breakpointsChanged = function() end,
+		editBreakpoint = function(_: number, _: Debugger.Mark?) end,
+		setPaused = function(id: number?, line: number?, _: boolean?)
+			table.insert(marked, if id and line then `{id}:{line}` else "none")
+		end,
+		goTo = function(id: number, line: number) table.insert(opened, `{id}:{line}`) end,
+		reveal = function() revealed += 1 end,
+		say = function(notice: Notice.Notice) table.insert(said, notice) end,
+		startPlaytest = function(_: boolean) end,
+		stopPlaytest = function() end,
+		copy = function(_: string) end,
+		toast = function(_: string) end,
+	},
+}, scope)
+local debugger = built.service
+local start = built.start
+assert(start and start().ok, "the debugger starts")
+
+assert(debugger.breakpointsFor(7)[12] and debugger.breakpointsFor(7)[12].enabled, "the seed reads the breakpoints")
+assert(#said == 0, "a quiet seed says nothing")
+
+assert(not commands.run("debugger.stepOver", "test", nil), "no step while nothing is paused")
+assert(not debugger.onKey({ key = "F10" }), "F10 goes on to others")
+local nothing = debugger.evaluate("speed")
+assert(not nothing.ok and nothing.error.kind == "NotPaused", "nothing to evaluate in")
+debugger.run("debugger.evaluate", "speed")
+local entry = debugger.panel().console[1].entry
+assert(entry.error ~= nil and entry.result == nil, "the console says nothing is paused")
+
+running = true
+stopped = { paused }
+events = { { event = "paused", paused = paused } }
+debugger.tick()
+assert(debugger.isPaused(), "paused")
+assert(debugger.state.get().frame == 1, "the first frame that is a script")
+assert(opened[#opened] == "7:12", `its script opens at the line ({opened[#opened]})`)
+assert(marked[#marked] == "7:12", "the editor marks the paused line")
+assert(revealed == 1, "the panel comes forward")
+assert(#said == 1 and said[1].severity == "info", "a line in Output says where it stopped")
+local panel = debugger.panel()
+assert(#panel.variables == 4, `Locals is open with its two variables, Upvalues closed ({#panel.variables})`)
+assert(debugger.ribbon().paused, "the ribbon shows the pause")
+
+assert(commands.run("debugger.stepOver", "test", nil), "a step while paused")
+assert(debugger.onKey({ key = "F10" }), "F10 steps while paused")
+assert(debugger.onKey({ key = "F11", shift = true }), "Shift+F11 steps out")
+assert(table.concat(controlled, ",") == "stepOver:Server,stepOver:Server,stepOut:Server", table.concat(controlled, ","))
+assert(not debugger.onKey({ key = "F10", ctrl = true }), "Ctrl+F10 is not a step")
+
+debugger.toggleRow("scope:Upvalues", 11)
+local rows = debugger.panel().variables
+local problem = rows[#rows]
+assert(problem.kind == "more" and problem.name == "the host said no", `a scope the host cannot open says why ({problem.name})`)
+
+debugger.run("debugger.addWatch", "  speed * 2 ")
+assert(watches[1] == "speed * 2", "the trimmed expression is watched")
+local watched = debugger.panel().watches[1]
+assert(watched.value == "9" and debugger.panel().tab == "watch", "its value, on the Watch tab")
+
+refuseToggle = true
+debugger.run("debugger.toggleBreakpoint", { id = 7, line = 12 })
+local last = said[#said]
+assert(last.severity == "error" and last.text == "the host said no", `the refusal is said ({last.text})`)
+assert(not commands.run("debugger.toggleBreakpoint", "test", { id = "7" }), "a malformed line is refused")
+
+stopped = {}
+events = { { event = "continued", process = "Server" } }
+debugger.tick()
+assert(not debugger.isPaused() and #debugger.panel().variables == 0, "nothing paused, no values")
+assert(marked[#marked] == "none", "the editor's paused line is cleared")
+
+assert(commands.run("debugger.pause", "test", nil), "a run is asked to pause")
+canPause = false
+revision += 1
+debugger.tick()
+assert(not debugger.canPause() and not debugger.ribbon().canPause, "the ribbon learns of it")
+assert(not commands.run("debugger.pause", "test", nil), "no pause where nothing can stop")
+
+scope:close()
+print("debugger feature: cases passed")

@@ -1,0 +1,294 @@
+--!strict
+
+local Time = game:GetService("Time")
+
+local Astrux = require("@asterune/astrux")
+local UI = require(script.Parent.Parent:WaitForChild("AsteruneUI"))
+local Window = require(script.Parent:WaitForChild("ExplorerWindow"))
+
+local t = UI.tokens
+
+type DevTools = {
+	read creatableClasses: () -> { string },
+	read classInfo: (string) -> { read service: boolean }?,
+	read saveInstance: (Instance, string) -> (string, number),
+}
+local Dev = AstDev :: DevTools
+
+local Menu = {}
+
+local WIDTH = 200
+local HEADER = 26
+local ROW = 28
+local PAD = t.space.xs
+local INSET = t.space.md
+
+local LIST_ROWS = 8
+local LIST_FIELD = t.size.sm
+
+export type Action = {
+	id: string,
+	label: string,
+	danger: boolean?,
+	run: () -> (),
+}
+
+local function row(key: string, y: number, label: string, danger: boolean?, run: () -> ()): UI.Element
+	return UI.Button({
+		key = key,
+		Name = key,
+		Position = UDim2.fromOffset(0, y),
+		Size = UDim2.new(1, 0, 0, ROW),
+
+		kind = "ghost",
+		CornerRadius = 0,
+		TextSize = t.type.caption,
+		FontWeight = t.font.regular,
+		Text = label,
+		TextColor = if danger then t.color.danger else t.color.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		onActivated = run,
+		children = { UI.inset({ left = INSET, right = INSET }) },
+	})
+end
+
+local function card(title: string, height: number, children: { UI.Element }): UI.Element
+	local lifted: { UI.Element } = {
+
+		UI.shadow("raised"),
+		UI.Text({
+			key = "title",
+			Name = "MenuTitle",
+			Position = UDim2.fromOffset(INSET, 0),
+			Size = UDim2.new(1, -INSET * 2, 0, HEADER),
+			Text = title,
+			TextSize = t.type.micro,
+			FontWeight = t.font.semibold,
+			TextColor = t.color.textMuted,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}),
+	}
+	for _, child in children do
+		lifted[#lifted + 1] = child
+	end
+	return UI.Surface({
+		Name = "ExplorerMenu",
+		Size = UDim2.fromOffset(WIDTH, height),
+		BackgroundColor = t.color.surfaceRaised,
+		CornerRadius = t.radius.panel,
+
+		ClipsDescendants = true,
+		children = { lifted },
+	})
+end
+
+local CLASS_LIST_HEIGHT = HEADER + LIST_FIELD + PAD * 2 + LIST_ROWS * ROW + PAD
+
+export type ClassListProps = {
+	read classes: { string },
+	read insert: (string) -> (),
+}
+
+local ClassList = Astrux.component<<ClassListProps>>("ClassList", function(self)
+	local boxRef = Astrux.ref<<TextBox>>()
+	local query = self.state("")
+	self.scope:connect(Time.Render, function()
+		local box = boxRef.current
+		if box then
+			query.set(box.Text)
+		end
+	end)
+
+	return function(props: ClassListProps)
+		local filter = query.get()
+
+
+		local classes: { string } = props.classes
+		local found: { string } = classes
+		if filter ~= "" then
+			local needle = string.lower(filter)
+			found = {}
+			for _, name in classes do
+				if string.find(string.lower(name), needle, 1, true) then
+					found[#found + 1] = name
+				end
+			end
+		end
+
+		local rows: { UI.Element } = {}
+		for index, name in found do
+			rows[index] = row(name, (index - 1) * ROW, name, false, function()
+				props.insert(name)
+			end)
+		end
+
+		return card("Insert child", CLASS_LIST_HEIGHT, {
+			UI.Field({
+				key = "filter",
+				Name = "InsertFilter",
+				placeholder = "Class name",
+				Position = UDim2.fromOffset(PAD * 2, HEADER),
+				Size = UDim2.new(1, -PAD * 4, 0, LIST_FIELD),
+				onSubmit = function()
+					if #found == 1 then
+						props.insert(found[1])
+					end
+				end,
+				boxProps = { [Astrux.Ref] = boxRef, TextSize = t.type.caption },
+			}),
+			UI.ScrollArea({
+				key = "list",
+				Name = "InsertClasses",
+				Position = UDim2.fromOffset(0, HEADER + LIST_FIELD + PAD * 2),
+				Size = UDim2.new(1, 0, 0, LIST_ROWS * ROW),
+				CanvasSize = UDim2.fromOffset(0, #found * ROW),
+				ground = t.color.surfaceRaised,
+				children = { rows },
+			}),
+		})
+	end
+end)
+
+export type MenuProps = {
+	instance: Instance,
+	anchor: Instance,
+
+	onExpandAll: () -> (),
+	onCollapseAll: () -> (),
+	onStatus: (message: string) -> (),
+	onSelect: (instance: Instance) -> (),
+	onChanged: () -> (),
+}
+
+local function fileName(instance: Instance): string
+	local safe = string.gsub(instance.Name, "[^%w%-%._ ]", "_")
+	if safe == "" then
+		safe = instance.ClassName
+	end
+	return safe .. ".astx"
+end
+
+local function openClassList(props: MenuProps)
+	UI.openPopover(Window.LAYER, {
+		anchor = props.anchor,
+		size = Vector2.new(WIDTH, CLASS_LIST_HEIGHT),
+		render = function(): UI.Element
+			return ClassList({
+					classes = Dev.creatableClasses(),
+					insert = function(className: string)
+						local ok, child = pcall(function()
+							local made = Instance.new(className)
+							made.Parent = props.instance
+							return made
+						end)
+						UI.closePopover(Window.LAYER)
+						if ok then
+							props.onExpandAll()
+							props.onSelect(child)
+							props.onStatus(`inserted a {className}`)
+						else
+							props.onStatus(`cannot insert a {className}: {child}`)
+						end
+						props.onChanged()
+					end,
+			})
+		end,
+	})
+end
+
+function Menu.actions(props: MenuProps): { Action }
+	local instance = props.instance
+	local info = Dev.classInfo(instance.ClassName)
+	local service = info ~= nil and info.service == true
+	local actions: { Action } = {}
+
+	actions[#actions + 1] = {
+		id = "Save",
+		label = "Save as .astx",
+		run = function()
+			local ok, first, second = pcall(Dev.saveInstance, instance, fileName(instance))
+			if ok then
+				props.onStatus(`saved {second} bytes to {first}`)
+			else
+				props.onStatus(`save failed: {first}`)
+			end
+		end,
+	}
+	actions[#actions + 1] = {
+		id = "Insert",
+		label = "Insert child…",
+		run = function()
+			openClassList(props)
+		end,
+	}
+	actions[#actions + 1] = {
+		id = "Print",
+		label = "Print full name",
+		run = function()
+			print(instance:GetFullName())
+			props.onStatus(instance:GetFullName())
+		end,
+	}
+	actions[#actions + 1] = { id = "Expand", label = "Expand branch", run = props.onExpandAll }
+	actions[#actions + 1] = { id = "Collapse", label = "Collapse branch", run = props.onCollapseAll }
+
+	if not service then
+		actions[#actions + 1] = {
+			id = "Duplicate",
+			label = "Duplicate",
+			run = function()
+				local ok, clone = pcall(function()
+					local made = instance:Clone()
+					made.Parent = instance.Parent
+					return made
+				end)
+				if ok then
+					props.onSelect(clone)
+					props.onStatus(`duplicated {instance.Name}`)
+				else
+					props.onStatus(`cannot duplicate: {clone}`)
+				end
+				props.onChanged()
+			end,
+		}
+		actions[#actions + 1] = {
+			id = "Delete",
+			label = "Delete",
+			danger = true,
+			run = function()
+				local name = instance.Name
+				local ok, err = pcall(function()
+					instance:Destroy()
+				end)
+				props.onStatus(if ok then `deleted {name}` else `cannot delete: {err}`)
+				props.onChanged()
+			end,
+		}
+	end
+	return actions
+end
+
+function Menu.height(actionCount: number): number
+	return HEADER + actionCount * ROW + PAD
+end
+
+function Menu.open(props: MenuProps)
+	local actions = Menu.actions(props)
+	local height = Menu.height(#actions)
+	UI.openPopover(Window.LAYER, {
+		anchor = props.anchor,
+		size = Vector2.new(WIDTH, height),
+		render = function(): UI.Element
+			local rows: { UI.Element } = {}
+			for index, action in actions do
+				rows[index] = row(action.id, HEADER + (index - 1) * ROW, action.label, action.danger, function()
+					UI.closePopover(Window.LAYER)
+					action.run()
+				end)
+			end
+			return card(props.instance.Name, height, rows)
+		end,
+	})
+end
+
+return Menu

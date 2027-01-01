@@ -1,0 +1,200 @@
+--!strict
+
+local TasksHost = require("@studio-internal/host/generated/TasksHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+
+local TasksState = {}
+
+type TaskId = TasksHost.TaskId
+type TaskRow = TasksHost.TaskRow
+type Snapshot = TasksHost.Snapshot
+
+local SHOW_AFTER = 0.3
+
+export type Reader = {
+	read snapshot: () -> Snapshot,
+	read find: (id: TaskId) -> TaskRow?,
+	read clock: () -> number,
+	read revision: () -> number,
+	read elapsed: (row: TaskRow) -> number,
+	read shown: (row: TaskRow) -> boolean,
+	read busy: () -> boolean,
+	read isCancellable: (id: TaskId) -> boolean,
+}
+
+export type Slice = {
+	read reader: Reader,
+	read seed: (snapshot: Snapshot) -> (),
+	read replace: (snapshot: Snapshot) -> { TaskRow },
+	read tick: (seconds: number) -> boolean,
+}
+
+local EMPTY: Snapshot = table.freeze({
+	live = table.freeze({}),
+	finished = table.freeze({}),
+	taskbar = table.freeze({ state = "none" }),
+})
+
+local function finished(state: TasksHost.TaskState): boolean
+	return state == "done" or state == "failed" or state == "cancelled"
+end
+
+local function equal(a: unknown, b: unknown): boolean
+	if a == b then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" then
+		return false
+	end
+	for key, value in a do
+		if not equal(value, b[key]) then
+			return false
+		end
+	end
+	for key in b do
+		if a[key] == nil then
+			return false
+		end
+	end
+	return true
+end
+
+local function reuse(before: { [TaskId]: TaskRow }, next: { TaskRow }): { TaskRow }
+	local out: { TaskRow } = table.create(#next)
+	for index, row in next do
+		local old = before[row.id]
+		out[index] = if old and equal(old, row) then old else row
+	end
+	return table.freeze(out)
+end
+
+function TasksState.create(region: Invalidate.Region): Slice
+	local snapshot = EMPTY
+	local byId: { [TaskId]: TaskRow } = {}
+	local known: { [TaskId]: TasksHost.TaskState } = {}
+	local primed = false
+	local clock = 0
+	local receivedAt = 0
+	local lastSecond = 0
+	local revision = 0
+
+	local function mark()
+		revision += 1
+		region.mark()
+	end
+
+	local function index(next: Snapshot)
+		local rows: { [TaskId]: TaskRow } = {}
+		for _, row in next.live do
+			rows[row.id] = row
+		end
+		for _, row in next.finished do
+			rows[row.id] = row
+		end
+		byId = rows
+	end
+
+	local function elapsed(row: TaskRow): number
+		if finished(row.state) then
+			return row.elapsed
+		end
+		return row.elapsed + math.max(0, clock - receivedAt)
+	end
+
+	local function shown(row: TaskRow): boolean
+		return row.state ~= "running" or row.progress ~= nil or elapsed(row) >= SHOW_AFTER
+	end
+
+	local function take(next: Snapshot): { TaskRow }
+		local kept = table.freeze({
+			live = reuse(byId, next.live),
+			finished = reuse(byId, next.finished),
+			taskbar = next.taskbar,
+		})
+		local ended: { TaskRow } = {}
+		local present: { [TaskId]: true } = {}
+		for _, row in kept.live do
+			present[row.id] = true
+			known[row.id] = row.state
+		end
+		for _, row in kept.finished do
+			present[row.id] = true
+			local before = known[row.id]
+			known[row.id] = row.state
+			if before ~= row.state and (before ~= nil or primed) then
+				table.insert(ended, row)
+			end
+		end
+		for id in known do
+			if not present[id] then
+				known[id] = nil
+			end
+		end
+		snapshot = kept
+		receivedAt = clock
+		index(kept)
+		mark()
+		return ended
+	end
+
+	local reader: Reader = table.freeze({
+		snapshot = function(): Snapshot
+			return snapshot
+		end,
+		find = function(id: TaskId): TaskRow?
+			return byId[id]
+		end,
+		clock = function(): number
+			return clock
+		end,
+		revision = function(): number
+			return revision
+		end,
+		elapsed = elapsed,
+		shown = shown,
+		busy = function(): boolean
+			for _, row in snapshot.live do
+				if row.state == "running" or row.state == "committing" or row.state == "cancelling" then
+					return true
+				end
+			end
+			return false
+		end,
+		isCancellable = function(id: TaskId): boolean
+			local row = byId[id]
+			return row ~= nil and row.cancellable
+		end,
+	})
+
+	return table.freeze({
+		reader = reader,
+		seed = function(first: Snapshot)
+			take(first)
+			primed = true
+		end,
+		replace = function(next: Snapshot): { TaskRow }
+			local ended = take(next)
+			primed = true
+			return ended
+		end,
+		tick = function(seconds: number): boolean
+			clock += seconds
+			local changed = false
+			for _, row in snapshot.live do
+				if row.state == "running" and row.progress == nil and elapsed(row) < SHOW_AFTER then
+					changed = true
+				end
+			end
+			if #snapshot.live > 0 and clock - lastSecond >= 1 then
+				lastSecond = clock
+				changed = true
+			end
+			if changed then
+				mark()
+			end
+			return changed
+		end,
+	})
+end
+
+return table.freeze(TasksState)

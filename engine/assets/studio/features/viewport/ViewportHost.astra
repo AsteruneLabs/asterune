@@ -1,0 +1,196 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local UI = require("@studio-internal/ui/StudioUI")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local tr = UI.tr
+
+local t = UI.tokens
+local UIService = game:GetService("UI")
+
+local FLY_KEYS: { [Enum.KeyCode]: boolean } = {
+	[Enum.KeyCode.Up] = true,
+	[Enum.KeyCode.Down] = true,
+	[Enum.KeyCode.Left] = true,
+	[Enum.KeyCode.Right] = true,
+	[Enum.KeyCode.Space] = true,
+}
+
+local ViewportHost = {}
+
+export type Insert = { read kind: "recipe" | "class" | "scene", read id: string, read gui: boolean? }
+export type Props = {
+	read key: string?,
+	read occupied: boolean?,
+	read opening: boolean?,
+	read placeholder: string?,
+	read Position: UDim2?,
+	read Size: UDim2?,
+	read layers: { Astrux.Element? }?,
+	read onPress: ((number, number) -> ())?,
+	read onPointerMoved: ((number, number) -> ())?,
+	read onRelease: (() -> ())?,
+	read onTab: (() -> boolean)?,
+	read onAssetDrop: ((DragDrop.Payload) -> ())?,
+	read onInsertDrop: ((Insert) -> ())?,
+}
+
+ViewportHost.NAME = "EngineViewport"
+
+local DROPPED_ON_OBJECTS = { material = true, image = true }
+
+function ViewportHost.takesAsset(payload: DragDrop.Payload): boolean
+	return type(payload.contentId) == "string"
+		and string.sub(payload.contentId, 1, 8) == "asset://"
+		and DROPPED_ON_OBJECTS[payload.assetKind or ""] == true
+end
+
+local function insertOf(payload: unknown): Insert?
+	if type(payload) ~= "table" or payload.kind ~= "insert" then
+		return nil
+	end
+	local entry = payload.entry
+	if type(entry) ~= "table" then
+		return nil
+	end
+	local kind, id, gui = entry.kind, entry.id, entry.gui
+	if (kind == "recipe" or kind == "class" or kind == "scene") and type(id) == "string" then
+		return { kind = kind, id = id, gui = gui == true }
+	end
+	return nil
+end
+
+local OPENING_QUIET = 0.5
+
+local Opening = Astrux.component<<{ read key: string? }>>("ViewportHost.Opening", function(self)
+	local slow = self.state(false)
+	self.watch(function()
+		return true
+	end, function(_, scope)
+		local waiting = task.delay(OPENING_QUIET, function()
+			slow.set(true)
+		end)
+		scope:add(function() task.cancel(waiting) end)
+	end)
+
+	return function()
+		return UI.Frame({
+			Name = "Opening",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			CatchesPointer = false,
+			children = if slow.get()
+				then {
+					UI.stack({ flow = "row", gap = 10, align = "center", justify = "center" }),
+					UI.Spinner({ key = "spin", LayoutOrder = 1, size = 16 }),
+					UI.Text({
+						key = "label",
+						LayoutOrder = 2,
+						Text = tr("shell.labels.preparing_3d_view"),
+						TextColor = t.color.textMuted,
+						AutomaticSize = Enum.AutomaticSize.XY,
+					}),
+				}
+				else {},
+		})
+	end
+end)
+
+ViewportHost.ViewportHost = Astrux.component<<Props>>("ViewportHost", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local function accepts(payload: DragDrop.Payload): boolean
+		local props = self.props()
+		if props.occupied ~= true then
+			return false
+		end
+		if payload.kind == "content" then
+			return props.onAssetDrop ~= nil and ViewportHost.takesAsset(payload)
+		end
+		return props.onInsertDrop ~= nil and insertOf(payload) ~= nil
+	end
+
+	local function drop(payload: DragDrop.Payload)
+		local props = self.props()
+		if payload.kind == "content" then
+			local onAsset = props.onAssetDrop
+			if onAsset then
+				onAsset(payload)
+			end
+		else
+			local onInsert = props.onInsertDrop
+			local entry = insertOf(payload)
+			if entry and onInsert then
+				onInsert(entry)
+			end
+		end
+	end
+
+	self.watch(function()
+		return hostRef.current
+	end, function(host, scope)
+		if host then
+			DragDrop.registerTarget(scope, host, accepts, drop, nil, function(payload: DragDrop.Payload): string?
+				if payload.kind ~= "content" then
+					return tr("shell.drop.place_here")
+				end
+				return if payload.assetKind == "material" then tr("shell.drop.apply_to_object") else tr("shell.drop.use_on_object")
+			end)
+		end
+	end)
+
+	return function(props: Props)
+		local occupied = props.occupied == true
+		local children: { Astrux.Element? } = {
+			if occupied then nil
+				elseif props.opening then Opening({ key = "opening" })
+				else EmptyState.EmptyState({
+					key = "empty",
+					Name = "Empty",
+					icon = "layout",
+					title = props.placeholder or tr("shell.labels.no_document_open"),
+				}),
+		}
+		for _, child in (props.layers or {}) do
+			children[#children + 1] = child
+		end
+
+		return UI.Pressable({
+			Name = ViewportHost.NAME,
+			Position = props.Position,
+			Size = props.Size or UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.canvas,
+			BackgroundTransparency = if occupied then 1 else 0,
+			Active = true,
+			CatchesPointer = true,
+			FocusScope = Enum.FocusScope.Region,
+			AccessibleName = tr("shell.labels.viewport"),
+			AccessibleDescription = tr("shell.messages.viewport_keys"),
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				local host = hostRef.current
+				if host and UIService.FocusedObject ~= host then
+					UIService.FocusedObject = host
+				end
+				local onPress = props.onPress
+				if onPress then
+					onPress(x, y)
+				end
+			end,
+			[Astrux.Event.KeyDown] = function(key: Enum.KeyCode, modifiers: UI.KeyModifiers): boolean
+				local held = UIService.FocusedObject ~= nil and UIService.FocusedObject == hostRef.current
+				if key == Enum.KeyCode.Tab then
+					local onTab = props.onTab
+					return held and not modifiers.Ctrl and not modifiers.Shift and not modifiers.Alt
+						and onTab ~= nil and onTab()
+				end
+				return FLY_KEYS[key] == true and not modifiers.Ctrl and held
+			end,
+			[Astrux.Event.PointerMoved] = props.onPointerMoved,
+			[Astrux.Event.Released] = props.onRelease,
+			[Astrux.Ref] = hostRef,
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(ViewportHost)

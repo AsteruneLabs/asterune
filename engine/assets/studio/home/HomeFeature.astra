@@ -1,0 +1,187 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local I18n = require("@studio-internal/i18n/I18n")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local Updates = require("@studio-internal/features/updates/Updates")
+local HomeCommands = require("./HomeCommands")
+local HomeCreate = require("./HomeCreate")
+local HomeError = require("./HomeError")
+local HomeLeaving = require("./HomeLeaving")
+local HomeNotices = require("./HomeNotices")
+local HomeProjectNames = require("./HomeProjectNames")
+local HomeProjects = require("./HomeProjects")
+local HomeSetup = require("./HomeSetup")
+local HomeState = require("./HomeState")
+
+export type Requires = {
+	read host: HomeHost.Client,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read dismissPopover: () -> boolean,
+	read copy: (string) -> (),
+	read relocalize: () -> (),
+	read updates: Updates.Service?,
+}
+
+export type Service = {
+	read state: HomeState.Reader,
+	read refresh: () -> (),
+	read openPath: (string) -> (),
+	read showCollaborate: () -> (),
+}
+
+local HomeFeature = {}
+
+local function versionText(data: HomeHost.State): string
+	local build = data.build
+	local lines = {
+		`Asterune Studio {data.version}{if data.channel then ` ({data.channel})` else ""}`,
+		`Engine {build.engine}`,
+		`Platform: {build.os} {build.arch}`,
+		`Build: {build.profile}`,
+	}
+	if build.executable then
+		lines[#lines + 1] = `Executable: {build.executable}`
+	end
+	return table.concat(lines, "\n")
+end
+
+HomeFeature.layer = Runtime.Layer.make("home", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = HomeState.create(deps.region)
+	local commands, host = deps.commands, deps.host
+	local notices = HomeNotices.layer.build({ state = state }, scope).service
+	local leaving = HomeLeaving.layer.build({ host = host, state = state, commands = commands, notices = notices }, scope).service
+	local create = HomeCreate.layer.build({
+		host = host, state = state, commands = commands, notices = notices, open = leaving.open,
+	}, scope).service
+	local projects = HomeProjects.layer.build({
+		host = host, state = state, commands = commands, notices = notices, copy = deps.copy,
+		directoryChanged = create.setLocation,
+	}, scope).service
+	local names = HomeProjectNames.layer.build({
+		host = host, state = state, commands = commands, notices = notices, projects = projects,
+	}, scope).service
+	local setup = HomeSetup.layer.build({
+		host = host, state = state, commands = commands, notices = notices,
+		adopt = state.replace, relocalize = deps.relocalize,
+	}, scope).service
+
+	local function setPage(page: HomeState.Page)
+		state.setPage(page)
+		notices.dismiss()
+	end
+
+	local register = HomeCommands.inScope(scope, commands, state.reader)
+	register("home.escape", I18n.mark("common.actions.cancel"), Commands.nothing, function()
+		if deps.dismissPopover() or setup.isOpen() then
+			return
+		end
+		local snapshot = state.reader.get()
+		if snapshot.news then
+			state.setNews(nil)
+		elseif snapshot.dialog then
+			names.dismiss()
+		elseif snapshot.create.kind ~= "closed" then
+			create.dismiss()
+		else
+			notices.dismiss()
+		end
+	end)
+	register("home.search", I18n.mark("home.pages.projects"), Commands.nothing, function()
+		setPage("projects")
+		state.focusSearch()
+	end)
+	register("home.projects", I18n.mark("home.pages.projects"), Commands.nothing, function()
+		setPage("projects")
+	end)
+	register("home.learn", I18n.mark("home.pages.learn"), Commands.nothing, function()
+		setPage("learn")
+	end)
+	register("home.collaborate", I18n.mark("collaborate.labels.collaborate"), Commands.nothing, function()
+		setPage("collaborate")
+	end)
+	register("home.copyVersion", I18n.mark("home.messages.version_copied"), Commands.nothing, function()
+		deps.copy(versionText(state.reader.get().data))
+		notices.toast(I18n.mark("home.messages.version_copied"), nil, "info")
+	end)
+	register("home.link.soon", I18n.mark("home.messages.link_soon"), HomeCommands.text, function(name: string)
+		notices.toast(I18n.mark("home.messages.link_soon"), { name = name }, "info")
+	end)
+	register("home.dismissNotice", I18n.mark("common.actions.cancel"), Commands.nothing, notices.dismiss)
+	register("home.news.close", I18n.mark("common.actions.close"), Commands.nothing, function()
+		state.setNews(nil)
+	end)
+
+	host.onKey(scope, function(event: HomeHost.Key)
+		if not event.pressed or event.repeated or setup.isOpen() then
+			return
+		end
+		local snapshot = state.reader.get()
+		local ctrl = event.ctrl or event.meta
+		if event.key == "Escape" then
+			commands.run("home.escape", "shortcut")
+		elseif ctrl and not event.alt and not snapshot.dialog then
+			if event.key == "KeyN" then
+				commands.run("home.new", "shortcut")
+			elseif event.key == "KeyO" and not event.shift then
+				commands.run("home.open", "shortcut")
+			elseif event.key == "KeyF" and snapshot.create.kind == "closed" then
+				commands.run("home.search", "shortcut")
+			end
+		elseif (event.key == "Enter" or event.key == "NumpadEnter") and not ctrl and not event.consumed
+			and not snapshot.dialog and snapshot.create.kind == "closed" and snapshot.page == "projects"
+		then
+			commands.run("home.openRecent", "shortcut", snapshot.selected)
+		end
+	end)
+
+	local function start(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+		local answer = host.state()
+		if answer.ok then
+			projects.adopt(answer.value)
+			notices.seed(answer.value.notice)
+			local news = if deps.updates then deps.updates.whatsNew() else nil
+			if news and deps.updates and not answer.value.notice then
+				if news.rolledBackFrom then
+					notices.warning(I18n.mark("updates.news.rolled_back"), { version = news.rolledBackFrom })
+				else
+					state.setNews(table.freeze({ version = news.to, notes = news.notes, notesUrl = news.notesUrl }))
+				end
+				deps.updates.seenWhatsNew()
+			end
+			setup.begin(answer.value)
+			local upgrade = answer.value.upgrade
+			if upgrade then
+				leaving.openPath(upgrade)
+			end
+			if answer.value.newProject then
+				commands.run("home.new", "view")
+			end
+		else
+			notices.failure(HomeError.host(I18n.mark("home.errors.could_not_open"))(answer.error))
+		end
+		return Runtime.Result.ok(Runtime.unit)
+	end
+
+	return {
+		start = start,
+		service = table.freeze({
+			state = state.reader,
+			refresh = function()
+				if not state.reader.isOpening() then
+					projects.refresh()
+					create.refresh()
+				end
+			end,
+			openPath = leaving.openPath,
+			showCollaborate = function()
+				setPage("collaborate")
+			end,
+		}),
+	}
+end)
+
+return table.freeze(HomeFeature)

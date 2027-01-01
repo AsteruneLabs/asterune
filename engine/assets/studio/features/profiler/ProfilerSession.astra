@@ -1,0 +1,322 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local IslandUI = require("@studio-internal/ui/Island")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local ProfilerSettings = require("./ProfilerSettings")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local tr = I18n.tr
+
+local ProfilerSession = {}
+
+type Model = ProfilerModel.Model
+type Settings = ProfilerModel.Settings
+type Control = ProfilerModel.Control
+
+export type Session = {
+	read island: ProfilerModel.Island,
+	read model: Model,
+	read settings: () -> Settings,
+	read replaceSettings: (next: Settings) -> (),
+	read control: () -> Control,
+	read redraw: () -> (),
+	read changed: () -> (),
+	read persist: () -> (),
+	read sendControl: (recording: boolean?) -> (),
+	read adopt: (answer: Runtime.Result<Control, ProfilerHost.Failure>) -> (),
+	read request: () -> ProfilerModel.Request,
+	read poll: () -> (),
+	read forgetView: () -> (),
+	read shownTimeline: () -> ProfilerModel.Timeline?,
+	read openSet: () -> { [string]: boolean },
+	read tick: (showing: boolean) -> (),
+	read measure: (size: Vector2) -> (),
+}
+
+local BAR_PITCH = 4
+
+local IDLE: Control = table.freeze({
+	recording = false,
+	astra = true,
+	scopes = true,
+	intervalUs = 250,
+	history = 120,
+	revision = 0,
+})
+
+function ProfilerSession.create(deps: ProfilerModel.Requires): Session
+	local host, shell = deps.host, deps.shell
+	local island: ProfilerModel.Island = IslandUI.redraw()
+	local settings = ProfilerSettings.defaults()
+	local control: Control = IDLE
+
+	local model: Model = {
+		snapshot = nil,
+		problem = nil,
+		source = nil,
+		baseline = nil,
+		follow = true,
+		window = nil,
+		selection = nil,
+		frame = nil,
+		openTracks = { update = true },
+		openCalls = { ["top-down"] = {}, ["bottom-up"] = {} },
+		seeded = { ["top-down"] = false, ["bottom-up"] = false },
+		focus = nil,
+		query = "",
+		size = Vector2.zero,
+		graphWidth = 0,
+		dirty = true,
+		lastPoll = -math.huge,
+		lastProbe = -math.huge,
+		seen = 0,
+		captures = nil,
+		notice = nil,
+		showing = false,
+		hovered = false,
+	}
+
+	local function redraw()
+		island.draw()
+	end
+
+	local function changed()
+		model.dirty = true
+	end
+
+	local function adopt(answer: Runtime.Result<Control, ProfilerHost.Failure>)
+		local was = control.recording
+		if answer.ok then
+			control = answer.value
+		end
+		if control.recording ~= was then
+			deps.region.mark()
+		end
+	end
+
+	local function sendControl(recording: boolean?)
+		adopt(host.configure(recording, settings.astra, settings.scopes, settings.intervalUs, settings.historySeconds))
+	end
+
+	local function refreshControl()
+		local fresh = host.state()
+		if fresh.ok then
+			control = fresh.value
+		end
+	end
+
+	local function openSet(): { [string]: boolean }
+		return if settings.detail == "breakdown" then model.openTracks else model.openCalls[settings.mode]
+	end
+
+	local function openKeys(): { string }
+		local keys = {}
+		for key, open in openSet() do
+			if open then
+				table.insert(keys, key)
+			end
+		end
+		table.sort(keys)
+		return keys
+	end
+
+	local function request(): ProfilerModel.Request
+		local window = model.window
+		return {
+			source = model.source,
+			view = {
+				follow = model.follow or window == nil,
+				seconds = settings.windowSeconds,
+				from = if window then window.from else nil,
+				to = if window then window.to else nil,
+				buckets = math.max(math.floor(model.graphWidth / BAR_PITCH), 16),
+				metric = settings.metric,
+				after = if settings.pauseOnHitch then model.seen else nil,
+				budgetMs = 1000 / settings.budgetFps,
+				hitchFactor = settings.hitchFactor,
+				overview = if settings.overview then math.clamp(math.floor(model.graphWidth / 3), 16, 600) else 0,
+			},
+			selection = model.selection,
+			frame = model.frame,
+			detail = {
+				kind = settings.detail,
+				open = openKeys(),
+				mode = settings.mode,
+				sort = settings.sort,
+				query = model.query,
+				focus = model.focus,
+				expandHot = settings.detail == "calltree" and not model.seeded[settings.mode],
+				expandAll = false,
+				limit = nil,
+				buckets = math.clamp(math.floor(model.size.X / 10), 24, 160),
+			},
+			baseline = model.baseline,
+		}
+	end
+
+	local function catchHitch(answer: ProfilerModel.Panel)
+		local timeline = answer.timeline
+		if not (timeline and model.follow) then
+			return
+		end
+		local first = model.seen == 0
+		model.seen = timeline.to
+		local caught = timeline.newHitch
+		if not (caught and settings.pauseOnHitch and not first) then
+			return
+		end
+		local oldest = timeline.first or timeline.from
+		local newest = timeline.last or timeline.to
+		local span = timeline.to - timeline.from
+		local from = math.clamp(math.min(timeline.from, caught.seq), oldest, math.max(newest - span, oldest))
+		model.follow = false
+		model.window = { from = from, to = math.min(from + span, newest) }
+		model.selection = { from = caught.seq, to = caught.seq }
+		model.frame = caught.seq
+		model.dirty = true
+		model.notice = {
+			text = tr("profiler.messages.paused_ms_ms_hitch_frame_frame", { ms = I18n.plain(caught.value, 1), frame = caught.seq }),
+			tone = "warning",
+		}
+	end
+
+	local function forgetView()
+		model.seen = 0
+		model.selection = nil
+		model.frame = nil
+		model.window = nil
+		model.focus = nil
+		model.dirty = true
+	end
+
+	local function poll()
+		model.lastPoll = shell.now()
+		model.dirty = false
+		local wanted = request()
+		local answer = host.snapshot(wanted.source, wanted.view, wanted.selection, wanted.frame, wanted.detail, wanted.baseline)
+		if not answer.ok then
+			model.problem = Transport.message(answer.error)
+			redraw()
+			return
+		end
+		local snapshot = answer.value
+		model.problem = nil
+		local previous = model.snapshot
+		if previous and previous.source ~= snapshot.source then
+			forgetView()
+		end
+		model.snapshot = snapshot
+		control = snapshot.control
+		local detail = snapshot.detail
+		if detail and detail.kind == "calltree" then
+			local calls = detail.view
+			local set = model.openCalls[calls.mode]
+			for _, key in calls.opened do
+				set[key] = true
+			end
+			if #calls.rows > 0 then
+				model.seeded[calls.mode] = true
+			end
+		end
+		local timeline = snapshot.timeline
+		local selection = model.selection
+		local oldest = if timeline then timeline.first else nil
+		if selection and oldest and selection.to < oldest then
+			model.selection = nil
+			model.frame = nil
+			model.dirty = true
+		end
+		catchHitch(snapshot)
+		redraw()
+	end
+
+	local function every(snapshot: ProfilerModel.Panel?): number
+		local isLive = false
+		if snapshot then
+			for _, source in snapshot.sources do
+				if source.label == snapshot.source and source.live then
+					isLive = true
+				end
+			end
+		end
+		return if isLive and model.follow
+			then 1 / settings.refreshHz
+			elseif isLive then 0.5
+			elseif control.recording and shell.running() then 0.5
+			else math.huge
+	end
+
+	local function measure(size: Vector2)
+		model.size = size
+		redraw()
+		if model.dirty then
+			poll()
+		end
+	end
+
+	local function tick(showing: boolean)
+		if showing ~= model.showing then
+			model.showing = showing
+			if showing then
+				model.dirty = true
+			end
+		end
+		if not showing then
+			return
+		end
+		if model.dirty then
+			poll()
+			return
+		end
+		local snapshot = model.snapshot
+		local now = shell.now()
+		local wait = every(snapshot)
+		if wait < math.huge then
+			if now - model.lastPoll >= wait then
+				model.lastPoll = now
+				refreshControl()
+				if not snapshot or control.revision ~= snapshot.revision then
+					poll()
+				end
+			end
+			return
+		end
+		if now - model.lastProbe >= 0.5 then
+			model.lastProbe = now
+			refreshControl()
+			local seen = if snapshot then snapshot.revision else -1
+			if control.revision ~= seen then
+				poll()
+			end
+		end
+	end
+
+	refreshControl()
+	return table.freeze({
+		island = island,
+		model = model,
+		settings = function(): Settings return settings end,
+		replaceSettings = function(next: Settings) settings = next end,
+		control = function(): Control return control end,
+		redraw = redraw,
+		changed = changed,
+		persist = function() shell.save(settings) end,
+		sendControl = sendControl,
+		adopt = adopt,
+		request = request,
+		poll = poll,
+		forgetView = forgetView,
+		shownTimeline = function(): ProfilerModel.Timeline?
+			local snapshot = model.snapshot
+			return if snapshot then snapshot.timeline else nil
+		end,
+		openSet = openSet,
+		tick = tick,
+		measure = measure,
+	})
+end
+
+return table.freeze(ProfilerSession)

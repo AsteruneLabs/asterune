@@ -1,0 +1,151 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local ViewportTools = require("@studio-internal/catalogs/ViewportTools")
+
+local Result = Runtime.Result
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local ViewportCommands = {}
+
+export type Actions = {
+	read setView: (view: DocumentView.View) -> (),
+	read frameAll: () -> (),
+	read frameSelection: () -> (),
+	read setTool: (tool: string) -> (),
+	read setProjection: (orthographic: boolean) -> (),
+	read toggleAxes: () -> (),
+	read cycleSnap: () -> (),
+	read setForcedLod: (level: number?) -> (),
+	read setShown: (name: string, on: boolean) -> boolean,
+	read setSnapStep: (step: number) -> (),
+	read setCamera: (name: "fov" | "near" | "far", value: number) -> (),
+	read saveView: () -> (),
+	read goToView: (index: number) -> boolean,
+	read forgetViews: () -> (),
+	read hasViews: () -> boolean,
+	read lookThrough: (id: number?) -> boolean,
+	read setLook: (change: Look) -> (),
+	read setPlayerView: (on: boolean) -> (),
+	read resetSpeed: () -> (),
+}
+
+export type Look = {
+	read studio: boolean?,
+	read sunAzimuth: number?,
+	read sunElevation: number?,
+	read hdr: string?,
+}
+
+local function preset(target: unknown): Runtime.Result<DocumentView.View, Runtime.Unit>
+	local view = DocumentView.presetOf(if type(target) == "string" then target else nil)
+	return if view then Result.ok(view) else Result.err(Result.unit)
+end
+
+function ViewportCommands.register(registry: Commands.Registry, scope: Runtime.Scope, actions: Actions)
+	registry.register(scope, {
+		id = "viewport.view", title = mark("common.labels.camera"), icon = "camera",
+		run = function(ctx: Commands.Context<DocumentView.View>) actions.setView(ctx.target) end,
+	}, preset)
+	registry.register(scope, {
+		id = "viewport.frameAll", title = mark("common.labels.frame_all"), icon = "fullscreen",
+		run = function(_: Commands.Context<nil>) actions.frameAll() end,
+	}, Commands.nothing)
+	Commands.choice(registry, scope, { id = "viewport.tool", title = mark("common.labels.tools"), icon = "cursor" },
+		Schema.refine(Schema.string(), function(tool: string): boolean
+			return DocumentView.toolOf(tool) ~= nil
+		end, "a gizmo tool"), actions.setTool)
+	Commands.choice(registry, scope, { id = "viewport.orthographic", title = mark("shell.labels.ortho"), icon = "perspective" },
+		Schema.boolean(), actions.setProjection)
+	Commands.action(registry, scope, { id = "viewport.axes", title = mark("shortcuts.labels.local_world_axes"), icon = "class/globe-simple" },
+		actions.toggleAxes)
+	Commands.action(registry, scope, { id = "viewport.snap", title = mark("shortcuts.labels.cycle_snap_step"), icon = "class/dots-nine" },
+		actions.cycleSnap)
+	Commands.choice(registry, scope, { id = "viewport.lod", title = mark("shell.mesh_stats.force_lod"), icon = "gauge" },
+		Schema.refine(Schema.number(), function(level: number): boolean
+			return level == -1 or (level >= 0 and level == math.floor(level))
+		end, "a level of detail, or -1 for auto"),
+		function(level: number)
+			actions.setForcedLod(if level < 0 then nil else level)
+		end)
+	registry.register(scope, {
+		id = "viewport.show", title = mark("shell.show.show"), icon = "eye",
+		run = function(ctx: Commands.Context<{ read name: string, read on: boolean }>)
+			actions.setShown(ctx.target.name, ctx.target.on)
+		end,
+	}, Commands.decoded(Schema.map2(
+		Schema.field("name", Schema.string()),
+		Schema.field("on", Schema.boolean()),
+		function(name: string, on: boolean): { read name: string, read on: boolean }
+			return table.freeze({ name = name, on = on })
+		end
+	)))
+	Commands.choice(registry, scope, { id = "viewport.snapStep", title = mark("shell.camera_menu.snap_step"), icon = "class/dots-nine" },
+		Schema.refine(Schema.number(), function(step: number): boolean return step >= 0 and step <= 180 end, "a step"),
+		actions.setSnapStep)
+	Commands.choice(registry, scope, { id = "viewport.fieldOfView", title = mark("shell.camera_menu.field_of_view"), icon = "camera" },
+		Schema.refine(Schema.number(), function(degrees: number): boolean return degrees >= 30 and degrees <= 100 end, "30 to 100 degrees"),
+		function(degrees: number) actions.setCamera("fov", degrees) end)
+	Commands.choice(registry, scope, { id = "viewport.nearClip", title = mark("shell.camera_menu.near_clip"), icon = "camera" },
+		Schema.refine(Schema.number(), function(metres: number): boolean return metres >= 0.001 and metres <= 10 end, "0.001 to 10 metres"),
+		function(metres: number) actions.setCamera("near", metres) end)
+	Commands.choice(registry, scope, { id = "viewport.farClip", title = mark("shell.camera_menu.far_clip"), icon = "camera" },
+		Schema.refine(Schema.number(), function(metres: number): boolean return metres >= 0 and metres <= 100000 end, "0 (default) to 100000 metres"),
+		function(metres: number) actions.setCamera("far", metres) end)
+	Commands.action(registry, scope, { id = "viewport.saveView", title = mark("shell.camera_menu.save_view"), icon = "camera" },
+		actions.saveView)
+	registry.register(scope, {
+		id = "viewport.goToView", title = mark("shell.camera_menu.go_to_view"), icon = "camera",
+		run = function(ctx: Commands.Context<number>) actions.goToView(ctx.target) end,
+	}, Commands.decoded(Schema.refine(Schema.number(), function(index: number): boolean
+		return index >= 1 and index == math.floor(index)
+	end, "a saved view's number")))
+	registry.register(scope, {
+		id = "viewport.forgetViews", title = mark("shell.camera_menu.forget_views"), icon = "trash",
+		available = function(): Commands.Availability
+			return if actions.hasViews() then { kind = "ready" } else { kind = "blocked", reason = "shell.camera_menu.no_saved_views" }
+		end,
+		run = function(_: Commands.Context<nil>) actions.forgetViews() end,
+	}, Commands.nothing)
+	Commands.choice(registry, scope, { id = "viewport.lookThrough", title = mark("shell.camera_menu.look_through"), icon = "video" },
+		Schema.number(), function(id: number) actions.lookThrough(if id < 0 then nil else id) end)
+	Commands.choice(registry, scope, { id = "viewport.environment", title = mark("shell.environment_menu.environment"), icon = "light" },
+		Schema.map4(
+			Schema.field("studio", Schema.optional(Schema.boolean())),
+			Schema.field("sunAzimuth", Schema.optional(Schema.number())),
+			Schema.field("sunElevation", Schema.optional(Schema.number())),
+			Schema.field("hdr", Schema.optional(Schema.string())),
+			function(studio: boolean?, sunAzimuth: number?, sunElevation: number?, hdr: string?): Look
+				return table.freeze({ studio = studio, sunAzimuth = sunAzimuth, sunElevation = sunElevation, hdr = hdr })
+			end
+		), actions.setLook)
+	Commands.choice(registry, scope, { id = "viewport.playerView", title = mark("shell.labels.player_view"), icon = "class/player-template" },
+		Schema.boolean(), actions.setPlayerView)
+	Commands.action(registry, scope, { id = "viewport.resetSpeed", title = mark("shell.camera_menu.reset_fly_speed"), icon = "reset" },
+		actions.resetSpeed)
+	registry.register(scope, {
+		id = "viewport.frameSelection", title = mark("shortcuts.labels.frame_selection"), icon = "focus",
+		run = function(_: Commands.Context<nil>) actions.frameSelection() end,
+	}, Commands.nothing)
+end
+
+function ViewportCommands.viewMenu(registry: Commands.Registry, current: string?): { MenuEntry.Entry }
+	local entries: { MenuEntry.Entry } = {}
+	for _, choice in ViewportTools.VIEWS do
+		table.insert(entries, MenuEntry.command(registry, "viewport.view", choice.view, {
+			key = `view-{string.lower(choice.view)}`,
+			label = tr(choice.label),
+			checked = current == choice.view,
+		}))
+	end
+	table.insert(entries, MenuEntry.separator("view-sep"))
+	table.insert(entries, MenuEntry.command(registry, "viewport.frameAll", nil, { key = "view-frame-all" }))
+	return entries
+end
+
+return table.freeze(ViewportCommands)

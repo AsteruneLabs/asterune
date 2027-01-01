@@ -1,0 +1,181 @@
+--!strict
+
+-- Generated from crates/studio/src/host/curves.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Reads control points in object space. Use `curve.*` document commands to edit them.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+export type CurveDescription = {
+	read id: number,
+	-- `CatmullRom` or `Bezier`.
+	read kind: string,
+	read closed: boolean,
+	read length: number,
+	read points: { PointDescription },
+}
+
+export type PointDescription = {
+	-- In the Object's space.
+	read position: { number },
+	read handleIn: { number },
+	read handleOut: { number },
+	read roll: number,
+	read scale: number,
+	read data: number,
+}
+
+export type Client = {
+	-- A Curve's kind, ends, length and points; nothing for an Object without one.
+	read describe: (id: number) -> Runtime.Result<CurveDescription?, Failure>,
+}
+
+local CurvesHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeCurveDescription: (value: unknown) -> Decoded<CurveDescription>
+local decodePointDescription: (value: unknown) -> Decoded<PointDescription>
+
+decodeCurveDescription = function(value: unknown): Decoded<CurveDescription>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_closed = value.closed
+	if type(f_closed) ~= "boolean" then
+		return invalid(".closed", "expected a boolean")
+	end
+	local f_length = value.length
+	if type(f_length) ~= "number" then
+		return invalid(".length", "expected a number")
+	end
+	local f_points = try within(list(value.points, decodePointDescription), ".points")
+	return Result.ok(table.freeze({ id = f_id, kind = f_kind, closed = f_closed, length = f_length, points = f_points }))
+end
+
+decodePointDescription = function(value: unknown): Decoded<PointDescription>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_position = try within(numbers(value.position), ".position")
+	local f_handleIn = try within(numbers(value.handleIn), ".handleIn")
+	local f_handleOut = try within(numbers(value.handleOut), ".handleOut")
+	local f_roll = value.roll
+	if type(f_roll) ~= "number" then
+		return invalid(".roll", "expected a number")
+	end
+	local f_scale = value.scale
+	if type(f_scale) ~= "number" then
+		return invalid(".scale", "expected a number")
+	end
+	local f_data = value.data
+	if type(f_data) ~= "number" then
+		return invalid(".data", "expected a number")
+	end
+	return Result.ok(table.freeze({ position = f_position, handleIn = f_handleIn, handleOut = f_handleOut, roll = f_roll, scale = f_scale, data = f_data }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+CurvesHost.schema = table.freeze({
+	CurveDescription = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CurveDescription>
+		return within(decodeCurveDescription(value), at)
+	end),
+	PointDescription = Runtime.Schema.make(function(value: unknown, at: string): Decoded<PointDescription>
+		return within(decodePointDescription(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CurvesHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		describe = function(id: number): Runtime.Result<CurveDescription?, Failure>
+			local answer = transport.call("curves.describe", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CurveDescription?> = within(optional(answer.value, decodeCurveDescription), "curves.describe")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(CurvesHost)

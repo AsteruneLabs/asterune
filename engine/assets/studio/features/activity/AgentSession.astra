@@ -1,0 +1,267 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local I18n = require("@studio-internal/i18n/I18n")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local AgentSteps = require("./AgentSteps")
+
+local AgentSession = {}
+
+export type Session = {
+	read feed: Inbox.Feed,
+	read update: (activity: AgentsHost.AgentActivity) -> (),
+	read working: () -> boolean,
+}
+
+export type Requires = {
+	read steps: () -> Runtime.Result<{ AgentsHost.AgentStep }, AgentsHost.Failure>,
+	read now: () -> number,
+	read linger: number,
+	read show: (subjects: { string }) -> (),
+	read follow: () -> boolean,
+}
+
+type Step = { read text: string, read failed: boolean }
+
+type Run = {
+	key: string,
+	agent: string,
+	steps: { Step },
+	touched: { string },
+	started: number,
+	active: number,
+}
+
+local SHOWN = 3
+local KEPT = 5
+local TOUCHED = 64
+
+local function busy(presence: AgentsHost.AgentPresence?, linger: number): boolean
+	if presence == nil then
+		return false
+	end
+	local since = presence.sinceMillis
+	return presence.tasks > 0 or (since ~= nil and since < linger)
+end
+
+function AgentSession.create(deps: Requires, scope: Runtime.Scope): Session
+	local changed: Runtime.Signal<> = Runtime.Signal.new("agent session")
+	scope:add(function()
+		changed:Destroy()
+	end)
+	local runs: { Run } = {}
+	local ended: { Inbox.Entry } = {}
+	local seen = 0
+	local made = 0
+	local entries: { Inbox.Entry } = table.freeze({})
+	local stale = true
+
+	local function touch()
+		stale = true
+		changed:Fire()
+	end
+
+	local function showing(run: Run): { Inbox.Action }
+		local touched = run.touched
+		if #touched == 0 then
+			return {}
+		end
+		return {
+			{
+				label = I18n.tr("inbox.actions.show_changed", { count = #touched }),
+				name = "AgentShow",
+				icon = "eye",
+				dismiss = false,
+				run = function()
+					deps.show(table.clone(touched))
+				end,
+			},
+		}
+	end
+
+	local function finish(run: Run)
+		local steps = run.steps
+		local entry: Inbox.Entry
+		entry = table.freeze({
+			key = run.key,
+			kind = "task",
+			source = { kind = "agent", label = run.agent, icon = "sparkle" },
+			tone = "success",
+			title = run.agent,
+			text = I18n.tr("inbox.counts.steps", { count = #steps }),
+			icon = "sparkle",
+			at = run.active,
+			actions = table.freeze(showing(run)),
+			detail = function(): { string }?
+				local lines: { string } = {}
+				for index, step in steps do
+					lines[index] = if step.failed then I18n.tr("inbox.agent_steps.failed", { step = step.text }) else step.text
+				end
+				return lines
+			end,
+			remove = function()
+				local at = table.find(ended, entry)
+				if at then
+					table.remove(ended, at)
+					touch()
+				end
+			end,
+		})
+		table.insert(ended, 1, entry)
+		while #ended > KEPT do
+			table.remove(ended)
+		end
+	end
+
+	local function runOf(agent: string): Run?
+		for _, run in runs do
+			if run.agent == agent then
+				return run
+			end
+		end
+		return nil
+	end
+
+	local function take(activity: AgentsHost.AgentActivity, present: { [string]: AgentsHost.AgentPresence })
+		local answer = deps.steps()
+		if not answer.ok then
+			return
+		end
+		local now = deps.now()
+		local latest: { string }? = nil
+		for _, step in answer.value do
+			if step.index > seen and step.agoMillis < deps.linger then
+				local at = now - step.agoMillis / 1000
+				local run = runOf(step.agent)
+				if run == nil and busy(present[step.agent], deps.linger) then
+					made += 1
+					local steps: { Step } = {}
+					local fresh: Run = { key = `agent-{made}`, agent = step.agent, steps = steps, touched = {}, started = at, active = at }
+					table.insert(runs, fresh)
+					run = fresh
+				end
+				if run then
+					local added: Step = { text = AgentSteps.text(step.tool, step.subject), failed = step.failed }
+					table.insert(run.steps, added)
+					run.active = math.max(run.active, at)
+					for _, subject in step.subjects do
+						if not table.find(run.touched, subject) and #run.touched < TOUCHED then
+							table.insert(run.touched, subject)
+						end
+					end
+				end
+				if #step.subjects > 0 then
+					latest = step.subjects
+				end
+			end
+		end
+		seen = activity.served
+		if latest and deps.follow() then
+			deps.show(latest)
+		end
+		touch()
+	end
+
+	local function update(activity: AgentsHost.AgentActivity)
+		if not activity.enabled then
+			seen = math.max(seen, activity.served)
+			for _, run in runs do
+				finish(run)
+			end
+			if #runs > 0 then
+				table.clear(runs)
+				touch()
+			end
+			return
+		end
+		local present: { [string]: AgentsHost.AgentPresence } = {}
+		for _, presence in activity.agents do
+			present[presence.name] = presence
+		end
+		if activity.served > seen then
+			take(activity, present)
+		elseif activity.served < seen then
+			seen = activity.served
+		end
+		local now = deps.now()
+		for index = #runs, 1, -1 do
+			local run = runs[index]
+			local presence = present[run.agent]
+			if presence and presence.tasks > 0 then
+				run.active = now
+			end
+			if not busy(presence, deps.linger) then
+				table.remove(runs, index)
+				finish(run)
+				touch()
+			end
+		end
+	end
+
+	local function live(run: Run): Inbox.Entry
+		local steps: { Inbox.LiveStep } = {}
+		local count = #run.steps
+		for index = count - 1, math.max(1, count - SHOWN), -1 do
+			local step = run.steps[index]
+			steps[#steps + 1] = { text = step.text, failed = step.failed }
+		end
+		local latest = run.steps[count]
+		return table.freeze({
+			key = run.key,
+			kind = "task",
+			source = { kind = "agent", label = run.agent, icon = "sparkle" },
+			tone = "neutral",
+			title = run.agent,
+			icon = "sparkle",
+			at = run.started,
+			live = table.freeze({
+				waiting = false,
+				warn = latest ~= nil and latest.failed,
+				stage = if latest then latest.text else I18n.tr("inbox.states.agent_working"),
+				meter = if count > 0 then I18n.tr("inbox.counts.steps", { count = count }) else "",
+				steps = table.freeze(steps),
+				gathers = run.agent,
+			}),
+			actions = table.freeze(showing(run)),
+		})
+	end
+
+	local function build(): { Inbox.Entry }
+		if not stale then
+			return entries
+		end
+		stale = false
+		local list: { Inbox.Entry } = {}
+		for _, run in runs do
+			list[#list + 1] = live(run)
+		end
+		for _, entry in ended do
+			list[#list + 1] = entry
+		end
+		entries = table.freeze(list)
+		return entries
+	end
+
+	local function listen(own: Runtime.Scope, listener: () -> ())
+		own:connect(changed, listener)
+	end
+
+	return table.freeze({
+		feed = table.freeze({
+			entries = build,
+			listen = listen,
+			clear = function()
+				table.clear(ended)
+				touch()
+			end,
+			cancelAll = function() end,
+		}),
+		update = update,
+		working = function(): boolean
+			return #runs > 0
+		end,
+	})
+end
+
+return table.freeze(AgentSession)

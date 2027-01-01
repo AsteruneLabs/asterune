@@ -1,0 +1,187 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local TextureGraphHost = require("@studio-internal/host/generated/TextureGraphHost")
+local NodeCanvas = require("@studio-internal/ui/graph/NodeCanvas")
+
+local mark = I18n.mark
+
+local TextureGraphModel = {}
+
+type View = TextureGraphHost.GraphView
+type NodeView = TextureGraphHost.NodeView
+type NodeKind = TextureGraphHost.NodeKind
+type ValueSpec = TextureGraphHost.ValueSpec
+
+export type MenuTarget = NodeCanvas.MenuTarget
+
+local CATEGORIES: { { name: string, color: Color } } = {
+	{ name = "Generate", color = Color.fromHex("#3FBF7F") },
+	{ name = "Adjust", color = Color.fromHex("#4C8DF6") },
+	{ name = "Combine", color = Color.fromHex("#9B6CF2") },
+	{ name = "Filter", color = Color.fromHex("#F29B38") },
+	{ name = "Custom", color = Color.fromHex("#E85D9E") },
+	{ name = "Output", color = Color.fromHex("#E8C547") },
+}
+TextureGraphModel.CATEGORIES = CATEGORIES
+
+TextureGraphModel.EXPORT_FORMATS = table.freeze({
+	{ id = "Png", label = mark("texgraph.labels.export_png") },
+	{ id = "Exr", label = mark("texgraph.labels.export_exr") },
+	{ id = "Auto", label = mark("texgraph.labels.export_compressed") },
+})
+
+function TextureGraphModel.exportFormat(id: string): string?
+	for _, format in { "Png", "Exr", "Bc1", "Bc3", "Bc4", "Bc5", "Auto" } do
+		if format == id then
+			return format
+		end
+	end
+	return nil
+end
+
+function TextureGraphModel.color(category: string): Color
+	for _, entry in CATEGORIES do
+		if entry.name == category then
+			return entry.color
+		end
+	end
+	return Color.fromHex("#8A8A9A")
+end
+
+function TextureGraphModel.ids(selected: { [string]: boolean }): { number }
+	local ids: { number } = {}
+	for key in selected do
+		local id = tonumber(key)
+		if id then
+			table.insert(ids, id)
+		end
+	end
+	table.sort(ids)
+	return ids
+end
+
+function TextureGraphModel.node(view: View, id: number): NodeView?
+	for _, node in view.nodes do
+		if node.id == id then
+			return node
+		end
+	end
+	return nil
+end
+
+function TextureGraphModel.title(view: View, node: NodeView): string
+	if node.output then
+		return `{view.name} · {node.output}`
+	end
+	return `{node.kind} {node.id}`
+end
+
+function TextureGraphModel.exposable(value: ValueSpec): boolean
+	return value.kind == "number" or value.kind == "whole" or value.kind == "color" or value.kind == "bool"
+		or value.kind == "image" or value.kind == "text"
+end
+
+function TextureGraphModel.bound(node: NodeView, name: string): string?
+	local value = node.values[name]
+	if type(value) == "table" and type(value.parameter) == "string" then
+		return value.parameter
+	end
+	return nil
+end
+
+local function number(value: unknown, fallback: number): number
+	return if type(value) == "number" then value else fallback
+end
+
+function TextureGraphModel.channels(value: unknown): { number }
+	if type(value) ~= "table" then
+		return { 1, 1, 1, 1 }
+	end
+	return { number(value[1], 0), number(value[2], 0), number(value[3], 0), number(value[4], 1) }
+end
+
+function TextureGraphModel.bytes(value: unknown): { number }
+	local c = TextureGraphModel.channels(value)
+	return { math.round(c[1] * 255), math.round(c[2] * 255), math.round(c[3] * 255) }
+end
+
+function TextureGraphModel.fromBytes(value: unknown, alpha: number): { number }?
+	if type(value) ~= "table" then
+		return nil
+	end
+	return { number(value[1], 0) / 255, number(value[2], 0) / 255, number(value[3], 0) / 255, alpha }
+end
+
+export type Stop = { at: number, color: { number } }
+
+function TextureGraphModel.stops(value: unknown): { Stop }
+	local stops: { Stop } = {}
+	if type(value) ~= "table" then
+		return stops
+	end
+	for _, stop in value do
+		if type(stop) == "table" then
+			table.insert(stops, { at = number(stop.at, 0), color = TextureGraphModel.channels(stop.color) })
+		end
+	end
+	return stops
+end
+
+function TextureGraphModel.value(node: NodeView, spec: ValueSpec): unknown
+	local set = node.values[spec.name]
+	if set == nil then
+		return spec.default
+	end
+	return set
+end
+
+export type Group = { category: string, kinds: { NodeKind } }
+
+function TextureGraphModel.byCategory(catalog: { NodeKind }): { Group }
+	local groups: { Group } = {}
+	for _, entry in CATEGORIES do
+		local kinds: { NodeKind } = {}
+		for _, kind in catalog do
+			if kind.category == entry.name then
+				table.insert(kinds, kind)
+			end
+		end
+		if #kinds > 0 then
+			table.insert(groups, { category = entry.name, kinds = kinds })
+		end
+	end
+	return groups
+end
+
+function TextureGraphModel.freeSpot(view: View): { number }
+	if #view.nodes == 0 then
+		return { 0, 0 }
+	end
+	local right, top = -math.huge, math.huge
+	for _, node in view.nodes do
+		right = math.max(right, node.at[1])
+		top = math.min(top, node.at[2])
+	end
+	return { right + NodeCanvas.WIDTH + 48, top }
+end
+
+function TextureGraphModel.wires(view: View): { NodeCanvas.Wire }
+	local wires: { NodeCanvas.Wire } = {}
+	for _, node in view.nodes do
+		for input, from in node.inputs do
+			table.insert(wires, { from = tostring(from), to = tostring(node.id), input = input })
+		end
+	end
+	table.sort(wires, function(a, b)
+		return if a.to == b.to then a.input < b.input else a.to < b.to
+	end)
+	return wires
+end
+
+function TextureGraphModel.thumbHeight(view: View): number
+	local width = NodeCanvas.WIDTH - 2 * NodeCanvas.PAD
+	return math.floor(width * view.height / math.max(view.width, 1))
+end
+
+return table.freeze(TextureGraphModel)

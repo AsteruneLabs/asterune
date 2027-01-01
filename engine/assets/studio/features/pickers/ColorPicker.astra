@@ -1,0 +1,602 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = UI.tr
+
+local t = UI.tokens
+local colors = UI.colors
+
+local ColorPicker = {}
+
+export type Props = {
+	read color: Color?, read subject: string?,
+	read onChange: (({ number }) -> ())?, read onDismiss: (() -> ())?,
+}
+
+export type KnobProps = {
+	read key: string, read Position: UDim2, read size: number?, read width: number?, read height: number?,
+}
+
+export type SwatchProps = {
+	read key: string, read Name: string, read Position: UDim2, read colour: Color,
+	read chosen: boolean?, read onPick: (Color) -> (),
+}
+
+local COLUMNS = 12
+local SHADES = 6
+local CELL = 20
+local CELL_GAP = 2
+local CONTENT = COLUMNS * CELL + (COLUMNS - 1) * CELL_GAP
+local PAD = 12
+local WIDTH = CONTENT + PAD * 2
+
+local SUBJECT = 18
+local SQUARE = 132
+local HUE = 12
+local ROW = 26
+local CAPTION = 14
+
+local COMPARE = 52
+local DONE = 58
+local KNOB = 13
+local KNOB_BAR = 9
+
+local RECENT = COLUMNS
+
+local HUES = { 0, 60, 120, 180, 240, 300, 360 }
+
+
+local HUE_COLUMNS: { number } = {
+	0,
+	18,
+	32,
+	44,
+	56,
+	84,
+	130,
+	168,
+	196,
+	216,
+	254,
+	306,
+}
+
+local SHADE_STEPS: { { number } } = {
+	{ 0.26, 1.00 },
+	{ 0.46, 0.98 },
+	{ 0.66, 0.93 },
+	{ 0.84, 0.81 },
+	{ 0.95, 0.62 },
+	{ 0.92, 0.39 },
+}
+
+local GREY_STEPS: { number } = {
+	1.00, 0.93, 0.85, 0.76, 0.66, 0.56, 0.46, 0.36, 0.27, 0.18, 0.09, 0.00,
+}
+
+local function greyAt(index: number): Color
+	local level = GREY_STEPS[index] or 0
+	return Color.new(level, level, level)
+end
+
+
+local recents: { Color } = {}
+
+local function remember(colour: Color)
+	for index, existing in recents do
+		if existing == colour then
+			table.remove(recents, index)
+			break
+		end
+	end
+	table.insert(recents, 1, colour)
+	while #recents > RECENT do
+		table.remove(recents)
+	end
+end
+
+
+local function toChannels(color: Color): { number }
+	return {
+		math.round(color.R * 255),
+		math.round(color.G * 255),
+		math.round(color.B * 255),
+	}
+end
+
+local function hex(color: Color): string
+	local rgb = toChannels(color)
+	return string.format("#%02X%02X%02X", rgb[1], rgb[2], rgb[3])
+end
+
+local function parseHex(text: string): Color?
+	local digits = string.match(string.upper(text), "^#?(%x%x%x%x%x%x)$")
+	if not digits then
+		return nil
+	end
+	return Color.fromHex(`#{digits}`)
+end
+
+local function sameByte(a: Color, b: Color): boolean
+	return math.round(a.R * 255) == math.round(b.R * 255)
+		and math.round(a.G * 255) == math.round(b.G * 255)
+		and math.round(a.B * 255) == math.round(b.B * 255)
+end
+
+
+local Knob = Astrux.view<<KnobProps>>("ColorPicker.Knob", function(props)
+	local size: number = props.size or KNOB
+	local width: number = props.width or size
+	local height: number = props.height or size
+	return UI.Frame({
+		Name = "PickerKnob",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = props.Position,
+		Size = UDim2.fromOffset(width, height),
+		BackgroundTransparency = 1,
+		CornerRadius = if props.width then t.radius.tight else math.max(width, height),
+		CatchesPointer = false,
+		children = {
+			UI.stroke({ key = "ink", color = t.color.white, thickness = 2, align = "inside" }),
+			UI.outline({
+				key = "rim",
+				color = Color.fromHex("#000000"),
+				opacity = 0.5,
+				thickness = t.size.hairline,
+			}),
+		},
+	})
+end)
+
+local Swatch = Astrux.view<<SwatchProps>>("ColorPicker.Swatch", function(props)
+	local colour: Color = props.colour
+	return UI.RingButton({
+		Name = props.Name,
+		label = hex(colour),
+		Position = props.Position,
+		Size = UDim2.fromOffset(CELL, CELL),
+		fill = colour,
+		chosen = props.chosen == true,
+		onActivated = function()
+			local onPick = props.onPick
+			onPick(colour)
+		end,
+		children = {
+			UI.shadow({
+				key = "edge",
+				color = Color.fromHex("#000000"),
+				opacity = 0.35,
+				blur = 0,
+				spread = t.size.hairline,
+				cast = Vector2.zero,
+				inset = true,
+			}),
+		},
+	})
+end)
+
+local function caption(key: string, text: string, y: number): Astrux.Element
+	return UI.Text({
+		key = key,
+		Name = `Caption_{text}`,
+		Text = text,
+		TextSize = t.type.micro,
+		TextColor = t.color.textSubtle,
+		FontWeight = t.font.semibold,
+		LetterSpacing = 0.6,
+		Position = UDim2.fromOffset(PAD, y),
+		Size = UDim2.fromOffset(CONTENT, CAPTION),
+		TextYAlignment = Enum.TextYAlignment.Center,
+	})
+end
+
+local LAYOUT = (function()
+	local y = PAD
+	local function band(height: number, after: number): number
+		local at = y
+		y += height + after
+		return at
+	end
+	local subject = band(SUBJECT, 8)
+	local square = band(SQUARE, 6)
+	local hue = band(HUE, 10)
+	local row = band(ROW, 12)
+	local greyCaption = band(CAPTION, 4)
+	local greys = band(CELL, 10)
+	local matrixCaption = band(CAPTION, 4)
+	local matrix = band(SHADES * CELL + (SHADES - 1) * CELL_GAP, 10)
+	local recentCaption = band(CAPTION, 4)
+	local recent = band(CELL, 0)
+	return {
+		subject = subject,
+		square = square,
+		hue = hue,
+		row = row,
+		greyCaption = greyCaption,
+		greys = greys,
+		matrixCaption = matrixCaption,
+		matrix = matrix,
+		recentCaption = recentCaption,
+		recent = recent,
+		height = y + PAD,
+	}
+end)()
+
+function ColorPicker.size(): Vector2
+	return Vector2.new(WIDTH, LAYOUT.height)
+end
+
+ColorPicker.ColorPicker = Astrux.component<<Props>>("ColorPicker.ColorPicker", function(self)
+	local original = self.props().color or Color.fromHex("#A3A2A5")
+	local hueStart, saturationStart, valueStart = colors.toHSV(original)
+	local hueState = self.state(hueStart)
+	local saturationState = self.state(saturationStart)
+	local valueState = self.state(valueStart)
+	local squareRef = Astrux.ref<<Frame>>()
+	local hueRef = Astrux.ref<<Frame>>()
+	local fieldRef = Astrux.ref<<Frame>>()
+	local heldSquare = false
+	local heldHue = false
+
+	return function(props)
+		local hue = hueState.get()
+		local saturation = saturationState.get()
+		local value = valueState.get()
+
+
+		local current = colors.fromHSV(hue, saturation, value)
+		local pure = colors.fromHSV(hue, 1, 1)
+
+		local function announce(next: Color)
+			local onChange = props.onChange
+			if onChange then
+				onChange(toChannels(next))
+			end
+		end
+
+		local function pickSquare(x: number, y: number)
+			local host = squareRef.current
+			if not host then
+				return
+			end
+			local origin = host.AbsolutePosition
+			local size = host.AbsoluteSize
+			local s = math.clamp((x - origin.X) / math.max(size.X, 1), 0, 1)
+			local v = 1 - math.clamp((y - origin.Y) / math.max(size.Y, 1), 0, 1)
+			saturationState.set(s)
+			valueState.set(v)
+			announce(colors.fromHSV(hue, s, v))
+		end
+
+		local function pickHue(x: number)
+			local host = hueRef.current
+			if not host then
+				return
+			end
+			local origin = host.AbsolutePosition
+			local size = host.AbsoluteSize
+			local travel = math.max(size.X - KNOB_BAR, 1)
+			local next = math.clamp((x - origin.X - KNOB_BAR / 2) / travel, 0, 1) * 360
+			hueState.set(next)
+			announce(colors.fromHSV(next, saturation, value))
+		end
+
+		local function setColor(next: Color)
+			local nextHue, nextSaturation, nextValue = colors.toHSV(next)
+			if nextSaturation > 0.001 then
+				hueState.set(nextHue)
+			end
+			saturationState.set(nextSaturation)
+			valueState.set(nextValue)
+			announce(next)
+		end
+
+		local function pickSwatch(next: Color)
+			remember(next)
+			setColor(next)
+		end
+
+		local children: { Astrux.Element? } = {
+			UI.menuDecor()[1],
+			UI.menuDecor()[2],
+		}
+
+		children[#children + 1] = UI.Text({
+			key = "subject",
+			Name = "ColorSubject",
+			Text = props.subject or tr("common.labels.colour"),
+			TextSize = t.type.caption,
+			TextColor = t.color.textMuted,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Position = UDim2.fromOffset(PAD, LAYOUT.subject),
+			Size = UDim2.fromOffset(CONTENT, SUBJECT),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		})
+
+		children[#children + 1] = UI.Pressable({
+			key = "square",
+			Name = "SaturationValue",
+			Position = UDim2.fromOffset(PAD, LAYOUT.square),
+			Size = UDim2.fromOffset(CONTENT, SQUARE),
+			[Astrux.Ref] = squareRef,
+			paint = function()
+				return { BackgroundTransparency = 1 }
+			end,
+			deps = { hue },
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				heldSquare = true
+				pickSquare(x, y)
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				if heldSquare then
+					pickSquare(x, y)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				if heldSquare then
+					heldSquare = false
+					remember(colors.fromHSV(hue, saturation, value))
+				end
+			end,
+			children = {
+				UI.Frame({
+					key = "ramps",
+					Name = "SaturationValueRamps",
+					Size = UDim2.fromScale(1, 1),
+					BackgroundColor = t.color.white,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.tight,
+					ClipsDescendants = true,
+					CatchesPointer = false,
+					children = {
+						UI.gradient({
+							key = "saturation",
+							direction = Vector2.new(1, 0),
+							stops = {
+								{ At = 0, Color = t.color.white, Opacity = 1 },
+								{ At = 1, Color = pure, Opacity = 1 },
+							},
+						}),
+						UI.Frame({
+							key = "value",
+							Name = "ValueAxis",
+							Size = UDim2.fromScale(1, 1),
+							BackgroundColor = Color.fromHex("#000000"),
+							BackgroundTransparency = 0,
+							CatchesPointer = false,
+							children = {
+								UI.gradient({
+									key = "ramp",
+									direction = Vector2.new(0, 1),
+									stops = {
+										{ At = 0, Color = Color.fromHex("#000000"), Opacity = 0 },
+										{ At = 1, Color = Color.fromHex("#000000"), Opacity = 1 },
+									},
+								}),
+							},
+						}),
+						UI.stroke({
+							key = "edge",
+							color = Color.fromHex("#000000"),
+							opacity = 0.35,
+							thickness = t.size.hairline,
+							align = "inside",
+						}),
+					},
+				}),
+				Knob({
+					key = "knob",
+					Position = UDim2.fromScale(saturation, 1 - value),
+				}),
+			},
+		})
+
+		children[#children + 1] = UI.Pressable({
+			key = "hue",
+			Name = "HueSlider",
+			Position = UDim2.fromOffset(PAD, LAYOUT.hue),
+			Size = UDim2.fromOffset(CONTENT, HUE),
+			[Astrux.Ref] = hueRef,
+			paint = function()
+				return { BackgroundTransparency = 1 }
+			end,
+			[Astrux.Event.Pressed] = function(x: number, _y: number)
+				heldHue = true
+				pickHue(x)
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, _y: number)
+				if heldHue then
+					pickHue(x)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				heldHue = false
+			end,
+			children = {
+				(function(): { Astrux.Element? }
+				local stops: { { read At: number, read Color: Color, read Opacity: number } } = {}
+				for index, degrees in HUES do
+					stops[index] = {
+						At = (index - 1) / (#HUES - 1),
+						Color = colors.fromHSV(degrees, 1, 1),
+						Opacity = 1,
+					}
+				end
+				return {
+					UI.Frame({
+						key = "ramps",
+						Name = "HueRamp",
+						Size = UDim2.fromScale(1, 1),
+						BackgroundColor = t.color.white,
+						BackgroundTransparency = 0,
+						CornerRadius = t.radius.tight,
+						ClipsDescendants = true,
+						CatchesPointer = false,
+						children = {
+							UI.gradient({ key = "ramp", direction = Vector2.new(1, 0), stops = stops }),
+							UI.stroke({
+								key = "edge",
+								color = Color.fromHex("#000000"),
+								opacity = 0.35,
+								thickness = t.size.hairline,
+								align = "inside",
+							}),
+						},
+					}),
+					Knob({
+						key = "knob",
+						Position = UDim2.new(0, KNOB_BAR / 2 + (hue / 360) * (CONTENT - KNOB_BAR), 0.5, 0),
+						width = KNOB_BAR,
+						height = HUE + 4,
+					}),
+				}
+			end)(),
+			},
+		})
+
+		children[#children + 1] = UI.Frame({
+			key = "row",
+			Name = "ColorRow",
+			Position = UDim2.fromOffset(PAD, LAYOUT.row),
+			Size = UDim2.fromOffset(CONTENT, ROW),
+			children = {
+				UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+				UI.Pressable({
+					key = "compare",
+					Name = "Compare",
+					Size = UDim2.fromOffset(COMPARE, ROW),
+					CornerRadius = t.radius.tight,
+					ClipsDescendants = true,
+					onActivated = function()
+						setColor(original)
+					end,
+					paint = function()
+						return { BackgroundTransparency = 1 }
+					end,
+					deps = { current, original },
+					children = {
+						UI.stack({ flow = "row", gap = 0, align = "stretch" }),
+						UI.Frame({
+							key = "was",
+							Name = "Original",
+							Size = UDim2.new(0.5, 0, 1, 0),
+							BackgroundColor = original,
+							BackgroundTransparency = 0,
+							CatchesPointer = false,
+						}),
+						UI.Frame({
+							key = "is",
+							Name = "Current",
+							Size = UDim2.new(0.5, 0, 1, 0),
+							BackgroundColor = current,
+							BackgroundTransparency = 0,
+							CatchesPointer = false,
+						}),
+						UI.stroke({
+							key = "edge",
+							color = Color.fromHex("#000000"),
+							opacity = 0.35,
+							thickness = t.size.hairline,
+							align = "inside",
+						}),
+					},
+				}),
+				UI.Field({
+					key = "hex",
+					Name = "HexField",
+					boxProps = { Name = "HexBox" },
+					placeholder = hex(current),
+					Grow = 1,
+					Size = UDim2.new(0, 0, 0, ROW),
+					[Astrux.Ref] = fieldRef,
+					onSubmit = function(text: string)
+						local parsed = parseHex(text)
+						if parsed then
+							pickSwatch(parsed)
+						end
+					end,
+				}),
+				UI.Button({
+					key = "done",
+					Name = "ColorDone",
+					Text = tr("common.labels.done"),
+					kind = "brand",
+					Size = UDim2.fromOffset(DONE, ROW),
+					TextSize = t.type.caption,
+					onActivated = props.onDismiss,
+				}),
+			},
+		})
+
+		children[#children + 1] = caption("grey-caption", "NEUTRALS", LAYOUT.greyCaption)
+		for index = 1, COLUMNS do
+			local colour = greyAt(index)
+			children[#children + 1] = Swatch({
+				key = `grey-{index}`,
+				Name = `Swatch_Grey{index}`,
+				colour = colour,
+				chosen = sameByte(colour, current),
+				Position = UDim2.fromOffset(PAD + (index - 1) * (CELL + CELL_GAP), LAYOUT.greys),
+				onPick = pickSwatch,
+			})
+		end
+
+		children[#children + 1] = caption("matrix-caption", "COLOURS", LAYOUT.matrixCaption)
+		for column, degrees in HUE_COLUMNS do
+			for row, step in SHADE_STEPS do
+				local colour = colors.fromHSV(degrees, step[1], step[2])
+				children[#children + 1] = Swatch({
+					key = `hue-{column}-{row}`,
+					Name = `Swatch_H{column}S{row}`,
+					colour = colour,
+					chosen = sameByte(colour, current),
+					Position = UDim2.fromOffset(
+						PAD + (column - 1) * (CELL + CELL_GAP),
+						LAYOUT.matrix + (row - 1) * (CELL + CELL_GAP)
+					),
+					onPick = pickSwatch,
+				})
+			end
+		end
+
+		children[#children + 1] = caption("recent-caption", "RECENT", LAYOUT.recentCaption)
+		if #recents == 0 then
+			children[#children + 1] = UI.emptyState({
+				key = "recent-empty",
+				Name = "RecentEmpty",
+				density = "inline",
+				justify = "start",
+				icon = "clock",
+				inline = tr("shell.labels.saved_colours"),
+				Position = UDim2.fromOffset(PAD, LAYOUT.recent),
+				Size = UDim2.fromOffset(CONTENT, CELL),
+			})
+		else
+			for index, colour in recents do
+				children[#children + 1] = Swatch({
+					key = `recent-{index}-{hex(colour)}`,
+					Name = `Swatch_Recent{index}`,
+					colour = colour,
+					chosen = sameByte(colour, current),
+					Position = UDim2.fromOffset(PAD + (index - 1) * (CELL + CELL_GAP), LAYOUT.recent),
+					onPick = pickSwatch,
+				})
+			end
+		end
+
+		return UI.Panel({
+			Name = "ColorPicker",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surfaceRaised,
+			CornerRadius = t.radius.panel,
+			elevation = "raised",
+			children = { children },
+		})
+	end
+end)
+
+ColorPicker.parseHex = parseHex
+ColorPicker.hex = hex
+
+return table.freeze(ColorPicker)

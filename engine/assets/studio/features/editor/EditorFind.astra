@@ -1,0 +1,341 @@
+--!strict
+
+local EditorCommands = require("./EditorCommands")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorBuffer = require("./EditorBuffer")
+local EditorSessions = require("./EditorSessions")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local FindBar = require("./FindBar")
+
+type Session = EditorSessions.Session
+
+local EditorFind = {}
+
+type FindState = {
+	query: string,
+	replacement: string,
+	replacing: boolean,
+	caseSensitive: boolean,
+	wholeWord: boolean,
+	pattern: boolean,
+	matches: { EditorBuffer.Range },
+	total: number,
+	current: number,
+	invalid: boolean?,
+	selectedCurrent: boolean?,
+}
+
+export type Service = {
+	read open: (boolean) -> (),
+	read refresh: (Session) -> (),
+	read next: (Session) -> (),
+	read previous: (Session) -> (),
+	read model: (Session) -> FindBar.Model?,
+	read isOpen: () -> boolean,
+	read close: () -> (),
+	read fieldActive: () -> boolean,
+	read matches: () -> FindState?,
+}
+
+function EditorFind.create(
+	shell: EditorPorts.Shell,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	commands: EditorCommands.Registry
+): Service
+	local held = shell.held
+	local current = viewport.current
+	local redraw = viewport.redraw
+	local moved = focus.moved
+	local edited = focus.edited
+	local find: FindState? = nil
+	local findFocusKey = 0
+	local findField = false
+	local findFieldLeft = 0
+
+	local function findMatches(session: Session)
+		local f = find
+		if not f then
+			return
+		end
+		local matches: { EditorBuffer.Range } = {}
+		f.invalid = false
+		if f.query ~= "" then
+			if f.pattern then
+				local ok = pcall(string.find, "", f.query)
+				if not ok then
+					f.invalid = true
+				else
+					for line, text in session.buffer.lines do
+						local from = 1
+						while from <= #text + 1 do
+							local okFind, s, e = pcall(string.find, text, f.query, from)
+							if not okFind or not s then
+								break
+							end
+							if e < s then
+								e = s
+								from = s + 1
+							else
+								from = e + 1
+							end
+							matches[#matches + 1] = { fromLine = line, fromCol = s, toLine = line, toCol = e + 1 }
+							if #matches > 5000 then
+								break
+							end
+						end
+					end
+				end
+			else
+				matches = EditorBuffer.findAll(session.buffer, f.query, f.caseSensitive, f.wholeWord)
+			end
+		end
+		f.matches = matches
+		f.total = #matches
+		local caret = EditorBuffer.primary(session.buffer)
+		local range = EditorBuffer.range(caret)
+		f.current = 0
+		for index, match in matches do
+			if not EditorBuffer.before(match.fromLine, match.fromCol, range.fromLine, range.fromCol) then
+				f.current = index
+				break
+			end
+		end
+		if f.current == 0 and #matches > 0 then
+			f.current = 1
+		end
+	end
+
+	local function goToMatch(session: Session, index: number)
+		local f = find
+		if not f or f.total == 0 then
+			return
+		end
+		local count = f.total
+		index = ((index - 1) % count) + 1
+		f.current = index
+		local match = f.matches[index]
+		EditorBuffer.select(session.buffer, match)
+		moved(session)
+	end
+
+	local function openFind(replacing: boolean)
+		local session = current()
+		if not session then
+			return
+		end
+		local caret = EditorBuffer.primary(session.buffer)
+		local seed = if find then find.query else ""
+		if EditorBuffer.hasSelection(caret) and caret.line == caret.aline then
+			local range = EditorBuffer.range(caret)
+			seed = EditorBuffer.slice(session.buffer, range.fromLine, range.fromCol, range.toLine, range.toCol)
+		elseif seed == "" then
+			local from, to = EditorBuffer.wordAt(session.buffer, caret.line, caret.col)
+			if from and to then
+				seed = string.sub(session.buffer.lines[caret.line], from, to - 1)
+			end
+		end
+		findFocusKey += 1
+		find = {
+			query = seed,
+			replacement = if find then find.replacement else "",
+			replacing = replacing or (find ~= nil and find.replacing),
+			caseSensitive = if find then find.caseSensitive else false,
+			wholeWord = if find then find.wholeWord else false,
+			pattern = if find then find.pattern else false,
+			matches = {},
+			total = 0,
+			current = 0,
+		}
+		findMatches(session)
+		redraw()
+	end
+
+	local function replaceMatch(session: Session, all: boolean)
+		local f = find
+		if not f or f.total == 0 or session.readOnly then
+			return
+		end
+		local edits = {}
+		local list = if all then f.matches else { f.matches[f.current] }
+		for _, match in list do
+			if match then
+				local replacement = f.replacement
+				if f.pattern then
+					local original = EditorBuffer.slice(session.buffer, match.fromLine, match.fromCol, match.toLine, match.toCol)
+					local ok, result = pcall(string.gsub, original, f.query, f.replacement, 1)
+					replacement = if ok then result else f.replacement
+				end
+				edits[#edits + 1] = {
+					fromLine = match.fromLine,
+					fromCol = match.fromCol,
+					toLine = match.toLine,
+					toCol = match.toCol,
+					text = replacement,
+				}
+			end
+		end
+		EditorBuffer.applyEdits(session.buffer, edits)
+		findMatches(session)
+		if not all and f.total > 0 then
+			goToMatch(session, math.min(f.current, f.total))
+		end
+		edited(session)
+	end
+	local function findNext(session: Session)
+		if not find then
+			openFind(false)
+		end
+		if find then
+			goToMatch(session, find.current + (if find.selectedCurrent then 1 else 0))
+			find.selectedCurrent = true
+		end
+	end
+	local function findPrevious(session: Session)
+		if not find then
+			openFind(false)
+		end
+		if find then
+			goToMatch(session, find.current - 1)
+			find.selectedCurrent = true
+		end
+	end
+	local function model(session: Session): FindBar.Model?
+		local f = find
+		if f then
+			return {
+				query = f.query,
+				replacement = f.replacement,
+				replacing = f.replacing,
+				caseSensitive = f.caseSensitive,
+				wholeWord = f.wholeWord,
+				pattern = f.pattern,
+				invalid = f.invalid,
+				total = f.total,
+				current = f.current,
+				focusKey = findFocusKey,
+				onQuery = function(text: string)
+					if find then
+						find.query = text
+						find.selectedCurrent = false
+						findMatches(session)
+						redraw()
+					end
+				end,
+				onReplacement = function(text: string)
+					if find then
+						find.replacement = text
+					end
+				end,
+				onOption = function(option: string)
+					if not find then
+						return
+					end
+					if option == "case" then
+						find.caseSensitive = not find.caseSensitive
+					elseif option == "word" then
+						find.wholeWord = not find.wholeWord
+					elseif option == "regex" then
+						find.pattern = not find.pattern
+					end
+					findMatches(session)
+					redraw()
+				end,
+				onSubmit = function()
+					if held.shift then
+						commands.runFor(session, "findPrevious")
+					else
+						commands.runFor(session, "findNext")
+					end
+				end,
+				onNext = function()
+					commands.runFor(session, "findNext")
+				end,
+				onPrevious = function()
+					commands.runFor(session, "findPrevious")
+				end,
+				onReplaceOne = function()
+					commands.runFor(session, "replaceOne")
+				end,
+				onReplaceAll = function()
+					commands.runFor(session, "replaceAll")
+				end,
+				onToggleReplace = function()
+					commands.runFor(session, "findToggleReplace")
+				end,
+				onClose = function()
+					commands.runFor(session, "findClose")
+				end,
+				onFieldFocus = function()
+					findField = true
+					focus.blur()
+				end,
+				onFieldBlur = function()
+					findField = false
+					findFieldLeft = os.clock()
+				end,
+			}
+		end
+		return nil
+	end
+
+	local function isOpen(): boolean
+		return find ~= nil
+	end
+
+	local function close()
+		find = nil
+		findField = false
+		focus.focus()
+		redraw()
+	end
+
+	local function fieldActive(): boolean
+		return findField or os.clock() - findFieldLeft < 0.25
+	end
+
+	local function matches(): FindState?
+		return find
+	end
+
+	commands.register({
+		id = "findClose", title = I18n.mark("common.actions.close"), icon = "close", run = close,
+	})
+	commands.register({
+		id = "findToggleReplace", title = I18n.mark("editor.actions.replace_script"), icon = "search",
+		run = function()
+			if find then
+				find.replacing = not find.replacing
+				redraw()
+			end
+		end,
+	})
+	commands.register({
+		id = "replaceOne", title = I18n.mark("common.actions.replace"), icon = "search", writable = true,
+		run = function(session: Session)
+			replaceMatch(session, false)
+		end,
+	})
+	commands.register({
+		id = "replaceAll", title = I18n.mark("editor.actions.replace_script"), icon = "search", writable = true,
+		run = function(session: Session)
+			replaceMatch(session, true)
+		end,
+	})
+
+	return table.freeze({
+		open = openFind,
+		refresh = findMatches,
+		next = findNext,
+		previous = findPrevious,
+		model = model,
+		isOpen = isOpen,
+		close = close,
+		fieldActive = fieldActive,
+		matches = matches,
+	})
+end
+
+return table.freeze(EditorFind)

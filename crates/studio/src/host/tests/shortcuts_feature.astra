@@ -1,0 +1,112 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Runtime = require("@asterune/runtime")
+local Shortcuts = require("@studio-internal/features/shortcuts/Shortcuts")
+
+local scope = Runtime.Scope.new()
+local registry = Commands.registry()
+local invalidation = Invalidate.coordinator()
+local pressed = {}
+local ran = 0
+local consumed = 0
+local blocked = true
+
+registry.register(scope, {
+	id = "test.first",
+	title = "First",
+	run = function()
+		error("the earlier conflicting command ran")
+	end,
+}, Commands.nothing)
+registry.register(scope, {
+	id = "test.last",
+	title = "Last",
+	available = function(): Commands.Availability
+		return if blocked then Commands.blocked("busy") else Commands.ready
+	end,
+	run = function(ctx: Commands.Context<nil>)
+		assert(ctx.source == "shortcut")
+		ran += 1
+	end,
+}, Commands.nothing)
+registry.register(scope, {
+	id = "test.anywhere",
+	title = "Anywhere",
+	run = function()
+		consumed += 1
+	end,
+}, Commands.nothing)
+
+local function ignore(): boolean
+	return false
+end
+
+local input: Shortcuts.Input = {
+	modifiers = function(ctrl: boolean, shift: boolean, alt: boolean)
+		pressed = { ctrl, shift, alt }
+	end,
+	capture = ignore,
+	preEditor = {},
+	cancelDrag = ignore,
+	editor = ignore,
+	preWorkspace = {},
+	escape = function() end,
+	pluginShortcut = function()
+		error("matched shortcuts should not fall through to plugins")
+	end,
+}
+local current: { Shortcuts.Binding } = {
+	{ chord = Shortcuts.chord("Ctrl+KeyJ"), command = "test.first", context = "Studio" },
+	{ chord = Shortcuts.chord("Ctrl+KeyJ"), command = "test.last", context = "Studio" },
+	{ chord = Shortcuts.chord("KeyK"), command = "test.anywhere", context = "Anywhere" },
+}
+local shortcuts = Shortcuts.layer.build({
+	input = input,
+	commands = registry,
+	region = invalidation.region("shortcuts"),
+	bindings = function(): { Shortcuts.Binding } return current end,
+}, scope).service
+
+local conflict = shortcuts.state.get().conflicts[1]
+assert(conflict.chord == "Ctrl+KeyJ")
+assert(conflict.commands[1] == "test.first" and conflict.commands[2] == "test.last")
+local event: Shortcuts.KeyEvent = { key = "KeyJ", pressed = true, ctrl = true }
+shortcuts.onKey(event)
+assert(ran == 0 and pressed[1] and not pressed[2] and not pressed[3])
+blocked = false
+shortcuts.onKey(event)
+assert(ran == 1)
+shortcuts.onKey({ key = "KeyJ", pressed = true, ctrl = true, consumed = true })
+shortcuts.onKey({ key = "KeyK", pressed = true, consumed = true })
+assert(ran == 1 and consumed == 1)
+
+local writes = 0
+shortcuts.state.subscribe(scope, function() writes += 1 end)
+current = { { chord = Shortcuts.chord(""), command = "test.last", context = "Studio" } }
+shortcuts.rebind()
+assert(#shortcuts.state.get().conflicts == 0)
+assert(invalidation.flush() == 1 and writes == 1)
+scope:close()
+assert(not registry.has("test.last"))
+shortcuts.rebind()
+assert(invalidation.flush() == 1 and writes == 1)
+
+local StudioShortcuts = require("@studio-internal/catalogs/StudioShortcuts")
+local EditorKeys = require("@studio-internal/catalogs/EditorKeys")
+local REGIONS = { F6 = true, ["Shift+F6"] = true }
+local TAB = { Tab = true, ["Shift+Tab"] = true }
+for _, shortcut in StudioShortcuts.LIST do
+	assert(not (REGIONS[shortcut.combo] or TAB[shortcut.combo]), `{shortcut.id} uses {shortcut.combo}, which moves keyboard focus`)
+end
+for _, shortcut in EditorKeys.LIST do
+	assert(not REGIONS[shortcut.combo], `editor {shortcut.id} uses {shortcut.combo}, which leaves the editor`)
+end
+local KeyBindings = require("@studio-internal/catalogs/KeyBindings")
+assert(KeyBindings.assign(nil, "studio", "run", "F6").problem ~= nil, "F6 is refused")
+assert(KeyBindings.assign(nil, "studio", "run", "Shift+Tab").problem ~= nil, "Shift+Tab is refused")
+assert(KeyBindings.assign(nil, "editor", "tab", "Shift+F6").problem ~= nil, "the editor's F6 is refused")
+assert(KeyBindings.assign(nil, "studio", "run", "Ctrl+F6").problem == nil, "Ctrl+F6 is free")
+
+print("shortcut cases passed")

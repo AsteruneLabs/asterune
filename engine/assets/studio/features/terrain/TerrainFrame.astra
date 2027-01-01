@@ -1,0 +1,188 @@
+--!strict
+
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local Types = require("./TerrainTypes")
+local State = require("./TerrainState")
+local Pointer = require("./TerrainPointer")
+local Notice = require("./TerrainNotice")
+local Brushing = require("./TerrainBrushing")
+local Generation = require("./TerrainGeneration")
+local Region = require("./TerrainRegion")
+
+local TerrainFrame = {}
+
+local INFO_EVERY = 0.5
+local NOTICE_LEAST = 1
+local MAP_SIZE = 256
+
+export type Parts = {
+	read brushing: Brushing.Brushing,
+	read generation: Generation.Generation,
+	read region: Region.Region,
+	read pointer: () -> Pointer.Editor,
+	read showing: () -> boolean,
+	read layers: Types.Layers,
+	read layersShowing: () -> boolean,
+	read panel: () -> GuiObject?,
+	read syncRibbon: () -> (),
+}
+
+export type Frame = {
+	read tick: (delta: number) -> (),
+}
+
+function TerrainFrame.create(state: State.Slice, context: Types.Context, parts: Parts): Frame
+	local model = state.draft
+	local host = context.host
+	local brushing = parts.brushing
+	local clock = 0
+	local infoClock = INFO_EVERY
+	local noticed: Types.Notice? = nil
+	local noticedAt = 0
+	local revision = 0
+
+	local function landOf(box: TerrainHost.Box): TerrainHost.Box
+		local ground = model.info and model.info.ground
+		local extents = ground and ground.extents
+		if not extents or extents.max[2] <= box.min[2] or extents.min[2] >= box.max[2] then
+			return box
+		end
+		return {
+			min = { box.min[1], math.max(box.min[2], extents.min[2]), box.min[3] },
+			max = { box.max[1], math.min(box.max[2], extents.max[2]), box.max[3] },
+		}
+	end
+
+	local function followJobs()
+		for task, job in model.jobs do
+			local reply = host.job(task)
+			if reply.ok and reply.value.state ~= "running" then
+				local answer = reply.value
+				model.jobs[task] = nil
+				if answer.state == "complete" then
+					context.notice(Notice.text(job.message))
+					context.refreshInfo()
+					if job.box then
+						context.frame(landOf(job.box))
+					end
+					if job.after then
+						job.after()
+					end
+				elseif answer.state == "failed" then
+					local text = answer.error
+					context.notice(if text then Notice.text(function() return text end) else nil)
+				end
+				context.refreshInfo()
+				context.redraw()
+			end
+		end
+	end
+
+	local function dropStaleNotice()
+		if model.notice ~= noticed then
+			noticed = model.notice
+			noticedAt = os.clock()
+		end
+		local now = context.shell.documentRevision()
+		if now ~= revision then
+			revision = now
+			if noticed and next(model.jobs) == nil and os.clock() - noticedAt >= NOTICE_LEAST then
+				context.notice(nil)
+			end
+		end
+	end
+
+	local function readMeasures(showing: boolean, delta: number)
+		infoClock += delta
+		if infoClock < INFO_EVERY or parts.pointer().strokeActive() then
+			return
+		end
+		infoClock = 0
+		dropStaleNotice()
+		local before = model.stats.triangles
+		context.refreshInfo()
+		parts.layers.refresh()
+		local moved = false
+		if showing then
+			local view = DocumentView.state()
+			local focus = view and view.focus
+			if focus then
+				local last = model.focus
+				moved = not last or math.abs(last[1] - focus.x) + math.abs(last[3] - focus.z) > 4
+				if moved then
+					model.focus = { focus.x, focus.y, focus.z }
+				end
+			end
+		end
+		if moved or model.stats.triangles ~= before then
+			context.redraw()
+		end
+	end
+
+	local function refreshMap()
+		local ground = model.info and model.info.ground
+		local stamp = if ground then ground.stamp else nil
+		if stamp == model.mapStamp then
+			return
+		end
+		local reply = host.map(MAP_SIZE, model.mapStamp, true)
+		if reply.ok and reply.value.status ~= "unchanged" then
+			local map = reply.value
+			local before = model.map
+			model.map = if map.status == "picture" then map else nil
+			local same = before
+				and map.status == "picture"
+				and before.cols == map.cols
+				and before.rows == map.rows
+				and before.min[1] == map.min[1]
+				and before.min[2] == map.min[2]
+			model.mapUnder = if same and before then before.image else nil
+			model.mapStamp = map.stamp or stamp
+			context.redraw()
+		end
+	end
+
+	local function layOut()
+		local widget = parts.panel()
+		if not widget then
+			return
+		end
+		local size = widget.AbsoluteSize
+		local width, height = math.floor(size.X), math.floor(size.Y)
+		if width > 0 and (width ~= model.width or height ~= model.height) then
+			state.setSize(width, height)
+			context.redraw()
+		end
+	end
+
+	return table.freeze({
+		tick = function(delta: number)
+			clock += delta or 0
+			followJobs()
+			if model.engaged and not context.onTab() then
+				brushing.putDown()
+			end
+			brushing.setArmed(brushing.wantsArm())
+			parts.region.tick()
+			parts.pointer().tick(clock)
+			local showing = parts.showing()
+			if showing or parts.layersShowing() or brushing.armed() or context.onTab() then
+				readMeasures(showing, delta or 0)
+			end
+			parts.generation.poll()
+			if showing then
+				if not parts.pointer().strokeActive() then
+					refreshMap()
+				end
+				layOut()
+			end
+			if parts.layersShowing() then
+				parts.layers.follow()
+			end
+			parts.syncRibbon()
+		end,
+	})
+end
+
+return table.freeze(TerrainFrame)

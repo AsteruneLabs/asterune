@@ -1,0 +1,159 @@
+--!strict
+
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local AssetItem = require("./AssetItem")
+
+type Scene = ProjectHost.Scene
+type Item = AssetItem.Scene
+
+local SceneIndex = {}
+
+SceneIndex.PACKAGES = ":packages"
+
+function SceneIndex.isPackageRoot(path: string): boolean
+	return string.match(path, "^@[^/]+/[^/]+$") ~= nil
+end
+
+function SceneIndex.parent(path: string): string
+	if SceneIndex.isPackageRoot(path) then
+		return SceneIndex.PACKAGES
+	end
+	return string.match(path, "^(.*)/[^/]*$") or ""
+end
+
+function SceneIndex.leaf(path: string): string
+	if SceneIndex.isPackageRoot(path) then
+		return path
+	end
+	return string.match(path, "([^/]*)$") or path
+end
+
+function SceneIndex.packageOf(path: string): string?
+	return string.match(path, "^(@[^/]+/[^/]+)")
+end
+
+function SceneIndex.readOnly(path: string): boolean
+	return path == SceneIndex.PACKAGES or SceneIndex.packageOf(path) ~= nil
+end
+
+local MARK = ":scene"
+
+function SceneIndex.pathOf(scene: Scene): string
+	local package = scene.package
+	if package then
+		local inner = string.match(scene.key, ":(.*)$") or scene.key
+		return `{package}/{inner}{MARK}`
+	end
+	return scene.key .. MARK
+end
+
+function SceneIndex.at(key: string): string
+	return key .. MARK
+end
+
+function SceneIndex.unused(scene: Scene): boolean
+	return #scene.usedBy == 0 and not scene.start and scene.package == nil
+end
+
+function SceneIndex.has(scene: Scene, state: string): boolean
+	if state == "start" then
+		return scene.start
+	elseif state == "open" then
+		return scene.loaded
+	elseif state == "unused" then
+		return SceneIndex.unused(scene)
+	elseif state == "used" then
+		return not SceneIndex.unused(scene)
+	elseif state == "broken" then
+		return scene.cycle
+	elseif state == "package" then
+		return scene.package ~= nil
+	end
+	return false
+end
+
+export type Index = {
+	read scenes: { Item },
+	read inside: (folder: string) -> { Item },
+	read folders: { string },
+	read find: (path: string) -> Item?,
+	read byKey: (key: string) -> Item?,
+	read count: (folder: string) -> number,
+}
+
+local NONE: { Item } = table.freeze({})
+
+local function build(list: ProjectHost.Scenes?): Index
+	local items: { [string]: Item } = {}
+	local keyed: { [string]: Item } = {}
+	local inside: { [string]: { Item } } = {}
+	local counts: { [string]: number } = {}
+	local known: { [string]: boolean } = {}
+	local folders: { string } = {}
+	local scenes: { Item } = {}
+
+	local function folder(path: string)
+		if path == "" or known[path] then
+			return
+		end
+		folder(SceneIndex.parent(path))
+		known[path] = true
+		table.insert(folders, path)
+	end
+
+	for _, scene in (if list then list.scenes else {}) do
+		local path = SceneIndex.pathOf(scene)
+		local made = AssetItem.scene(scene, path)
+		items[path] = made
+		keyed[scene.key] = made
+		table.insert(scenes, made)
+		local parent = SceneIndex.parent(path)
+		folder(parent)
+		local held = inside[parent] or {}
+		inside[parent] = held
+		table.insert(held, made)
+		local at = parent
+		while true do
+			counts[at] = (counts[at] or 0) + 1
+			if at == "" then break end
+			at = SceneIndex.parent(at)
+		end
+	end
+
+	return table.freeze({
+		scenes = scenes,
+		inside = function(path: string): { Item }
+			return inside[path] or NONE
+		end,
+		folders = folders,
+		find = function(path: string): Item?
+			return items[path]
+		end,
+		byKey = function(key: string): Item?
+			return keyed[key]
+		end,
+		count = function(path: string): number
+			return counts[path] or 0
+		end,
+	})
+end
+
+local built: { [ProjectHost.Scenes]: Index } = setmetatable({}, { __mode = "k" })
+local empty: Index? = nil
+
+function SceneIndex.of(list: ProjectHost.Scenes?): Index
+	if not list then
+		local held = empty or build(nil)
+		empty = held
+		return held
+	end
+	local held = built[list]
+	if held then
+		return held
+	end
+	local made = build(list)
+	built[list] = made
+	return made
+end
+
+return table.freeze(SceneIndex)

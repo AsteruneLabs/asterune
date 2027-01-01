@@ -1,0 +1,859 @@
+--!strict
+
+local UI = require("@self/ui")
+local Instances = require("@self/instance")
+
+export type Node = UI.Node
+
+export type Result<T, E> = { read ok: true, read value: T } | { read ok: false, read error: E }
+
+--- A lifetime owned by this plugin's generation. Close it to stop hearing
+--- the subscriptions acquired in it, or let Studio close it on unload.
+export type Scope = { read close: (self: Scope) -> () }
+export type SubscriptionError = { read kind: "scopeClosed" } | { read kind: "foreignScope" }
+
+export type ObserveError = SubscriptionError | { read kind: "invalidFilter", read cause: unknown }
+
+export type Signal<T...> = {
+	read subscribe: (self: Signal<T...>, scope: Scope, callback: (T...) -> ()) -> Result<true, SubscriptionError>,
+}
+
+--- Anything a plugin registers. Disposing removes it immediately instead of
+--- waiting for unload.
+export type Disposable = {
+	dispose: (self: Disposable) -> (),
+}
+
+export type Instance = Instances.Instance
+export type PropertyKind = Instances.PropertyKind
+export type PropertyInfo = Instances.PropertyInfo
+export type Attribute = Instances.Attribute
+
+export type PropertyValue =
+	boolean | number | string | Vector2 | Vector3 | Transform | Color | UDim | UDim2 | EnumItem
+	| Instance | { [string]: PropertyValue } | { PropertyValue }
+export type Properties = { [string]: PropertyValue }
+
+--- What `edit` hands its function. Each call is checked when the function
+--- returns: if any of it is wrong (an unknown property, a parent the class
+--- does not allow), none of it happens.
+export type Edit = {
+	--- Makes an instance. Give it a Parent (an instance, or one made earlier in
+	--- this edit) or it goes where its class belongs (an Object to World, a
+	--- Script to Server, …).
+	create: (self: Edit, className: string, properties: Properties?) -> Instance,
+	set: (self: Edit, instance: Instance, properties: Properties) -> (),
+	destroy: (self: Edit, instance: Instance) -> (),
+	--- A copy of the instance and everything in it, beside it.
+	clone: (self: Edit, instance: Instance, properties: Properties?) -> Instance,
+	--- Sets an attribute: a boolean, number, string, Vector2, Vector3 or
+	--- Color; nil removes it.
+	setAttribute: (self: Edit, instance: Instance, name: string, value: Attribute?) -> (),
+	--- Selects these instances once the edit is made.
+	select: (self: Edit, instances: { Instance }) -> (),
+}
+
+--- Why Studio could not read the place or accept an edit.
+export type DocumentError = { read kind: "unloaded", read plugin: string }
+	| { read kind: "refused", read code: string, read message: string, read details: unknown }
+	| { read kind: "invalidRefusal", read method: string }
+	| { read kind: "invalidLabel" }
+	| { read kind: "invalidArgument", read operation: string, read argument: string }
+	| { read kind: "invalidReply", read operation: string }
+	| { read kind: "pendingInstance", read name: string }
+	| { read kind: "missingInstance", read name: string }
+	| { read kind: "sessionEnded", read reason: string }
+	| { read kind: "callback", read cause: unknown }
+
+export type EditFailure = DocumentError
+
+export type EditOptions = {
+	merge: boolean?,
+}
+
+export type Query = {
+	--- Instances that are this class or inherit from it.
+	class: string?,
+	--- Instances whose name contains this text (any case).
+	name: string?,
+	--- Instances carrying this tag.
+	tag: string?,
+	--- Only instances inside this one.
+	under: Instance?,
+	limit: number?,
+}
+
+--- The place open in Studio. Needs `"document": "read"` in its package.json's
+--- editor.permissions to read, and `"document": "write"` to change.
+export type Document = {
+	--- The place's DataModel (what a game's scripts call `game`).
+	read root: (self: Document) -> Result<Instance, DocumentError>,
+	--- Looks up an instance by id. A successful nil means it is absent.
+	read get: (self: Document, id: number) -> Result<Instance?, DocumentError>,
+	--- Looks up a full name like "World.Castle.Gate". A successful nil means it is absent.
+	read find: (self: Document, path: string) -> Result<Instance?, DocumentError>,
+	--- Finds a top-level service like "World". A successful nil means it is absent.
+	read service: (self: Document, className: string) -> Result<Instance?, DocumentError>,
+	--- Finds all matching instances. A successful empty list means there were no matches.
+	read query: (self: Document, query: Query) -> Result<{ Instance }, DocumentError>,
+	--- Changes the place: `change` describes the edit, and when it returns the
+	--- whole edit is made at once, as one undo step called `label`. Answers
+	--- a Result containing what `change` returned, with its instances now live.
+	---
+	--- `{ merge = true }` folds the edit into the previous one of the same
+	--- label: a handle drag that edits every frame is still one undo step.
+	read edit: <T>(self: Document, label: string, change: (Edit) -> T, options: EditOptions?) -> Result<T, EditFailure>,
+	--- Runs Astra against a copy of the place with the full Instance API
+	--- (Instance.new, world, …) and keeps the result as one undo step.
+	--- Needs `scripts = true`. Answers what the code printed.
+	read execute: (self: Document, label: string, source: string) -> Result<{ string }, DocumentError>,
+	--- A script's source. Needs `scripts = true`.
+	read source: (self: Document, script: Instance) -> Result<string, DocumentError>,
+	--- Grows every time the place changes.
+	read revision: (self: Document) -> Result<number, DocumentError>,
+	--- Fires after every change to the place (edits, undo, redo) with what changed.
+	changed: Signal<Change>,
+	--- `changed`, narrowed to what `filter` asks about; `callback` hears only
+	--- the matching part of each change.
+	observe: (self: Document, scope: Scope, filter: ObserveFilter, callback: (Change) -> ()) -> Result<true, ObserveError>,
+	--- Starts an edit session: changes shown in the place as they are made but
+	--- kept out of history until `commit` makes them one undo step, or
+	--- `cancel` takes them back without a trace. Escape cancels it, and so do
+	--- undo and your plugin stopping; another edit commits it first.
+	read begin: (self: Document, label: string) -> Result<Session, DocumentError>,
+}
+
+--- One instance a change touched, and how.
+export type ChangedEntry = {
+	instance: Instance,
+	--- Properties by their API names ("Name", "Parent", "Size", "Color" …).
+	properties: { string },
+	attributes: { string },
+	tags: { string },
+}
+
+export type ChangeKind = "edit" | "undo" | "redo" | "preview" | "remote" | "reset"
+
+--- What one change to the place did.
+export type Change = {
+	kind: ChangeKind,
+	--- The undo step's name ("Move", "Align (Align Tools)").
+	label: string,
+	revision: number,
+	--- True when Studio cannot say exactly (the place was reloaded): read
+	--- what you need again.
+	everything: boolean,
+	added: { Instance },
+	removed: { Instance },
+	changed: { ChangedEntry },
+}
+
+--- What `document:observe` listens for; every field given must match.
+export type ObserveFilter = {
+	--- Instances of this class (or inheriting from it).
+	class: string?,
+	--- Instances inside this one.
+	under: Instance?,
+	--- Only these properties changing.
+	properties: { string }?,
+	--- Attribute changes: all of them (true) or these.
+	attributes: (boolean | { string })?,
+	tags: (boolean | { string })?,
+	--- Only these kinds of entries.
+	kinds: { "added" | "removed" | "changed" }?,
+}
+
+--- An interactive edit: a drag, a brush stroke, a procedural preview.
+export type Session = {
+	label: string,
+	--- Replaces the whole preview: the place goes back to how it was when the
+	--- session began, then `change` makes this preview. For procedural
+	--- previews (a slider rebuilding a generated layout).
+	read preview: <T>(self: Session, change: (Edit) -> T) -> Result<T, DocumentError>,
+	--- Adds to what the session made so far. For drags and strokes.
+	read apply: <T>(self: Session, change: (Edit) -> T) -> Result<T, DocumentError>,
+	--- Keeps it all as one undo step. Answers whether anything changed.
+	read commit: (self: Session) -> Result<boolean, DocumentError>,
+	--- Takes it all back. Answers whether anything changed.
+	read cancel: (self: Session) -> Result<boolean, DocumentError>,
+	isOpen: (self: Session) -> boolean,
+	--- Fires once, with how it ended: "committed", "cancelled" (Escape, undo,
+	--- your own cancel), or why Studio kept it: "another edit came first",
+	--- "a new session began", or "the plugin stopped".
+	ended: Signal<string>,
+}
+
+export type Selection = {
+	--- Reads the selection, which can be empty.
+	read get: (self: Selection) -> Result<{ Instance }, DocumentError>,
+	--- Selects live instances from this place. Studio can refuse the request.
+	read set: (self: Selection, instances: { Instance }) -> Result<true, DocumentError>,
+	changed: Signal<{ Instance }>,
+}
+
+--- Values the plugin keeps between sessions: booleans, numbers, strings and
+--- tables of them (and, for a schema's fields, Color, Vector3, Vector2).
+--- `plugin.settings` holds the person's own; a schema field with
+--- `scope = "project"` is kept in the project, shared with everyone who
+--- opens it.
+export type SettingValue = boolean | number | string | Color | Vector3 | Vector2
+	| { [string]: SettingValue } | { SettingValue }
+
+export type Settings = {
+	--- A schema field's default when nothing is saved and `default` is nil.
+	get: <T>(self: Settings, key: string, default: T?) -> T,
+	set: (self: Settings, key: string, value: SettingValue?) -> (),
+	--- Every schema field (or `key`) back to its default.
+	reset: (self: Settings, key: string?) -> (),
+	--- Named sets of every schema field's value, the person's or the
+	--- project's.
+	presets: (self: Settings) -> { { name: string, scope: SettingScope } },
+	savePreset: (self: Settings, name: string, options: { scope: SettingScope? }?) -> (),
+	applyPreset: (self: Settings, name: string) -> (),
+	deletePreset: (self: Settings, name: string) -> (),
+	--- A key and its new value, whoever set it (the plugin, the settings
+	--- form, a preset).
+	changed: Signal<string, SettingValue?>,
+}
+
+--- `plugin.projectSettings`: values kept in the project for this plugin,
+--- without a schema.
+export type ProjectSettings = {
+	get: <T>(self: ProjectSettings, key: string, default: T) -> T,
+	set: (self: ProjectSettings, key: string, value: SettingValue?) -> (),
+	changed: Signal<string, SettingValue?>,
+}
+
+export type SettingScope = "user" | "project"
+
+--- Defaults and right-hand-side types follow the declared kind. Ranges
+--- belong to numbers and choice values come from the field's options.
+export type BooleanSetting = {
+	read key: string,
+	read label: string?,
+	read description: string?,
+	read scope: SettingScope?,
+	read type: "boolean"?, read default: boolean,
+}
+
+export type NumberSetting = {
+	read key: string,
+	read label: string?,
+	read description: string?,
+	read scope: SettingScope?,
+	read type: "number"?, read default: number, read min: number?, read max: number?, read step: number?,
+}
+
+export type StringSetting = {
+	read key: string,
+	read label: string?,
+	read description: string?,
+	read scope: SettingScope?,
+	read type: "string"?, read default: string,
+}
+
+export type ChoiceSetting = {
+	read key: string,
+	read label: string?,
+	read description: string?,
+	read scope: SettingScope?,
+	read type: "choice", read default: string, read options: { string },
+}
+
+export type ColorSetting = {
+	read key: string,
+	read label: string?,
+	read description: string?,
+	read scope: SettingScope?,
+	read type: "color"?, read default: Color,
+}
+
+export type Vector3Setting = {
+	read key: string,
+	read label: string?,
+	read description: string?,
+	read scope: SettingScope?,
+	read type: "vector3"?, read default: Vector3,
+}
+
+export type Vector2Setting = {
+	read key: string,
+	read label: string?,
+	read description: string?,
+	read scope: SettingScope?,
+	read type: "vector2"?, read default: Vector2,
+}
+
+export type SettingField = BooleanSetting | NumberSetting | StringSetting | ChoiceSetting | ColorSetting | Vector3Setting | Vector2Setting
+
+export type SettingsSchema = {
+	--- Raise it when what you save changes shape; `migrate` brings older
+	--- saves forward.
+	version: number?,
+	--- Called once per scope whose save is older: answer the new data.
+	migrate: ((data: { [string]: SettingValue }, fromVersion: number, scope: SettingScope) -> { [string]: SettingValue })?,
+	--- In the order the settings form shows them.
+	fields: { SettingField },
+}
+
+export type File = {
+	name: string,
+	extension: string,
+	size: number,
+	--- The file's bytes (text files read as their text).
+	contents: string,
+}
+
+export type PickOptions = {
+	title: string?,
+	--- Without dots: { "csv", "json" }.
+	extensions: { string }?,
+	--- Let the person choose several: `pick` then answers a list of files.
+	multiple: boolean?,
+}
+
+export type SaveOptions = {
+	--- The name Studio suggests.
+	name: string,
+	--- Text, or any bytes.
+	contents: string,
+	extensions: { string }?,
+	title: string?,
+}
+
+--- Files the person chooses. Needs `files = true`. Both wait for the person,
+--- so call them from a command, a button or task.spawn.
+export type Files = {
+	--- The file chosen, or nil if the person cancelled. With
+	--- `multiple = true`, a list of files instead.
+	pick: (self: Files, options: PickOptions?) -> File?,
+	--- Asks where to save, and saves. Answers the name it was saved under,
+	--- or nil if the person cancelled.
+	save: (self: Files, options: SaveOptions) -> string?,
+}
+
+export type AssetKind = "image" | "audio" | "material"
+
+export type Asset = {
+	--- Where it is in the project's assets: "Rocks/Granite.png".
+	path: string,
+	name: string,
+	kind: AssetKind,
+	folder: string,
+	--- What a property holds to use it.
+	contentId: string,
+	bytes: number,
+	--- An image's size in pixels.
+	width: number?,
+	height: number?,
+}
+
+--- The project's images, audio and materials. Needs `assets = "read"`;
+--- `import` needs `assets = "write"`.
+export type Assets = {
+	list: (self: Assets, filter: { kind: AssetKind?, folder: string? }?) -> { Asset },
+	read: (self: Assets, asset: Asset | string) -> File,
+	--- Adds a file; its name's extension says what kind of asset it is.
+	import: (
+		self: Assets,
+		options: { name: string, contents: string, folder: string?, replace: boolean? }
+	) -> { path: string, contentId: string, replaced: boolean },
+}
+
+export type Ray = { origin: Vector3, direction: Vector3 }
+
+--- Where a ray met the place.
+export type Hit = {
+	position: Vector3,
+	normal: Vector3,
+	distance: number,
+	--- The Object it hit (nil on terrain, or without `document = "read"`).
+	instance: Instance?,
+	terrain: boolean,
+}
+
+export type Camera = {
+	Transform: Transform,
+	Position: Vector3,
+	--- The point it orbits.
+	Focus: Vector3,
+	LookVector: Vector3,
+	RightVector: Vector3,
+	UpVector: Vector3,
+	FieldOfView: number,
+	Orthographic: boolean,
+	Distance: number,
+	--- Pixels.
+	ViewportSize: Vector2,
+}
+
+export type Cursor = "default" | "crosshair" | "pointer" | "move" | "grab" | "grabbing" | "text" | "not-allowed" | "help"
+
+--- `plugin.viewport`: camera, raycasts, and snapping for viewport tools.
+--- Screen points are in viewport pixels from the top left.
+export type Viewport = {
+	--- The first thing along `direction` (its length is how far to look).
+	raycast: (
+		self: Viewport,
+		origin: Vector3,
+		direction: Vector3,
+		options: { ignore: { Instance }?, terrain: boolean? }?
+	) -> Hit?,
+	screenToRay: (self: Viewport, x: number, y: number) -> Ray?,
+	--- Where each point shows; nil for one behind the camera.
+	worldToScreen: (self: Viewport, points: { Vector3 }) -> { Vector2? },
+	camera: (self: Viewport) -> Camera?,
+	lookAt: (self: Viewport, eye: Vector3, focus: Vector3, options: { instant: boolean? }?) -> (),
+	--- Frames a point or an Object.
+	focus: (self: Viewport, target: Vector3 | Instance) -> (),
+	--- Studio's move snapping, in meters (0 when off).
+	snapStep: (self: Viewport) -> number,
+	--- `position` on Studio's move grid (or on a grid of `step`).
+	snap: (self: Viewport, position: Vector3, step: number?) -> Vector3,
+	--- The pointer over the viewport while your tool is active (nil: the
+	--- tool's own).
+	setCursor: (self: Viewport, cursor: Cursor?) -> (),
+}
+
+--- What a condition can ask about.
+export type Condition = {
+	selection: ("none" | "any" | "single" | "multiple")?,
+	--- Everything selected is this class (or inherits from it).
+	class: string?,
+	--- Everything selected has this attribute.
+	attribute: string?,
+	tag: string?,
+	--- Editing, or while the game runs.
+	mode: ("edit" | "play")?,
+}
+
+--- When a command (or menu item, or exporter) can run. Studio greys it out
+--- otherwise, and says why. A function decides for itself: answer false and,
+--- if you like, why ("Select a spline first").
+export type When =
+	"always"
+	| "selection"
+	| "single"
+	| "none"
+	| "edit"
+	| "play"
+	| Condition
+	| (context: CommandContext) -> (boolean, string?)
+
+--- Where a command was run from, and what it applies to.
+export type CommandContext = {
+	--- Where Studio asked for the command. "check" is used by `when`.
+	read source: "commandBar" | "command" | "shortcut" | "ribbon" | "menu"
+		| "explorer" | "viewport" | "toast" | "view" | "export" | "check",
+	--- The selection (empty without `document = "read"`).
+	instances: { Instance },
+	--- From the viewport's right-click menu: where it was clicked.
+	hit: Hit?,
+	mode: "edit" | "play",
+}
+
+export type CommandSpec = {
+	--- Unique within the plugin.
+	id: string,
+	--- What the command bar lists: "Align selection to its centre".
+	title: string,
+	--- A short name for ribbon buttons made from it: "Align". Default: title.
+	label: string?,
+	--- A Studio icon name ("class/puzzle-piece", "sparkle", …).
+	icon: string?,
+	description: string?,
+	--- "Ctrl+Shift+L". Studio's own shortcuts win a clash; the Plugins panel
+	--- shows any that lost.
+	shortcut: string?,
+	when: When?,
+	run: (context: CommandContext) -> (),
+}
+
+--- A command: in the command bar (Ctrl+K), on its shortcut, and on any ribbon
+--- button made from it.
+export type Command = Disposable & {
+	id: string,
+	title: string,
+	run: (self: Command) -> (),
+}
+
+export type RibbonButton = {
+	id: string?,
+	label: string,
+	icon: string?,
+	hint: string?,
+	--- "large" buttons stand on their own; "small" ones stack three high.
+	size: ("large" | "small")?,
+	run: () -> (),
+	--- Lit while this answers true, like Studio's mode toggles.
+	active: (() -> boolean)?,
+	disabled: (() -> boolean)?,
+}
+
+export type RibbonSpec = {
+	--- "Plugins" (the default), any Studio tab's name, or a new tab's name.
+	tab: string?,
+	group: string,
+	items: { Command | RibbonButton },
+}
+
+export type DockSide = "left" | "right" | "bottom"
+
+export type DockProps = {
+	dock: Dock,
+	width: number,
+	height: number,
+}
+
+export type DockSpec = {
+	id: string,
+	title: string,
+	icon: string?,
+	--- Where it docks the first time it opens. The person can move it; Studio
+	--- remembers where.
+	side: DockSide?,
+	--- Open it the first time the plugin runs.
+	open: boolean?,
+	--- The panel's contents: a component, so it may use hooks.
+	render: (props: DockProps) -> Node,
+}
+
+--- A panel in Studio's dock: tabs with the others, floats, and is in the View
+--- menu and the command bar.
+export type Dock = Disposable & {
+	id: string,
+	open: (self: Dock) -> (),
+	close: (self: Dock) -> (),
+	toggle: (self: Dock) -> (),
+	isOpen: (self: Dock) -> boolean,
+}
+
+export type Style = {
+	color: Color?,
+	--- Pixels.
+	thickness: number?,
+	transparency: number?,
+	--- A point's or a handle's size, pixels.
+	size: number?,
+	--- Close a polyline into a loop.
+	closed: boolean?,
+}
+
+export type HandleEvent = {
+	--- Where the handle is now, kept to its axis or plane.
+	position: Vector3,
+	--- Where the drag began.
+	start: Vector3,
+	delta: Vector3,
+	shift: boolean,
+	ctrl: boolean,
+}
+
+export type HandleSpec = {
+	position: Vector3,
+	color: Color?,
+	size: number?,
+	--- Drag along this direction…
+	axis: Vector3?,
+	--- …or across the plane facing this way. Neither: across the screen.
+	plane: Vector3?,
+	hint: string?,
+	onPress: ((HandleEvent) -> ())?,
+	onDrag: ((HandleEvent) -> ())?,
+	onRelease: ((HandleEvent) -> ())?,
+}
+
+--- What a gizmo draws with, in world space. Studio projects it onto the
+--- viewport every frame the gizmo shows.
+export type Draw = {
+	line: (self: Draw, from: Vector3, to: Vector3, style: Style?) -> (),
+	polyline: (self: Draw, points: { Vector3 }, style: Style?) -> (),
+	arrow: (self: Draw, from: Vector3, to: Vector3, style: Style?) -> (),
+	box: (self: Draw, at: Transform | Vector3, size: Vector3, style: Style?) -> (),
+	circle: (self: Draw, center: Vector3, normal: Vector3, radius: number, style: Style?) -> (),
+	point: (self: Draw, at: Vector3, style: Style?) -> (),
+	label: (self: Draw, at: Vector3, text: string, style: Style?) -> (),
+	--- A dot the person can drag. Its callbacks get where it went.
+	handle: (self: Draw, id: string, spec: HandleSpec) -> (),
+}
+
+export type GizmoSpec = {
+	id: string,
+	--- Whether to show now; checked every frame. Default: always.
+	visible: (() -> boolean)?,
+	draw: (draw: Draw) -> (),
+}
+
+export type Gizmo = Disposable & {
+	--- Draw again now (it also draws whenever the view or the place changes).
+	refresh: (self: Gizmo) -> (),
+}
+
+export type ImportContext = {
+	--- Where Studio would put something new: in front of the camera, on the
+	--- ground under it.
+	position: Vector3,
+}
+
+export type ImporterSpec = {
+	id: string,
+	--- "Wavefront OBJ", "Level CSV" …
+	label: string,
+	--- Without dots: { "csv" }.
+	extensions: { string },
+	icon: string?,
+	description: string?,
+	--- Called with the file the person chose. Make what it describes with
+	--- `plugin.document:edit` (needs `document = "write"`).
+	import: (file: File, context: ImportContext) -> (),
+}
+
+export type PropertyMatch = {
+	className: string,
+	name: string,
+	kind: PropertyKind,
+	attribute: boolean,
+}
+
+export type PropertyEditorProps = {
+	name: string,
+	kind: PropertyKind,
+	value: unknown,
+	className: string,
+	instance: Instance?,
+	attribute: boolean,
+	readOnly: boolean,
+	--- Changes the value on the selection, as one undo step. Needs
+	--- `document = "write"`.
+	set: (value: PropertyValue) -> (),
+}
+
+export type PropertyEditorSpec = {
+	id: string,
+	--- Which rows it draws: every field given must match (className matches
+	--- subclasses too), or a function deciding.
+	match: {
+		className: string?,
+		property: string?,
+		kind: PropertyKind?,
+		attribute: string?,
+	} | (PropertyMatch) -> boolean,
+	--- The row's height in pixels; default the standard row.
+	height: number?,
+	--- Draws the value side of the row; the property's name stays at its left.
+	render: (props: PropertyEditorProps) -> Node,
+}
+
+export type Tone = "info" | "success" | "warning" | "error"
+
+export type NotifyOptions = {
+	tone: Tone?,
+	--- A button on the notice.
+	action: { label: string, run: () -> () }?,
+}
+
+export type MenuItem = {
+	id: string?,
+	label: string,
+	icon: string?,
+	when: When?,
+	run: (context: CommandContext) -> (),
+}
+
+export type ContextMenuSpec = {
+	id: string,
+	--- Which right-click menus: "explorer", "viewport" (both by default).
+	targets: { "explorer" | "viewport" }?,
+	--- Put the items in a submenu of this name.
+	label: string?,
+	icon: string?,
+	--- Commands, items, and "separator".
+	items: { Command | MenuItem | "separator" },
+}
+
+export type OpenerSpec = {
+	id: string,
+	--- Its words in Open With…: "Open in Pixel Editor".
+	label: string,
+	icon: string?,
+	--- The subject kinds it opens: "asset", "instance", "generated", "code", …
+	kinds: { string },
+	--- Gets the subject: `asset://Textures/Rock.png`, `instance:42`.
+	open: (subject: string) -> (),
+}
+
+export type ExporterSpec = {
+	id: string,
+	label: string,
+	--- Without dots; the first is the default.
+	extensions: { string },
+	icon: string?,
+	description: string?,
+	--- The file name Studio suggests, without the extension.
+	name: string?,
+	when: When?,
+	--- Answers the file's contents (text or bytes) and, if you like, its name.
+	--- Studio asks the person where to save it. Nil: nothing to save.
+	export: (context: CommandContext) -> (string?, string?),
+}
+
+--- Where the pointer is, for a viewport tool.
+export type ToolEvent = {
+	--- Viewport pixels, from its top left.
+	x: number,
+	y: number,
+	ray: Ray,
+	--- What is under the pointer.
+	hit: Hit?,
+	--- The hit's position, or where the ray meets the ground (Y = 0).
+	position: Vector3,
+	shift: boolean,
+	ctrl: boolean,
+	alt: boolean,
+	--- During a drag: the press it started with, and how far it has come.
+	start: ToolEvent?,
+	delta: Vector2,
+}
+
+export type KeyEvent = {
+	--- "KeyE", "Digit1", "Delete", "BracketLeft" …
+	key: string,
+	shift: boolean,
+	ctrl: boolean,
+	alt: boolean,
+}
+
+export type ToolSpec = {
+	id: string,
+	title: string,
+	icon: string?,
+	hint: string?,
+	--- Makes the tool active.
+	shortcut: string?,
+	--- The pointer over the viewport while it is active (crosshair by
+	--- default).
+	cursor: Cursor?,
+	onActivate: (() -> ())?,
+	onDeactivate: (() -> ())?,
+	--- The pointer moving with no button held.
+	onHover: ((ToolEvent) -> ())?,
+	onPress: ((ToolEvent) -> ())?,
+	onDrag: ((ToolEvent) -> ())?,
+	onRelease: ((ToolEvent) -> ())?,
+	--- Escape during a press: undo what the press did (a session you began
+	--- is cancelled for you).
+	onCancel: (() -> ())?,
+	--- Keys while it is active; answer true to keep a key from Studio.
+	onKey: ((KeyEvent) -> boolean?)?,
+	--- Draws over the viewport every frame it is active.
+	draw: ((draw: Draw) -> ())?,
+	--- Its options, in a card in the viewport while it is active.
+	options: ((props: { tool: Tool }) -> Node)?,
+	--- Instances rays should pass through (what the tool itself drew).
+	ignore: (() -> { Instance })?,
+}
+
+--- A viewport tool: one is active at a time across Studio. Picking a Studio
+--- tool, arming terrain or pressing Escape puts it down.
+export type Tool = Disposable & {
+	id: string,
+	title: string,
+	activate: (self: Tool) -> (),
+	deactivate: (self: Tool) -> (),
+	toggle: (self: Tool) -> (),
+	isActive: (self: Tool) -> boolean,
+	--- Draw its overlay and options again now.
+	refresh: (self: Tool) -> (),
+}
+
+export type JobSpec = {
+	title: string,
+	detail: string?,
+	--- Whether the person may cancel it (true by default).
+	cancellable: boolean?,
+}
+
+--- What a job's function is handed.
+export type Job = {
+	--- 0 to 1 (nil while unknown), and what it is doing now.
+	progress: (self: Job, fraction: number?, detail: string?) -> (),
+	--- Hands the frame back once the job has had its share, so Studio stays
+	--- responsive. Call it often; a cancelled job stops here.
+	yield: (self: Job) -> (),
+	isCancelled: (self: Job) -> boolean,
+}
+
+export type JobStatus = "running" | "done" | "failed" | "cancelled"
+
+export type JobHandle = {
+	title: string,
+	cancel: (self: JobHandle) -> (),
+	status: (self: JobHandle) -> JobStatus,
+	--- Waits for it, and answers what its function returned (or raises).
+	await: (self: JobHandle) -> ...unknown,
+	done: Signal<JobStatus, ...unknown>,
+}
+
+export type Plugin = {
+	id: string,
+	name: string,
+	version: string,
+
+	document: Document,
+	selection: Selection,
+	settings: Settings,
+	projectSettings: ProjectSettings,
+	files: Files,
+	viewport: Viewport,
+	assets: Assets,
+
+	read scope: (self: Plugin, label: string?) -> Scope,
+
+	command: (self: Plugin, spec: CommandSpec) -> Command,
+	ribbon: (self: Plugin, spec: RibbonSpec) -> Disposable,
+	dock: (self: Plugin, spec: DockSpec) -> Dock,
+	gizmo: (self: Plugin, spec: GizmoSpec) -> Gizmo,
+	importer: (self: Plugin, spec: ImporterSpec) -> Disposable,
+	propertyEditor: (self: Plugin, spec: PropertyEditorSpec) -> Disposable,
+	tool: (self: Plugin, spec: ToolSpec) -> Tool,
+	--- Items in Studio's right-click menus (Explorer, viewport).
+	contextMenu: (self: Plugin, spec: ContextMenuSpec) -> Disposable,
+	--- A file type under Export (and in the command bar).
+	exporter: (self: Plugin, spec: ExporterSpec) -> Disposable,
+	--- A choice in Open With… for subjects of the kinds it names.
+	opener: (self: Plugin, spec: OpenerSpec) -> Disposable,
+	--- Long work, with Studio-drawn progress and a Cancel button. `work`
+	--- starts next frame, as the plugin.
+	job: (self: Plugin, spec: JobSpec | string, work: (job: Job) -> ...unknown) -> JobHandle,
+	--- Types, defaults, scopes and versions for settings, and a settings form
+	--- in the Plugins panel (and `UI.SettingsForm`).
+	settingsSchema: (self: Plugin, schema: SettingsSchema) -> (),
+
+	--- A notice in Studio's corner (and a line in Output).
+	notify: (self: Plugin, message: string, options: NotifyOptions?) -> (),
+	--- Runs when the plugin unloads, after Studio has removed what it added.
+	onUnload: (self: Plugin, cleanup: () -> ()) -> (),
+	--- When you save a file, Studio reloads the plugin: what `keep` returns
+	--- (plain data, value types, instance references) is handed to the next
+	--- run as `plugin:reloaded()`. If the new version does not compile or
+	--- start, the last working one keeps running.
+	onReload: (self: Plugin, keep: () -> unknown) -> (),
+	--- What the previous run kept, after a hot reload; nil otherwise.
+	reloaded: (self: Plugin) -> unknown,
+}
+
+export type Studio = {
+	--- The plugin API version this Studio runs.
+	version: number,
+	--- Whether `name` is an icon Studio has.
+	isIcon: (name: string) -> boolean,
+	--- Presents a document or selection failure to the user.
+	read documentErrorMessage: (DocumentError) -> string,
+	read editErrorMessage: (EditFailure) -> string,
+}
+
+local function declarations(): Studio
+	error("Studio provides the @studio module when it runs a plugin")
+end
+
+return declarations()

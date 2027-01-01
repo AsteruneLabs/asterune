@@ -1,0 +1,392 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local Transport = require("@studio-internal/host/Transport")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+local ScenesError = require("./ScenesError")
+local ScenesState = require("./ScenesState")
+
+local Result = Runtime.Result
+local mark = I18n.mark
+local ScenesCommands = {}
+
+export type Requires = {
+	read host: ProjectHost.Client,
+	read commands: Commands.Registry,
+	read writeBuffers: () -> (),
+	read desktop: DesktopHost.Client,
+	read notify: (Notice.Notice) -> (),
+	read openDialog: (string) -> (),
+	read say: (string) -> (),
+}
+
+export type Renaming = {
+	read get: () -> string?,
+	read finish: (string) -> (),
+}
+
+export type Closing = {
+	read get: () -> string?,
+	read save: () -> (),
+	read discard: () -> (),
+}
+
+export type Deleting = {
+	read get: () -> string?,
+	read confirm: () -> (),
+}
+
+export type About = { read title: string, read summary: string, read tags: { string } }
+export type Describing = {
+	read get: () -> (string?, About?),
+	read save: (About) -> (),
+}
+
+export type Rename = ({ ProjectHost.Rename }, boolean?) -> string?
+
+export type Saving = {
+	read pending: () -> boolean,
+	read confirm: () -> (),
+	read cancel: () -> (),
+}
+
+export type Flows = {
+	read renaming: Renaming,
+	read closing: Closing,
+	read deleting: Deleting,
+	read describing: Describing,
+	read saving: Saving,
+	read rename: Rename,
+	read whenSaved: (() -> ()) -> (),
+}
+
+local function key(target: unknown): Runtime.Result<string, Runtime.Unit>
+	if type(target) == "string" then return Result.ok(target) end
+	return Result.err(Result.unit)
+end
+
+function ScenesCommands.register(
+	deps: Requires,
+	scope: Runtime.Scope,
+	state: ScenesState.Slice,
+	refresh: () -> (),
+	closeNow: (string) -> ()
+): Flows
+	local blocked = Commands.blocked(mark("shell.reasons.not_this_target"))
+	local reader = state.reader
+
+	local function show(answer: Runtime.Result<Runtime.Unit, ScenesError.Error>)
+		if not answer.ok then
+			deps.notify(Notice.make(ScenesError.message(answer.error), "error"))
+		end
+	end
+
+	local function open(target: string): Runtime.Result<Runtime.Unit, ScenesError.Error>
+		deps.writeBuffers()
+		local opening = try deps.host.openScene(target) |> Result.mapError(ScenesError.host)
+		if opening.loading then
+			state.opening(target)
+		elseif not opening.switched then
+			return Result.err({ kind = "Refused", key = target })
+		end
+		return Result.ok(Result.unit)
+	end
+
+	deps.commands.register(scope, {
+		id = "scenes.open", title = mark("project.actions.open_place_open"), icon = "folder",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local place = ScenesState.find(reader, ctx.target)
+			if place then
+				return if not place.current or place.pending then Commands.ready else blocked
+			end
+			local places = ScenesState.list(reader)
+			return if places and places.current ~= ctx.target then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<string>) show(open(ctx.target)) end,
+	}, key)
+
+	deps.commands.register(scope, {
+		id = "scenes.setStart", title = mark("project.actions.set_start_place"), icon = "flag",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local place = ScenesState.find(reader, ctx.target)
+			return if place and not place.start then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<string>)
+			local answer = deps.host.setStartScene(ctx.target) |> Result.mapError(ScenesError.host)
+			if answer.ok then refresh() else show(answer) end
+		end,
+	}, key)
+
+	local function own(ctx: Commands.Context<string>): Commands.Availability
+		local place = ScenesState.find(reader, ctx.target)
+		return if place and place.package == nil then Commands.ready else blocked
+	end
+
+	deps.commands.register(scope, {
+		id = "scenes.openBeside", title = mark("project.actions.open_beside"), icon = "combine",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local place = ScenesState.find(reader, ctx.target)
+			local places = ScenesState.list(reader)
+			local here = places and ScenesState.find(reader, places.current or "")
+			local ready = place and not place.loaded and not place.beside and here and not here.pending
+			return if ready then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<string>)
+			local answer = deps.host.openBeside(ctx.target) |> Result.mapError(ScenesError.host)
+			if answer.ok then refresh() else show(Result.err(answer.error)) end
+		end,
+	}, key)
+
+	local closing: string? = nil
+	local closingBeside = false
+
+	local function besideClosed(target: string)
+		local answer = deps.host.closeBeside(target) |> Result.mapError(ScenesError.host)
+		if answer.ok then refresh() else show(answer) end
+	end
+
+	deps.commands.register(scope, {
+		id = "scenes.closeBeside", title = mark("project.actions.close_beside"), icon = "close",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local place = ScenesState.find(reader, ctx.target)
+			return if place and place.beside then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<string>)
+			local place = ScenesState.find(reader, ctx.target)
+			if place and place.beside and place.beside.dirty then
+				closing, closingBeside = ctx.target, true
+				deps.openDialog("closeScene")
+			else
+				besideClosed(ctx.target)
+			end
+		end,
+	}, key)
+
+	deps.commands.register(scope, {
+		id = "scenes.cancelLoad", title = mark("common.actions.cancel"), icon = "close",
+		available = function(): Commands.Availability
+			return if reader.get().loading.kind == "Opening" then Commands.ready else blocked
+		end,
+		run = function()
+			local answer = deps.host.cancelLoad()
+			if not answer.ok then show(Result.err(ScenesError.host(answer.error))) end
+		end,
+	}, Commands.nothing)
+
+	deps.commands.register(scope, {
+		id = "scenes.reload", title = mark("common.actions.reload"), icon = "reset",
+		run = function()
+			local answer = deps.host.reload() |> Result.mapError(ScenesError.host)
+			if answer.ok then refresh() else show(answer) end
+		end,
+	}, Commands.nothing)
+
+	Commands.bind(deps.commands, scope, {
+		id = "scenes.copyKey", title = mark("common.actions.copy"), icon = "copy",
+	}, key, function(target)
+		local copied = deps.desktop.setClipboardText(target)
+		if not copied.ok then deps.notify(Notice.make(Transport.message(copied.error), "error")) end
+	end)
+
+	Commands.bind(deps.commands, scope, {
+		id = "scenes.findReferences", title = mark("project.actions.find_references"), icon = "search",
+	}, key, function(target)
+		local answer = deps.host.findReferences(target) |> Result.mapError(ScenesError.host)
+		if not answer.ok then show(Result.err(answer.error)) return end
+		local found = answer.value.references
+		local summary = I18n.tr("project.messages.references_found", { key = target, count = #found })
+		deps.say(summary)
+		for _, reference in found do
+			deps.say(`  {reference.file}:{reference.line} ({reference.how})`)
+		end
+		deps.notify(Notice.make(summary, "info"))
+	end)
+
+	local function editing(): Commands.Availability
+		local places = ScenesState.list(reader)
+		return if places and places.editing then Commands.ready else blocked
+	end
+	for _, finish in { { id = "scenes.doneInContext", title = mark("document.actions.done_in_context"), icon = "check", apply = true },
+		{ id = "scenes.discardInContext", title = mark("document.actions.discard_in_context"), icon = "close", apply = false } } do
+		local apply = finish.apply
+		deps.commands.register(scope, {
+			id = finish.id, title = finish.title, icon = finish.icon,
+			available = editing,
+			run = function()
+				local answer = deps.host.finishInContext(apply) |> Result.mapError(ScenesError.host)
+				if answer.ok then refresh() else show(Result.err(answer.error)) end
+			end,
+		}, Commands.nothing)
+	end
+
+	deps.commands.register(scope, {
+		id = "scenes.close", title = mark("project.actions.close_scene"), icon = "close",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local order = reader.get().order
+			return if #order > 1 and table.find(order, ctx.target) then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<string>)
+			local place = ScenesState.find(reader, ctx.target)
+			if place and place.dirty then
+				closing, closingBeside = ctx.target, false
+				deps.openDialog("closeScene")
+			else
+				closeNow(ctx.target)
+			end
+		end,
+	}, key)
+
+	local deleting: string? = nil
+	deps.commands.register(scope, {
+		id = "scenes.delete", title = mark("project.actions.delete_scene"), icon = "trash",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local place = ScenesState.find(reader, ctx.target)
+			local ready = place and place.package == nil and not place.loaded and not place.beside and not place.start
+			return if ready then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<string>)
+			deleting = ctx.target
+			deps.openDialog("deleteScene")
+		end,
+	}, key)
+
+	local describing: string? = nil
+	deps.commands.register(scope, {
+		id = "scenes.editAbout", title = mark("project.actions.edit_scene_about"), icon = "edit",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local place = ScenesState.find(reader, ctx.target)
+			return if place and place.package == nil then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<string>)
+			describing = ctx.target
+			deps.openDialog("sceneAbout")
+		end,
+	}, key)
+
+	local renaming: string? = nil
+	deps.commands.register(scope, {
+		id = "scenes.rename", title = mark("project.actions.rename_scene"), icon = "rename",
+		available = own,
+		run = function(ctx: Commands.Context<string>)
+			renaming = ctx.target
+			deps.openDialog("renameScene")
+		end,
+	}, key)
+
+	local function closed(save: boolean)
+		local target = closing
+		closing = nil
+		if not target then return end
+		if save then
+			deps.writeBuffers()
+			local saved = deps.host.save() |> Result.mapError(ScenesError.host)
+			if not saved.ok then show(saved) return end
+		end
+		if closingBeside then besideClosed(target) else closeNow(target) end
+	end
+
+	local function rename(moves: { ProjectHost.Rename }, quiet: boolean?): string?
+		local answer = deps.host.renameScenes(moves) |> Result.mapError(ScenesError.host)
+		if not answer.ok then return ScenesError.message(answer.error) end
+		for _, renamed in answer.value do
+			state.renamed(renamed.from, renamed.to)
+		end
+		refresh()
+		for _, renamed in answer.value do
+			if not quiet then
+				deps.notify(Notice.make(I18n.tr("project.messages.scene_renamed", {
+					from = renamed.from, to = renamed.to, count = #renamed.rewritten,
+				}), "info"))
+			end
+			for _, reference in renamed.strings do
+				deps.say(I18n.tr("project.messages.scene_key_string_left", { file = reference.file, line = reference.line }))
+			end
+		end
+		return nil
+	end
+
+	local saving: (() -> ())? = nil
+	local function whenSaved(run: () -> ())
+		deps.writeBuffers()
+		local manifest = deps.host.manifest()
+		local unsaved = manifest.ok and manifest.value.dirty
+		local places = ScenesState.list(reader)
+		for _, scene in if places then places.scenes else {} do
+			unsaved = unsaved or (scene.dirty and not scene.current)
+		end
+		if not unsaved then
+			run()
+			return
+		end
+		saving = run
+		deps.openDialog("saveBeforeRename")
+	end
+	local savingFlow = table.freeze({
+		pending = function(): boolean return saving ~= nil end,
+		confirm = function()
+			local run = saving
+			saving = nil
+			if not run then return end
+			local saved = deps.host.save() |> Result.mapError(ScenesError.host)
+			if saved.ok then run() else show(saved) end
+		end,
+		cancel = function() saving = nil end,
+	})
+
+	local renamingFlow = table.freeze({
+		get = function(): string? return renaming end,
+		finish = function(to: string)
+			local from = renaming
+			renaming = nil
+			if not from then return end
+			whenSaved(function()
+				local problem = rename({ { from = from, to = to } })
+				if problem then
+					deps.notify(Notice.make(problem, "error"))
+				end
+			end)
+		end,
+	})
+	local closingFlow = table.freeze({
+		get = function(): string? return closing end,
+		save = function() closed(true) end,
+		discard = function() closed(false) end,
+	})
+	local deletingFlow = table.freeze({
+		get = function(): string? return deleting end,
+		confirm = function()
+			local target = deleting
+			deleting = nil
+			if not target then return end
+			local answer = deps.host.deleteScene(target) |> Result.mapError(ScenesError.host)
+			if answer.ok then refresh() else show(answer) end
+		end,
+	})
+	local describingFlow = table.freeze({
+		get = function(): (string?, About?)
+			local place = if describing then ScenesState.find(reader, describing) else nil
+			if not describing or not place then return nil, nil end
+			return describing, table.freeze({ title = place.name, summary = place.summary, tags = place.tags })
+		end,
+		save = function(about: About)
+			local target = describing
+			describing = nil
+			if not target then return end
+			local last = string.match(target, "([^/:]+)$") or target
+			local title = if about.title == last then "" else about.title
+			local answer = deps.host.setSceneAbout(target, title, about.summary, about.tags)
+				|> Result.mapError(ScenesError.host)
+			if answer.ok then refresh() else show(answer) end
+		end,
+	})
+	return table.freeze({
+		renaming = renamingFlow, closing = closingFlow, deleting = deletingFlow, describing = describingFlow,
+		saving = savingFlow, rename = rename, whenSaved = whenSaved,
+	})
+end
+
+return table.freeze(ScenesCommands)

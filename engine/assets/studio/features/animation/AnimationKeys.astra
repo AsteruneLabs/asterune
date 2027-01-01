@@ -1,0 +1,415 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local AnimationState = require("./AnimationState")
+local AnimationError = require("./AnimationError")
+local NumberExpression = require("@studio-internal/ui/NumberExpression")
+
+local AnimationKeys = {}
+
+type CopiedKey = AnimationState.CopiedKey
+export type KeyOnTrack = { track: string, key: AnimationHost.Key }
+export type Facts = { from: number, to: number, cue: string?, weight: number?, maskWeight: number? }
+export type Ports = {
+	read held: { read ctrl: boolean, read shift: boolean },
+	read edit: (AnimationHost.Command, number?) -> AnimationError.Outcome<AnimationHost.CommandOutcome>,
+	read notify: (AnimationError.Error) -> (),
+	read scrub: (number) -> (),
+	read select: ({ number }) -> (),
+	read removeEvent: (number?) -> (),
+}
+
+export type Keys = {
+	read facts: () -> Facts,
+	read poses: () -> { number },
+	read renameCue: (text: string) -> (),
+	read setWeight: (field: string, text: string) -> (),
+	read duplicate: () -> (),
+	read removeSelectedKeys: () -> (),
+	read clearKeySelection: () -> (),
+	read selectAllKeys: () -> (),
+	read select: (id: number?) -> (),
+	read selectMany: (ids: { number }) -> (),
+	read selectTrack: (track: string) -> (),
+	read move: (id: number, to: number) -> (),
+	read copy: () -> (),
+	read paste: () -> (),
+	read count: () -> number,
+	read trackCount: () -> number,
+	read easing: () -> string?,
+	read applyEasing: (style: string, direction: string) -> (),
+}
+
+function AnimationKeys.create(slice: AnimationState.Slice, ports: Ports): Keys
+	local state = slice.reader
+	local held = ports.held
+	local keys = {}
+
+	local function edit(request: AnimationHost.Command, at: number?): boolean
+		local answer = ports.edit(request, at)
+		if not answer.ok then
+			ports.notify(answer.error)
+		end
+		return answer.ok
+	end
+
+	local function animationCommand(request: AnimationHost.Command)
+		edit(request, state.time())
+	end
+
+	local function animationKeys(): { KeyOnTrack }
+		local found: { KeyOnTrack } = {}
+		for _, track in state.get().clip.tracks or {} do
+			for _, key in track.keys do
+				found[#found + 1] = { track = track.name, key = key }
+			end
+		end
+		return found
+	end
+
+	local function animationTrackCount(): number
+		local count = 0
+		for _, track in state.get().clip.tracks or {} do
+			if #track.keys > 0 then
+				count += 1
+			end
+		end
+		return count
+	end
+
+	local function animationKeyCount(): number
+		local count = 0
+		for _ in state.get().keys do
+			count += 1
+		end
+		return count
+	end
+
+	local function selectAnimationTrack(track: string)
+		slice.setTrack(track)
+		for _, row in state.get().clip.tracks or {} do
+			if row.name == track and row.part then
+				ports.select({ row.part })
+				return
+			end
+		end
+	end
+
+	local function animationEasingValue(): string?
+		if next(state.get().keys) == nil then
+			return nil
+		end
+		local found: string? = nil
+		for _, entry in animationKeys() do
+			if state.get().keys[entry.key.keyframe] then
+				local here = `{entry.key.easingStyleName} {entry.key.easingDirectionName}`
+				if found ~= nil and found ~= here then
+					return nil
+				end
+				found = here
+			end
+		end
+		return found
+	end
+
+	function keys.facts(): Facts
+		if next(state.get().keys) == nil then
+			return { from = 0, to = 0 }
+		end
+		local from, to
+		local weight, maskWeight
+		local mixedWeight, mixedMask = false, false
+		for _, entry in animationKeys() do
+			if not state.get().keys[entry.key.keyframe] then
+				continue
+			end
+			from = if from then math.min(from, entry.key.time) else entry.key.time
+			to = if to then math.max(to, entry.key.time) else entry.key.time
+			if weight ~= nil and math.abs(weight - entry.key.weight) > 1e-4 then
+				mixedWeight = true
+			end
+			if maskWeight ~= nil and math.abs(maskWeight - entry.key.maskWeight) > 1e-4 then
+				mixedMask = true
+			end
+			weight = entry.key.weight
+			maskWeight = entry.key.maskWeight
+		end
+		local cue: string? = nil
+		if animationKeyCount() == 1 then
+			for _, marker in state.get().clip.markers or {} do
+				if state.get().keys[marker.id] then
+					cue = if marker.name == "Keyframe" then "" else marker.name
+					break
+				end
+			end
+		end
+		return {
+			from = from or 0,
+			to = to or 0,
+			cue = cue,
+			weight = if mixedWeight then nil else weight,
+			maskWeight = if mixedMask then nil else maskWeight,
+		}
+	end
+
+	function keys.poses(): { number }
+		local poses: { number } = {}
+		for _, entry in animationKeys() do
+			if state.get().keys[entry.key.keyframe] then
+				poses[#poses + 1] = entry.key.pose
+			end
+		end
+		return poses
+	end
+
+	local function applyAnimationEasing(styleName: string, directionName: string)
+		local style, direction
+		for _, entry in state.get().clip.easingStyles or {} do
+			if entry.name == styleName then
+				style = entry.value
+			end
+		end
+		for _, entry in state.get().clip.easingDirections or {} do
+			if entry.name == directionName then
+				direction = entry.value
+			end
+		end
+		local poses = keys.poses()
+		if #poses == 0 then
+			return
+		end
+		animationCommand({ name = "easing", poses = poses, style = style, direction = direction })
+	end
+
+	local function animationSelect(id: number?)
+		local keys: { [number]: boolean } = {}
+		if id then
+			if held.ctrl then
+				for held_id in state.get().keys do
+					keys[held_id] = true
+				end
+				keys[id] = not state.get().keys[id]
+				if not keys[id] then
+					keys[id] = nil
+				end
+			elseif held.shift then
+				local anchor = state.get().anchor
+				local markers = state.get().clip.markers or {}
+				local from, to
+				for _, marker in markers do
+					if marker.id == anchor then
+						from = marker.time
+					end
+					if marker.id == id then
+						to = marker.time
+					end
+				end
+				if from and to then
+					local low, high = math.min(from, to), math.max(from, to)
+					for _, marker in markers do
+						if marker.time >= low and marker.time <= high then
+							keys[marker.id] = true
+						end
+					end
+				else
+					keys[id] = true
+				end
+			else
+				keys[id] = true
+			end
+		end
+		slice.setKeys(keys)
+		if id and not held.shift then
+			slice.setAnchor(id)
+		end
+		slice.setEvent(nil)
+		if id and not held.ctrl and not held.shift then
+			for _, marker in state.get().clip.markers or {} do
+				if marker.id == id then
+					ports.scrub(marker.time)
+					break
+				end
+			end
+		end
+	end
+
+	local function animationSelectMany(ids: { number })
+		local keys: { [number]: boolean } = {}
+		if held.ctrl or held.shift then
+			for id in state.get().keys do
+				keys[id] = true
+			end
+		end
+		for _, id in ids do
+			keys[id] = true
+		end
+		slice.setKeys(keys)
+		if not held.ctrl and not held.shift then
+			slice.setEvent(nil)
+		end
+	end
+
+	local function animationMoveKeys(id: number, to: number)
+		local markers = state.get().clip.markers or {}
+		local from
+		for _, marker in markers do
+			if marker.id == id then
+				from = marker.time
+			end
+		end
+		if not from then
+			return
+		end
+		local delta = to - from
+		if delta == 0 then
+			return
+		end
+		local moves: { { id: number, time: number } } = {}
+		if state.get().keys[id] and animationKeyCount() > 1 then
+			for _, marker in markers do
+				if state.get().keys[marker.id] then
+					moves[#moves + 1] = { id = marker.id, time = math.max(marker.time + delta, 0) }
+				end
+			end
+		else
+			moves[#moves + 1] = { id = id, time = math.max(to, 0) }
+		end
+		if edit({ name = "moveKeyframes", moves = moves }, to) then
+			slice.setTime(math.max(to, 0))
+		end
+	end
+
+	local function copyAnimationPose()
+		local copied: { CopiedKey } = {}
+		for _, entry in animationKeys() do
+			if state.get().keys[entry.key.keyframe] then
+				copied[#copied + 1] = {
+					track = entry.track,
+					position = entry.key.position,
+					rotation = entry.key.rotation,
+				}
+			end
+		end
+		if #copied == 0 then
+			local onFrame = 0.5 / math.max(state.get().fps, 1)
+			for _, entry in animationKeys() do
+				if math.abs(entry.key.time - state.time()) <= onFrame then
+					copied[#copied + 1] = {
+						track = entry.track,
+						position = entry.key.position,
+						rotation = entry.key.rotation,
+					}
+				end
+			end
+		end
+		slice.setClipboard(copied)
+	end
+
+	local function pasteAnimationPose()
+		if #state.get().clipboard == 0 then
+			return
+		end
+		animationCommand({ name = "keyMany", keys = state.get().clipboard, time = state.time() })
+	end
+
+
+	function keys.renameCue(text: string)
+		if animationKeyCount() ~= 1 then
+			return
+		end
+		for id in state.get().keys do
+			animationCommand({ name = "renameKeyframe", id = id, label = if text == "" then "Keyframe" else text })
+			return
+		end
+	end
+
+	function keys.setWeight(field: string, text: string)
+		local value = NumberExpression.evaluate(text, nil)
+		if not value then
+			return
+		end
+		local poses = keys.poses()
+		if #poses == 0 then
+			return
+		end
+		local amount = math.clamp(value, 0, 1)
+		animationCommand({
+			name = "weights",
+			poses = poses,
+			weight = if field == "weight" then amount else nil,
+			maskWeight = if field == "maskWeight" then amount else nil,
+		})
+	end
+
+	function keys.duplicate()
+		local ids: { number } = {}
+		for id in state.get().keys do
+			ids[#ids + 1] = id
+		end
+		if #ids == 0 then
+			return
+		end
+		local before: { [number]: boolean } = {}
+		for _, marker in state.get().clip.markers or {} do
+			before[marker.id] = true
+		end
+		if not edit({ name = "duplicateKeyframes", ids = ids, to = state.time() }, state.time()) then
+			return
+		end
+		local keys: { [number]: boolean } = {}
+		for _, marker in state.get().clip.markers or {} do
+			if not before[marker.id] then
+				keys[marker.id] = true
+			end
+		end
+		if next(keys) then
+			slice.setKeys(keys)
+		end
+	end
+
+	local function selectedKeyIds(): { number }
+		local ids: { number } = {}
+		for id in state.get().keys do
+			ids[#ids + 1] = id
+		end
+		return ids
+	end
+
+	function keys.removeSelectedKeys()
+		local ids = selectedKeyIds()
+		if #ids == 0 then
+			ports.removeEvent(nil)
+			return
+		end
+		if edit({ name = "removeKeyframes", ids = ids }, state.time()) then
+			slice.setKeys({})
+		end
+	end
+
+	function keys.clearKeySelection()
+		slice.setKeys({})
+	end
+
+	function keys.selectAllKeys()
+		local keys: { [number]: boolean } = {}
+		for _, marker in state.get().clip.markers or {} do
+			keys[marker.id] = true
+		end
+		slice.setKeys(keys)
+	end
+
+	keys.select = animationSelect
+	keys.selectMany = animationSelectMany
+	keys.selectTrack = selectAnimationTrack
+	keys.move = animationMoveKeys
+	keys.copy = copyAnimationPose
+	keys.paste = pasteAnimationPose
+	keys.count = animationKeyCount
+	keys.trackCount = animationTrackCount
+	keys.easing = animationEasingValue
+	keys.applyEasing = applyAnimationEasing
+	return table.freeze(keys)
+end
+
+return table.freeze(AnimationKeys)

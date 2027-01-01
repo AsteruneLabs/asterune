@@ -1,0 +1,217 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+
+local DocTree = {}
+
+export type Axis = "x" | "y"
+export type Side = "left" | "right" | "top" | "bottom"
+export type Rect = { read x: number, read y: number, read w: number, read h: number }
+export type Group = { read kind: "group", read id: string, read tabs: { string }, read active: string }
+export type Split = {
+	read kind: "split",
+	read id: string,
+	read axis: Axis,
+	read children: { Node },
+	read sizes: { number },
+}
+export type Node = Group | Split
+export type Window = Rect & { read group: Group }
+export type Docs = {
+	read serial: number,
+	read root: Node,
+	read floating: { Window },
+	read focus: string,
+}
+
+DocTree.WORLD = "workspace"
+DocTree.FLOAT_MIN = table.freeze({ w = 280, h = 200 })
+DocTree.FLOAT_SIZE = table.freeze({ w = 560, h = 420 })
+local axisBySide: { [Side]: Axis } = { left = "x", right = "x", top = "y", bottom = "y" }
+DocTree.AXIS = table.freeze(axisBySide)
+
+function DocTree.group(id: string, tabs: { string }, active: string?): Group
+	return table.freeze({
+		kind = "group",
+		id = id,
+		tabs = if table.isfrozen(tabs) then tabs else table.freeze(tabs),
+		active = if active and table.find(tabs, active) then active else tabs[1] or DocTree.WORLD,
+	})
+end
+
+function DocTree.split(id: string, axis: Axis, children: { Node }, sizes: { number }): Split
+	return table.freeze({
+		kind = "split",
+		id = id,
+		axis = axis,
+		children = if table.isfrozen(children) then children else table.freeze(children),
+		sizes = if table.isfrozen(sizes) then sizes else table.freeze(sizes),
+	})
+end
+
+function DocTree.window(group: Group, rect: Rect): Window
+	return table.freeze({
+		group = group,
+		x = math.floor(rect.x),
+		y = math.floor(rect.y),
+		w = math.floor(math.max(rect.w, DocTree.FLOAT_MIN.w)),
+		h = math.floor(math.max(rect.h, DocTree.FLOAT_MIN.h)),
+	})
+end
+
+function DocTree.make(serial: number, root: Node, windows: { Window }, focus: string): Docs
+	return table.freeze({
+		serial = serial,
+		root = root,
+		floating = if table.isfrozen(windows) then windows else table.freeze(windows),
+		focus = focus,
+	})
+end
+
+function DocTree.find(node: Node, test: (Node) -> boolean): Node?
+	if test(node) then
+		return node
+	end
+	if node.kind == "split" then
+		for _, child in node.children do
+			local found = DocTree.find(child, test)
+			if found then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
+function DocTree.nextId(docs: Docs, prefix: string): (number, string)
+	local serial = docs.serial
+	while true do
+		serial += 1
+		local id = `{prefix}{serial}`
+		local taken = DocTree.find(docs.root, function(node: Node): boolean return node.id == id end) ~= nil
+		if not taken then
+			for _, window in docs.floating do
+				if window.group.id == id then
+					taken = true
+					break
+				end
+			end
+			if not taken then
+				return serial, id
+			end
+		end
+	end
+end
+
+function DocTree.groupWhere(docs: Docs, test: (Group) -> boolean): (Group?, Window?)
+	local found = DocTree.find(docs.root, function(node: Node): boolean
+		return node.kind == "group" and test(node)
+	end)
+	if found and found.kind == "group" then
+		return found, nil
+	end
+	for _, window in docs.floating do
+		if test(window.group) then
+			return window.group, window
+		end
+	end
+	return nil, nil
+end
+
+function DocTree.groupById(docs: Docs, id: string): (Group?, Window?)
+	return DocTree.groupWhere(docs, function(group: Group): boolean return group.id == id end)
+end
+
+function DocTree.first(node: Node): Group
+	if node.kind == "split" then
+		return DocTree.first(node.children[1])
+	elseif node.kind == "group" then
+		return node
+	end
+	return Runtime.absurd(node)
+end
+
+function DocTree.replace(node: Node, id: string, replacement: Node): Node
+	if node.id == id then
+		return replacement
+	end
+	if node.kind == "split" then
+		for index, child in node.children do
+			local changed = DocTree.replace(child, id, replacement)
+			if changed ~= child then
+				local children = table.clone(node.children)
+				children[index] = changed
+				return DocTree.split(node.id, node.axis, children, node.sizes)
+			end
+		end
+	end
+	return node
+end
+
+function DocTree.replaceGroup(docs: Docs, group: Group): Docs
+	for index, window in docs.floating do
+		if window.group.id == group.id then
+			local windows = table.clone(docs.floating)
+			windows[index] = DocTree.window(group, window)
+			return DocTree.make(docs.serial, docs.root, windows, docs.focus)
+		end
+	end
+	return DocTree.make(docs.serial, DocTree.replace(docs.root, group.id, group), docs.floating, docs.focus)
+end
+
+function DocTree.compact(node: Node): Node?
+	if node.kind == "group" then
+		return if #node.tabs > 0 then node else nil
+	end
+	local children: { Node } = {}
+	local sizes: { number } = {}
+	local changed = false
+	for index, child in node.children do
+		local kept = DocTree.compact(child)
+		changed = changed or kept ~= child
+		if kept then
+			local size = math.max(node.sizes[index], 1)
+			if kept.kind == "split" and kept.axis == node.axis then
+				changed = true
+				local total = 0
+				for _, share in kept.sizes do
+					total += share
+				end
+				for inner, grandchild in kept.children do
+					table.insert(children, grandchild)
+					table.insert(sizes, size * kept.sizes[inner] / math.max(total, 1))
+				end
+			else
+				table.insert(children, kept)
+				table.insert(sizes, size)
+			end
+		end
+	end
+	if #children < 2 then
+		return children[1]
+	end
+	return if changed then DocTree.split(node.id, node.axis, children, sizes) else node
+end
+
+function DocTree.finish(docs: Docs, focus: string): Docs
+	local serial = docs.serial
+	local root = DocTree.compact(docs.root)
+	local windows: { Window } = {}
+	for _, window in docs.floating do
+		if #window.group.tabs > 0 then
+			table.insert(windows, window)
+		end
+	end
+	if root == nil then
+		local id: string
+		serial, id = DocTree.nextId(docs, "g")
+		root = DocTree.group(id, { DocTree.WORLD }, DocTree.WORLD)
+	end
+	local next = DocTree.make(serial, root, windows, focus)
+	if DocTree.groupById(next, focus) == nil then
+		return DocTree.make(serial, root, windows, DocTree.first(root).id)
+	end
+	return next
+end
+
+return table.freeze(DocTree)

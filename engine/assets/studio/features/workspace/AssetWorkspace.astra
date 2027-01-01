@@ -1,0 +1,333 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local WorkspaceHost = require("@studio-internal/host/generated/WorkspaceHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local AssetWorkspace = {}
+
+export type Settings = WorkspaceHost.Settings
+export type Frame = WorkspaceHost.Frame
+export type Image = WorkspaceHost.AssetImage
+export type Kind = "material" | "textureGraph" | "mesh" | "object"
+
+export type Workspace = {
+	read id: number,
+	read tab: string,
+	read label: string,
+	read kind: Kind,
+	read path: string?,
+	read object: number?,
+	read images: { Image },
+	settings: Settings,
+	frame: Frame?,
+	size: Vector2?,
+	image: string?,
+	problem: string?,
+}
+
+export type Shell = {
+	read openTab: (tab: string, label: string, icon: string) -> (),
+	read closeTab: (tab: string) -> (),
+	read visible: () -> { [string]: boolean },
+	read openImage: (source: string, label: string) -> (),
+	read openGraph: (path: string) -> (),
+	read selectObject: (id: number) -> (),
+	read selected: () -> number?,
+	read held: () -> { read shift: boolean, read ctrl: boolean },
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read host: WorkspaceHost.Client,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read workspace: (tab: string) -> Workspace?,
+	read owns: (tab: string) -> boolean,
+	read open: (asset: string?, object: number?) -> boolean,
+	read closed: (tab: string) -> (),
+	read resize: (tab: string, width: number, height: number) -> (),
+	read drag: (tab: string, dx: number, dy: number) -> (),
+	read orbit: (tab: string, dx: number, dy: number) -> (),
+	read zoom: (tab: string, amount: number) -> (),
+	read view: (tab: string, preset: string) -> (),
+	read frame: (tab: string) -> (),
+	read toggleProjection: (tab: string) -> (),
+	read setShow: (tab: string, name: string, on: boolean) -> (),
+	read setLook: (tab: string, studio: boolean?, azimuth: number?, elevation: number?) -> (),
+	read showImage: (tab: string, image: Image) -> (),
+	read openShowMenu: (tab: string, anchor: Instance?) -> (),
+	read openLookMenu: (tab: string, anchor: Instance?) -> (),
+	read tick: () -> (),
+}
+
+local PREFIX = "asset-workspace-"
+local KINDS: { [string]: Kind } = table.freeze({
+	material = "material", textureGraph = "textureGraph", mesh = "mesh", object = "object",
+})
+local ICONS: { [string]: string } = table.freeze({
+	material = "material", textureGraph = "class/graph", mesh = "class/polygon", object = "class/cube",
+})
+local SHOW: { { read name: string, read label: string } } = {
+	{ name = "grid", label = mark("asset_workspace.labels.show_grid") },
+	{ name = "bounds", label = mark("asset_workspace.labels.show_bounds") },
+	{ name = "lightRanges", label = mark("asset_workspace.labels.show_light_ranges") },
+	{ name = "soundRanges", label = mark("asset_workspace.labels.show_sound_ranges") },
+}
+local ELEVATIONS = { 15, 35, 50, 70 }
+local AZIMUTHS = { 45, 135, 225, 315 }
+
+function AssetWorkspace.tabOf(id: number): string
+	return `{PREFIX}{id}`
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host = deps.shell, deps.host
+	local open: { [string]: Workspace } = {}
+
+	local function changed()
+		deps.region.mark()
+	end
+
+	local function failed(failure: WorkspaceHost.Failure)
+		deps.notify(Notice.make(Transport.message(failure), "warning"))
+	end
+
+	local service: Service
+
+	local function companions(workspace: Workspace)
+		local first = workspace.images[1]
+		if workspace.kind == "textureGraph" and workspace.path then
+			shell.openGraph(workspace.path)
+		elseif workspace.object then
+			shell.selectObject(workspace.object)
+		end
+		if first then
+			service.showImage(workspace.tab, first)
+		end
+	end
+
+	local function camera(tab: string, action: string, dx: number?, dy: number?, amount: number?, preset: string?, orthographic: boolean?)
+		local workspace = open[tab]
+		if not workspace or not workspace.frame then
+			return
+		end
+		local moved = host.camera(workspace.id, action, dx, dy, amount, preset, orthographic)
+		if not moved.ok then
+			failed(moved.error)
+		end
+	end
+
+	local function settled(tab: string, settings: Runtime.Result<Settings, WorkspaceHost.Failure>)
+		local workspace = open[tab]
+		if not workspace then
+			return
+		end
+		if settings.ok then
+			workspace.settings = settings.value
+			changed()
+		else
+			failed(settings.error)
+		end
+	end
+
+	service = {
+		workspace = function(tab: string): Workspace?
+			return open[tab]
+		end,
+		owns = function(tab: string): boolean
+			return open[tab] ~= nil
+		end,
+		open = function(asset: string?, object: number?): boolean
+			local opened = host.open(asset, object)
+			if not opened.ok then
+				failed(opened.error)
+				return false
+			end
+			local value = opened.value
+			local tab = AssetWorkspace.tabOf(value.id)
+			local kind = KINDS[value.kind] or "object"
+			if not open[tab] then
+				open[tab] = {
+					id = value.id, tab = tab, label = value.label, kind = kind,
+					path = value.path, object = value.object, images = value.images,
+					settings = value.settings,
+				}
+			end
+			shell.openTab(tab, value.label, ICONS[kind])
+			companions(open[tab])
+			changed()
+			return true
+		end,
+		closed = function(tab: string)
+			local workspace = open[tab]
+			if not workspace then
+				return
+			end
+			open[tab] = nil
+			local _ = host.close(workspace.id)
+			changed()
+		end,
+		resize = function(tab: string, width: number, height: number)
+			local workspace = open[tab]
+			if workspace then
+				workspace.size = Vector2.new(math.floor(width), math.floor(height))
+			end
+		end,
+		drag = function(tab: string, dx: number, dy: number)
+			if shell.held().shift then
+				camera(tab, "pan", dx, dy)
+			else
+				camera(tab, "orbit", dx, dy)
+			end
+		end,
+		orbit = function(tab: string, dx: number, dy: number)
+			camera(tab, "orbit", dx, dy)
+		end,
+		zoom = function(tab: string, amount: number)
+			camera(tab, "zoom", nil, nil, amount)
+		end,
+		view = function(tab: string, preset: string)
+			camera(tab, "view", nil, nil, nil, preset)
+		end,
+		frame = function(tab: string)
+			camera(tab, "frame")
+		end,
+		toggleProjection = function(tab: string)
+			local workspace = open[tab]
+			local frame = workspace and workspace.frame
+			if frame then
+				camera(tab, "projection", nil, nil, nil, nil, not frame.orthographic)
+			end
+		end,
+		setShow = function(tab: string, name: string, on: boolean)
+			local workspace = open[tab]
+			if workspace then
+				settled(tab, host.setShow(workspace.id, name, on))
+			end
+		end,
+		setLook = function(tab: string, studio: boolean?, azimuth: number?, elevation: number?)
+			local workspace = open[tab]
+			if workspace then
+				settled(tab, host.setLook(workspace.id, studio, azimuth, elevation, nil))
+			end
+		end,
+		showImage = function(tab: string, image: Image)
+			local workspace = open[tab]
+			if not workspace then
+				return
+			end
+			workspace.image = image.source
+			shell.openImage(image.source, `{workspace.label} · {image.name}`)
+			changed()
+		end,
+		openShowMenu = function(tab: string, anchor: Instance?)
+			local workspace = open[tab]
+			if not workspace then
+				return
+			end
+			local entries: { MenuEntry.Entry } = {}
+			for _, switch in SHOW do
+				local on = workspace.settings.show[switch.name] == true
+				table.insert(entries, {
+					id = `show-{switch.name}`, label = tr(switch.label), checked = on,
+					run = function() service.setShow(tab, switch.name, not on) end,
+				})
+			end
+			shell.showMenu(entries, anchor)
+		end,
+		openLookMenu = function(tab: string, anchor: Instance?)
+			local workspace = open[tab]
+			if not workspace then
+				return
+			end
+			local look = workspace.settings.look
+			local entries: { MenuEntry.Entry } = {
+				{
+					id = "look-studio", label = tr("asset_workspace.labels.studio_light"), checked = look.studio,
+					run = function() service.setLook(tab, not look.studio) end,
+				},
+				MenuEntry.separator("look-sun"),
+			}
+			for _, elevation in ELEVATIONS do
+				table.insert(entries, {
+					id = `look-elevation-{elevation}`,
+					label = tr("asset_workspace.labels.sun_height", { degrees = elevation }),
+					checked = math.abs(look.sunElevation - elevation) < 0.5,
+					run = function() service.setLook(tab, nil, nil, elevation) end,
+				})
+			end
+			table.insert(entries, MenuEntry.separator("look-turn"))
+			for _, azimuth in AZIMUTHS do
+				table.insert(entries, {
+					id = `look-azimuth-{azimuth}`,
+					label = tr("asset_workspace.labels.sun_turn", { degrees = azimuth }),
+					checked = math.abs(look.sunAzimuth - azimuth) < 0.5,
+					run = function() service.setLook(tab, nil, azimuth) end,
+				})
+			end
+			shell.showMenu(entries, anchor)
+		end,
+		tick = function()
+			local visible = shell.visible()
+			for tab, workspace in open do
+				local size = workspace.size
+				if not visible[tab] or not size or size.X < 1 or size.Y < 1 then
+					continue
+				end
+				local drawn = host.render(workspace.id, size.X, size.Y)
+				if not drawn.ok then
+					local message = Transport.message(drawn.error)
+					if workspace.problem ~= message then
+						workspace.problem = message
+						changed()
+					end
+					continue
+				end
+				local frame = drawn.value
+				local last = workspace.frame
+				if not last or last.content ~= frame.content or workspace.problem then
+					workspace.frame = frame
+					workspace.problem = nil
+					changed()
+				end
+			end
+		end,
+	}
+
+	Commands.choice(deps.commands, scope, {
+		id = "workspace.open", title = mark("asset_workspace.labels.open_in_workspace"), icon = "material",
+	}, Schema.string(), function(asset: string) service.open(asset, nil) end)
+	Commands.action(deps.commands, scope, {
+		id = "workspace.openSelection", title = mark("asset_workspace.labels.open_selection"), icon = "class/cube-focus",
+	}, function()
+		local selected = shell.selected()
+		if selected then
+			service.open(nil, selected)
+		end
+	end, function(): Commands.Availability
+		return if shell.selected() then Commands.ready else Commands.blocked(tr("asset_workspace.messages.select_an_object"))
+	end)
+
+	return service
+end
+
+AssetWorkspace.layer = Layer.make("assetWorkspace", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(AssetWorkspace)

@@ -1,0 +1,168 @@
+--!strict
+
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Island = require("@studio-internal/ui/Island")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local SelectionHud = require("./SelectionHud")
+local tr = require("@studio-internal/i18n/I18n").tr
+
+local PHYSICS: { [string]: DocumentHost.PhysicsName } = table.freeze({ Static = "Static", Dynamic = "Dynamic", Kinematic = "Kinematic" })
+
+local ViewportHud = {}
+
+export type Shell = {
+	read selection: () -> { number },
+	read card: () -> {
+		read class: string?,
+		read components: { string }?,
+		read empty: boolean?,
+		read hud: {
+			read colour: { number }?,
+			read material: string?,
+			read physics: string,
+			read collision: string,
+			read visible: boolean?,
+		}?,
+	}?,
+	read isPickingReference: () -> boolean,
+	read showSelectionHud: () -> boolean,
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+	read openInsert: (anchor: Instance?) -> (),
+	read command: (DocumentHost.Command) -> DocumentHost.Outcome?,
+	read properties: {
+		read setOnSelection: (name: string, value: unknown) -> (),
+		read pickColour: (name: string, anchor: Instance?) -> (),
+		read pickMaterial: (anchor: Instance?) -> (),
+	},
+}
+
+export type Hud = {
+	read draw: (host: DocumentView.State) -> (),
+	read actions: SelectionHud.Actions,
+}
+
+function ViewportHud.create(shell: Shell, feed: Island.Feed<SelectionHud.Model?>, dragging: () -> boolean): Hud
+	local lastHud = ""
+	local function hasComponent(name: string): boolean
+		local card = shell.card()
+		return card ~= nil and table.find(card.components or {}, name) ~= nil
+	end
+	local function hudModel(host: DocumentView.State): SelectionHud.Model?
+		if not shell.showSelectionHud() then
+			return nil
+		end
+		local card = shell.card()
+		if #shell.selection() ~= 1 or not card or card.class ~= "Object" or card.empty then
+			return nil
+		end
+		if host.navigating or dragging() or shell.isPickingReference() then
+			return nil
+		end
+		local rect = DocumentView.selectionRect()
+		if not rect then
+			return nil
+		end
+		local facts = card.hud
+		if not facts then
+			return nil
+		end
+		local colour = facts.colour
+		return {
+			x = rect.x + rect.width / 2,
+			y = rect.y,
+			bottom = rect.y + rect.height,
+			colour = if type(colour) == "table"
+				then Color.fromRGB(tonumber(colour[1]) or 0, tonumber(colour[2]) or 0, tonumber(colour[3]) or 0)
+				else nil,
+			material = facts.material,
+			physics = facts.physics,
+			collision = facts.collision,
+			visible = facts.visible == true,
+		}
+	end
+	local function draw(host: DocumentView.State)
+		if not feed.mounted() then
+			return
+		end
+		local model = if host.occupied then hudModel(host) else nil
+		local signature = if model
+			then `{math.floor(model.x)}:{math.floor(model.y)}:{math.floor(model.bottom)}:{model.material}:{model.physics}:{model.collision}:{model.visible}:{tostring(model.colour)}`
+			else ""
+		if signature ~= lastHud then
+			lastHud = signature
+			feed.draw(model)
+		end
+	end
+	local function setCollision(mode: string)
+		local ids = shell.selection()
+		if mode == "None" then
+			for _, id in ids do
+				shell.command({ command = "setComponentEnabled", id = id, name = "Collider", on = false })
+			end
+			return
+		end
+		local card = shell.card()
+		if card and card.hud and card.hud.collision == "None" and not hasComponent("Collider") then
+			shell.command({ command = "addComponent", name = "Collider", ids = ids })
+		end
+		for _, id in ids do
+			shell.command({ command = "setComponentEnabled", id = id, name = "Collider", on = true })
+		end
+		shell.properties.setOnSelection("Collider.Sensor", mode == "Trigger")
+	end
+	local function modeMenu(anchor: Instance?, current: string?, modes: { string }, labels: { [string]: string }, hints: { [string]: string }, choose: (string) -> ())
+		local entries: { MenuEntry.Entry } = {}
+		for _, mode in modes do
+			entries[#entries + 1] = {
+				id = `hud-{string.lower(mode)}`,
+				label = tr(labels[mode]),
+				hint = tr(hints[mode]),
+				checked = current == mode,
+				run = function()
+					choose(mode)
+				end,
+			}
+		end
+		shell.showMenu(entries, anchor)
+	end
+	local actions: SelectionHud.Actions = {
+		colour = function(anchor: Instance?)
+			shell.properties.pickColour("Renderable.Color", anchor)
+		end,
+		material = function(anchor: Instance?)
+			shell.properties.pickMaterial(anchor)
+		end,
+		physicsMenu = function(anchor: Instance?)
+			local card = shell.card()
+			local hud = if card then card.hud else nil
+			modeMenu(anchor, hud and hud.physics, { "Static", "Dynamic", "Kinematic" }, SelectionHud.PHYSICS_LABEL, SelectionHud.PHYSICS_HINT, function(mode)
+				local physics = PHYSICS[mode]
+				if physics then
+					shell.command({ command = "physics", mode = physics })
+				end
+			end)
+		end,
+		collisionMenu = function(anchor: Instance?)
+			local card = shell.card()
+			local hud = if card then card.hud else nil
+			modeMenu(anchor, hud and hud.collision, { "Solid", "Trigger", "None" }, SelectionHud.COLLISION_LABEL, SelectionHud.COLLISION_HINT, setCollision)
+		end,
+		visible = function(on: boolean)
+			if on and not hasComponent("Renderable") then
+				shell.command({ command = "addComponent", name = "Renderable", ids = shell.selection() })
+				return
+			end
+			for _, id in shell.selection() do
+				shell.command({ command = "setComponentEnabled", id = id, name = "Renderable", on = on })
+			end
+		end,
+		add = function(anchor: Instance?)
+			shell.openInsert(anchor)
+		end,
+	}
+
+	return table.freeze({ draw = draw, actions = actions })
+end
+
+return table.freeze(ViewportHud)

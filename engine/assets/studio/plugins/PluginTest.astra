@@ -1,0 +1,522 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Document = require("./PluginDocument")
+local DocumentError = require("./PluginDocumentError")
+local Edits = require("./PluginDocumentEdits")
+local Generation = require("./PluginGenerationContext")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local PluginTestExpect = require("./PluginTestExpect")
+local TestProtocol = require("./PluginTestProtocol")
+
+local Test = {}
+
+type File = { read name: string, read extension: string, read size: number, read contents: string }
+type Plugin = {
+	read id: string,
+	read permissions: Generation.Permissions,
+	read plugin: unknown,
+	read registry: {
+		read importers: { [string]: { read import: (File, { read position: Vector3 }) -> () }? },
+		read exporters: { [string]: { read export: (unknown) -> (string?, string?) }? },
+	},
+}
+
+type Refs = {
+	read isRef: (unknown) -> boolean,
+	read current: (unknown) -> number,
+	read run: <T>(
+		(Edits.Edit<Document.InstanceHandle>) -> T,
+		({ PluginsHost.EditOperation }, { PluginsHost.EditReference }?) -> DocumentError.Outcome<unknown>,
+		boolean?
+	) -> DocumentError.Outcome<T>,
+}
+
+export type Context = {
+	read runtime: Plugin,
+	read refs: Refs,
+	perform: (TestProtocol.Request) -> unknown,
+	execute: ((file: string) -> ())?,
+	state: { read errors: { string }, read output: { string }, deadline: number? },
+}
+
+type Block = {
+	name: string,
+	parent: Block?,
+	before: { () -> () },
+	after: { () -> () },
+}
+
+type Case = {
+	name: string,
+	block: Block,
+	body: () -> (),
+	file: string,
+	kind: "run" | "skip" | "only",
+}
+
+local DEFAULT_TIMEOUT = 20
+local DEFAULT_WAIT_FRAMES = 180
+
+local function escape(text: string): string
+	return (string.gsub(text, "%p", "%%%0"))
+end
+
+function Test.create(context: Context)
+	local runtime = context.runtime
+	local refs = context.refs
+	local perform = context.perform
+	local id = runtime.id
+	local inTests = "^[@=]?" .. escape(id) .. "/(tests/.+)$"
+	local anywhere = "^[@=]?" .. escape(id) .. "/(.-:%d+)"
+
+	local function where(): string?
+		for level = 2, 60 do
+			local source: unknown, line: unknown = debug.info(level, "sl")
+			if type(source) ~= "string" then
+				break
+			end
+			local file = string.match(source, inTests)
+			if file then
+				return `{file}:{line}`
+			end
+		end
+		return nil
+	end
+
+	local function fail(message: string): never
+		local at = where()
+		error(if at then `{at}: {message}` else message, 0)
+	end
+
+	local function newBlock(name: string, parent: Block?): Block
+		return { name = name, parent = parent, before = {}, after = {} }
+	end
+
+	local cases: { Case } = {}
+	local current: Block? = nil
+	local currentFile = ""
+	local running = false
+
+	local function collecting(call: string): Block
+		local block = current
+		if running or not block then
+			return fail(`{call} belongs at the top of a spec or inside T.describe, not inside a test`)
+		end
+		return block
+	end
+
+	local T = {}
+
+	function T.describe(name: string, body: () -> ())
+		local parent = collecting("T.describe")
+		if type(name) ~= "string" or type(body) ~= "function" then
+			fail("describe takes a name and a function: T.describe(\"Align\", function() … end)")
+		end
+		current = newBlock(name, parent)
+		local ok, problem = pcall(body)
+		current = parent
+		if not ok then
+			error(problem, 0)
+		end
+	end
+
+	local function add(call: string, name: string, body: () -> (), kind: "run" | "skip" | "only")
+		local block = collecting(call)
+		if type(name) ~= "string" or type(body) ~= "function" then
+			fail(`{call} takes a name and a function: {call}("aligns selection", function() ... end)`)
+		end
+		cases[#cases + 1] = { name = name, block = block, body = body, file = currentFile, kind = kind }
+	end
+
+	function T.it(name: string, body: () -> ())
+		add("T.it", name, body, "run")
+	end
+	T.test = T.it
+
+	function T.skip(name: string, body: () -> ())
+		add("T.skip", name, body, "skip")
+	end
+
+	function T.only(name: string, body: () -> ())
+		add("T.only", name, body, "only")
+	end
+
+	function T.beforeEach(fn: () -> ())
+		local block = collecting("T.beforeEach")
+		table.insert(block.before, fn)
+	end
+
+	function T.afterEach(fn: () -> ())
+		local block = collecting("T.afterEach")
+		table.insert(block.after, fn)
+	end
+
+	T.expect = PluginTestExpect.create(refs.isRef, fail)
+
+	function T.timeout(seconds: number)
+		context.state.deadline = os.clock() + seconds
+	end
+
+	T.plugin = runtime.plugin
+
+	local function idsOf(instances: { unknown }, call: string): { number }
+		if type(instances) ~= "table" then
+			fail(`{call} takes a list of instances`)
+		end
+		local ids = {}
+		for _, instance in instances do
+			local ok, found = pcall(refs.current, instance)
+			if not ok then
+				fail(`{call}: {found}`)
+			end
+			ids[#ids + 1] = found
+		end
+		return ids
+	end
+
+	function T.fixture(build: (edit: unknown) -> ...unknown): ...unknown
+		if runtime.permissions.document == "none" then
+			fail("T.fixture requires document access in package.json")
+		end
+		if type(build) ~= "function" then
+			fail("fixture takes a function that builds: T.fixture(function(edit) return edit:create(\"Object\", { Recipe = \"Block\", … }) end)")
+		end
+		local result = refs.run(function(edit: Edits.Edit<Document.InstanceHandle>) return table.pack(build(edit)) end, function(operations, selection)
+			return Runtime.Result.ok(perform({ kind = "edit", operations = operations, selection = selection }))
+		end, true)
+		local values = DocumentError.read(result)
+		return table.unpack(values, 1, values.n)
+	end
+
+	function T.reset()
+		perform({ kind = "reset" })
+	end
+
+	function T.select(instances: { unknown })
+		perform({ kind = "select", ids = idsOf(instances, "T.select") })
+	end
+
+	function T.run(command: string)
+		if type(command) ~= "string" then
+			fail("run takes a command's id: T.run(\"align-x\")")
+		end
+		perform({ kind = "run", id = command })
+	end
+
+	function T.available(command: string): (boolean, string?)
+		local answer = perform({ kind = "available", id = command })
+		if type(answer) ~= "table" then
+			error("Could not determine command availability", 0)
+		end
+		local reason = answer.reason
+		return answer.ok == true, if type(reason) == "string" then reason else nil
+	end
+
+	function T.undo()
+		perform({ kind = "undo" })
+	end
+
+	function T.redo()
+		perform({ kind = "redo" })
+	end
+
+	function T.step(frames: number?)
+		perform({ kind = "step", frames = math.max(1, math.floor(frames or 1)) })
+	end
+
+	function T.waitFor(check: () -> unknown, frames: number?, message: string?): unknown
+		if type(check) ~= "function" then
+			fail("waitFor expects a predicate function")
+		end
+		local limit = frames or DEFAULT_WAIT_FRAMES
+		for _ = 0, limit do
+			local answer = check()
+			if answer then
+				return answer
+			end
+			perform({ kind = "step", frames = 1 })
+		end
+		fail(message or `waitFor timed out after {limit} frames. The condition never became true`)
+		return nil
+	end
+
+	function T.tool(tool: string)
+		perform({ kind = "tool", id = tool })
+	end
+
+	function T.putDown()
+		perform({ kind = "putDown" })
+	end
+
+	local function pointOf(at: unknown, call: string): { number }
+		if typeof(at) == "Vector3" then
+			return { at.X, at.Y, at.Z }
+		elseif typeof(at) == "Vector2" then
+			return { at.X, at.Y }
+		end
+		fail(`{call} expects world coordinates (Vector3) or viewport pixels (Vector2)`)
+		return {}
+	end
+
+	function T.pointerDown(at: unknown)
+		perform({ kind = "pointerDown", point = pointOf(at, "T.pointerDown") })
+	end
+
+	function T.pointerMove(at: unknown)
+		perform({ kind = "pointerMove", point = pointOf(at, "T.pointerMove") })
+	end
+
+	function T.pointerUp()
+		perform({ kind = "pointerUp" })
+	end
+
+	function T.click(at: unknown)
+		T.pointerDown(at)
+		T.pointerUp()
+	end
+
+	function T.drag(from: unknown, to: unknown, steps: number?)
+		local count = math.max(1, math.floor(steps or 6))
+		T.pointerDown(from)
+		if typeof(from) == "Vector3" and typeof(to) == "Vector3" then
+			for index = 1, count do
+				T.pointerMove(from + (to - from) * (index / count))
+			end
+		elseif typeof(from) == "Vector2" and typeof(to) == "Vector2" then
+			for index = 1, count do
+				T.pointerMove(from + (to - from) * (index / count))
+			end
+		else
+			fail("Both drag endpoints must use the same coordinate type (Vector3 or Vector2)")
+		end
+		T.pointerUp()
+	end
+
+	function T.key(combo: string)
+		if type(combo) ~= "string" then
+			fail("key takes a key combination, like \"Escape\" or \"Ctrl+Shift+A\"")
+		end
+		perform({ kind = "input", input = { kind = "key", combo = combo } })
+	end
+
+	function T.typeText(text: string)
+		perform({ kind = "input", input = { kind = "type", text = tostring(text) } })
+	end
+
+	function T.button(name: string, panel: string?)
+		local within: string? = nil
+		if panel then
+			local element = perform({ kind = "panelElement", id = panel })
+			if type(element) ~= "string" then
+				error("Studio did not identify the panel", 0)
+			end
+			within = element
+		end
+		perform({ kind = "input", input = { kind = "click", name = name, within = within } })
+	end
+
+	local function strings(raw: unknown): { string }
+		local lines: { string } = {}
+		if type(raw) == "table" then
+			for _, line in ipairs(raw) do
+				if type(line) ~= "string" then
+					error("Unexpected text response from Studio", 0)
+				end
+				lines[#lines + 1] = line
+			end
+		end
+		return table.freeze(lines)
+	end
+
+	function T.panel(panel: string): { string }
+		local answer = perform({ kind = "panel", id = panel })
+		return strings(if type(answer) == "table" then answer.texts else nil)
+	end
+
+	function T.menu(target: "explorer" | "viewport"): { string }
+		return strings(perform({ kind = "menu", target = target }))
+	end
+
+	function T.export(exporter: string): (string?, string?)
+		local entry = runtime.registry.exporters[exporter]
+		if not entry then
+			return fail(`Unknown exporter "{exporter}"`)
+		end
+		local exportContext = perform({ kind = "exportContext", id = exporter })
+		local exportFile = entry.export
+		return exportFile(exportContext)
+	end
+
+	function T.import(importer: string, file: { name: string, contents: string }, position: Vector3?)
+		local entry = runtime.registry.importers[importer]
+		if not entry then
+			return fail(`Unknown importer "{importer}"`)
+		end
+		if type(file) ~= "table" or type(file.name) ~= "string" or type(file.contents) ~= "string" then
+			fail("import takes the importer's id and a file: { name = \"level.csv\", contents = \"…\" }")
+		end
+		local extension = string.match(file.name, "%.([^%.]+)$") or ""
+		local importFile = entry.import
+		importFile(
+			table.freeze({ name = file.name, extension = string.lower(extension), size = #file.contents, contents = file.contents }),
+			table.freeze({ position = position or Vector3.zero })
+		)
+	end
+
+	function T.errors(): { string }
+		local list = table.clone(context.state.errors)
+		table.clear(context.state.errors)
+		return table.freeze(list)
+	end
+
+	function T.output(): { string }
+		return table.freeze(table.clone(context.state.output))
+	end
+
+	table.freeze(T)
+
+	local function clean(message: unknown): string
+		local text = string.gsub(tostring(message), "^runtime error: ", "")
+		text = string.gsub(text, escape(id) .. "/", "")
+		return text
+	end
+
+	local function trace(message: unknown): string
+		local text = clean(message)
+		if string.match(text, "^tests/.-:%d+: ") then
+			return text
+		end
+		local frames = {}
+		for line in string.gmatch(debug.traceback(nil, 2), "[^\n]+") do
+			local trimmed = string.match(line, "^%s*(.-)%s*$") or line
+			local file = string.match(trimmed, anywhere)
+			if file and not string.find(text, file, 1, true) then
+				frames[#frames + 1] = "  at " .. file
+			end
+		end
+		if #frames > 0 then
+			text ..= "\n" .. table.concat(frames, "\n", 1, math.min(#frames, 4))
+		end
+		return text
+	end
+
+	local function chain(block: Block): { Block }
+		local list = {}
+		local at: Block? = block
+		while at do
+			table.insert(list, 1, at)
+			at = at.parent
+		end
+		return list
+	end
+
+	local function fullName(case: Case): string
+		local parts = {}
+		for _, block in chain(case.block) do
+			if block.name ~= "" then
+				parts[#parts + 1] = block.name
+			end
+		end
+		parts[#parts + 1] = case.name
+		return table.concat(parts, " › ")
+	end
+
+	local function report(event: PluginsHost.TestReport)
+		perform({ kind = "report", event = event })
+	end
+
+	local function runCase(case: Case): (PluginsHost.TestOutcome, string?)
+		local state = context.state
+		local ok, problem = pcall(T.reset)
+		if not ok then
+			return { kind = "failed" }, `could not reset the place: {clean(problem)}`
+		end
+		table.clear(state.errors)
+		table.clear(state.output)
+		state.deadline = os.clock() + DEFAULT_TIMEOUT
+		local failure: string? = nil
+		local function attempt(fn: () -> ())
+			if failure then
+				return
+			end
+			local passed, raised = xpcall(fn, trace)
+			if not passed then
+				failure = raised
+			end
+		end
+		local blocks = chain(case.block)
+		for _, block in blocks do
+			for _, hook in block.before do
+				attempt(hook)
+			end
+		end
+		attempt(case.body)
+		for index = #blocks, 1, -1 do
+			for _, hook in blocks[index].after do
+				local passed, raised = xpcall(hook, trace)
+				if not passed and not failure then
+					failure = raised
+				end
+			end
+		end
+		state.deadline = nil
+		if not failure and #state.errors > 0 then
+			failure = `the plugin raised an error: {state.errors[1]}`
+			if #state.errors > 1 then
+				failure ..= ` (and {#state.errors - 1} more)`
+			end
+		end
+		return if failure then { kind = "failed" } else { kind = "passed" }, failure
+	end
+
+	local function runAll(specs: { string }, filter: string?)
+		local execute = context.execute
+		if not execute then
+			report({ kind = "fatal", message = "Cannot start tests until the plugin runtime is ready" })
+			return
+		end
+		local root = newBlock("", nil)
+		for _, file in specs do
+			currentFile = file
+			current = newBlock("", root)
+			local ok, problem = pcall(execute, file)
+			current = nil
+			if not ok then
+				report({ kind = "result", file = file, name = "(loading the spec)", outcome = { kind = "failed" }, message = clean(problem), ms = 0 })
+			end
+		end
+		running = true
+		local wanted = if filter and filter ~= "" then string.lower(filter) else nil
+		local anyOnly = false
+		for _, case in cases do
+			anyOnly = anyOnly or case.kind == "only"
+		end
+		for _, case in cases do
+			local name = fullName(case)
+			if wanted and not string.find(string.lower(name), wanted, 1, true) and not string.find(string.lower(case.file), wanted, 1, true) then
+				continue
+			end
+			if case.kind == "skip" or (anyOnly and case.kind ~= "only") then
+				report({ kind = "result", file = case.file, name = name, outcome = { kind = "skipped" }, ms = 0 })
+				continue
+			end
+			local started = os.clock()
+			local outcome, message = runCase(case)
+			report({
+				kind = "result",
+				file = case.file,
+				name = name,
+				outcome = outcome,
+				message = message,
+				ms = math.floor((os.clock() - started) * 10000) / 10,
+			})
+		end
+		pcall(T.reset)
+		report({ kind = "done" })
+	end
+
+	return T, runAll
+end
+
+return table.freeze(Test)

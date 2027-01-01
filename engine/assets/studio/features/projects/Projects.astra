@@ -1,0 +1,159 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local ProjectMenuHost = require("@studio-internal/host/generated/ProjectMenuHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local ProjectsError = require("./ProjectsError")
+local StudioWindow = require("@studio-internal/shell/Window")
+
+local Projects = {}
+local Result = Runtime.Result
+local tr = I18n.tr
+
+export type Shell = {
+	read menu: ProjectMenuHost.Client,
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+	read session: { read closing: () -> boolean, read requestClose: (reason: "switch") -> () },
+	read say: (event: { text: string, severity: string, source: string }) -> (),
+	read openProjectSettings: () -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+}
+
+export type Service = {
+	read goHome: () -> (),
+	read newProject: () -> (),
+	read openProject: () -> (),
+	read chosen: (unknown) -> (),
+	read menu: (anchor: Instance?) -> (),
+}
+
+type Outcome = Runtime.Result<Runtime.Unit, ProjectsError.Error>
+
+local MENU_RECENT = 8
+
+Projects.layer = Runtime.Layer.make("projects", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell = deps.shell
+	local commands = deps.commands
+
+	local function report(outcome: Outcome)
+		if not outcome.ok then
+			shell.say({ text = ProjectsError.message(outcome.error), severity = "error", source = "Studio" })
+		end
+	end
+
+	local function leave(to: ProjectMenuHost.LeaveTo, path: string?): Outcome
+		try shell.menu.leave(to, path) |> Result.mapError(ProjectsError.host)
+		shell.session.requestClose("switch")
+		return Result.ok(Runtime.unit)
+	end
+
+	local function available(): Commands.Availability
+		return if shell.session.closing()
+			then Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+			else Commands.ready
+	end
+
+	local function register(description: Commands.Description, run: () -> ())
+		commands.register(scope, {
+			id = description.id,
+			title = description.title,
+			icon = description.icon,
+			shortcut = description.shortcut,
+			available = available,
+			run = run,
+		}, Commands.nothing)
+	end
+
+	register({ id = "projects.home", title = I18n.mark("shell.labels.home"), icon = "home" }, function()
+		report(leave("home"))
+	end)
+	register({ id = "projects.new", title = I18n.mark("home.menu.new_project"), icon = "plus", shortcut = "Ctrl+Shift+N" }, function()
+		report(leave("new"))
+	end)
+	register({ id = "projects.choose", title = I18n.mark("home.menu.open_project"), icon = "folder", shortcut = "Ctrl+O" }, function()
+		report(shell.menu.chooseProject() |> Result.mapError(ProjectsError.host))
+	end)
+	register({ id = "projects.reveal", title = StudioWindow.folderAction(), icon = if StudioWindow.inPage() then "download" else "open-external" }, function()
+		report(shell.menu.reveal() |> Result.mapError(ProjectsError.host))
+	end)
+	register({
+		id = "projects.settings",
+		title = I18n.mark("settings.project.project_settings_menu"),
+		icon = "gear",
+	}, shell.openProjectSettings)
+	commands.register(scope, {
+		id = "projects.open",
+		title = I18n.mark("home.menu.open_project"),
+		icon = "folder",
+		available = available,
+		run = function(ctx: Commands.Context<string>)
+			report(leave("open", ctx.target))
+		end,
+	}, function(target: unknown): Runtime.Result<string, Runtime.Unit>
+		if type(target) == "string" and target ~= "" then
+			return Result.ok(target)
+		end
+		return Result.err(Runtime.unit)
+	end)
+
+	local function item(id: string, command: string): MenuEntry.Entry
+		assert(commands.has(command), "project menu command is registered")
+		return MenuEntry.command(commands, command, nil, { key = id })
+	end
+
+	local function menu(anchor: Instance?)
+		local asked = shell.menu.recent()
+		local recent = if asked.ok then asked.value.recent else {}
+		local items: { MenuEntry.Entry } = {}
+		for index, project in recent do
+			if index > MENU_RECENT then
+				break
+			end
+			items[index] = MenuEntry.bind(commands, {
+				id = `recent-{index}`,
+				label = project.name,
+				icon = if project.pinned then "pin" else "folder",
+			}, "projects.open", project.path)
+		end
+		if #items == 0 then
+			items[1] = { id = "recent-none", label = tr("home.menu.no_recent"), disabled = true }
+		end
+		shell.showMenu({
+			item("home", "projects.home"),
+			MenuEntry.separator("sep-home"),
+			item("new", "projects.new"),
+			item("open", "projects.choose"),
+			{ id = "recent", label = tr("home.menu.recent"), icon = "clock", submenu = true, items = items },
+			MenuEntry.separator("sep-folder"),
+			item("projectSettings", "projects.settings"),
+			item("packages", "packages.window"),
+			item("reveal", "projects.reveal"),
+		}, anchor)
+	end
+
+	local service: Service = table.freeze({
+		goHome = function() commands.run("projects.home", "menu", nil) end,
+		newProject = function() commands.run("projects.new", "menu", nil) end,
+		openProject = function() commands.run("projects.choose", "menu", nil) end,
+		chosen = function(event: unknown)
+			if type(event) ~= "table" or type(event.path) ~= "string" then
+				return
+			end
+			if event.project ~= true then
+				report(Result.err({ kind = "NotProject", path = event.path }))
+			else
+				commands.run("projects.open", "menu", event.path)
+			end
+		end,
+		menu = menu,
+	})
+	return { service = service }
+end)
+
+return table.freeze(Projects)

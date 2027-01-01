@@ -1,0 +1,457 @@
+--!strict
+
+local RuntimeLib = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local Sandbox = {}
+
+local function primitives(): StudioHostSandbox?
+	return Transport.sandbox()
+end
+
+function Sandbox.available(): boolean
+	return primitives() ~= nil
+end
+
+export type Runtime = {
+	id: string,
+	name: string,
+	report: (message: string) -> (),
+	print: (severity: string, text: string) -> (),
+	threads: { [thread]: boolean }?,
+	disposed: boolean?,
+	time: ((fn: (...unknown) -> ...unknown, seconds: number) -> ())?,
+}
+
+export type Channel = {
+	read call: (method: string, payload: unknown) -> (boolean, unknown),
+}
+
+export type CallError =
+	{ read kind: "unloaded", read plugin: string }
+	| { read kind: "refused", read code: string, read message: string, read details: unknown }
+	| { read kind: "invalidRefusal", read method: string }
+
+function Sandbox.invoke(runtime: Runtime, channel: Channel, method: string, payload: unknown): RuntimeLib.Result<unknown, CallError>
+	local Result = RuntimeLib.Result
+	if runtime.disposed then
+		return Result.err({ kind = "unloaded", plugin = runtime.name })
+	end
+	local accepted, value = channel.call(method, payload)
+	if accepted then
+		return Result.ok(value)
+	end
+	if type(value) == "table" then
+		local code, message = value.code, value.message
+		if type(code) == "string" and type(message) == "string" then
+			return Result.err({ kind = "refused", code = code, message = message, details = value.details })
+		end
+	end
+	return Result.err({ kind = "invalidRefusal", method = method })
+end
+
+function Sandbox.message(problem: CallError): string
+	if problem.kind == "unloaded" then
+		return `{problem.plugin} has been unloaded. Studio calls are unavailable`
+	elseif problem.kind == "refused" then
+		return problem.message
+	elseif problem.kind == "invalidRefusal" then
+		return `Invalid error response from Studio for {problem.method}`
+	end
+	return RuntimeLib.absurd(problem)
+end
+
+local LIBRARIES: { [string]: unknown } = {
+	assert = assert,
+	error = error,
+	ipairs = ipairs,
+	next = next,
+	pairs = pairs,
+	pcall = pcall,
+	xpcall = xpcall,
+	select = select,
+	tonumber = tonumber,
+	tostring = tostring,
+	type = type,
+	rawequal = rawequal,
+	rawget = rawget,
+	rawset = rawset,
+	rawlen = rawlen,
+	setmetatable = setmetatable,
+	getmetatable = getmetatable,
+	math = math,
+	string = string,
+	table = table,
+	buffer = buffer,
+	utf8 = utf8,
+	bit32 = bit32,
+	coroutine = coroutine,
+	os = os,
+	vector = vector,
+	task = task,
+	Vector2 = Vector2,
+	Vector2int16 = Vector2int16,
+	Vector3 = Vector3,
+	Vector3int16 = Vector3int16,
+	Transform = Transform,
+	Color = Color,
+	UDim = UDim,
+	UDim2 = UDim2,
+	Rect = Rect,
+	Ray = Ray,
+	Region3 = Region3,
+	NumberRange = NumberRange,
+	NumberSequence = NumberSequence,
+	NumberSequenceKeypoint = NumberSequenceKeypoint,
+	ColorSequence = ColorSequence,
+	ColorSequenceKeypoint = ColorSequenceKeypoint,
+	TweenInfo = TweenInfo,
+	Font = Font,
+	Enum = Enum,
+	DateTime = DateTime,
+	Random = Random,
+}
+
+local GUIDANCE: { [string]: string } = {
+	game = "Use plugin.document to access the open scene (e.g., plugin.document:root(), plugin.document:find(\"World.Baseplate\")); `game` refers to Studio's internal UI",
+	world = "Use plugin.document:service(\"World\") to access the open scene's World",
+	script = "Require plugin modules by file path, e.g. require(\"./Util\") or require(\"@self/Util\")",
+	plugin = "The plugin object is passed to the entry module's returned function: return function(plugin) ... end",
+	Instance = "Modify the scene with plugin.document:edit(label, function(edit) edit:create(\"Object\", { Recipe = \"Block\", ... }) end), and build UI with require(\"@studio/ui\")",
+	StudioHost = "StudioHost is private. Use the plugin API passed to the entry function",
+	loadstring = "Plugins cannot compile code at runtime. Move the code into a module and call require",
+	getfenv = "getfenv is not available to plugins",
+	setfenv = "setfenv is not available to plugins",
+	wait = "Use task.wait",
+	spawn = "Use task.spawn",
+	delay = "Use task.delay",
+}
+
+function Sandbox.call(runtime: Runtime, fn: (...unknown) -> ...unknown, ...: unknown): (boolean, ...unknown)
+	local raw = primitives()
+	if not raw then
+		return pcall(fn, ...)
+	end
+	local started = os.clock()
+	local result = table.pack(raw.call(fn, ...))
+	local time = runtime.time
+	if time then
+		time(fn, os.clock() - started)
+	end
+	local status = result[1]
+	if status == "ok" then
+		return true, table.unpack(result, 2, result.n)
+	elseif status == "yielded" then
+		if runtime.threads and type(result[2]) == "thread" then
+			runtime.threads[result[2]] = true
+		end
+		return true
+	end
+	local message = tostring(result[2])
+	runtime.report(message)
+	return false, message
+end
+
+function Sandbox.wrap(runtime: Runtime, fn: (...unknown) -> ...unknown, fallback: unknown): (...unknown) -> ...unknown
+	return function(...: unknown): ...unknown
+		local result = table.pack(Sandbox.call(runtime, fn, ...))
+		if not result[1] then
+			return fallback
+		end
+		return table.unpack(result, 2, result.n)
+	end
+end
+
+function Sandbox.describe(id: string, message: string): (string, { string })
+	local text = string.gsub(message, "^runtime error: ", "")
+	local head, trace = string.match(text, "^(.-)\nstack traceback:\n(.*)$")
+	head = head or text
+	local frames: { string } = {}
+	for line in string.gmatch(trace or "", "[^\n]+") do
+		local trimmed = string.match(line, "^%s*(.-)%s*$") or line
+		if string.find(trimmed, id .. "/", 1, true) == 1 then
+			frames[#frames + 1] = trimmed
+		end
+	end
+	return (string.gsub(head, "\n.*$", "")), frames
+end
+
+local function normalise(parts: { string }): { string }
+	local out: { string } = {}
+	for _, part in parts do
+		if part == "" or part == "." then
+			continue
+		elseif part == ".." then
+			if #out == 0 then
+				return { ".." }
+			end
+			table.remove(out)
+		else
+			out[#out + 1] = part
+		end
+	end
+	return out
+end
+
+function Sandbox.modulePath(file: string): string
+	local path = string.gsub(file, "%.astra?$", "")
+	path = string.gsub(path, "/init$", "")
+	if path == "init" then
+		return ""
+	end
+	return path
+end
+
+local function split(path: string): { string }
+	return if path == "" then {} else string.split(path, "/")
+end
+
+export type ImportError = { read kind: "unsupportedPath", read spec: string }
+	| { read kind: "outsidePlugin", read spec: string }
+
+function Sandbox.importMessage(problem: ImportError): string
+	if problem.kind == "unsupportedPath" then
+		return `Invalid module path in require("{problem.spec}"). Start the path with ./, ../, or @self/. For the plugin API, use "@studio" or "@studio/ui"`
+	elseif problem.kind == "outsidePlugin" then
+		return `require("{problem.spec}") reaches outside the plugin's folder`
+	end
+	return RuntimeLib.absurd(problem)
+end
+
+function Sandbox.resolvePath(from: string, spec: string): RuntimeLib.Result<string, ImportError>
+	local module = split(Sandbox.modulePath(from))
+	local base: { string }
+	local rest: string
+	if string.sub(spec, 1, 6) == "@self/" then
+		base = module
+		rest = string.sub(spec, 7)
+	elseif string.sub(spec, 1, 2) == "./" then
+		base = table.clone(module)
+		table.remove(base)
+		rest = string.sub(spec, 3)
+	elseif string.sub(spec, 1, 3) == "../" then
+		base = table.clone(module)
+		table.remove(base)
+		rest = spec
+	else
+		return RuntimeLib.Result.err({ kind = "unsupportedPath", spec = spec })
+	end
+	local parts = table.clone(base)
+	for _, part in string.split(rest, "/") do
+		parts[#parts + 1] = part
+	end
+	local path = normalise(parts)
+	if path[1] == ".." then
+		return RuntimeLib.Result.err({ kind = "outsidePlugin", spec = spec })
+	end
+	return RuntimeLib.Result.ok(table.concat(path, "/"))
+end
+
+function Sandbox.fileFor(sources: { [string]: string }, path: string): string?
+	local candidates = if path == ""
+		then { "init.astra", "init.lua" }
+		else { `{path}.astra`, `{path}.lua`, `{path}/init.astra`, `{path}/init.lua` }
+	for _, candidate in candidates do
+		if sources[candidate] ~= nil then
+			return candidate
+		end
+	end
+	return nil
+end
+
+export type Loaded = {
+	read run: () -> (boolean, unknown),
+	read execute: (file: string) -> (),
+	read problems: { [string]: string },
+}
+
+function Sandbox.prepare(
+	runtime: Runtime,
+	sources: { [string]: string },
+	main: string,
+	builtins: { [string]: unknown }
+): Loaded
+	local raw = assert(primitives(), "preparing a plugin requires the sandbox")
+	local globals: { [string]: unknown } = table.clone(LIBRARIES)
+	local threads = runtime.threads or setmetatable({}, { __mode = "k" })
+	runtime.threads = threads
+	local tasks: { [string]: unknown } = table.clone(task)
+
+	local function target(work: unknown): ((...unknown) -> ...unknown) | thread
+		if type(work) == "thread" then
+			return work
+		end
+		if type(work) ~= "function" then
+			error("a plugin task takes a function or a thread", 3)
+		end
+		local fn = work
+		return function(...: unknown): ...unknown
+			if runtime.disposed then
+				return
+			end
+			local result = table.pack(pcall(fn, ...))
+			if not result[1] then
+				runtime.report(tostring(result[2]))
+				return
+			end
+			return table.unpack(result, 2, result.n)
+		end
+	end
+
+	local function alive()
+		if runtime.disposed then
+			error(`{runtime.name} has been unloaded. Cannot start new tasks`, 3)
+		end
+	end
+
+	for name, schedule in { spawn = task.spawn, defer = task.defer } do
+		tasks[name] = function(fn: unknown, ...: unknown): thread
+			alive()
+			local scheduled: thread = schedule(target(fn), ...)
+			threads[scheduled] = true
+			return scheduled
+		end
+	end
+	tasks.delay = function(seconds: number?, fn: unknown, ...: unknown): thread
+		alive()
+		local scheduled = task.delay(seconds, target(fn), ...)
+		threads[scheduled] = true
+		return scheduled
+	end
+	globals.task = table.freeze(tasks)
+	globals.debug = table.freeze({
+		traceback = debug.traceback,
+		profilebegin = debug.profilebegin,
+		profileend = debug.profileend,
+	})
+	globals.typeof = function(value: unknown): string
+		if type(value) == "table" then
+			local meta: unknown = getmetatable(value)
+			if type(meta) == "string" and meta == "Instance" then
+				return "Instance"
+			end
+		end
+		return typeof(value)
+	end
+	local function text(...: unknown): string
+		local parts = table.pack(...)
+		local out = table.create(parts.n)
+		for index = 1, parts.n do
+			out[index] = tostring(parts[index])
+		end
+		return table.concat(out, " ")
+	end
+	globals.print = function(...: unknown)
+		runtime.print("info", text(...))
+	end
+	globals.warn = function(...: unknown)
+		runtime.print("warning", text(...))
+	end
+	globals._G = {}
+	globals.shared = {}
+	setmetatable(globals, {
+		__index = function(_, key: string)
+			local guidance = GUIDANCE[key]
+			if guidance then
+				error(guidance, 2)
+			end
+			return nil
+		end,
+	})
+
+	local cache: { [string]: unknown } = {}
+	local loading: { [string]: boolean } = {}
+	local compiled: { [string]: () -> ...unknown } = {}
+	local problems: { [string]: string } = {}
+
+	local load: (file: string) -> unknown
+
+	local function requirer(from: string): (spec: unknown) -> unknown
+		return function(spec: unknown): unknown
+			if type(spec) ~= "string" then
+				error(
+					`Pass a file path to require, e.g. require("./Util")`,
+					2
+				)
+			end
+			local builtin = builtins[spec]
+			if builtin ~= nil then
+				return builtin
+			end
+			if string.sub(spec, 1, 7) == "@studio" then
+				error(`Unknown plugin API module {spec}. Use "@studio" or "@studio/ui"`, 2)
+			end
+			local resolved = Sandbox.resolvePath(from, spec)
+			if not resolved.ok then
+				error(Sandbox.importMessage(resolved.error), 2)
+			end
+			local path = resolved.value
+			local file = Sandbox.fileFor(sources, path)
+			if not file then
+				error(`{from}: require("{spec}") could not find {path}.astra or {path}/init.astra`, 2)
+			end
+			return load(file)
+		end
+	end
+
+	for file, source in sources do
+		local env: { [string]: unknown } = setmetatable({ require = requirer(file) }, { __index = globals })
+		local chunk, problem = raw.load(source, `{runtime.id}/{file}`, env)
+		if chunk then
+			compiled[file] = chunk
+		else
+			problems[file] = problem or "the plugin module could not be compiled"
+		end
+	end
+
+	load = function(file: string): unknown
+		local cached = cache[file]
+		if cached ~= nil then
+			return cached
+		end
+		local problem = problems[file]
+		if problem then
+			error(problem, 0)
+		end
+		if loading[file] then
+			error(`Circular module dependency in {file}`, 3)
+		end
+		local chunk = compiled[file]
+		if not chunk then
+			error(`Plugin file not found: {file}`, 0)
+		end
+		loading[file] = true
+		local result = table.pack(pcall(chunk))
+		loading[file] = nil
+		if not result[1] then
+			error(result[2], 0)
+		end
+		if result.n ~= 2 or result[2] == nil then
+			error(`{runtime.id}/{file} must return exactly one value`, 0)
+		end
+		cache[file] = result[2]
+		return result[2]
+	end
+
+	return table.freeze({
+		problems = table.freeze(problems),
+		run = function(): (boolean, unknown)
+			return Sandbox.call(runtime, function()
+				return load(main)
+			end)
+		end,
+		execute = function(file: string)
+			local problem = problems[file]
+			if problem then
+				error(problem, 0)
+			end
+			local chunk = compiled[file]
+			if not chunk then
+				error(`Plugin file not found: {file}`, 0)
+			end
+			chunk()
+		end,
+	})
+end
+
+return table.freeze(Sandbox)

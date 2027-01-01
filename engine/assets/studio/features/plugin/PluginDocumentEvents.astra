@@ -1,0 +1,184 @@
+--!strict
+
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local PluginExecution = require("./PluginExecution")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local PluginDocument = require("@studio-internal/plugins/PluginDocument")
+local Runtime = require("@asterune/runtime")
+
+local PluginDocumentEvents = {}
+
+type Generation = PluginExecution.Generation
+
+export type Requires = {
+	read running: () -> { [string]: Generation? },
+	read host: PluginsHost.Client,
+	read ids: () -> { InstanceId.InstanceId },
+	read report: (PluginsHost.Failure) -> (),
+}
+
+function PluginDocumentEvents.create(deps: Requires, scope: Runtime.Scope)
+	local host, running, reportHostFailure = deps.host, deps.running, deps.report
+	local function sameIds(a: { InstanceId.InstanceId }, b: { InstanceId.InstanceId }): boolean
+		if #a ~= #b then
+			return false
+		end
+		for index, id in a do
+			if b[index] ~= id then
+				return false
+			end
+		end
+		return true
+	end
+
+	local lastSelection: { InstanceId.InstanceId } = {}
+	local documentRevision: string? = nil
+
+	local changesSeen: string? = nil
+	local session: PluginsHost.OpenSession? = nil
+	local lastSessionEnded: number? = nil
+
+	local function pendingChanges(revision: string): { PluginDocument.HostChange }?
+		local listening = false
+		for _, runtime in running() do
+			if not runtime then continue end
+			local drive = runtime.drive
+			if drive and runtime.permissions.document ~= "none" and drive.listening() then
+				listening = true
+				break
+			end
+		end
+		if not listening then
+			changesSeen = revision
+			return nil
+		end
+		local result = host.changes(changesSeen)
+		if not result.ok then
+			reportHostFailure(result.error)
+			changesSeen = revision
+			return { { kind = "reset", everything = true, revision = revision } }
+		end
+		local answer = result.value
+		changesSeen = answer.revision
+		if answer.kind == "reset" then
+			return { { kind = "reset", everything = true, revision = answer.revision } }
+		end
+		local records: { PluginDocument.HostChange } = {}
+		for _, record in answer.records do
+			table.insert(records, record)
+		end
+		return records
+	end
+
+	local function onDocument(event: PluginsHost.DocumentChanged)
+		local nextRevision = event.revision
+		local ids = deps.ids()
+		local sceneChanged = nextRevision ~= documentRevision
+		local selectionChanged = not sameIds(ids, lastSelection) or sceneChanged
+		documentRevision = nextRevision
+		lastSelection = ids
+		local records = if sceneChanged then pendingChanges(nextRevision) else nil
+		local ended = event.sessionEnded
+		if ended and ended.session ~= lastSessionEnded then
+			lastSessionEnded = ended.session
+			local owner = running()[ended.owner]
+			if owner then
+				local drive = owner.drive
+				if drive then
+					Sandbox.call(owner, function()
+						drive.sessionEnded(ended.session, ended.reason)
+					end)
+				end
+			end
+		end
+		session = event.session
+		for _, runtime in running() do
+			if not runtime then continue end
+			local drive = runtime.drive
+			if not drive then continue end
+			drive.setRevision(nextRevision)
+			if runtime.permissions.document == "none" then
+				continue
+			end
+			if sceneChanged then
+				if records then
+					drive.fireChanges(nextRevision, records)
+				else
+					drive.fireDocument(nextRevision)
+				end
+			end
+			if selectionChanged then
+				Sandbox.call(runtime, drive.fireSelection)
+			end
+		end
+	end
+	local function cancelSession(): boolean
+		local open = session
+		if not open then
+			return false
+		end
+		local answer = host.cancelSession()
+		if not answer.ok then
+			reportHostFailure(answer.error)
+			return false
+		end
+		session = nil
+		local cancelled = answer.value
+		local owner = running()[open.owner]
+		local drive = if owner then owner.drive else nil
+		if cancelled and owner and drive then
+			lastSessionEnded = open.session
+			Sandbox.call(owner, function()
+				drive.sessionEnded(open.session, "cancelled")
+			end)
+		end
+		return cancelled
+	end
+
+	local factsFor: { read key: string, read facts: { PluginsHost.SelectionFact } } = { key = "", facts = {} }
+	local function selectionFacts(): { PluginsHost.SelectionFact }
+		local names: { string } = {}
+		for index, id in deps.ids() do
+			names[index] = tostring(InstanceId.encode(id))
+		end
+		local key = `{documentRevision or ""}|{table.concat(names, ",")}`
+		if factsFor.key ~= key then
+			local answer = host.selectionFacts()
+			if answer.ok then
+				factsFor = { key = key, facts = answer.value }
+			else
+				reportHostFailure(answer.error)
+				factsFor = { key = key, facts = {} }
+			end
+		end
+		return factsFor.facts
+	end
+
+	local isACache: { [string]: boolean } = {}
+	local function isA(className: string, ancestor: string): boolean
+		local key = `{className}>{ancestor}`
+		local cached = isACache[key]
+		if cached == nil then
+			local answer = host.isA(className, ancestor)
+			if not answer.ok then
+				reportHostFailure(answer.error)
+				return false
+			end
+			cached = answer.value
+			isACache[key] = cached
+		end
+		return cached
+	end
+
+	host.onDocumentChanged(scope, onDocument)
+
+	return table.freeze({
+		cancelSession = cancelSession,
+		isA = isA,
+		session = function(): PluginsHost.OpenSession? return session end,
+		selectionFacts = selectionFacts,
+	})
+end
+
+return table.freeze(PluginDocumentEvents)

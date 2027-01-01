@@ -1,0 +1,634 @@
+--!strict
+
+local Text = game:GetService("Text")
+
+local Runtime = require("@asterune/runtime")
+local AsteruneUI = require("@asterune/ui")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local Island = require("@studio-internal/ui/Island")
+local Output = require("./Output")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Search = UI.search
+local OutputLog = require("./OutputLog")
+local OutputScrollThumb = require("./OutputScrollThumb")
+local tr = UI.tr
+
+local Memo = require("@studio-internal/ui/setup/Memo")
+local h = Astrux.h
+local t = UI.tokens
+local m = UI.metrics
+
+local OutputPanel = {}
+
+OutputPanel.TEXT_SIZE = 12
+
+local WELL_INSET = 8
+local GUTTER = OutputScrollThumb.GUTTER
+local PAD_X = 6
+local PAD_Y = 4
+local BAR = OutputScrollThumb.BAR
+local WHEEL_LINES = 3
+
+local function palette(): OutputLog.Palette
+	return table.freeze({
+		output = t.color.textSoft,
+		error = t.color.danger,
+		warning = t.color.warning,
+		studio = t.color.textMuted,
+		time = t.color.textSubtle,
+		count = t.color.accentText,
+		match = t.color.warningSoft,
+	})
+end
+
+local KINDS: { { id: OutputLog.Category, icon: string, label: string, detail: string } } = {
+	{ id = "output", icon = "chat", label = UI.mark("common.labels.output"), detail = UI.mark("console.labels.place_output") },
+	{ id = "error", icon = "error", label = UI.mark("common.labels.errors"), detail = UI.mark("console.labels.script_errors_failures") },
+	{ id = "warning", icon = "warning", label = UI.mark("common.labels.warnings"), detail = UI.mark("console.labels.potential_issues") },
+	{ id = "studio", icon = "info", label = UI.mark("settings.about.studio"), detail = UI.mark("console.labels.studio_messages") },
+}
+UI.I18n.lazy(KINDS, { "label", "detail" })
+
+local cells: { [number]: number } = {}
+
+function OutputPanel.cell(size: number): number
+	local cell = cells[size]
+	if not cell then
+		cell = Text:GetTextSize("M", size, Enum.FontWeight.Regular, Vector2.new(0, 0), false, true).X
+		cells[size] = cell
+	end
+	return cell
+end
+
+function OutputPanel.pitch(size: number): number
+	return math.max(math.round(size * 1.5), size + 4)
+end
+
+export type Props = {
+	read Size: UDim2?,
+	read docked: boolean?,
+	read sections: { string }?,
+	read section: string?,
+	read onSection: ((string) -> ())?,
+	read output: Output.Service,
+	read controller: Island.Redraw,
+	read held: () -> { read shift: boolean },
+	read empty: EmptyState.Props?,
+}
+OutputPanel.OutputPanel = Astrux.component<<Props>>("OutputPanel", function(self)
+	local wellRef = Astrux.ref<<Frame>>()
+	local boxRef = Astrux.ref<<TextBox>>()
+	local area = self.state<<Vector2?>>(nil)
+	local cleared = self.state(0)
+	local live = { x = 0, y = 0, maxX = 0, maxY = 0, follow = true }
+	local drag = { held = false, x = 0, y = 0 }
+	local seen = 0
+	local restoreTail = false
+	local readPalette = Memo.create<<OutputLog.Palette>>()
+	local project = Memo.create<<OutputLog.View>>()
+
+	self.afterDraw(function()
+		if restoreTail then
+			restoreTail = false
+			local scroll = self.props().output.scroll
+			scroll({ kind = "Tail", x = 0 })
+		end
+	end)
+
+	local function scrollTo(x: number, y: number)
+		local nextX = math.clamp(x, 0, live.maxX)
+		local nextY = math.clamp(y, 0, live.maxY)
+		local follow = nextY >= live.maxY - 1
+		live = { x = nextX, y = nextY, maxX = live.maxX, maxY = live.maxY, follow = follow }
+		local setScroll = self.props().output.scroll
+		setScroll(if follow then { kind = "Tail", x = nextX } else { kind = "Scrolled", x = nextX, y = nextY })
+	end
+
+	local lastRead = os.clock()
+	AsteruneUI.LayoutReads.watch(self.scope, function()
+		local now = os.clock()
+		local dt = now - lastRead
+		lastRead = now
+		local well = wellRef.current
+		if not well then
+			return nil
+		end
+		local measured = well.AbsoluteSize
+		local resized = measured ~= area.get()
+		if not drag.held then
+			return if resized
+				then function()
+					area.set(measured)
+				end
+				else nil
+		end
+		local display = self.props().output.display
+		local size = display().fontSize
+		local cell, pitch = OutputPanel.cell(size), OutputPanel.pitch(size)
+		local top = well.AbsolutePosition.Y
+		local bottom = top + well.AbsoluteSize.Y
+		local left = well.AbsolutePosition.X + GUTTER
+		local right = well.AbsolutePosition.X + well.AbsoluteSize.X - BAR
+		local frame = math.clamp(dt * 60, 0.25, 4)
+		local dy = if drag.y < top
+			then -math.max((top - drag.y) * 0.5, pitch * 0.25)
+			elseif drag.y > bottom then math.max((drag.y - bottom) * 0.5, pitch * 0.25)
+			else 0
+		local dx = if drag.x < left
+			then -math.max((left - drag.x) * 0.5, cell * 0.5)
+			elseif drag.x > right then math.max((drag.x - right) * 0.5, cell * 0.5)
+			else 0
+		if not resized and dy == 0 and dx == 0 then
+			return nil
+		end
+		return function()
+			if resized then
+				area.set(measured)
+			end
+			if dy ~= 0 or dx ~= 0 then
+				scrollTo(live.x + dx * frame, live.y + dy * frame)
+			end
+		end
+	end)
+
+	return function(props)
+		local output = props.output
+		local state = output.state
+		local snapshot = state.get()
+		local display = output.display()
+		local toggle = output.toggle
+		local size = display.fontSize
+		local cell = OutputPanel.cell(size)
+		local pitch = OutputPanel.pitch(size)
+		local show = display.show
+		local colors = readPalette(table.pack(UI.themeGeneration()), palette)
+
+		local query = snapshot.query
+		local setQuery = output.query
+		local scroll = snapshot.window
+		local setScroll = output.scroll
+		local followsTail = scroll.kind == "Tail"
+		local view = project(table.pack(
+			snapshot.revision,
+			display.collapse == true,
+			display.timestamps == true,
+			show.output ~= false,
+			show.error ~= false,
+			show.warning ~= false,
+			show.studio ~= false,
+			query,
+			colors,
+			state
+		), function()
+			return state.view({
+				collapse = display.collapse == true,
+				timestamps = display.timestamps == true,
+				show = {
+					output = show.output ~= false,
+					error = show.error ~= false,
+					warning = show.warning ~= false,
+					studio = show.studio ~= false,
+				},
+				query = query,
+				palette = colors,
+			})
+		end)
+		local rows = view.rows
+
+		local dockHeight = if props.Size then props.Size.Y.Offset else m.consolePanel
+		local measured: Vector2 = area.get()
+			or Vector2.new(800, math.max(dockHeight - m.tabStrip - m.bar, pitch))
+		local viewWidth = math.max(measured.X - GUTTER - BAR - 4, cell)
+		local viewHeight = math.max(measured.Y, pitch)
+		local contentHeight = #rows * pitch + PAD_Y * 2
+		local contentWidth = view.columns * cell + PAD_X * 2 + cell * 2
+		local maxY = math.max(contentHeight - viewHeight, 0)
+		local maxX = math.max(contentWidth - viewWidth, 0)
+		local scrollY = if scroll.kind == "Tail" then maxY else math.clamp(scroll.y, 0, maxY)
+		local scrollX = math.clamp(scroll.x, 0, maxX)
+		live = { x = scrollX, y = scrollY, maxX = maxX, maxY = maxY, follow = followsTail }
+		if followsTail then
+			seen = #rows
+		end
+		local unseen = math.max(#rows - seen, 0)
+		restoreTail = maxY <= 0 and not followsTail
+
+		local function wheel(notches: number)
+			local now = live
+			local readHeld = props.held
+			local held = readHeld()
+			if held.shift then
+				scrollTo(now.x + notches * cell * 6, now.y)
+			else
+				scrollTo(now.x, now.y + notches * WHEEL_LINES * pitch)
+			end
+		end
+		local wheels = {
+			[Astrux.Event.MouseWheelForward] = function()
+				wheel(-1)
+			end,
+			[Astrux.Event.MouseWheelBackward] = function()
+				wheel(1)
+			end,
+		}
+
+		local first = math.max(math.floor((scrollY - PAD_Y) / pitch), 0) + 1
+		local last = math.min(first + math.ceil(viewHeight / pitch) + 1, #rows)
+		local gutter: { Astrux.Element } = {}
+		local links: { Astrux.Element } = {}
+		for index = first, last do
+			local row = rows[index]
+			local top = PAD_Y + (index - 1) * pitch - scrollY
+			local entry = row.entry
+			if not entry.continuation and (entry.category == "error" or entry.category == "warning") then
+				gutter[#gutter + 1] = UI.Icon({
+					key = `g{index}`,
+					Name = if entry.category == "error" then "OutputGlyphError" else "OutputGlyphWarning",
+					name = entry.category,
+					color = colors[entry.category],
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromOffset(GUTTER / 2 + 2, top + pitch / 2),
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				})
+			end
+			local link = row.link
+			if link then
+				local chunk, line, column = link.chunk, link.line, link.column
+				links[#links + 1] = UI.Pressable({
+					key = `l{index}`,
+					Name = "OutputLink",
+					Position = UDim2.fromOffset(PAD_X + link.from * cell - scrollX, top),
+					Size = UDim2.fromOffset(math.max((link.to - link.from) * cell, cell), pitch),
+					CornerRadius = t.radius.tight,
+					ZIndex = 3,
+					paint = function(state)
+						return {
+							BackgroundColor = t.color.accentSoft,
+							BackgroundTransparency = if state.pressed
+								then 0.2
+								elseif state.hovered then 0.55
+								else 1,
+						}
+					end,
+					onActivated = function()
+						local go = output.goTo
+						go(chunk, line, column)
+					end,
+					[Astrux.Event.MouseWheelForward] = wheels[Astrux.Event.MouseWheelForward],
+					[Astrux.Event.MouseWheelBackward] = wheels[Astrux.Event.MouseWheelBackward],
+				})
+			end
+		end
+
+		local function clearFilter()
+			cleared.set(cleared.get() + 1)
+			setQuery("")
+		end
+
+		local empty: EmptyState.Props? = nil
+		if #rows == 0 then
+			if snapshot.size == 0 then
+				empty = props.empty or { icon = "terminal", title = tr("common.labels.no_output") }
+			elseif query ~= "" then
+				empty = {
+					icon = "filter",
+					badge = "close",
+					title = tr("common.labels.no_matches"),
+					text = tr("console.messages.no_messages_match_query", { query = query }),
+					actions = { { name = "OutputEmptyClear", label = tr("common.actions.clear_filter"), icon = "close", run = clearFilter } },
+				}
+			else
+				local hidden: { string } = {}
+				for _, kind in KINDS do
+					if show[kind.id] == false then
+						hidden[#hidden + 1] = kind.id
+					end
+				end
+				empty = {
+					icon = "filter",
+					title = tr("console.labels.no_results_match_filters"),
+					text = tr("console.messages.no_output_matches_enabled_message_categories"),
+					actions = {
+						{
+							name = "OutputEmptyShowAll",
+							label = tr("console.actions.show_all_types"),
+							run = function()
+								for _, id in hidden do
+									toggle(id)
+								end
+							end,
+						},
+					},
+				}
+			end
+		end
+
+		local text = {
+			key = "text",
+			Name = "OutputText",
+			AccessibleName = tr("common.labels.output"),
+			Position = UDim2.fromOffset(PAD_X - scrollX, PAD_Y - scrollY),
+			Size = UDim2.fromOffset(
+				math.max(contentWidth, viewWidth + scrollX),
+				math.max(#rows * pitch, viewHeight + scrollY - PAD_Y)
+			),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ClearTextOnFocus = false,
+			MultiLine = true,
+			TextEditable = false,
+			RichText = true,
+			Text = view.markup,
+			TextSize = size,
+			FontMono = true,
+			TextColor = colors.output,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			LineHeight = pitch / (size * 1.3),
+			ZIndex = 2,
+			[Astrux.Ref] = boxRef,
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				drag = { held = true, x = x, y = y }
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				local held = drag
+				if held.held then
+					drag = { held = true, x = x, y = y }
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				drag = { held = false, x = 0, y = 0 }
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+					return
+				end
+				local box = boxRef.current
+				local openMenu = output.openMenu
+				openMenu({
+					at = Vector2.new(input.Position.X, input.Position.Y),
+					selected = if box then box.SelectedText else "",
+					all = view.plain,
+					selection = if box then { box = box, last = (utf8.len(view.plain) or #view.plain) + 1 } else nil,
+				})
+			end,
+			[Astrux.Event.MouseWheelForward] = wheels[Astrux.Event.MouseWheelForward],
+			[Astrux.Event.MouseWheelBackward] = wheels[Astrux.Event.MouseWheelBackward],
+		}
+
+		local wellChildren: { Astrux.Element } = {
+			UI.Frame({
+				key = "gutter",
+				Name = "OutputGutter",
+				Size = UDim2.new(0, GUTTER, 1, 0),
+				ClipsDescendants = true,
+				CatchesPointer = true,
+				[Astrux.Event.MouseWheelForward] = wheels[Astrux.Event.MouseWheelForward],
+				[Astrux.Event.MouseWheelBackward] = wheels[Astrux.Event.MouseWheelBackward],
+				children = { gutter },
+			}),
+			UI.Frame({
+				key = "view",
+				Name = "OutputView",
+				Position = UDim2.fromOffset(GUTTER, 0),
+				Size = UDim2.new(1, -GUTTER - BAR - 4, 1, 0),
+				ClipsDescendants = true,
+				children = {
+					h("TextBox", text),
+					UI.Frame({ key = "links", Name = "OutputLinks", Size = UDim2.fromScale(1, 1), ZIndex = 3, children = { links } }),
+				},
+			}),
+		}
+		if empty then
+			wellChildren[#wellChildren + 1] = UI.emptyState(empty, {
+				key = "empty",
+				Name = "OutputEmpty",
+				ZIndex = 3,
+			})
+		end
+		if maxY > 0 then
+			local track = viewHeight - 4 - (if maxX > 0 then BAR + 2 else 0)
+			wellChildren[#wellChildren + 1] = OutputScrollThumb.Thumb({
+				key = "scroll-y",
+				Name = "OutputScrollbar",
+				axis = "y",
+				track = track,
+				length = track * viewHeight / contentHeight,
+				value = scrollY,
+				max = maxY,
+				onScroll = function(value: number)
+					scrollTo(live.x, value)
+				end,
+			})
+		end
+		if maxX > 0 then
+			local track = viewWidth
+			wellChildren[#wellChildren + 1] = OutputScrollThumb.Thumb({
+				key = "scroll-x",
+				Name = "OutputScrollbarX",
+				axis = "x",
+				track = track,
+				length = track * viewWidth / contentWidth,
+				value = scrollX,
+				max = maxX,
+				onScroll = function(value: number)
+					scrollTo(value, live.y)
+				end,
+			})
+		end
+		if not followsTail and maxY - scrollY > pitch then
+			wellChildren[#wellChildren + 1] = UI.Pressable({
+				key = "latest",
+				Name = "OutputLatest",
+				AnchorPoint = Vector2.new(1, 1),
+				Position = UDim2.new(1, -BAR - 12, 1, -(if maxX > 0 then BAR + 10 else 8)),
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 24),
+				CornerRadius = t.radius.pill,
+				ZIndex = 5,
+				onActivated = function()
+					setScroll({ kind = "Tail", x = live.x })
+				end,
+				paint = function(state)
+					return {
+						BackgroundColor = if state.pressed
+							then t.color.accentPressed
+							elseif state.hovered then t.color.accentHover
+							else t.color.accent,
+						BackgroundTransparency = 0,
+					}
+				end,
+				children = {
+					UI.stack({ gap = t.space.xs, align = "center" }),
+					UI.inset({ x = t.space.md }),
+					UI.shadow({ key = "lift", elevation = "floating" }),
+					UI.Icon({
+						key = "glyph",
+						name = "arrow-down",
+						color = t.color.white,
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+					}),
+					UI.Text({
+						key = "label",
+						Name = "OutputLatestLabel",
+						Text = if unseen > 0
+							then tr("console.counts.new_lines", { count = unseen })
+							else tr("console.labels.latest"),
+						TextSize = t.type.caption,
+						FontWeight = t.font.medium,
+						TextColor = t.color.white,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+				},
+			})
+		end
+
+		local counts = snapshot.counts
+		local items: { UI.BarItem } = {
+			{
+				id = "clear",
+				name = "OutputClear",
+				icon = "trash",
+				group = "log",
+				priority = 30,
+				hint = { label = tr("common.actions.clear"), shortcut = "Ctrl+Alt+K" },
+				onActivated = output.clear,
+			},
+			{
+				id = "copy",
+				name = "OutputCopy",
+				icon = "copy",
+				group = "log",
+				priority = 20,
+				hint = { label = tr("console.actions.copy_log"), detail = tr("console.labels.filtered_results") },
+				onActivated = function()
+					local copy = output.copy
+					copy(view.plain)
+				end,
+			},
+			{
+				id = "collapse",
+				kind = "toggle",
+				name = "OutputCollapse",
+				icon = "combine",
+				group = "view",
+				priority = 25,
+				active = display.collapse == true,
+				hint = {
+					label = tr("common.actions.collapse_repeats"),
+					detail = if display.collapse then tr("common.labels.on") else tr("common.labels.off"),
+				},
+				onActivated = function()
+					toggle("collapse")
+				end,
+			},
+			{
+				id = "timestamps",
+				kind = "toggle",
+				name = "OutputTimestamps",
+				icon = "clock",
+				group = "view",
+				priority = 25,
+				active = display.timestamps == true,
+				hint = {
+					label = tr("common.labels.timestamps"),
+					detail = if display.timestamps then tr("common.labels.on") else tr("common.labels.off"),
+				},
+				onActivated = function()
+					toggle("timestamps")
+				end,
+			},
+			{
+				id = "filter",
+				kind = "search",
+				name = "OutputFilter",
+				search = {
+					boxName = "OutputFilterBox",
+					icon = "filter",
+					placeholder = tr("console.labels.filter_messages"),
+					value = query,
+					resetKey = cleared.get(),
+					count = if query ~= "" then Search.countText(#rows, "line") else nil,
+					onChange = setQuery,
+					onSubmit = setQuery,
+				},
+			},
+		}
+		for _, kind in KINDS do
+			local on = show[kind.id] ~= false
+			items[#items + 1] = {
+				id = kind.id,
+				kind = "filter",
+				name = `OutputShow_{kind.id}`,
+				zone = "end",
+				group = "kinds",
+				icon = kind.icon,
+				label = kind.label,
+				tint = if kind.id == "output" then t.color.icon elseif kind.id == "studio" then t.color.info else colors[kind.id],
+				count = counts[kind.id] or 0,
+				active = on,
+				hint = { label = kind.label, detail = if on then kind.detail else tr("console.labels.hidden") },
+				onActivated = function()
+					toggle(kind.id)
+				end,
+			}
+		end
+
+		local top = m.tabStrip + m.bar
+		return UI.Frame({
+			Name = "OutputPanel",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = props.Size or UDim2.new(1, 0, 0, m.consolePanel),
+			children = {
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = props.sections or { "Output" },
+					value = props.section,
+					onChange = props.onSection,
+				}),
+				UI.PanelBar({
+					key = "toolbar",
+					Name = "OutputToolbar",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					items = items,
+				}),
+				UI.Frame({
+					key = "content",
+					Name = "OutputContent",
+					Position = UDim2.fromOffset(WELL_INSET, top),
+					Size = UDim2.new(1, -WELL_INSET * 2, 1, -top),
+					ClipsDescendants = true,
+					[Astrux.Ref] = wellRef,
+					children = { wellChildren },
+				}),
+			},
+		})
+	end
+end)
+
+local LogIsland = Island.define<<Props, nil>>("OutputPanel.Island")
+
+OutputPanel.Island = Astrux.view<<Props>>("OutputPanel.Host", function(props)
+	return LogIsland({
+		Name = "OutputHost",
+		rootName = "OutputRoot",
+		attach = function(scope: Runtime.Scope, draw: (nil?) -> ())
+			local attach = props.controller.attach
+			attach(scope, function()
+				draw(nil)
+			end)
+		end,
+		source = props,
+		render = function(source: Props): Astrux.Element
+			return OutputPanel.OutputPanel(source)
+		end,
+		redraw = false,
+	})
+end)
+
+return table.freeze(OutputPanel)

@@ -1,0 +1,436 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioTokens = require("./StudioTokens")
+local Fill = require("./Fill")
+local Measure = require("./setup/Measure")
+local RibbonLayout = require("./ribbon/RibbonLayout")
+local RibbonTrays = require("./ribbon/RibbonTrays")
+
+local UIService = game:GetService("UI")
+local FOLLOW_MARGIN = 24
+
+local Ribbon = {}
+local h = Astrux.h
+local t = UI.tokens
+local m = StudioTokens.metrics
+
+type Element = UI.Element
+type Placed = RibbonLayout.Placed
+
+export type Item = RibbonLayout.Item
+export type Group = RibbonLayout.Group
+
+Ribbon.metrics = RibbonLayout.metrics
+local PAD_LEFT = RibbonLayout.metrics.padLeft
+local TRAY_GAP = RibbonLayout.metrics.trayGap
+local HINT_TOP = 8
+local SCROLL_FADE = 72
+
+local SCROLLER = 26
+local SCROLLER_INSET = 8
+local PAGE = 0.72
+local WHEEL_STEP = 120
+
+type ScrollerProps = {
+	key: string?,
+	right: boolean?,
+	onActivated: () -> (),
+	onWheelOn: (() -> ())?,
+	onWheelBack: (() -> ())?,
+}
+
+local Scroller = Astrux.component<<ScrollerProps>>("Scroller", function()
+	local glyphRef = Astrux.ref<<ImageLabel>>()
+
+	return function(props: ScrollerProps)
+		local right = props.right == true
+		local decor = UI.buttonDecor("secondary", false)
+		local centre = math.floor(m.ribbon / 2)
+		local x = if right then -SCROLLER_INSET else SCROLLER_INSET
+		return UI.Transition({
+			key = if right then "scroll-right" else "scroll-left",
+			Name = if right then "RibbonScrollRightHost" else "RibbonScrollLeftHost",
+			AnchorPoint = Vector2.new(if right then 1 else 0, 0.5),
+			Size = UDim2.fromOffset(SCROLLER, SCROLLER),
+			ZIndex = 40,
+			fromProps = {
+				Position = UDim2.new(if right then 1 else 0, x + (if right then 8 else -8), 0, centre),
+				Opacity = 0,
+			},
+			toProps = {
+				Position = UDim2.new(if right then 1 else 0, x, 0, centre),
+				Opacity = 1,
+			},
+			motion = UI.Motion.preset.quick,
+			children = {
+			UI.Pressable({
+				key = "button",
+				Name = if right then "RibbonScrollRight" else "RibbonScrollLeft",
+				Focusable = false,
+				Size = UDim2.fromScale(1, 1),
+				CornerRadius = SCROLLER,
+				onActivated = props.onActivated,
+				paint = function(state)
+					return UI.buttonPaint("secondary", state)
+				end,
+				onState = function(state)
+					local glyph = glyphRef.current
+					if glyph then
+						glyph.ImageColor = if Fill.hot(state) then t.color.text else t.color.textSoft
+					end
+				end,
+				[Astrux.Event.MouseWheelForward] = props.onWheelBack,
+				[Astrux.Event.MouseWheelBackward] = props.onWheelOn,
+				children = {
+					UI.shadow({ blur = 12, spread = -2, cast = Vector2.new(0, 3), opacity = 0.45 }),
+					decor[1],
+					decor[2],
+					UI.Icon({
+						key = "glyph",
+						name = if right then "chevron" else "chevron-left",
+						color = t.color.textSoft,
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+						[Astrux.Ref] = glyphRef,
+					}),
+				},
+			}),
+			},
+		})
+	end
+end)
+
+local function edgeFade(right: boolean): Element
+	return UI.Frame({
+		key = if right then "fade-right" else "fade-left",
+		Name = if right then "RibbonFadeRight" else "RibbonFadeLeft",
+		AnchorPoint = Vector2.new(if right then 1 else 0, 0),
+		Position = UDim2.new(if right then 1 else 0, 0, 0, 0),
+		Size = UDim2.new(0, SCROLL_FADE, 1, 0),
+		BackgroundColor = t.color.white,
+		BackgroundTransparency = 0,
+		CatchesPointer = false,
+		ZIndex = 30,
+		children = {
+			UI.gradient({
+				direction = Vector2.new(1, 0),
+				stops = {
+					{ At = 0, Color = StudioTokens.color.chrome, Opacity = if right then 0 else 1 },
+					{ At = 0.45, Color = StudioTokens.color.chrome, Opacity = if right then 0.35 else 0.85 },
+					{ At = 0.55, Color = StudioTokens.color.chrome, Opacity = if right then 0.85 else 0.35 },
+					{ At = 1, Color = StudioTokens.color.chrome, Opacity = if right then 1 else 0 },
+				},
+			}),
+		},
+	})
+end
+
+local function inert(placed: { Placed }): { Placed }
+	local quiet: { Placed } = table.create(#placed)
+	for index, entry in placed do
+		local item = table.clone(entry.item)
+		item.run = nil
+		item.onMenu = nil
+		item.onPick = nil
+		local copy = table.clone(entry)
+		copy.item = item
+		quiet[index] = copy
+	end
+	return quiet
+end
+
+export type Props = {
+	key: string?,
+	groups: { Group }?,
+	tab: string,
+	order: { string | { read id: string } }?,
+}
+
+type Tray = { group: Group, placed: { Placed }, width: number, x: number, index: number }
+type Leaving = { trays: { [string]: Tray }, heading: number }
+type Seen = {
+	tab: string?,
+	view: number,
+	trays: { [string]: Tray },
+	ghosts: { [string]: Tray },
+	leaving: { [string]: Leaving },
+}
+
+type Scroll = { tab: string?, x: number }
+
+Ribbon.Ribbon = Astrux.component<<Props>>("Ribbon", function(self)
+	local clip = Astrux.ref<<GuiObject>>()
+	local trackRef = Astrux.ref<<Frame>>()
+	local hint, report = UI.tooltipTracking(self, clip)
+	local scrolled = self.state<<Scroll>>({ x = 0 })
+	local redraw = self.state(0)
+	local measure = Measure.size(self, clip)
+	local seen: Seen = { tab = nil, view = 0, trays = {}, ghosts = {}, leaving = {} }
+	local drawnTab: string? = nil
+	local drawnShift = 0
+	local follow: ((GuiObject) -> ())? = nil
+	self.scope:connect(UIService:GetPropertyChangedSignal("FocusedObject"), function()
+		local focused = UIService.FocusedObject
+		if focused and follow then
+			follow(focused)
+		end
+	end)
+
+	local function forgetTab(tab: string)
+		if seen.leaving[tab] then
+			seen.leaving[tab] = nil
+			redraw.update(function(count: number)
+				return count + 1
+			end)
+		end
+	end
+	local function forget(slot: string)
+		seen.ghosts[slot] = nil
+		redraw.update(function(count: number)
+			return count + 1
+		end)
+	end
+	self.watch(function(props) return props.tab end, function()
+		report(nil, nil)
+	end)
+
+	local shift = 0
+	self.afterDraw(function()
+		local props = self.props()
+		local track = trackRef.current
+		if track and drawnTab ~= props.tab then
+			UI.Motion.stop(track)
+			track.Position = UDim2.fromOffset(-shift, 0)
+		elseif track and drawnShift ~= shift then
+			UI.Motion.to(track, { Position = UDim2.fromOffset(-shift, 0) }, UI.Motion.preset.responsive)
+		end
+		drawnTab, drawnShift = props.tab, shift
+	end)
+
+	return function(props: Props)
+		local groups: { Group } = props.groups or {}
+		local current = scrolled.get()
+		local scroll = if current.tab == props.tab then current.x else 0
+		local view = measure().X
+		redraw.get()
+		local children: { Element } = {}
+		local layouts, total = RibbonLayout.fit(groups, view)
+		local room = math.max(total - view, 0)
+		local offset = math.clamp(scroll, 0, room)
+		shift = offset
+		local function scrollTo(next: number)
+			scrolled.set({ tab = props.tab, x = math.clamp(next, 0, room) })
+		end
+		local wheelOn = if room > 0 then function()
+			scrollTo(offset + WHEEL_STEP)
+		end else nil
+		local wheelBack = if room > 0 then function()
+			scrollTo(offset - WHEEL_STEP)
+		end else nil
+
+		local last = seen
+		local steady = last.tab == props.tab and last.view == view and view > 0
+		local trays: { [string]: Tray } = {}
+		local ghosts: { [string]: Tray } = if last.tab == props.tab then last.ghosts else {}
+		local leaving = last.leaving
+		local heading: number? = nil
+		local lastTab = last.tab
+		if lastTab ~= nil and lastTab ~= props.tab then
+			local order: { string | { read id: string } } = props.order or {}
+			local function place(tab: string): number
+				for index, entry in order do
+					if entry == tab or (type(entry) == "table" and entry.id == tab) then
+						return index
+					end
+				end
+				return 0
+			end
+			local towards = if place(props.tab) < place(lastTab) then -1 else 1
+			heading = towards
+			leaving[lastTab] = { trays = last.trays, heading = towards }
+		end
+		leaving[props.tab] = nil
+		local x = PAD_LEFT
+		local slots: { string } = {}
+		for index, group in groups do
+			local layout = layouts[index]
+			local slot = group.id
+			if trays[slot] then
+				slot = `{slot}#{index}`
+			end
+			slots[index] = slot
+			trays[slot] = { group = group, placed = layout.placed, width = layout.width, x = x, index = index }
+			x += layout.width + TRAY_GAP
+		end
+		if steady then
+			for slot, tray in last.trays do
+				if not trays[slot] then
+					ghosts[slot] = tray
+				end
+			end
+		end
+		for slot in trays do
+			ghosts[slot] = nil
+		end
+		for tab, gone in leaving do
+			for slot, tray in gone.trays do
+				children[#children + 1] = RibbonTrays.Group({
+					key = `tray:{tab}:{slot}`,
+					group = tray.group,
+					index = tray.index,
+					placed = inert(tray.placed),
+					width = tray.width,
+					x = tray.x,
+					leaving = gone.heading,
+					tabOf = tab,
+					onGone = forgetTab,
+				})
+			end
+		end
+		for slot, tray in ghosts do
+			children[#children + 1] = RibbonTrays.Group({
+				key = `ghost:{props.tab}:{slot}`,
+				ghost = true,
+				slot = slot,
+				group = tray.group,
+				index = tray.index,
+				placed = inert(tray.placed),
+				width = tray.width,
+				x = tray.x,
+				onGone = forget,
+			})
+		end
+		for index, group in groups do
+			local slot = slots[index]
+			local tray = trays[slot]
+			children[#children + 1] = RibbonTrays.Group({
+				key = `tray:{props.tab}:{slot}`,
+				group = group,
+				index = index,
+				placed = tray.placed,
+				width = tray.width,
+				x = tray.x,
+				glide = steady,
+				entering = steady and last.trays[slot] == nil,
+				heading = heading,
+				onHint = report,
+				onWheelOn = wheelOn,
+				onWheelBack = wheelBack,
+			})
+		end
+		seen = { tab = props.tab, view = view, trays = trays, ghosts = ghosts, leaving = leaving }
+		local page = math.max(math.floor(view * PAGE), 120)
+
+		follow = function(focused: GuiObject)
+			local track = trackRef.current
+			if not track or not focused:IsDescendantOf(track) then
+				return
+			end
+			local left = focused.AbsolutePosition.X - track.AbsolutePosition.X
+			local right = left + focused.AbsoluteSize.X
+			if left < offset + FOLLOW_MARGIN then
+				scrollTo(left - FOLLOW_MARGIN)
+			elseif right > offset + view - FOLLOW_MARGIN then
+				scrollTo(right - view + FOLLOW_MARGIN)
+			end
+		end
+
+		return UI.Frame({
+			Name = "Ribbon",
+			FocusScope = Enum.FocusScope.Region,
+			AccessibleName = I18n.tr("shell.labels.ribbon"),
+			Position = UDim2.fromOffset(0, m.header),
+			Size = UDim2.new(1, 0, 0, m.ribbon),
+			BackgroundColor = StudioTokens.color.chrome,
+			BackgroundTransparency = 0,
+			ZIndex = StudioTokens.layer.ribbon,
+			children = {
+				h("Frame", {
+					key = "wheel",
+					Name = "RibbonWheel",
+					Size = UDim2.fromScale(1, 1),
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					[Astrux.Event.MouseWheelForward] = wheelBack,
+					[Astrux.Event.MouseWheelBackward] = wheelOn,
+				}),
+				UI.Frame({
+					key = "clip",
+					Name = "RibbonClip",
+					Size = UDim2.new(1, 0, 1, 0),
+					ClipsDescendants = true,
+					[Astrux.Ref] = clip,
+					children = {
+						UI.Frame({
+							key = "track",
+							Name = "RibbonTrack",
+							Size = UDim2.new(1, room, 1, 0),
+							[Astrux.Ref] = trackRef,
+							children = {
+								UI.Frame({
+									key = "band",
+									Name = "RibbonBand",
+									FocusScope = Enum.FocusScope.Group,
+									ArrowKeys = Enum.ArrowKeys.Horizontal,
+									Size = UDim2.fromScale(1, 1),
+									children = { children },
+								}),
+							},
+						}),
+						if offset > 0 then edgeFade(false) else nil,
+						if offset < room then edgeFade(true) else nil,
+					},
+				}),
+				if offset > 0
+					then Scroller({
+						key = "scroll-left",
+						onActivated = function()
+							scrollTo(offset - page)
+						end,
+						onWheelOn = wheelOn,
+						onWheelBack = wheelBack,
+					})
+					else nil,
+				if offset < room
+					then Scroller({
+						key = "scroll-right",
+						right = true,
+						onActivated = function()
+							scrollTo(offset + page)
+						end,
+						onWheelOn = wheelOn,
+						onWheelBack = wheelBack,
+					})
+					else nil,
+				if StudioTokens.dock.radius == 0
+					then UI.Frame({
+						key = "edge",
+						Name = "RibbonEdge",
+						AnchorPoint = Vector2.new(0, 1),
+						Position = UDim2.fromScale(0, 1),
+						Size = UDim2.new(1, 0, 0, t.size.hairline),
+						BackgroundColor = t.color.border,
+						BackgroundTransparency = 0,
+					})
+					else nil,
+				UI.Tooltip({
+					key = "hint",
+					Name = "RibbonHint",
+					state = hint(),
+					top = m.ribbon + HINT_TOP,
+				}),
+			},
+		})
+	end
+end)
+
+function Ribbon.groupWidth(group: Group): number
+	local width = RibbonLayout.groupSize(group)
+	return width
+end
+
+return table.freeze(Ribbon)

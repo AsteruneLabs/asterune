@@ -1,0 +1,486 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local PropertyModel = require("./PropertyModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Metrics = require("./PropertyMetrics")
+local NumberExpression = require("@studio-internal/ui/NumberExpression")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local CurveField = {}
+
+export type Props = { read key: string?, read entry: PropertyModel.Property, read open: (Instance?) -> () }
+export type EditorProps = {
+	read kind: string,
+	read value: unknown,
+	read subject: string?,
+	read onCommit: ({ number }) -> (),
+	read onDismiss: () -> (),
+}
+export type StripProps = {
+	read key: string?, read Name: string?, read LayoutOrder: number?, read Size: UDim2,
+	read Grow: number?, read Position: UDim2?, read keys: { Key }, read kind: string,
+}
+export type CellProps = {
+	read key: string, read Name: string, read LayoutOrder: number, read value: string,
+	read disabled: boolean?, read width: number?, read onSubmit: ((string) -> ())?,
+}
+
+local CONTROL = Metrics.CONTROL
+local STRIDE: { [string]: number } = { numberSequence = 3, colorSequence = 5 }
+local SAMPLES = 24
+local MOST_KEYS = 12
+
+local PAD = 12
+local WIDTH = 300
+local SUBJECT = 18
+local PREVIEW = 36
+local CAPTIONS = 18
+local ROW = 28
+local FOOTER = 40
+local SHOWN_ROWS = 6
+
+type Key = { number }
+
+local function keysOf(kind: string, flat: unknown): { Key }
+	local stride = STRIDE[kind] or 3
+	local keys: { Key } = {}
+	local numbers: { number } = {}
+	if type(flat) == "table" then
+		for index = 1, #flat do
+			local value = flat[index]
+			if type(value) ~= "number" then
+				break
+			end
+			numbers[index] = value
+		end
+	end
+	for index = 1, #numbers - stride + 1, stride do
+		keys[#keys + 1] = table.move(numbers, index, index + stride - 1, 1, {})
+	end
+	if #keys < 2 then
+		keys = if kind == "colorSequence"
+			then { { 0, 1, 1, 1, 0 }, { 1, 1, 1, 1, 0 } }
+			else { { 0, 1, 0 }, { 1, 1, 0 } }
+	end
+	return keys
+end
+
+local function flatten(keys: { Key }): { number }
+	local flat: { number } = {}
+	for _, key in keys do
+		for _, number in key do
+			flat[#flat + 1] = number
+		end
+	end
+	return flat
+end
+
+local function sample(keys: { Key }, time: number): Key
+	local before = keys[1]
+	for index = 2, #keys do
+		local after = keys[index]
+		if time <= after[1] then
+			local span = math.max(after[1] - before[1], 1e-6)
+			local blend = math.clamp((time - before[1]) / span, 0, 1)
+			local out: Key = { time }
+			for part = 2, #after do
+				out[part] = before[part] + (after[part] - before[part]) * blend
+			end
+			return out
+		end
+		before = after
+	end
+	return table.clone(keys[#keys])
+end
+
+local function colourOf(key: Key): Color
+	return Color.new(math.clamp(key[2], 0, 1), math.clamp(key[3], 0, 1), math.clamp(key[4], 0, 1))
+end
+
+local function hexOf(key: Key): string
+	local colour = colourOf(key)
+	return string.format("#%02X%02X%02X", math.round(colour.R * 255), math.round(colour.G * 255), math.round(colour.B * 255))
+end
+
+local function numberText(value: number): string
+	local rounded = math.round(value * 1000) / 1000
+	if rounded == math.floor(rounded) then
+		return tostring(math.floor(rounded))
+	end
+	return tostring(rounded)
+end
+
+local Strip = Astrux.view<<StripProps>>("CurveField.Strip", function(props: StripProps)
+	local keys: { Key } = props.keys
+	local colour = props.kind == "colorSequence"
+	local tallest = 0
+	if not colour then
+		for _, key in keys do
+			tallest = math.max(tallest, math.abs(key[2]))
+		end
+	end
+	if tallest <= 0 then
+		tallest = 1
+	end
+	local cells: { Astrux.Element } = { UI.stack({ gap = 0, align = "end" }) }
+	for index = 1, SAMPLES do
+		local at = sample(keys, (index - 0.5) / SAMPLES)
+		cells[#cells + 1] = UI.Frame({
+			key = `s{index}`,
+			Name = "CurveSample",
+			LayoutOrder = index,
+			Grow = 1,
+			Size = if colour
+				then UDim2.new(0, 0, 1, 0)
+				else UDim2.new(0, 0, math.clamp(math.abs(at[2]) / tallest, 0.04, 1), 0),
+			BackgroundColor = if colour then colourOf(at) else t.color.accent,
+			BackgroundTransparency = if colour then 0 else 0.45,
+			CatchesPointer = false,
+		})
+	end
+	return UI.Frame({
+		key = props.key or "strip",
+		Name = props.Name or "CurveStrip",
+		LayoutOrder = props.LayoutOrder,
+		Size = props.Size,
+		Grow = props.Grow,
+		Position = props.Position,
+		BackgroundColor = t.color.well,
+		BackgroundTransparency = 0,
+		CornerRadius = 3,
+		ClipsDescendants = true,
+		CatchesPointer = false,
+		children = { cells },
+	})
+end)
+
+local function ends(kind: string, keys: { Key }): string
+	local first, last = keys[1], keys[#keys]
+	if kind == "colorSequence" then
+		return if hexOf(first) == hexOf(last) then hexOf(first) else `{hexOf(first)} → {hexOf(last)}`
+	end
+	return `{numberText(first[2])} → {numberText(last[2])}`
+end
+
+local Cell = Astrux.view<<CellProps>>("CurveField.Cell", function(props: CellProps)
+	return UI.Field({
+		key = props.key,
+		Name = `{props.Name}Field`,
+		LayoutOrder = props.LayoutOrder,
+		boxProps = { Name = props.Name },
+		value = props.value,
+		mono = true,
+		disabled = props.disabled,
+		Size = UDim2.new(0, props.width or 0, 0, CONTROL),
+		Grow = if props.width then nil else 1,
+		onSubmit = props.onSubmit,
+	})
+end)
+
+CurveField.Editor = Astrux.component<<EditorProps>>("CurveField.Editor", function(self)
+	local keysState = self.state(keysOf(self.props().kind, self.props().value))
+
+	return function(props: EditorProps)
+		local kind: string = props.kind
+		local keys = keysState.get()
+		local colour = kind == "colorSequence"
+
+		local function apply(next: { Key })
+			table.sort(next, function(a, b)
+				return a[1] < b[1]
+			end)
+			keysState.set(next)
+			props.onCommit(flatten(next))
+		end
+		local function edit(index: number, part: number, value: number)
+			local next = table.clone(keys)
+			local key = table.clone(next[index])
+			key[part] = value
+			next[index] = key
+			apply(next)
+		end
+
+		local rows: { Astrux.Element } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }) }
+		for index, key in keys do
+			local fixed = index == 1 or index == #keys
+			local cells: { Astrux.Element } = {
+				UI.stack({ gap = t.space.xs, align = "center" }),
+				Cell({
+					key = "time",
+					Name = `KeyTime_{index}`,
+					LayoutOrder = 1,
+					width = 56,
+					value = numberText(key[1]),
+					disabled = fixed,
+					onSubmit = function(text: string)
+						local time = NumberExpression.evaluate(text, key[1])
+						if time and not fixed then
+							edit(index, 1, math.clamp(time, 0.001, 0.999))
+						end
+					end,
+				}),
+			}
+			if colour then
+				cells[#cells + 1] = UI.Frame({
+					key = "chip",
+					Name = "KeyChip",
+					LayoutOrder = 2,
+					Size = UDim2.fromOffset(CONTROL - 4, CONTROL - 4),
+					BackgroundColor = colourOf(key),
+					BackgroundTransparency = 0,
+					CornerRadius = 3,
+					CatchesPointer = false,
+				})
+				cells[#cells + 1] = Cell({
+					key = "hex",
+					Name = `KeyColour_{index}`,
+					LayoutOrder = 3,
+					value = hexOf(key),
+					onSubmit = function(text: string)
+						local hex = string.match(text, "^%s*#?(%x%x%x%x%x%x)%s*$")
+						if not hex then
+							return
+						end
+						local next = table.clone(keys)
+						local changed = table.clone(key)
+						changed[2] = tonumber(string.sub(hex, 1, 2), 16) / 255
+						changed[3] = tonumber(string.sub(hex, 3, 4), 16) / 255
+						changed[4] = tonumber(string.sub(hex, 5, 6), 16) / 255
+						next[index] = changed
+						apply(next)
+					end,
+				})
+			else
+				cells[#cells + 1] = Cell({
+					key = "value",
+					Name = `KeyValue_{index}`,
+					LayoutOrder = 2,
+					value = numberText(key[2]),
+					onSubmit = function(text: string)
+						local value = NumberExpression.evaluate(text, key[2])
+						if value then
+							edit(index, 2, value)
+						end
+					end,
+				})
+				cells[#cells + 1] = Cell({
+					key = "spread",
+					Name = `KeySpread_{index}`,
+					LayoutOrder = 3,
+					width = 52,
+					value = numberText(key[3]),
+					onSubmit = function(text: string)
+						local value = NumberExpression.evaluate(text, key[3])
+						if value then
+							edit(index, 3, math.max(value, 0))
+						end
+					end,
+				})
+			end
+			cells[#cells + 1] = UI.IconButton({
+				key = "remove",
+				Name = `KeyRemove_{index}`,
+				label = tr("common.actions.remove"),
+				LayoutOrder = 4,
+				icon = "close",
+				kind = "ghost",
+				iconColor = t.color.textSubtle,
+				disabled = fixed,
+				Size = UDim2.fromOffset(CONTROL, CONTROL),
+				iconSize = UDim2.fromOffset(12, 12),
+				onActivated = function()
+					if fixed then
+						return
+					end
+					local next = table.clone(keys)
+					table.remove(next, index)
+					apply(next)
+				end,
+			})
+			rows[#rows + 1] = UI.Frame({
+				key = `key{index}`,
+				Name = `Key_{index}`,
+				LayoutOrder = index,
+				Size = UDim2.new(1, 0, 0, ROW),
+				children = { cells },
+			})
+		end
+
+		local listTop = PAD - 2 + SUBJECT + 6 + PREVIEW + 8 + CAPTIONS
+		local listHeight = math.min(#keys, SHOWN_ROWS) * ROW
+		local caption = function(key: string, text: string, order: number, width: number?): Astrux.Element
+			return UI.Text({
+				key = key,
+				LayoutOrder = order,
+				Text = text,
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				Size = UDim2.new(0, width or 0, 1, 0),
+				Grow = if width then nil else 1,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			})
+		end
+		return UI.Panel({
+			Name = "CurveEditor",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surfaceRaised,
+			CornerRadius = t.radius.panel,
+			elevation = "raised",
+			children = {
+				UI.menuDecor()[1],
+				UI.menuDecor()[2],
+				UI.Text({
+					key = "subject",
+					Name = "CurveSubject",
+					Text = props.subject or "",
+					TextSize = t.type.caption,
+					TextColor = t.color.textMuted,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					Position = UDim2.fromOffset(PAD, PAD - 2),
+					Size = UDim2.new(1, -PAD * 2, 0, SUBJECT),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				Strip({
+					key = "preview",
+					Name = "CurvePreview",
+					kind = kind,
+					keys = keys,
+					Position = UDim2.fromOffset(PAD, PAD - 2 + SUBJECT + 6),
+					Size = UDim2.new(1, -PAD * 2, 0, PREVIEW),
+				}),
+				UI.Frame({
+					key = "captions",
+					Name = "CurveCaptions",
+					Position = UDim2.fromOffset(PAD, listTop - CAPTIONS),
+					Size = UDim2.new(1, -PAD * 2, 0, CAPTIONS),
+					children = {
+						UI.stack({ gap = t.space.xs, align = "center" }),
+						caption("time", tr("properties.curves.time"), 1, 56),
+						caption("value", if colour then tr("common.labels.colour") else tr("properties.curves.value"), 2),
+						if colour then nil else caption("spread", tr("properties.curves.spread"), 3, 52),
+						caption("gap", "", 4, CONTROL),
+					},
+				}),
+				UI.ScrollArea({
+					key = "keys",
+					Name = "CurveKeys",
+					Position = UDim2.fromOffset(PAD, listTop),
+					Size = UDim2.new(1, -PAD * 2, 0, listHeight),
+					ground = t.color.surfaceRaised,
+					children = { rows },
+				}),
+				UI.Frame({
+					key = "footer",
+					Name = "CurveFooter",
+					Position = UDim2.new(0, PAD, 1, -FOOTER),
+					Size = UDim2.new(1, -PAD * 2, 0, FOOTER - 8),
+					children = {
+						UI.stack({ gap = t.space.sm, align = "center", justify = "end" }),
+						UI.Button({
+							key = "add",
+							Name = "CurveAddKey",
+							LayoutOrder = 1,
+							Text = tr("properties.curves.add_key"),
+							kind = "secondary",
+							disabled = #keys >= MOST_KEYS,
+							Size = UDim2.fromOffset(76, CONTROL + 4),
+							TextSize = t.type.caption,
+							onActivated = function()
+								if #keys >= MOST_KEYS then
+									return
+								end
+								local before, after = keys[#keys - 1], keys[#keys]
+								local next = table.clone(keys)
+								next[#next + 1] = sample(keys, (before[1] + after[1]) / 2)
+								if not colour then
+									next[#next][3] = 0
+								end
+								apply(next)
+							end,
+						}),
+						UI.Button({
+							key = "done",
+							Name = "CurveDone",
+							LayoutOrder = 2,
+							Text = tr("common.labels.done"),
+							kind = "primary",
+							Size = UDim2.fromOffset(58, CONTROL + 4),
+							TextSize = t.type.caption,
+							onActivated = props.onDismiss,
+						}),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+function CurveField.size(kind: string, value: unknown): Vector2
+	local count = math.min(#keysOf(kind, value) + 1, SHOWN_ROWS)
+	return Vector2.new(WIDTH, PAD - 2 + SUBJECT + 6 + PREVIEW + 8 + CAPTIONS + count * ROW + 8 + FOOTER)
+end
+
+CurveField.Field = Astrux.component<<Props>>("CurveField.Field", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local edgeRef = Astrux.ref<<Stroke>>()
+
+	return function(props: Props)
+		local entry = props.entry
+		local kind = entry.kind or "numberSequence"
+		local keys = keysOf(kind, entry.value)
+		return UI.Pressable({
+			key = "value",
+			Name = `Curve_{entry.name}`,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = anchor,
+			onActivated = function()
+				props.open(anchor.current)
+			end,
+			paint = function(state)
+				if state.hovered or state.pressed then
+					return UI.fill(state)
+				end
+				return { BackgroundColor = t.color.well, BackgroundTransparency = 0 }
+			end,
+			onState = function(state)
+				UI.followControlEdge(edgeRef, state)
+			end,
+			children = {
+				UI.controlStroke(edgeRef),
+				UI.stack({ gap = t.space.sm, align = "center" }),
+				UI.inset({ left = 3, right = t.space.sm }),
+				Strip({
+					key = "strip",
+					kind = kind,
+					keys = keys,
+					LayoutOrder = 1,
+					Size = UDim2.fromOffset(44, CONTROL - 6),
+				}),
+				UI.Text({
+					key = "ends",
+					Name = "CurveEnds",
+					LayoutOrder = 2,
+					Text = ends(kind, keys),
+					TextSize = t.type.caption,
+					FontMono = true,
+					TextColor = t.color.textMuted,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+				}),
+			},
+		})
+	end
+end)
+
+CurveField.keysOf = keysOf
+CurveField.flatten = flatten
+
+return table.freeze(CurveField)

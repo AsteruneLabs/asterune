@@ -1,0 +1,443 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local ProfilerModel = require("./ProfilerModel")
+local ProfilerSettings = require("./ProfilerSettings")
+local tr = I18n.tr
+
+local ProfilerMenus = {}
+
+type Entry = MenuEntry.Entry
+type Service = ProfilerModel.Service
+type Settings = ProfilerModel.Settings
+type Model = ProfilerModel.Model
+type Menu = ProfilerModel.Menu
+type Bucket = ProfilerModel.Bucket
+type FunctionTarget = ProfilerModel.FunctionTarget
+
+local BUDGETS = { 30, 60, 72, 90, 120, 144, 165, 240 }
+local HITCHES = { 1.5, 2, 3, 4 }
+local WINDOWS = { 2, 5, 10, 20, 30, 60 }
+local HISTORIES = { 30, 60, 120, 300, 600 }
+local SAMPLING: { { read interval: number?, read label: string } } = {
+	{ interval = nil, label = I18n.mark("settings.agents.off") },
+	{ interval = 1000, label = I18n.mark("profiler.labels.coarse_1_ms") },
+	{ interval = 250, label = I18n.mark("profiler.labels.normal_250_s") },
+	{ interval = 100, label = I18n.mark("profiler.labels.fine_100_s") },
+	{ interval = 50, label = I18n.mark("profiler.labels.finest_50_s") },
+}
+local REFRESH = { 2, 4, 8, 15, 30 }
+
+local function seconds(value: number): string
+	if value >= 60 and value % 60 == 0 then
+		local minutes = value // 60
+		return tr("profiler.messages.minutes", { minutes = minutes })
+	end
+	return tr("profiler.messages.seconds_s", { seconds = value })
+end
+
+local function choice<T>(
+	id: string,
+	label: string,
+	options: { T },
+	current: T,
+	name: (T) -> string,
+	pick: (T) -> ()
+): Entry
+	local items: { Entry } = {}
+	for _, option in options do
+		items[#items + 1] = {
+			id = `{id}:{tostring(option)}`,
+			label = name(option),
+			checked = option == current,
+			run = function()
+				pick(option)
+			end,
+		}
+	end
+	return { id = id, label = label, submenu = true, items = items }
+end
+
+local function settingsMenu(profiler: Service, settings: Settings): { Entry }
+	local set = profiler.set
+	local sampling: { Entry } = {}
+	for _, option in SAMPLING do
+		local interval = option.interval
+		local on = if interval == nil then not settings.astra else settings.astra and settings.intervalUs == interval
+		table.insert(sampling, {
+			id = `sampling:{interval or "off"}`,
+			label = tr(option.label),
+			checked = on,
+			run = function()
+				if interval == nil then
+					set({ kind = "astra", value = false })
+				else
+					set({ kind = "intervalUs", value = interval })
+					set({ kind = "astra", value = true })
+				end
+			end,
+		})
+	end
+	return {
+		choice("graph", tr("common.labels.graph"), ProfilerSettings.GRAPHS, settings.graph, function(value)
+			return if value == "stacked" then tr("profiler.labels.stacked_category") else tr("profiler.labels.coloured_budget")
+		end, function(value)
+			set({ kind = "graph", value = value })
+		end),
+		choice("metric", tr("profiler.labels.measure"), ProfilerSettings.METRICS, settings.metric, function(value)
+			return if value == "interval"
+				then tr("profiler.labels.frame_time_wall_clock")
+				elseif value == "cpu" then tr("profiler.labels.cpu_time")
+				else tr("profiler.labels.gpu_time")
+		end, function(value)
+			set({ kind = "metric", value = value })
+		end),
+		choice("budget", tr("profiler.labels.frame_budget"), BUDGETS, settings.budgetFps, function(value)
+			return tr("profiler.messages.fps_fps_ms_ms", { fps = value, ms = 1000 / value })
+		end, function(value)
+			set({ kind = "budgetFps", value = value })
+		end),
+		choice("hitch", tr("profiler.labels.hitch_threshold"), HITCHES, settings.hitchFactor, function(value)
+			return tr("profiler.messages.factor_budget", { factor = value })
+		end, function(value)
+			set({ kind = "hitchFactor", value = value })
+		end),
+		choice("units", tr("profiler.labels.units"), ProfilerSettings.UNITS, settings.units, function(value)
+			return if value == "ms" then tr("profiler.labels.milliseconds") else tr("profiler.labels.share_budget")
+		end, function(value)
+			set({ kind = "units", value = value })
+		end),
+		MenuEntry.separator("separator-window"),
+		choice("window", tr("profiler.labels.live_window"), WINDOWS, settings.windowSeconds, seconds, function(value)
+			set({ kind = "windowSeconds", value = value })
+		end),
+		choice("history", tr("profiler.labels.keep_history"), HISTORIES, settings.historySeconds, seconds, function(value)
+			set({ kind = "historySeconds", value = value })
+		end),
+		choice("refresh", tr("common.actions.refresh"), REFRESH, settings.refreshHz, function(value)
+			return tr("profiler.counts.times_per_second", { count = value })
+		end, function(value)
+			set({ kind = "refreshHz", value = value })
+		end),
+		MenuEntry.separator("separator-collect"),
+		{ id = "sampling", label = tr("profiler.labels.astra_sampling"), submenu = true, items = sampling },
+		{
+			id = "scopes",
+			label = tr("profiler.labels.script_scopes_debug_profilebegin"),
+			checked = settings.scopes,
+			run = function()
+				profiler.toggle("scopes")
+			end,
+		},
+		{
+			id = "pauseOnHitch",
+			label = tr("profiler.actions.pause_hitch"),
+			checked = settings.pauseOnHitch,
+			run = function()
+				profiler.toggle("pauseOnHitch")
+			end,
+		},
+		MenuEntry.separator("separator-look"),
+		choice("palette", tr("common.labels.colours"), ProfilerSettings.PALETTES, settings.palette, function(value)
+			return if value == "vivid" then tr("profiler.labels.vivid") elseif value == "accessible" then tr("profiler.labels.colour_blind_safe") else tr("profiler.labels.soft")
+		end, function(value)
+			set({ kind = "palette", value = value })
+		end),
+		{
+			id = "overview",
+			label = tr("profiler.actions.show_overview"),
+			checked = settings.overview,
+			run = function()
+				profiler.toggle("overview")
+			end,
+		},
+		{
+			id = "legend",
+			label = tr("profiler.actions.show_legend"),
+			checked = settings.legend,
+			run = function()
+				profiler.toggle("legend")
+			end,
+		},
+		{
+			id = "idle",
+			label = tr("profiler.actions.show_idle_time"),
+			checked = not settings.hidden.idle,
+			run = function()
+				profiler.toggleCategory("idle")
+			end,
+		},
+		MenuEntry.separator("separator-reset"),
+		{
+			id = "reset",
+			label = tr("profiler.actions.reset_profiler_settings"),
+			icon = "reset",
+			run = profiler.resetSettings,
+		},
+	}
+end
+
+local function capturesMenu(profiler: Service, model: Model): { Entry }
+	local snapshot = model.snapshot
+	local hasData = snapshot ~= nil and snapshot.source ~= nil
+	local selected = model.selection ~= nil
+	local entries: { Entry } = {
+		{
+			id = "save",
+			label = tr("profiler.actions.save_capture"),
+			icon = "save",
+			disabled = not hasData,
+			run = function()
+				profiler.save(true, false)
+			end,
+		},
+		{
+			id = "saveAs",
+			label = tr("profiler.actions.save_capture_label"),
+			disabled = not hasData,
+			run = function()
+				profiler.save(false, false)
+			end,
+		},
+		{
+			id = "saveSelection",
+			label = tr("profiler.actions.save_selection"),
+			disabled = not (hasData and selected),
+			run = function()
+				profiler.save(false, true)
+			end,
+		},
+		{
+			id = "trace",
+			label = tr("profiler.actions.export_chrome_trace"),
+			icon = "export",
+			disabled = not hasData,
+			run = function()
+				profiler.exportTrace(selected)
+			end,
+		},
+		MenuEntry.separator("separator-open"),
+		{
+			id = "open",
+			label = tr("profiler.actions.open_capture"),
+			icon = "folder",
+			run = function()
+				profiler.openCapture(nil)
+			end,
+		},
+	}
+	local recent = profiler.captures().captures
+	if #recent > 0 then
+		local items: { Entry } = {}
+		for index, capture in recent do
+			items[#items + 1] = {
+				id = `recent:{index}`,
+				label = capture.name,
+				run = function()
+					profiler.openCapture(capture.path)
+				end,
+			}
+		end
+		entries[#entries + 1] = { id = "recent", label = tr("profiler.labels.recent_captures"), submenu = true, items = items }
+	end
+	return entries
+end
+
+local function sourcesMenu(profiler: Service, model: Model): { Entry }
+	local snapshot = model.snapshot
+	local entries: { Entry } = {}
+	if not snapshot then
+		return { { id = "none", label = tr("profiler.labels.no_capture_recorded"), disabled = true } }
+	end
+	for _, source in snapshot.sources do
+		local label = source.label
+		entries[#entries + 1] = {
+			id = `source:{label}`,
+			label = label,
+			icon = if source.capture then "folder" elseif source.role == "Server" then "class/hard-drives" else "class/monitor",
+			checked = snapshot.source == label,
+			run = function()
+				profiler.setSource(label)
+			end,
+		}
+	end
+	if #entries == 0 then
+		entries[1] = { id = "none", label = tr("profiler.labels.no_capture_recorded"), disabled = true }
+		return entries
+	end
+	local compare: { Entry } = {}
+	for _, source in snapshot.sources do
+		local label = source.label
+		if label ~= snapshot.source then
+			compare[#compare + 1] = {
+				id = `baseline:{label}`,
+				label = label,
+				checked = model.baseline == label,
+				run = function()
+					profiler.setBaseline(label)
+				end,
+			}
+		end
+	end
+	entries[#entries + 1] = MenuEntry.separator("separator-compare")
+	if #compare == 0 then
+		entries[#entries + 1] = {
+			id = "compare",
+			label = tr("profiler.messages.compare_open_record_another_capture_first"),
+			icon = "combine",
+			disabled = true,
+		}
+	else
+		entries[#entries + 1] = { id = "compare", label = tr("profiler.labels.compare"), icon = "combine", submenu = true, items = compare }
+	end
+	if model.baseline then
+		entries[#entries + 1] = {
+			id = "stopCompare",
+			label = tr("profiler.actions.stop_comparing"),
+			run = function()
+				profiler.setBaseline(nil)
+			end,
+		}
+	end
+	return entries
+end
+
+local function categoryMenu(profiler: Service, settings: Settings, id: string): { Entry }
+	return {
+		{
+			id = "only",
+			label = tr("profiler.actions.show_only"),
+			run = function()
+				profiler.showOnly(id)
+			end,
+		},
+		{
+			id = "toggle",
+			label = if settings.hidden[id] then tr("common.actions.show") else tr("profiler.actions.hide"),
+			run = function()
+				profiler.toggleCategory(id)
+			end,
+		},
+		{
+			id = "all",
+			label = tr("profiler.actions.show_all_categories"),
+			run = function()
+				profiler.showOnly(nil)
+			end,
+		},
+	}
+end
+
+local function graphMenu(profiler: Service, model: Model, bucket: Bucket?): { Entry }
+	local entries: { Entry } = {}
+	if bucket then
+		local single = bucket.from == bucket.to
+		entries[#entries + 1] = {
+			id = "inspect",
+			label = if single then tr("profiler.labels.inspect_frame") else tr("profiler.labels.inspect_slowest_selected_frame"),
+			icon = "class/crosshair",
+			run = function()
+				profiler.inspectFrame(bucket.worst)
+			end,
+		}
+		entries[#entries + 1] = {
+			id = "select",
+			label = if single
+				then tr("profiler.actions.select_frame_label")
+				else tr("profiler.actions.select_frames_count", {
+					count = bucket.to - bucket.from + 1,
+				}),
+			run = function()
+				profiler.selectRange(bucket.from, bucket.to, bucket.worst)
+			end,
+		}
+		entries[#entries + 1] = MenuEntry.separator("separator-bar")
+	end
+	local snapshot = model.snapshot
+	local timeline = if snapshot then snapshot.timeline else nil
+	entries[#entries + 1] = {
+		id = "selectView",
+		label = tr("profiler.actions.select_all_visible_objects"),
+		disabled = timeline == nil,
+		run = function()
+			if timeline then
+				profiler.selectRange(timeline.from, timeline.to, nil)
+			end
+		end,
+	}
+	entries[#entries + 1] = {
+		id = "clearSelection",
+		label = tr("common.actions.clear_selection"),
+		disabled = model.selection == nil,
+		run = profiler.clearSelection,
+	}
+	entries[#entries + 1] = {
+		id = "live",
+		label = if model.follow then tr("common.actions.pause") else tr("profiler.labels.follow_newest_frames"),
+		icon = if model.follow then "pause" else "play",
+		run = profiler.toggleFollow,
+	}
+	entries[#entries + 1] = MenuEntry.separator("separator-save")
+	entries[#entries + 1] = {
+		id = "saveSelection",
+		label = tr("profiler.actions.save_selection"),
+		icon = "save",
+		disabled = model.selection == nil,
+		run = function()
+			profiler.save(false, true)
+		end,
+	}
+	return entries
+end
+
+local function functionMenu(profiler: Service, row: FunctionTarget): { Entry }
+	local scripted = row.kind == "lua" or row.kind == "script"
+	return {
+		{
+			id = "open",
+			label = if row.line > 0 then tr("profiler.actions.open_line_line", { line = row.line }) else tr("profiler.actions.open_script"),
+			icon = "open-external",
+			disabled = not scripted,
+			run = function()
+				profiler.openScript(row.source, row.line)
+			end,
+		},
+		{
+			id = "flame",
+			label = tr("profiler.messages.zoom_selected_flame_graph_region"),
+			icon = "class/fire",
+			disabled = row.key == nil,
+			run = function()
+				profiler.focus(row.key)
+				profiler.setDetail("flame")
+			end,
+		},
+		{
+			id = "find",
+			label = tr("profiler.labels.locate_call_tree"),
+			icon = "search",
+			run = function()
+				profiler.setDetail("calltree")
+				profiler.setQuery(if row.name ~= "" then row.name else row.source)
+			end,
+		},
+	}
+end
+
+function ProfilerMenus.build(menu: Menu, profiler: Service, settings: Settings, model: Model): { Entry }
+	if menu.kind == "graph" then
+		return graphMenu(profiler, model, menu.bucket)
+	elseif menu.kind == "function" then
+		return functionMenu(profiler, menu.row)
+	elseif menu.kind == "settings" then
+		return settingsMenu(profiler, settings)
+	elseif menu.kind == "captures" then
+		return capturesMenu(profiler, model)
+	elseif menu.kind == "sources" then
+		return sourcesMenu(profiler, model)
+	end
+	return categoryMenu(profiler, settings, menu.id)
+end
+
+return table.freeze(ProfilerMenus)

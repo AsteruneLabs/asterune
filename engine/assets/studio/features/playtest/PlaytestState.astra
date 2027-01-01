@@ -1,0 +1,83 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Host = require("@studio-internal/host/generated/PlaytestHost")
+
+local PlaytestState = {}
+
+export type Run =
+	{ read kind: "Idle" }
+	| { read kind: "Building", read build: Host.Building }
+	| { read kind: "Running", read tools: Host.DevTools? }
+
+export type Snapshot = {
+	read run: Run,
+	read emulation: string,
+	read detail: string?,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+}
+
+export type State = {
+	read reader: Reader,
+	read setRun: (boolean, Host.Building?, Host.DevTools?) -> (),
+	read noteProcess: (boolean, string?) -> (),
+	read setEmulation: (string) -> (),
+}
+
+local IDLE: Run = table.freeze({ kind = "Idle" })
+
+local function running(tools: Host.DevTools?): Run
+	return table.freeze({ kind = "Running", tools = tools })
+end
+
+function PlaytestState.create(region: Invalidate.Region): State
+	local current: Snapshot = table.freeze({ run = IDLE, emulation = "none", detail = nil })
+
+	local function publish(run: Run, device: string, detail: string?)
+		current = table.freeze({ run = run, emulation = device, detail = detail })
+		region.mark()
+	end
+
+	return table.freeze({
+		reader = table.freeze({
+			get = function() return current end,
+			subscribe = region.subscribe,
+		}),
+		setRun = function(isRunning: boolean, build: Host.Building?, tools: Host.DevTools?)
+			local before = current.run
+			if isRunning then
+				if before.kind ~= "Running" or not Runtime.Equal.deep(before.tools, tools) then
+					publish(running(tools), current.emulation, current.detail)
+				end
+			elseif build then
+				if before.kind ~= "Building" or not Runtime.Equal.deep(before.build, build) then
+					publish(table.freeze({ kind = "Building", build = build }), current.emulation, current.detail)
+				end
+			elseif before.kind ~= "Idle" then
+				publish(IDLE, current.emulation, current.detail)
+			end
+		end,
+		noteProcess = function(isRunning: boolean, label: string?)
+			local previous = current.run
+			local nextRun = if isRunning
+				then if previous.kind == "Running" then previous else running(nil)
+				else if previous.kind == "Building" then previous else IDLE
+			local detail = label or current.detail
+			if previous ~= nextRun or detail ~= current.detail then
+				publish(nextRun, current.emulation, detail)
+			end
+		end,
+		setEmulation = function(device: string)
+			if current.emulation ~= device then
+				publish(current.run, device, current.detail)
+			end
+		end,
+	})
+end
+
+return table.freeze(PlaytestState)

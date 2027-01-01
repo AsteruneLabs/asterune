@@ -1,0 +1,127 @@
+--!strict
+
+local DocTree = require("./DocTree")
+local DocRestore = {}
+
+local WORLD = DocTree.WORLD
+
+local function finite(value: unknown, fallback: number): number
+	if type(value) == "number" and value == value and value > -1e6 and value < 1e6 then
+		return value
+	end
+	return fallback
+end
+
+function DocRestore.restore(given: unknown, open: { string }): DocTree.Docs
+	local source = if type(given) == "table" then given else {}
+	local wanted: { [string]: boolean } = { [WORLD] = true }
+	for _, tab in open do
+		wanted[tab] = true
+	end
+	local seen: { [string]: boolean } = {}
+	local ids: { [string]: boolean } = {}
+	local serial = math.max(math.floor(finite(source.serial, 0)), 0)
+	local focus = if type(source.focus) == "string" then source.focus else ""
+
+	local function idOf(value: unknown, prefix: string): string
+		if type(value) == "string" and value ~= "" and not ids[value] then
+			ids[value] = true
+			return value
+		end
+		repeat
+			serial += 1
+		until not ids[`{prefix}{serial}`]
+		local id = `{prefix}{serial}`
+		ids[id] = true
+		return id
+	end
+
+	local function readGroup(raw: unknown, floating: boolean): DocTree.Group?
+		if type(raw) ~= "table" or raw.kind ~= "group" then
+			return nil
+		end
+		local tabs: { string } = {}
+		local entries = raw.tabs
+		if type(entries) == "table" then
+			for _, tab in entries do
+				if type(tab) == "string" and wanted[tab] and not seen[tab] and not (floating and tab == WORLD) then
+					seen[tab] = true
+					table.insert(tabs, tab)
+				end
+			end
+		end
+		local active = raw.active
+		return DocTree.group(idOf(raw.id, "g"), tabs, if type(active) == "string" then active else nil)
+	end
+
+	local function readNode(raw: unknown, depth: number): DocTree.Node?
+		if type(raw) ~= "table" or depth == 0 then
+			return nil
+		end
+		if raw.kind == "group" then
+			return readGroup(raw, false)
+		elseif raw.kind ~= "split" then
+			return nil
+		end
+		local children: { DocTree.Node } = {}
+		local sizes: { number } = {}
+		local rawSizes = raw.sizes
+		local rawChildren = raw.children
+		if type(rawChildren) == "table" then
+			for index, child in rawChildren do
+				local kept = readNode(child, depth - 1)
+				if kept then
+					local size = if type(rawSizes) == "table" then finite(rawSizes[index], 1) else 1
+					table.insert(children, kept)
+					table.insert(sizes, math.max(size, 1))
+				end
+			end
+		end
+		return DocTree.split(idOf(raw.id, "d"), if raw.axis == "y" then "y" else "x", children, sizes)
+	end
+
+	local root = readNode(source.root, 128)
+	local windows: { DocTree.Window } = {}
+	local floating = source.floating
+	if type(floating) == "table" then
+		for _, window in floating do
+			if type(window) == "table" then
+				local group = readGroup(window.group, true)
+				if group then
+					table.insert(windows, DocTree.window(group, {
+						x = finite(window.x, 80),
+						y = finite(window.y, 60),
+						w = finite(window.w, DocTree.FLOAT_SIZE.w),
+						h = finite(window.h, DocTree.FLOAT_SIZE.h),
+					}))
+				end
+			end
+		end
+	end
+
+	if root == nil then
+		root = DocTree.group(idOf(nil, "g"), { WORLD }, WORLD)
+		seen[WORLD] = true
+	end
+	local docs = DocTree.finish(DocTree.make(serial, root, windows, focus), focus)
+	local function addMissing(tab: string)
+		if seen[tab] then
+			return
+		end
+		local group, window = DocTree.groupById(docs, docs.focus)
+		local destination = if group and not (window and tab == WORLD) then group else DocTree.first(docs.root)
+		if not table.find(destination.tabs, tab) then
+			local tabs = table.clone(destination.tabs)
+			table.insert(tabs, tab)
+			docs = DocTree.replaceGroup(docs, DocTree.group(destination.id, tabs, destination.active))
+		end
+		seen[tab] = true
+	end
+	for _, tab in open do
+		addMissing(tab)
+	end
+	addMissing(WORLD)
+	return docs
+end
+
+return table.freeze(DocRestore)

@@ -1,0 +1,1008 @@
+--!strict
+
+local Document = require("@studio-internal/shell/Document")
+local Search = require("@studio-internal/ui/Search")
+local CoreUI = require("@asterune/ui")
+local Astrux = require("@asterune/astrux")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local TextFit = require("@studio-internal/ui/TextFit")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local DragSource = require("@studio-internal/ui/setup/DragSource")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local InsertMenu = {}
+
+type Entry = InsertCatalog.Entry
+type Section = InsertCatalog.Section
+
+export type Props = {
+	read catalog: Document.Insertable,
+	read size: Vector2,
+	read onInsert: (Entry) -> (),
+	read onDragEnd: (() -> ())?,
+	read page: string?,
+}
+
+local WIDTH = 720
+local HEIGHT = 520
+local MARGIN = 12
+local RAIL = 192
+local PAD = t.space.sm
+local GAP = t.space.xs
+local SEARCH = 30
+local FOOTER = 44
+local CARD = 48
+local RAIL_ROW = 28
+local RAIL_HEADING = 24
+local HEADING = 26
+local CELL = 32
+local CELL_MIN = 200
+local TILE = 76
+local TILE_MIN = 88
+local WELL = 24
+local TILE_WELL = 36
+local CHIP = 22
+local SCROLLBAR = 8
+local EMPTY = 200
+local BOX = "InsertSearchBox"
+
+InsertMenu.WIDTH = WIDTH
+InsertMenu.HEIGHT = HEIGHT
+
+local remembered: { [string]: string } = {}
+
+function InsertMenu.measure(room: Vector2?): Vector2
+	local width, height = WIDTH, HEIGHT
+	if room and room.X > 0 and room.Y > 0 then
+		width = math.min(width, room.X - MARGIN * 2)
+		height = math.min(height, room.Y - MARGIN * 2)
+	end
+	return Vector2.new(math.max(width, 440), math.max(height, 320))
+end
+
+local function keyOf(entry: Entry): string
+	return `{entry.kind}:{entry.id}`
+end
+
+local function prefixOf(entry: Entry): string
+	return if entry.kind == "component"
+		then "Component"
+		elseif entry.kind == "recipe" then "Recipe"
+		elseif entry.kind == "newComponent" then "Insert"
+		elseif entry.kind == "scene" then "Scene"
+		else "Class"
+end
+
+local function soft(color: Color?, amount: number): Color
+	return UI.colors.mix(t.color.surfaceRaised, color or t.color.icon, amount)
+end
+
+local function fieldsOf(entry: Entry, page: string): { string }
+	local fields = { entry.label, page }
+	for _, word in entry.keywords or {} do
+		fields[#fields + 1] = word
+	end
+	return fields
+end
+
+local function written(sections: { Section }, query: Search.Query): boolean
+	for _, section in sections do
+		for _, group in section.groups do
+			for _, entry in group.entries do
+				if Search.writes(query, fieldsOf(entry, section.label)) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function opening(catalog: InsertCatalog.Catalog, kind: string, asked: string?): string
+	local function find(id: string?): Section?
+		for _, section in catalog.sections do
+			if section.id == id then
+				return section
+			end
+		end
+		return nil
+	end
+	local last = remembered[kind]
+	if last and find(last) then
+		return last
+	end
+	local wanted = find(asked)
+	if wanted then
+		return wanted.id
+	end
+	local target = catalog.target
+	if target then
+		local components = find("components")
+		for _, group in if components then components.groups else {} do
+			if group.id == "yours" then
+				continue
+			end
+			for _, entry in group.entries do
+				if entry.allowed then
+					return "components"
+				end
+			end
+		end
+		local children = find("children")
+		if children and children.available > 0 then
+			return "children"
+		end
+		local suited = find(target.suits)
+		if suited and suited.available > 0 then
+			return suited.id
+		end
+	end
+	return "shapes"
+end
+
+type Block =
+	{ read kind: "heading", read key: string, read label: string }
+	| { read kind: "chips", read key: string, read lines: { { Entry } } }
+	| { read kind: "tiles", read key: string, read entries: { Entry } }
+	| { read kind: "cells", read key: string, read entries: { Entry } }
+	| { read kind: "empty", read key: string, read icon: string, read title: string, read text: string? }
+
+local function heightOf(block: Block): number
+	if block.kind == "heading" then
+		return HEADING
+	elseif block.kind == "chips" then
+		return #block.lines * (CHIP + 4) + 4
+	elseif block.kind == "tiles" then
+		return TILE + GAP
+	elseif block.kind == "cells" then
+		return CELL
+	else
+		return EMPTY
+	end
+end
+
+local CHIP_STYLE: TextFit.Style = { size = t.type.caption, weight = t.font.regular }
+
+local function chipLines(present: { Entry }, width: number): { { Entry } }
+	local lines: { { Entry } } = {}
+	local line: { Entry } = {}
+	local used = 0
+	for _, entry in present do
+		local chip = TextFit.width(entry.label, CHIP_STYLE) + 32
+		if #line > 0 and used + chip > width then
+			lines[#lines + 1] = line
+			line, used = {}, 0
+		end
+		line[#line + 1] = entry
+		used += chip + 4
+	end
+	if #line > 0 then
+		lines[#lines + 1] = line
+	end
+	return lines
+end
+
+local function columnsOf(width: number, least: number): number
+	return math.max(1, math.floor((width + GAP) / (least + GAP)))
+end
+
+local function rows(entries: { Entry }, columns: number, tiles: boolean, key: string, into: { Block })
+	for start = 1, #entries, columns do
+		local run: { Entry } = {}
+		for index = start, math.min(start + columns - 1, #entries) do
+			run[#run + 1] = entries[index]
+		end
+		if tiles then
+			into[#into + 1] = { kind = "tiles", key = `{key}-{start}`, entries = run }
+		else
+			into[#into + 1] = { kind = "cells", key = `{key}-{start}`, entries = run }
+		end
+	end
+end
+
+type Layout = {
+	blocks: { Block },
+	order: { Entry },
+	spans: { [string]: { top: number, bottom: number } },
+	height: number,
+	matches: { [string]: number },
+}
+
+local function layout(catalog: InsertCatalog.Catalog, page: string, query: string, scope: string?, width: number): Layout
+	local blocks: { Block } = {}
+	local cellColumns = columnsOf(width, CELL_MIN)
+	local tileColumns = columnsOf(width, TILE_MIN)
+	local matches: { [string]: number } = {}
+	local target = catalog.target
+
+	if query ~= "" then
+		local parsed = Search.parse(query)
+		local asWritten = written(catalog.sections, parsed)
+		local seen: { [string]: boolean } = {}
+		for _, section in catalog.sections do
+			type Scored = { score: number, entry: Entry }
+			local found: { Scored } = {}
+			local pool: { Entry } = {}
+			if section.id == "components" and target then
+				for _, entry in target.present do
+					pool[#pool + 1] = entry
+				end
+			end
+			for _, group in section.groups do
+				for _, entry in group.entries do
+					pool[#pool + 1] = entry
+				end
+			end
+			for _, entry in pool do
+				local key = keyOf(entry)
+				local fields = fieldsOf(entry, section.label)
+				local score = if seen[key] then nil else Search.match(parsed, fields)
+				if score and (not asWritten or Search.writes(parsed, fields)) then
+					seen[key] = true
+					found[#found + 1] = { score = score + (if entry.allowed then 1000 else 0), entry = entry }
+				end
+			end
+			matches[section.id] = #found
+			if #found == 0 or (scope ~= nil and scope ~= section.id) then
+				continue
+			end
+			table.sort(found, function(a, b)
+				return a.score > b.score
+			end)
+			local ranked: { Entry } = {}
+			for _, row in found do
+				ranked[#ranked + 1] = row.entry
+			end
+			blocks[#blocks + 1] = { kind = "heading", key = `head-{section.id}`, label = section.label }
+			rows(ranked, cellColumns, false, section.id, blocks)
+		end
+		if #blocks == 0 then
+			blocks[#blocks + 1] = {
+				kind = "empty",
+				key = "empty",
+				icon = "search",
+				title = tr("common.labels.no_matches"),
+				text = tr("insert.messages.no_results_match_query", { query = query }),
+			}
+		end
+	else
+		local shown: Section? = nil
+		for _, section in catalog.sections do
+			if section.id == page then
+				shown = section
+			end
+		end
+		if shown then
+			if shown.id == "components" and target and #target.present > 0 then
+				blocks[#blocks + 1] = { kind = "heading", key = "head-present", label = tr("insert.labels.on_target", { into = target.name }) }
+				blocks[#blocks + 1] = { kind = "chips", key = "present", lines = chipLines(target.present, width) }
+			end
+			for _, group in shown.groups do
+				local label = group.label
+				if label then
+					blocks[#blocks + 1] = { kind = "heading", key = `head-{group.id}`, label = label }
+				end
+				rows(group.entries, if group.tiles then tileColumns else cellColumns, group.tiles, group.id, blocks)
+			end
+			if shown.id == "components" and not target then
+				blocks[#blocks + 1] = {
+					kind = "empty",
+					key = "empty",
+					icon = "class/squares-four",
+					title = tr("insert.labels.select_for_components"),
+					text = tr("insert.messages.select_for_components"),
+				}
+			elseif shown.id == "children" and #shown.groups == 0 then
+				blocks[#blocks + 1] = {
+					kind = "empty",
+					key = "empty",
+					icon = "class/tree-structure",
+					title = tr("insert.labels.no_children", { into = if target then target.name else "" }),
+					text = tr("insert.messages.no_children"),
+				}
+			end
+		end
+	end
+
+	local order: { Entry } = {}
+	local spans: { [string]: { top: number, bottom: number } } = {}
+	local height = 0
+	for _, block in blocks do
+		local tall = heightOf(block)
+		if block.kind == "tiles" or block.kind == "cells" then
+			for _, entry in block.entries do
+				order[#order + 1] = entry
+				spans[keyOf(entry)] = { top = height, bottom = height + tall }
+			end
+		end
+		height += tall
+	end
+	return { blocks = blocks, order = order, spans = spans, height = height, matches = matches }
+end
+
+type EntryProps = {
+	read key: string,
+	read entry: Entry,
+	read lit: boolean,
+	read width: number,
+	read order: number,
+	read onInsert: (Entry) -> (),
+	read onHighlight: (Entry) -> (),
+	read onDragEnd: (() -> ())?,
+}
+
+local function well(icon: string, tint: Color?, allowed: boolean, size: number, glyph: number, lit: boolean): Astrux.Element
+	local tinted = if allowed then tint else nil
+	return UI.Frame({
+		key = "well",
+		Name = "EntryWell",
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(size, size),
+		BackgroundColor = soft(tinted, if lit then 0.26 else 0.14),
+		BackgroundTransparency = if allowed then 0 else 0.5,
+		CornerRadius = t.radius.soft,
+		CatchesPointer = false,
+		children = {
+			UI.stroke({ key = "edge", color = tinted or t.color.borderStrong, opacity = 0.3, thickness = 1, align = "inside" }),
+			UI.Icon({
+				key = "glyph",
+				Name = "ClassIcon",
+				name = icon,
+				color = if allowed then (tinted or t.color.icon) else t.color.textSubtle,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(glyph, glyph),
+			}),
+		},
+	})
+end
+
+local function entryView(name: string, tile: boolean)
+	return Astrux.component<<EntryProps>>(name, function(self)
+		local dragging = DragSource.create(self, function(current: EntryProps)
+			local entry = current.entry
+			if entry.allowed ~= true or entry.kind == "newComponent" then
+				return nil
+			end
+			return { kind = "insert", name = entry.label, icon = entry.icon, tint = entry.tint, entry = entry }
+		end, function(current: EntryProps)
+			local onDragEnd = current.onDragEnd
+			if onDragEnd then
+				onDragEnd()
+			end
+		end)
+
+		return function(props: EntryProps)
+			local entry = props.entry
+			local allowed = entry.allowed == true
+			local lit = props.lit
+			local label = UI.Text({
+				key = "name",
+				Name = "EntryName",
+				LayoutOrder = 2,
+				Text = entry.label,
+				TextSize = if tile then t.type.caption else t.type.body,
+				TextColor = if allowed then t.color.text else t.color.textMuted,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextXAlignment = if tile then Enum.TextXAlignment.Center else Enum.TextXAlignment.Left,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				Grow = if tile then nil else 1,
+				Size = if tile then UDim2.new(1, 0, 0, t.type.caption + 6) else UDim2.new(0, 0, 1, 0),
+			})
+			local pressable: CoreUI.Props = {
+				Name = `{prefixOf(entry)}_{entry.id}`,
+				Size = UDim2.fromOffset(props.width, if tile then TILE else CELL),
+				CornerRadius = UI.menuRowRadius() + 2,
+				LayoutOrder = props.order,
+				Focusable = false,
+				disabled = not allowed,
+				onActivated = if allowed
+					then function()
+						local onInsert = props.onInsert
+						onInsert(entry)
+					end
+					else nil,
+				onHover = function()
+					local highlight = props.onHighlight
+					highlight(entry)
+				end,
+				paint = function(state: CoreUI.State)
+					local still = { hovered = false, pressed = false, disabled = false, focused = false }
+					return UI.menuRowPaint(if allowed then state else still, lit)
+				end,
+				deps = { allowed, lit },
+			}
+			pressable[Astrux.Event.Pressed] = dragging.press
+			pressable[Astrux.Event.PointerMoved] = dragging.move
+			pressable[Astrux.Event.Released] = dragging.release
+			pressable.children = if tile
+				then {
+					UI.stack({ flow = "column", gap = t.space.xs, align = "center", justify = "center" }),
+					UI.inset({ x = t.space.xs }),
+					well(entry.icon, entry.tint, allowed, TILE_WELL, 20, lit),
+					label,
+				}
+				else {
+					UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+					UI.inset({ left = 4, right = t.space.sm }),
+					well(entry.icon, entry.tint, allowed, WELL, 14, lit),
+					label,
+				}
+			return UI.Pressable(pressable)
+		end
+	end)
+end
+
+local Tile = entryView("InsertMenu.Tile", true)
+local Cell = entryView("InsertMenu.Cell", false)
+
+type ChipProps = { read key: string, read entry: Entry, read order: number, read onHighlight: (Entry) -> () }
+
+local Chip = Astrux.view<<ChipProps>>("InsertMenu.Chip", function(props: ChipProps)
+	local entry = props.entry
+	return UI.Pressable({
+		Name = `Present_{entry.id}`,
+		LayoutOrder = props.order,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, CHIP),
+		CornerRadius = CHIP / 2,
+		Focusable = false,
+		onHover = function()
+			local highlight = props.onHighlight
+			highlight(entry)
+		end,
+		paint = function(state: CoreUI.State)
+			return { BackgroundColor = soft(entry.tint, if state.hovered then 0.22 else 0.12), BackgroundTransparency = 0 }
+		end,
+		children = {
+			UI.stack({ flow = "row", gap = 5, align = "center" }),
+			UI.inset({ left = 7, right = 9 }),
+			UI.stroke({ key = "edge", color = entry.tint or t.color.borderStrong, opacity = 0.25, thickness = 1, align = "inside" }),
+			UI.Icon({ key = "glyph", LayoutOrder = 1, name = entry.icon, color = entry.tint or t.color.icon, Size = UDim2.fromOffset(12, 12) }),
+			UI.Text({
+				key = "name",
+				LayoutOrder = 2,
+				Text = entry.label,
+				TextSize = t.type.caption,
+				TextColor = t.color.textSoft,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end)
+
+local function keyHint(key: string, order: number, combo: string, label: string): Astrux.Element
+	local caps: { Astrux.Element } = { UI.stack({ flow = "row", gap = 3, align = "center" }) }
+	for index, part in UI.I18n.keyParts(combo) do
+		caps[#caps + 1] = UI.Keycap({ key = `cap-{index}`, legend = part, Size = UDim2.fromOffset(0, 18) })
+	end
+	return UI.Frame({
+		key = key,
+		Name = `InsertHint_{key}`,
+		LayoutOrder = order,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+			UI.Frame({ key = "caps", LayoutOrder = 1, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0), children = { caps } }),
+			UI.Text({
+				key = "label",
+				LayoutOrder = 2,
+				Text = label,
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local function footer(entry: Entry?): { Astrux.Element? }
+	if not entry then
+		return {
+			UI.stack({ flow = "row", gap = t.space.lg, align = "center" }),
+			UI.inset({ x = t.space.md }),
+			keyHint("move", 1, "↑+↓", tr("common.actions.move")),
+			keyHint("insert", 2, "Enter", tr("common.actions.insert")),
+			keyHint("page", 3, "Tab", tr("insert.labels.next_page")),
+			UI.Text({
+				key = "drag",
+				Name = "InsertDragHint",
+				LayoutOrder = 4,
+				Grow = 1,
+				Text = tr("insert.messages.drag_to_place"),
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		}
+	end
+	local badge = entry.badge
+	return {
+		UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+		UI.inset({ x = t.space.md }),
+		well(entry.icon, entry.tint, entry.allowed, 28, t.size.iconSmall, false),
+		UI.Frame({
+			key = "words",
+			LayoutOrder = 2,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = {
+				UI.stack({ flow = "column", gap = 0, justify = "center", align = "stretch" }),
+				UI.Text({
+					key = "name",
+					Name = "InsertDetailName",
+					LayoutOrder = 1,
+					Text = entry.label,
+					TextSize = t.type.body,
+					FontWeight = t.font.medium,
+					TextColor = t.color.text,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					Size = UDim2.new(1, 0, 0, t.type.body + 4),
+				}),
+				if entry.summary
+					then UI.Text({
+						key = "summary",
+						Name = "InsertDetailSummary",
+						LayoutOrder = 2,
+						Text = entry.summary,
+						TextSize = t.type.caption,
+						TextColor = t.color.textSubtle,
+						TextTruncate = Enum.TextTruncate.AtEnd,
+						Size = UDim2.new(1, 0, 0, t.type.caption + 4),
+					})
+					else nil,
+			},
+		}),
+		if badge
+			then UI.Text({
+				key = "note",
+				Name = "InsertDetailNote",
+				LayoutOrder = 3,
+				Text = badge,
+				TextSize = t.type.caption,
+				TextColor = if entry.allowed then t.color.textSubtle else t.color.warning,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			})
+			else nil,
+	}
+end
+
+local function targetCard(target: InsertCatalog.Target): Astrux.Element
+	return UI.Frame({
+		key = "card",
+		Name = "InsertTarget",
+		LayoutOrder = 0,
+		Size = UDim2.new(1, 0, 0, CARD),
+		BackgroundColor = t.color.surface,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.soft,
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.inset({ x = t.space.sm }),
+			UI.stroke({ key = "edge", color = t.color.border, thickness = 1, align = "inside" }),
+			well(target.icon, target.tint, true, 30, t.size.iconSmall, false),
+			UI.Frame({
+				key = "words",
+				LayoutOrder = 2,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				children = {
+					UI.stack({ flow = "column", gap = 0, justify = "center", align = "stretch" }),
+					UI.Text({
+						key = "lead",
+						LayoutOrder = 1,
+						Text = tr("insert.labels.adding_to"),
+						TextSize = t.type.micro,
+						TextColor = t.color.textSubtle,
+						Size = UDim2.new(1, 0, 0, t.type.micro + 3),
+					}),
+					UI.Text({
+						key = "name",
+						Name = "InsertTargetName",
+						LayoutOrder = 2,
+						Text = target.name,
+						TextSize = t.type.body,
+						FontWeight = t.font.medium,
+						TextColor = t.color.text,
+						TextTruncate = Enum.TextTruncate.AtEnd,
+						Size = UDim2.new(1, 0, 0, t.type.body + 4),
+					}),
+				},
+			}),
+		},
+	})
+end
+
+InsertMenu.InsertMenu = Astrux.component<<Props>>("InsertMenu.InsertMenu", function(self)
+	local queryState = self.state("")
+	local pageState = self.state<<string?>>(nil)
+	local scopeState = self.state<<string?>>(nil)
+	local highlightState = self.state<<string?>>(nil)
+	local scrollRef = Astrux.ref<<ScrollingFrame>>()
+	local drawn: Layout? = nil
+	local litNow: Entry? = nil
+	local organized: InsertCatalog.Catalog? = nil
+	local organizedFrom: Document.Insertable? = nil
+	local lastScrolled: string? = nil
+
+	local function catalogOf(props: Props): InsertCatalog.Catalog
+		local made = organized
+		if organizedFrom ~= props.catalog or not made then
+			made = InsertCatalog.organize(props.catalog)
+			organized = made
+			organizedFrom = props.catalog
+		end
+		return made
+	end
+
+	local function kindOf(props: Props): string
+		return props.catalog.class or (if props.catalog.into then "?" elseif props.page then `page:{props.page}` else "")
+	end
+
+	local function currentPage(props: Props): string
+		return pageState.get() or opening(catalogOf(props), kindOf(props), props.page)
+	end
+
+	local function goTo(page: string)
+		local props = self.props()
+		remembered[kindOf(props)] = page
+		highlightState.set(nil)
+		if queryState.get() ~= "" then
+			scopeState.set(if scopeState.get() == page then nil else page)
+		else
+			pageState.set(page)
+		end
+	end
+
+	local function insert(entry: Entry)
+		local onInsert = self.props().onInsert
+		onInsert(entry)
+	end
+
+	local function highlight(entry: Entry)
+		highlightState.set(keyOf(entry))
+	end
+
+	local function step(by: number)
+		local layout = drawn
+		if not layout or #layout.order == 0 then
+			return
+		end
+		local at = 0
+		local lit = litNow
+		for index, entry in layout.order do
+			if lit and keyOf(entry) == keyOf(lit) then
+				at = index
+			end
+		end
+		local next = if at == 0 then (if by > 0 then 1 else #layout.order) else math.clamp(at + by, 1, #layout.order)
+		highlightState.set(keyOf(layout.order[next]))
+	end
+
+	local function turnPage(by: number)
+		local props = self.props()
+		local sections = catalogOf(props).sections
+		local page = currentPage(props)
+		for index, section in sections do
+			if section.id == page then
+				local next = sections[(index - 1 + by) % #sections + 1]
+				queryState.set("")
+				scopeState.set(nil)
+				goTo(next.id)
+				return
+			end
+		end
+	end
+
+	self.afterDraw(function()
+		local lit = litNow
+		local key = if lit then keyOf(lit) else nil
+		local view = scrollRef.current
+		local layout = drawn
+		if key == lastScrolled then
+			return
+		end
+		lastScrolled = key
+		if not key or not view or not layout then
+			return
+		end
+		local span = layout.spans[key]
+		if not span then
+			return
+		end
+		local shown = view.AbsoluteSize.Y
+		local offset = view.CanvasPosition.Y
+		if span.top < offset then
+			view.CanvasPosition = Vector2.new(0, math.max(span.top - HEADING, 0))
+		elseif span.bottom > offset + shown and shown > 0 then
+			view.CanvasPosition = Vector2.new(0, span.bottom - shown)
+		end
+	end)
+
+	return function(props: Props)
+		local query = queryState.get()
+		local scope = scopeState.get()
+		local searching = query ~= ""
+		local catalog = catalogOf(props)
+		local target = catalog.target
+		local page = currentPage(props)
+		local size = props.size
+		local listWidth = size.X - RAIL - PAD * 3 - 1 - SCROLLBAR
+		local layout = layout(catalog, page, query, scope, listWidth)
+		drawn = layout
+
+		local litKey = highlightState.get()
+		local lit: Entry? = nil
+		for _, entry in layout.order do
+			if keyOf(entry) == litKey then
+				lit = entry
+			end
+		end
+		if not lit and target and litKey then
+			for _, entry in target.present do
+				if keyOf(entry) == litKey then
+					lit = entry
+				end
+			end
+		end
+		if not lit and searching then
+			for _, entry in layout.order do
+				if entry.allowed then
+					lit = entry
+					break
+				end
+			end
+		end
+		litNow = lit
+		local litShown = if lit then keyOf(lit) else nil
+
+		local rail: { Astrux.Element? } = { UI.stack({ flow = "column", gap = 1, align = "stretch" }) }
+		local railHeight = 0
+		local order = 0
+		local function push(element: Astrux.Element, tall: number)
+			order += 1
+			rail[#rail + 1] = element
+			railHeight += tall + 1
+		end
+		if target then
+			push(targetCard(target), CARD)
+		end
+		local tier: string? = nil
+		for _, section in catalog.sections do
+			if section.tier ~= tier then
+				tier = section.tier
+				local label = if section.tier == "create"
+					then tr("insert.labels.create")
+					elseif section.tier == "project" then tr("insert.labels.project")
+					else nil
+				if label then
+					push(UI.Frame({
+						key = `tier-{section.tier}`,
+						Name = `InsertTier_{section.tier}`,
+						LayoutOrder = order + 1,
+						Size = UDim2.new(1, 0, 0, RAIL_HEADING),
+						children = {
+							UI.RailHeading({ key = "heading", label = label, Position = UDim2.fromOffset(0, RAIL_HEADING - 18) }),
+						},
+					}), RAIL_HEADING)
+				end
+			end
+			local found = layout.matches[section.id] or 0
+			local shown = if searching then found else section.available
+			local chosen = if searching then scope == section.id else section.id == page
+			local quiet = (searching and found == 0) or (section.id == "components" and not target)
+			push(UI.RailItem({
+				key = section.id,
+				Name = `InsertPage_{section.id}`,
+				id = section.id,
+				LayoutOrder = order + 1,
+				height = RAIL_ROW,
+				label = section.label,
+				icon = section.icon,
+				iconColor = if chosen or quiet then nil else section.tint,
+				detail = if shown > 0 then UI.I18n.number(shown, 0) else nil,
+				dim = quiet,
+				selected = chosen,
+				onActivated = function()
+					goTo(section.id)
+				end,
+			}), RAIL_ROW)
+		end
+
+		local list: { Astrux.Element? } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }) }
+		for index, block in layout.blocks do
+			if block.kind == "heading" then
+				list[#list + 1] = UI.Label({
+					key = block.key,
+					Name = `Heading_{block.label}`,
+					Text = block.label,
+					LayoutOrder = index,
+					Size = UDim2.new(1, 0, 0, HEADING),
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				})
+			elseif block.kind == "chips" then
+				local lines: { Astrux.Element } = { UI.stack({ flow = "column", gap = 4, align = "start" }) }
+				for number, line in block.lines do
+					local chips: { Astrux.Element } = { UI.stack({ flow = "row", gap = 4, align = "center" }) }
+					for position, entry in line do
+						chips[#chips + 1] = Chip({ key = entry.id, entry = entry, order = position, onHighlight = highlight })
+					end
+					lines[#lines + 1] = UI.Frame({ key = `line-{number}`, LayoutOrder = number, Size = UDim2.new(1, 0, 0, CHIP), children = { chips } })
+				end
+				list[#list + 1] = UI.Frame({
+					key = block.key,
+					Name = "PresentComponents",
+					LayoutOrder = index,
+					Size = UDim2.new(1, 0, 0, heightOf(block)),
+					children = { lines },
+				})
+			elseif block.kind == "tiles" or block.kind == "cells" then
+				local tile = block.kind == "tiles"
+				local columns = columnsOf(listWidth, if tile then TILE_MIN else CELL_MIN)
+				local each = math.floor((listWidth - GAP * (columns - 1)) / columns)
+				local cells: { Astrux.Element } = { UI.stack({ flow = "row", gap = GAP, align = "start" }) }
+				for position, entry in block.entries do
+					local make = if tile then Tile else Cell
+					cells[#cells + 1] = make({
+						key = keyOf(entry),
+						entry = entry,
+						lit = keyOf(entry) == litShown,
+						width = each,
+						order = position,
+						onInsert = insert,
+						onHighlight = highlight,
+						onDragEnd = props.onDragEnd,
+					})
+				end
+				list[#list + 1] = UI.Frame({
+					key = block.key,
+					LayoutOrder = index,
+					Size = UDim2.new(1, 0, 0, heightOf(block)),
+					children = { cells },
+				})
+			else
+				list[#list + 1] = UI.emptyState({
+					key = block.key,
+					Name = "InsertEmpty",
+					LayoutOrder = index,
+					Size = UDim2.new(1, 0, 0, heightOf(block)),
+					density = "compact",
+					icon = block.icon,
+					badge = if searching then "close" else nil,
+					title = block.title,
+					text = block.text,
+				})
+			end
+		end
+
+		return UI.MenuPanel({
+			Name = "InsertMenu",
+			Size = UDim2.fromScale(1, 1),
+			ClipsDescendants = true,
+			[Astrux.Event.KeyDown] = function(key: Enum.KeyCode, modifiers: CoreUI.KeyModifiers): boolean
+				if modifiers.Ctrl or modifiers.Alt then
+					return false
+				end
+				if key == Enum.KeyCode.Down then
+					step(1)
+					return true
+				elseif key == Enum.KeyCode.Up then
+					step(-1)
+					return true
+				elseif key == Enum.KeyCode.Tab then
+					turnPage(if modifiers.Shift then -1 else 1)
+					return true
+				end
+				return false
+			end,
+			children = {
+				UI.Frame({
+					key = "body",
+					Name = "InsertBody",
+					Size = UDim2.new(1, 0, 1, -FOOTER),
+					children = {
+						UI.stack({ flow = "row", gap = PAD, align = "stretch" }),
+						UI.inset({ all = PAD }),
+						UI.ScrollArea({
+							key = "rail",
+							Name = "InsertRail",
+							LayoutOrder = 1,
+							Size = UDim2.new(0, RAIL, 1, 0),
+							ground = t.color.surfaceRaised,
+							CanvasSize = UDim2.new(1, 0, 0, railHeight),
+							children = { rail },
+						}),
+						UI.Frame({
+							key = "seam",
+							Name = "InsertSeam",
+							LayoutOrder = 2,
+							Size = UDim2.new(0, 1, 1, 0),
+							BackgroundColor = t.color.border,
+							BackgroundTransparency = 0,
+						}),
+						UI.Frame({
+							key = "pane",
+							Name = "InsertPane",
+							LayoutOrder = 3,
+							Grow = 1,
+							Size = UDim2.new(0, 0, 1, 0),
+							children = {
+								UI.stack({ flow = "column", gap = t.space.xs, align = "stretch" }),
+								SearchInput.SearchField({
+									key = "search",
+									Name = "InsertSearch",
+									boxName = BOX,
+									LayoutOrder = 1,
+									placeholder = if target
+										then tr("insert.actions.search_into", { into = target.name })
+										else tr("insert.actions.search"),
+									count = if searching then UI.I18n.number(#layout.order, 0) else nil,
+									autoFocus = true,
+									keepFocus = true,
+									Size = UDim2.new(1, 0, 0, SEARCH),
+									onChange = function(text: string)
+										if text == "" then
+											local scoped = scopeState.get()
+											if scoped then
+												pageState.set(scoped)
+											end
+											scopeState.set(nil)
+										end
+										queryState.set(text)
+										highlightState.set(nil)
+									end,
+									onSubmit = function()
+										local entry = litNow
+										if entry and entry.allowed then
+											insert(entry)
+										end
+									end,
+								}),
+								UI.ScrollArea({
+									key = `list-{if searching then "search" else page}`,
+									Name = "InsertScroll",
+									LayoutOrder = 2,
+									Grow = 1,
+									Size = UDim2.new(1, 0, 0, 0),
+									ground = t.color.surfaceRaised,
+									CanvasSize = UDim2.new(1, 0, 0, layout.height + PAD),
+									[Astrux.Ref] = scrollRef,
+									children = { list },
+								}),
+							},
+						}),
+					},
+				}),
+				UI.Frame({
+					key = "footer",
+					Name = "InsertFooter",
+					AnchorPoint = Vector2.new(0, 1),
+					Position = UDim2.fromScale(0, 1),
+					Size = UDim2.new(1, 0, 0, FOOTER),
+					BackgroundColor = t.color.surface,
+					BackgroundTransparency = 0,
+					children = {
+						UI.Divider({ key = "edge", Position = UDim2.fromOffset(0, 0) }),
+						UI.Frame({ key = "row", Name = "InsertFooterRow", Size = UDim2.fromScale(1, 1), children = footer(lit) }),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(InsertMenu)

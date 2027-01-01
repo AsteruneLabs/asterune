@@ -1,0 +1,361 @@
+--!strict
+
+local Island = require("@studio-internal/ui/Island")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local PreferenceStore = require("@studio-internal/features/preferences/PreferenceStore")
+local Transport = require("@studio-internal/host/Transport")
+local TerrainNotice = require("./TerrainNotice")
+local Parts = require("./TerrainParts")
+
+local Runtime = require("@asterune/runtime")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local FoliageHost = require("@studio-internal/host/generated/FoliageHost")
+local Types = require("./TerrainTypes")
+local Stamps = require("./TerrainStamps")
+local State = require("./TerrainState")
+local Status = require("./TerrainStatus")
+local RibbonView = require("./TerrainRibbon")
+local Pointer = require("./TerrainPointer")
+local Preferences = require("./TerrainPreferences")
+local Brushing = require("./TerrainBrushing")
+local Generation = require("./TerrainGeneration")
+local Region = require("./TerrainRegion")
+local Water = require("./TerrainWater")
+local Layers = require("./TerrainLayers")
+local FoliageTypes = require("./TerrainFoliageTypes")
+local Frame = require("./TerrainFrame")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local FeatureCommands = require("./TerrainCommands")
+local TerrainViews = require("./TerrainViews")
+
+local Layer = Runtime.Layer
+
+local Terrain = {}
+
+export type Shell = Types.Shell
+
+export type Requires = {
+	read shell: Shell,
+	read host: TerrainHost.Client,
+	read foliageHost: FoliageHost.Client,
+	read document: Types.Edits,
+	read pointerView: Pointer.View,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+}
+
+export type Service = Types.Service
+export type Ribbon = Types.Ribbon
+export type Hint = Parts.Hint
+export type Choice = Parts.Choice
+export type ValueSliderProps = Parts.ValueSliderProps
+export type Brush = Types.Brush
+
+Terrain.Views = TerrainViews.Terrain
+Terrain.Parts = Parts
+Terrain.Status = Status
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host, foliageHost = deps.shell, deps.host, deps.foliageHost
+	local island: Types.IslandController = Island.redraw()
+	local layersIsland: Types.IslandController = Island.redraw()
+	local state = State.create(scope)
+	local model = state.draft
+	local panelHost: GuiObject? = nil
+	local ribbonBefore: string? = nil
+	local panelView = "ground"
+	local pointer: Pointer.Editor
+	local water: Water.Water
+	local overlays: () -> ()
+
+	local function showing(): boolean
+		return panelView == "ground" and shell.panelShowing()
+	end
+	local function layersShowing(): boolean
+		return panelView == "layers" and shell.panelShowing()
+	end
+	local function foliagePanelOpen(): boolean
+		return panelView == "foliage" and shell.panelShowing()
+	end
+
+	local function syncRibbon()
+		local stamp = RibbonView.stamp(model, showing(), foliagePanelOpen())
+		if ribbonBefore ~= stamp then
+			ribbonBefore = stamp
+			deps.region.mark()
+		end
+	end
+
+	local function redraw()
+		state.publish()
+		island.draw()
+		layersIsland.draw()
+		syncRibbon()
+	end
+
+	local function refreshInfo()
+		local reply = host.state()
+		if reply.ok then
+			model.info = reply.value
+		end
+		model.stats = DocumentView.terrainInfo()
+		local kinds = foliageHost.state()
+		if kinds.ok then
+			model.foliageState = kinds.value
+		end
+		state.publish()
+	end
+
+	local context: Types.Context = table.freeze({
+		shell = shell,
+		host = host,
+		foliageHost = foliageHost,
+		document = deps.document,
+		redraw = redraw,
+		notice = function(text: Types.Notice?)
+			state.setNotice(text)
+			redraw()
+		end,
+		persist = function()
+			local saved = PreferenceStore.write("terrain.settings", {
+				tool = model.tool,
+				brush = model.brush,
+				generate = model.generate,
+				import = model.import,
+				foliage = model.foliage,
+				water = { width = model.water.width },
+			})
+			if not saved.ok then
+				local problem = Transport.message(saved.error)
+				state.setNotice(TerrainNotice.text(function() return problem end))
+				redraw()
+			end
+		end,
+		refreshInfo = refreshInfo,
+		overlays = function() overlays() end,
+		frame = function(box: TerrainHost.Box, cover: Types.Cover?)
+			local left, right = 0, 1
+			local view = if cover then DocumentView.state() else nil
+			if cover and view and view.width > 0 and cover.y < view.y + view.height and cover.y + cover.height > view.y then
+				local from = math.clamp((cover.x - view.x) / view.width, 0, 1)
+				local to = math.clamp((cover.x + cover.width - view.x) / view.width, 0, 1)
+				if 1 - to >= from then
+					left = to
+				else
+					right = from
+				end
+			end
+			DocumentView.terrainFrame(box.min, box.max, left, right)
+		end,
+		onTab = function(): boolean
+			return shell.command() == "Terrain"
+		end,
+	})
+
+	local service: Service
+	local brushing = Brushing.create(state, context, deps.commands, function() return pointer end, function() return water end)
+	water = Water.create(state, context, brushing.engage, brushing.putDown)
+	local function selectRegion()
+		brushing.engage("Region")
+	end
+	local generation = Generation.create(state, context, function() return service end, water.lay)
+	local region = Region.create(state, context, selectRegion)
+	local layers = Layers.create(state, context, layersShowing, {
+		arm = function(tool: Types.WaterTool) deps.commands.run("terrain.water", "view", tool) end,
+		sea = function() deps.commands.run("terrain.sea", "view", nil) end,
+		lay = function() deps.commands.run("terrain.layWater", "view", nil) end,
+		stamp = function(shape: Stamps.Shape) deps.commands.run("terrain.stamp", "view", shape) end,
+	})
+	local foliageTypes = FoliageTypes.create(state, context, brushing.setFoliage)
+
+	overlays = function()
+		local pending = generation.pending()
+		if pending then
+			DocumentView.terrainRegion({
+				min = pending.min,
+				max = pending.max,
+				color = { 0.1, 0.4, 1.0 },
+				opacity = 0.9,
+				level = if model.landscape == "generate" then 0 else nil,
+			})
+			return
+		end
+		if brushing.armed() and model.mode == "Region" and model.region then
+			local box = model.region
+			DocumentView.terrainRegion({
+				min = box.min,
+				max = box.max,
+				color = if model.pasting then { 0.4, 1.0, 0.55 } else { 1.0, 0.7, 0.2 },
+			})
+			return
+		end
+		DocumentView.terrainRegion(nil)
+	end
+
+	pointer = Pointer.create(state, {
+		host = host, foliageHost = foliageHost, held = shell.held, view = deps.pointerView,
+		showing = showing, redraw = redraw, overlays = overlays,
+		notice = context.notice, refresh = refreshInfo, setBrush = brushing.setBrush,
+		water = function() return water end,
+		swatchOf = function(name: string): { number }?
+			local entry = brushing.entry(name)
+			return if entry then entry.swatch else nil
+		end,
+		labelOf = function(name: string): string
+			local entry = brushing.entry(name)
+			return if entry then entry.label else name
+		end,
+	})
+	scope:add(function()
+		if brushing.armed() then
+			model.armed = false
+			Transport.expect(host.arm(false))
+		end
+		pointer.stop()
+	end)
+
+	local function setView(view: string)
+		if panelView ~= view then
+			panelView = view
+			model.laid.refused = nil
+			deps.region.mark()
+		end
+		shell.revealPanel()
+		layers.refresh(true)
+		syncRibbon()
+	end
+
+	local frame = Frame.create(state, context, {
+		brushing = brushing,
+		generation = generation,
+		region = region,
+		pointer = function() return pointer end,
+		showing = showing,
+		layers = layers,
+		layersShowing = layersShowing,
+		panel = function() return panelHost end,
+		syncRibbon = syncRibbon,
+	})
+
+	local actions = {
+		arm = brushing.arm,
+		regionAction = region.act,
+		generate = generation.generate,
+		importHeightmap = generation.importHeightmap,
+		clearAll = region.clearAll,
+		togglePicking = brushing.togglePicking,
+		selectRegion = selectRegion,
+		armWater = water.arm,
+		addSea = water.sea,
+		layWater = function() water.lay(nil) end,
+		armStamp = water.stamp,
+		createFoliage = foliageTypes.create,
+		frameAll = function()
+			local ground = model.info and model.info.ground
+			local extents = ground and ground.extents
+			if extents then
+				context.frame(extents)
+			end
+		end,
+		togglePane = function()
+			if showing() then
+				shell.closePanel()
+				syncRibbon()
+			else
+				setView("ground")
+			end
+		end,
+		toggleFoliagePanel = function()
+			if foliagePanelOpen() then
+				shell.closePanel()
+				syncRibbon()
+			else
+				setView("foliage")
+			end
+		end,
+	}
+	local function run(id: string, source: Commands.Source, target: unknown)
+		deps.commands.run(id, source, target)
+	end
+
+	service = table.freeze({
+		island = island,
+		layersIsland = layersIsland,
+		layers = layers,
+		state = state.reader,
+		model = state.reader.get,
+		showing = showing,
+		view = function(): string return panelView end,
+		show = function()
+			setView("ground")
+			shell.setCommand("Terrain")
+			redraw()
+		end,
+		setView = setView,
+		togglePane = function() run("terrain.pane", "ribbon", nil) end,
+		pendingBox = generation.pending,
+		landscapeBox = generation.box,
+		putDown = brushing.putDown,
+		setArmed = brushing.setArmed,
+		refreshFoliage = foliageTypes.refresh,
+		targetFoliage = foliageTypes.target,
+		openFoliageTypes = foliageTypes.open,
+		createFoliage = function() run("terrain.createFoliage", "ribbon", nil) end,
+		restore = function(saved: unknown)
+			Preferences.restore(model, saved)
+			redraw()
+		end,
+		arm = function(id: string) run("terrain.arm", "ribbon", id) end,
+		selectRegion = function() run("terrain.selectRegion", "ribbon", nil) end,
+		armWater = function(tool: Types.WaterTool) run("terrain.water", "ribbon", tool) end,
+		setWaterWidth = water.setWidth,
+		finishRiver = water.finish,
+		addSea = function() run("terrain.sea", "ribbon", nil) end,
+		layWater = function() run("terrain.layWater", "ribbon", nil) end,
+		setBrush = brushing.setBrush,
+		setFoliage = brushing.setFoliage,
+		togglePicking = function() run("terrain.pick", "ribbon", nil) end,
+		openMaterials = brushing.openMaterials,
+		onKey = brushing.onKey,
+		setGenerate = generation.setGenerate,
+		setGenerateSide = generation.setGenerateSide,
+		toggleBiome = generation.toggleBiome,
+		reseed = generation.reseed,
+		setImport = generation.setImport,
+		setImportSide = generation.setImportSide,
+		chooseImage = generation.chooseImage,
+		clearImage = generation.clearImage,
+		openLandscape = generation.open,
+		generate = function() run("terrain.generate", "view", nil) end,
+		importHeightmap = function() run("terrain.importHeightmap", "view", nil) end,
+		clearAll = function() run("terrain.clear", "ribbon", nil) end,
+		setRegionBound = region.setBound,
+		regionAction = function(action: string) run("terrain.region", "ribbon", action) end,
+		clearRegion = region.clear,
+		frameAll = function() run("terrain.frameAll", "ribbon", nil) end,
+		frameAt = function(x: number, z: number)
+			DocumentView.terrainSpot(x, z)
+		end,
+		ribbon = function(): Ribbon
+			return RibbonView.view(state.reader.get(), model.foliageState, service, foliagePanelOpen(), function()
+				run("terrain.foliagePanel", "ribbon", nil)
+			end)
+		end,
+		pressed = pointer.pressed,
+		moved = pointer.moved,
+		released = pointer.released,
+		attach = function(instance: Instance?)
+			panelHost = if instance and instance:IsA("GuiObject") then instance else nil
+		end,
+		tick = frame.tick,
+	})
+	FeatureCommands.register(scope, deps.commands, actions, service)
+	return service
+end
+
+Terrain.layer = Layer.make("terrain", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Terrain)

@@ -1,0 +1,218 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local AnimationState = require("./AnimationState")
+local AnimationError = require("./AnimationError")
+local AnimationScale = require("./AnimationScale")
+
+local Result = Runtime.Result
+
+local AnimationPlayback = {}
+
+export type Ports = {
+	read stopGraphFor: (number) -> boolean,
+	read notify: (AnimationError.Error) -> (),
+}
+
+export type Playback = {
+	read follow: (at: number) -> (),
+	read stepToKey: (direction: number) -> (),
+	read zoomAt: (on: number, factor: number) -> (),
+	read togglePlay: () -> (),
+	read toStart: () -> (),
+	read toEnd: () -> (),
+	read stepBack: () -> (),
+	read stepForward: () -> (),
+	read zoomIn: () -> (),
+	read zoomOut: () -> (),
+	read fit: () -> (),
+	read pan: (start: number) -> (),
+	read advance: (delta: number) -> (),
+	read scrub: (at: number) -> (),
+	read snappedTime: (at: number) -> number,
+	read pose: (at: number) -> (),
+	read stop: () -> (),
+}
+
+function AnimationPlayback.create(slice: AnimationState.Slice, host: AnimationHost.Client, ports: Ports): Playback
+	local state = slice.reader
+	local playback = {}
+	local lastFailure: AnimationHost.Failure? = nil
+
+	local function poseFrame(at: number)
+		local rig = state.get().clip.rig
+		if rig and not ports.stopGraphFor(rig.model) then
+			return
+		end
+		local posed = host.pose(at)
+		if not posed.ok then
+			local previous = lastFailure
+			lastFailure = posed.error
+			if previous == nil then
+				ports.notify(AnimationError.host(posed.error))
+			end
+			slice.setPlayback("stopped")
+			return
+		end
+		lastFailure = nil
+	end
+
+	function playback.follow(at: number)
+		local view = state.get().window
+		if not view or (view.span or 0) <= 0 then
+			return
+		end
+		local fitted = AnimationScale.fitted(state.get().clip.length or 0)
+		local span = math.clamp(view.span, AnimationScale.MIN_VIEW, fitted)
+		local start = math.clamp(view.start or 0, 0, math.max(fitted - span, 0))
+		if at >= start and at <= start + span then
+			return
+		end
+		local next = if at > start + span then at - span * 0.1 else at - span * 0.9
+		slice.setWindow({ start = math.clamp(next, 0, math.max(fitted - span, 0)), span = span })
+	end
+
+	local function scrub(at: number)
+		local clamped = math.max(at, 0)
+		slice.setTime(clamped)
+		playback.follow(clamped)
+		poseFrame(clamped)
+	end
+
+	function playback.stepToKey(direction: number)
+		if not state.get().clip.bound then
+			return
+		end
+		local slack = 0.5 / math.max(state.get().fps, 1)
+		local best: number? = nil
+		for _, marker in state.get().clip.markers or {} do
+			local beyond = if direction > 0
+				then marker.time > state.time() + slack
+				else marker.time < state.time() - slack
+			if not beyond then
+				continue
+			end
+			if best == nil or math.abs(marker.time - state.time()) < math.abs(best - state.time()) then
+				best = marker.time
+			end
+		end
+		if best then
+			scrub(best)
+		end
+	end
+
+	local function step(frames: number)
+		if not state.get().clip.bound then
+			return
+		end
+		local step = 1 / state.get().fps
+		local frame = math.floor(state.time() / step + 0.5) + frames
+		scrub(math.max(frame, 0) * step)
+	end
+
+	local function advance(delta: number)
+		if state.get().playback ~= "playing" then
+			return
+		end
+		local length = state.get().clip.length or 0
+		if length <= 0 then
+			slice.setPlayback("stopped")
+			return
+		end
+		local at = state.time() + delta
+		if at >= length then
+			if state.get().clip.looped then
+				at = at % length
+			else
+				at = length
+				slice.setPlayback("stopped")
+			end
+		end
+		slice.setTime(at)
+		playback.follow(at)
+		poseFrame(at)
+	end
+
+
+	function playback.zoomAt(on: number, factor: number)
+		local fitted = AnimationScale.fitted(state.get().clip.length or 0)
+		local view = state.get().window or { start = 0, span = 0 }
+		local span = if (view.span or 0) <= 0 then fitted else view.span
+		local next = math.clamp(span * factor, AnimationScale.MIN_VIEW, fitted)
+		if next >= fitted - 1e-6 then
+			slice.setWindow({ start = 0, span = 0 })
+			return
+		end
+		local at = math.clamp((on - (view.start or 0)) / math.max(span, 1e-6), 0, 1)
+		local start = math.clamp(on - at * next, 0, math.max(fitted - next, 0))
+		slice.setWindow({ start = start, span = next })
+	end
+
+	local function zoomAnimation(factor: number)
+		playback.zoomAt(state.time(), factor)
+	end
+
+	local function snappedTime(at: number): number
+		if state.get().snap == "free" then
+			return math.max(at, 0)
+		end
+		local fps = state.get().fps
+		return math.max(math.floor(at * fps + 0.5) / fps, 0)
+	end
+
+	function playback.togglePlay()
+		local playing = state.get().playback ~= "playing"
+		local at = state.time()
+		if playing and at >= (state.get().clip.length or 0) then
+			at = 0
+		end
+		slice.setPlayback(if playing then "playing" else "stopped")
+		slice.setTime(at)
+		poseFrame(at)
+	end
+
+	function playback.toStart()
+		scrub(0)
+	end
+
+	function playback.toEnd()
+		scrub(state.get().clip.length or 0)
+	end
+
+	function playback.stepBack()
+		step(-1)
+	end
+
+	function playback.stepForward()
+		step(1)
+	end
+
+	function playback.zoomIn()
+		zoomAnimation(0.5)
+	end
+
+	function playback.zoomOut()
+		zoomAnimation(2)
+	end
+
+	function playback.fit()
+		slice.setWindow({ start = 0, span = 0 })
+	end
+
+	function playback.pan(start: number)
+		local view = state.get().window
+		if view and (view.span or 0) > 0 then
+			slice.setWindow({ start = start, span = view.span })
+		end
+	end
+
+	playback.advance = advance
+	playback.scrub = scrub
+	playback.snappedTime = snappedTime
+	playback.stop = function() slice.setPlayback("stopped") end
+	playback.pose = poseFrame
+	return table.freeze(playback)
+end
+
+return table.freeze(AnimationPlayback)

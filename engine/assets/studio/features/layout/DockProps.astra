@@ -1,0 +1,404 @@
+--!strict
+
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local DockModel = require("@studio-internal/features/layout/DockModel")
+local DocModel = require("@studio-internal/shell/DocModel")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local DockTabs = require("./DockTabs")
+local DockOverlay = require("./DockOverlay")
+local DockView = require("./DockView")
+local Layout = require("./Layout")
+local LayoutState = require("./LayoutState")
+
+local DockProps = {}
+
+local PROFILER_RESERVE: { [string]: number } = { systems = 200, entities = 200 }
+
+local HEADER = StudioUI.metrics.tabStrip
+local DOCUMENT = DockModel.DOCUMENT
+
+local NAMES: { [string]: string } = {
+	left = "LeftDock",
+	right = "RightDock",
+	bottom = "ConsoleDock",
+}
+
+local SPLITTER_NAMES: { [string]: string } = {
+	left = "LeftSplitter",
+	right = "RightSplitter",
+	bottom = "ConsoleSplitter",
+}
+
+local function header(content: DockModel.Rect): DockModel.Rect
+	return { x = content.x, y = content.y, w = content.w, h = math.min(HEADER, content.h) }
+end
+
+local function tabsOf(view: DockModel.StackView, came: (string) -> boolean): { DockTabs.Tab }
+	local tabs: { DockTabs.Tab } = {}
+	for index, panel in view.panels do
+		local catalog = DockModel.panel(panel)
+		tabs[index] = {
+			id = panel,
+			label = if catalog then catalog.label else panel,
+			icon = if catalog then catalog.icon else "box",
+			came = came(panel),
+		}
+	end
+	return tabs
+end
+
+local function splitterName(splitter: DockModel.Splitter, taken: { [string]: boolean }): string
+	local named = if splitter.edge then SPLITTER_NAMES[splitter.edge] else nil
+	if named and not taken[named] then
+		taken[named] = true
+		return named
+	end
+	return `DockSplitter_{splitter.id}`
+end
+
+local function overlayOf(drag: LayoutState.DockDrag, measured: DockModel.Measured): DockOverlay.Overlay
+	local target: DockModel.Target? = drag.target
+	local tiles: { DockOverlay.Tile } = {}
+	for side, rect in DockModel.edgeTiles(measured) do
+		tiles[#tiles + 1] = {
+			key = `edge-{side}`,
+			name = `DockEdgeTile_{side}`,
+			side = side,
+			rect = rect,
+			lit = target ~= nil and target.kind == "edge" and target.side == side,
+		}
+	end
+	local hover: string? = drag.hover
+	local source = measured.stacks[drag.source]
+	local own = hover == drag.source and (drag.mode ~= "panel" or (source ~= nil and #source.panels < 2))
+	if hover and not own then
+		local rect: DockModel.Rect? = nil
+		if hover == DOCUMENT then
+			rect = measured.document
+		elseif measured.stacks[hover] then
+			rect = DockModel.content(measured.stacks[hover])
+		end
+		if rect and rect.w > 110 and rect.h > 110 then
+			for side, tile in DockModel.compass(rect) do
+				if hover == DOCUMENT and side == "center" then
+					continue
+				end
+				local lit = false
+				if target and (target.kind == "tab" or target.kind == "split") and target.stack == hover then
+					lit = (side == "center" and target.kind == "tab")
+						or (target.kind == "split" and target.side == side)
+				end
+				tiles[#tiles + 1] = {
+					key = `compass-{hover}-{side}`,
+					name = `DockCompass_{side}`,
+					side = side,
+					rect = tile,
+					lit = lit,
+				}
+			end
+		end
+	end
+	table.sort(tiles, function(a, b)
+		return a.key < b.key
+	end)
+	return {
+		preview = if target then target.rect else nil,
+		caret = if target and target.kind == "tab" then target.caret else nil,
+		tiles = tiles,
+		chip = if drag.mode ~= "window"
+			then { x = drag.x, y = drag.y, label = drag.label, icon = drag.icon, extra = drag.extra }
+			else nil,
+	}
+end
+
+local function docOverlayOf(drag: LayoutState.DocumentDrag, documents: DocModel.Measured): DockOverlay.Overlay
+	local target: DocModel.Target? = drag.target
+	local tiles: { DockOverlay.Tile } = {}
+	local hover: string? = drag.hover
+	local view = if hover then documents.groups[hover] else nil
+	local own = view ~= nil and hover == drag.source and #view.tabs < 2
+	if view and not view.floating and not own then
+		local rect = view.content
+		if rect.w > 110 and rect.h > 110 then
+			for side, tile in DocModel.compass(rect) do
+				local lit = false
+				if target and target.kind ~= "float" and target.group == hover then
+					lit = (side == "center" and target.kind == "tab" and target.caret == nil)
+						or (target.kind == "split" and target.side == side)
+				end
+				tiles[#tiles + 1] = {
+					key = `doc-compass-{hover}-{side}`,
+					name = `DocCompass_{side}`,
+					side = side,
+					rect = tile,
+					lit = lit,
+				}
+			end
+		end
+	end
+	table.sort(tiles, function(a, b)
+		return a.key < b.key
+	end)
+	return {
+		preview = if target then target.rect else nil,
+		caret = if target and target.kind == "tab" then target.caret else nil,
+		tiles = tiles,
+		chip = { x = drag.x, y = drag.y, label = drag.label, icon = drag.icon, extra = 0 },
+	}
+end
+
+export type Requires = {
+	read layout: Layout.Service,
+	read commands: Commands.Registry,
+	read profilerView: () -> string?,
+	read tabs: () -> { DockTabs.Tab },
+	read sceneTabs: () -> { DockTabs.Tab },
+	read focusGroup: () -> string,
+	read showMenu: ({ MenuEntry.Entry }, Instance?) -> (),
+	read selectTab: (string) -> (),
+	read closeTab: (string) -> (),
+	read focusDocument: (string) -> (),
+	read openTabMenu: (string, Instance?) -> (),
+	read closeDocument: (string) -> (),
+}
+
+export type Service = { read build: () -> DockView.Props }
+
+function DockProps.create(deps: Requires): Service
+	local layout = deps.layout
+	local commands = deps.commands
+
+	local function run(id: string): (string) -> ()
+		return function(target)
+			commands.run(id, "view", target)
+		end
+	end
+
+	local function reserveOf(active: string, catalog: DockModel.Panel?): number?
+		if active == "Profiler" then
+			return PROFILER_RESERVE[deps.profilerView() or "frames"]
+		end
+		return if catalog then catalog.reserve else nil
+	end
+
+	local actions: DockView.Actions = {
+		onArea = layout.bindArea,
+		bindTab = layout.bindTab,
+		onActivate = run("layout.activate"),
+		onClose = run("layout.closePanel"),
+		onPin = layout.pin,
+		onPressTab = layout.pressTab,
+		onPressGrip = layout.pressHeader,
+		onPressWindow = layout.pressWindow,
+		onPressResize = layout.pressGrip,
+		onPointer = layout.pointer,
+		onRelease = layout.release,
+		onContext = layout.openTabMenu,
+		onOverflow = function(hidden: { DockTabs.Tab }, anchor: Instance?)
+			local entries: { MenuEntry.Entry } = {}
+			for index, tab in hidden do
+				local id = tab.id
+				entries[index] = MenuEntry.bind(commands, {
+					id = `dock-more-{string.lower(id)}`,
+					label = tab.label,
+					icon = tab.icon,
+				}, "layout.activate", id)
+			end
+			deps.showMenu(entries, anchor)
+		end,
+		onResize = layout.resize,
+		onSettle = layout.settle,
+		onDockWindow = run("layout.dockWindow"),
+		onCloseStack = run("layout.closeStack"),
+		onActivateDoc = deps.selectTab,
+		onCloseDoc = deps.closeTab,
+		onPressDocTab = function(tab: string, group: string, x: number, y: number, title: string?, icon: string?)
+			if string.sub(tab, 1, 6) ~= "scene:" then
+				layout.pressDocTab(tab, group, x, y, title, icon)
+			end
+		end,
+		onFocusGroup = deps.focusDocument,
+		onDocContext = deps.openTabMenu,
+		onDocOverflow = function(hidden: { DockTabs.Tab }, anchor: Instance?)
+			local entries: { MenuEntry.Entry } = {}
+			for index, tab in hidden do
+				local id = tab.id
+				entries[index] = {
+					id = `doc-more-{id}`,
+					label = tab.label,
+					icon = tab.icon,
+					run = function()
+						deps.selectTab(id)
+					end,
+				}
+			end
+			deps.showMenu(entries, anchor)
+		end,
+		onPressDocWindow = layout.pressDocWindow,
+		onPressDocGrip = layout.pressDocGrip,
+		onDockDocWindow = run("layout.dockDocumentWindow"),
+		onCloseDocWindow = deps.closeDocument,
+		onResizeDocs = layout.resizeDocs,
+	}
+
+	local function docTabs(): { [string]: DockTabs.Tab }
+		local byId: { [string]: DockTabs.Tab } = {}
+		for _, tab in deps.tabs() do
+			byId[tab.id] = tab
+		end
+		return byId
+	end
+
+	local function build(): DockView.Props
+		local measured = layout.measured()
+		local snapshot = layout.state.get()
+		local drag = snapshot.drag
+		local stacks: { DockView.Stack } = {}
+
+		local function entry(view: DockModel.StackView, z: number)
+			local content = DockModel.content(view)
+			local catalog = DockModel.panel(view.active)
+			local lifted: string? = nil
+			if drag and drag.kind == "dock" and drag.source == view.id then
+				lifted = if drag.mode == "panel" then drag.panel else "*"
+			end
+			stacks[#stacks + 1] = {
+				id = view.id,
+				name = if view.floating then `FloatingDock_{view.id}` else (NAMES[view.id] or `DockStack_{view.id}`),
+				rect = view.rect,
+				content = content,
+				header = header(content),
+				floating = view.floating,
+				stowed = view.stowed,
+				z = z,
+				tabs = tabsOf(view, layout.came),
+				active = view.active,
+				reserve = reserveOf(view.active, catalog),
+				lifted = lifted,
+			}
+		end
+
+		for _, id in measured.docked do
+			entry(measured.stacks[id], 2)
+		end
+		for index, id in measured.floating do
+			entry(measured.stacks[id], math.min(8 + (index - 1) * 4, 96))
+		end
+
+		local documents = layout.documents()
+		local shown = docTabs()
+		local groups: { DockView.Group } = {}
+		local focus = deps.focusGroup()
+		local function docEntry(view: DocModel.GroupView, z: number, lead: boolean)
+			local tabs: { DockTabs.Tab } = {}
+			for _, tab in view.tabs do
+				local scenes = if tab == DocModel.WORLD then deps.sceneTabs() else nil
+				if scenes and #scenes > 1 then
+					for _, scene in scenes do
+						tabs[#tabs + 1] = scene
+					end
+				else
+					tabs[#tabs + 1] = shown[tab] or { id = tab, label = tab, icon = "code" }
+				end
+			end
+			local lifted: string? = nil
+			if drag and drag.kind == "doc" and drag.source == view.id then
+				lifted = drag.tab
+			end
+			groups[#groups + 1] = {
+				id = view.id,
+				name = if view.floating then `DocumentWindow_{view.id}` else `DocumentGroup_{view.id}`,
+				rect = view.rect,
+				header = view.header,
+				content = view.content,
+				floating = view.floating,
+				z = z,
+				tabs = tabs,
+				active = view.active,
+				focused = view.id == focus,
+				hole = not view.floating and view.active == DocModel.WORLD,
+				lead = lead,
+				lifted = lifted,
+			}
+		end
+		for index, id in documents.docked do
+			docEntry(documents.groups[id], 2, index == 1)
+		end
+		for index, id in documents.floating do
+			docEntry(documents.groups[id], math.min(100 + (index - 1) * 4, 196), false)
+		end
+		local docSplitters: { DockView.Splitter } = {}
+		for _, splitter in documents.splitters do
+			docSplitters[#docSplitters + 1] = {
+				id = splitter.id,
+				name = `DocSplitter_{splitter.id}`,
+				axis = splitter.axis,
+				rect = splitter.rect,
+			}
+		end
+
+		local splitters: { DockView.Splitter } = {}
+		local taken: { [string]: boolean } = {}
+		for _, splitter in measured.splitters do
+			splitters[#splitters + 1] = {
+				id = splitter.id,
+				name = splitterName(splitter, taken),
+				axis = splitter.axis,
+				rect = splitter.rect,
+			}
+		end
+
+		local origins: { [string]: DockModel.Rect }? = nil
+		local given = snapshot.origins
+		if given then
+			local derived: LayoutState.Origins = {}
+			for key, rect in given do
+				derived[key] = rect
+				local group = string.match(key, "^dcard:(.+)$")
+				local docView = if group then documents.groups[group] else nil
+				if group and docView then
+					local top = if docView.floating then DockModel.FLOAT_BAR else 0
+					local head = math.min(HEADER, math.max(rect.h - top, 0))
+					derived[`dhead:{group}`] = { x = rect.x, y = rect.y + top, w = rect.w, h = head }
+					derived[`dhost:{group}`] = { x = rect.x, y = rect.y + top + head, w = rect.w, h = math.max(rect.h - top - head, 0) }
+					derived[`dedge:{group}`] = rect
+				end
+				local id = string.match(key, "^card:(.+)$")
+				local view = if id then measured.stacks[id] else nil
+				if id and view then
+					local content = DockModel.content({ floating = view.floating, rect = rect })
+					derived[`head:{id}`] = header(content)
+					derived[`edge:{id}`] = rect
+					if not derived[`host:{view.active}`] then
+						derived[`host:{view.active}`] = content
+					end
+				end
+			end
+			origins = derived
+		end
+
+		return {
+			area = measured.area,
+			documentRect = measured.document,
+			documents = groups,
+			docSplitters = docSplitters,
+			holeGroup = documents.holeGroup,
+			stacks = stacks,
+			splitters = splitters,
+			motion = snapshot.motion,
+			origins = origins,
+			originSerial = snapshot.originSerial,
+			focus = measured.focus,
+			floatBar = DockModel.FLOAT_BAR,
+			actions = actions,
+			overlay = if drag and drag.kind == "doc" then docOverlayOf(drag, documents)
+				elseif drag and drag.kind == "dock" then overlayOf(drag, measured)
+				else nil,
+		}
+	end
+
+	return table.freeze({ build = build })
+end
+
+return table.freeze(DockProps)

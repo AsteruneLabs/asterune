@@ -1,0 +1,913 @@
+--!strict
+
+-- Generated from crates/studio/src/collaborate_contract.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Manages server accounts, invitations, project sharing and live sync conflicts.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- Everything Collaborate shows.
+export type CollaborateState = {
+	read revision: number,
+	read servers: { Server },
+	read invite: Invite?,
+	-- Jobs under way ("signIn:https://…", "clone:castle").
+	read busy: { string },
+	read problem: string?,
+	-- A folder made of a shared project, to open.
+	read cloned: string?,
+	-- The invite link made last.
+	read inviteLink: string?,
+	-- The code made last to sign another Studio in as this account.
+	read deviceCode: DeviceCode?,
+	-- The open project's link, in a project window that has one.
+	read live: Live?,
+	-- This window's project folder can be shared (a project window not
+	-- yet in Collaborate mode).
+	read canShare: boolean,
+}
+
+-- A server this machine knows.
+export type Server = {
+	read url: string,
+	-- The server's own name, once it answered.
+	read name: string?,
+	read providers: { Provider },
+	read account: Account?,
+	read projects: { Project },
+	-- Everyone with an account here, admins first, once fetched
+	-- (`collaborate.members`).
+	read members: { MemberRow },
+	-- Open invites, for admins.
+	read invites: { InviteRow },
+}
+
+-- A way to sign in a server offers.
+export type Provider = {
+	read id: string,
+	read label: string,
+}
+
+-- Account signed in to the server.
+export type Account = {
+	read id: number,
+	read name: string,
+	read initials: string,
+	-- `#rrggbb`.
+	read colour: string,
+	-- `member` or `admin` (manages invites, members and the server).
+	read role: string,
+}
+
+-- A project the account may open.
+export type Project = {
+	read id: number,
+	read slug: string,
+	read name: string,
+}
+
+-- Someone with an account on a server.
+export type MemberRow = {
+	read account: number,
+	read name: string,
+	read initials: string,
+	read colour: string,
+	read email: string?,
+	-- `member` or `admin`.
+	read role: string,
+	-- Unix milliseconds.
+	read lastSeenMs: number?,
+	read me: boolean,
+}
+
+-- An open invite to a server (admins see them).
+export type InviteRow = {
+	-- Names the invite (never its code).
+	read id: string,
+	read role: string,
+	-- The project it opens, when it names one.
+	read project: string?,
+	read usesLeft: number,
+	-- Unix milliseconds.
+	read expiresMs: number?,
+	read note: string?,
+	read createdBy: string?,
+}
+
+-- An invite looked at, not yet taken.
+export type Invite = {
+	read link: string,
+	read server: string,
+	read serverName: string,
+	read project: string?,
+	-- `member` or `admin`.
+	read role: string,
+	read providers: { Provider },
+	-- Taking it goes through a provider's sign-in (else a name will do).
+	read needsProvider: boolean,
+	-- Signed in to its server already: taking it only joins.
+	read signedIn: boolean,
+}
+
+export type DeviceCode = {
+	read server: string,
+	-- `ABCDE-FGHJK`, typed into the other Studio.
+	read code: string,
+	-- Unix milliseconds.
+	read expiresMs: number,
+}
+
+-- The open Collaborate project's link.
+export type Live = {
+	read server: string,
+	read project: string,
+	-- `connecting`, `live`, `offline`, `refused`.
+	read status: string,
+	read reason: string?,
+	-- Edits not yet taken by the server.
+	read waiting: number,
+	read role: string?,
+	-- Why editing is off, when it is.
+	read readOnly: string?,
+	-- Why this workspace is locked, when it is (admins still edit).
+	read locked: string?,
+	-- The workspace: `main` or a branch's name.
+	read workspace: string,
+	read people: { Person },
+	read clashes: { ClashRow },
+	-- Why the server refused edits lately.
+	read refused: { string },
+}
+
+-- Someone in the open project's workspace.
+export type Person = {
+	read id: number,
+	read name: string,
+	read initials: string,
+	read colour: string,
+	read role: string,
+	-- An agent working for someone.
+	read agent: boolean,
+	read me: boolean,
+}
+
+-- An offline edit someone else changed meanwhile.
+export type ClashRow = {
+	read index: number,
+	-- `field` or `deleted`.
+	read kind: string,
+	-- Affected object or file name.
+	read subject: string,
+	-- Path of the affected field, such as `properties.Position`.
+	read field: string,
+	read mine: string?,
+	read theirs: string?,
+	read by: string,
+	read timeMs: number,
+}
+
+-- The changed event's payload.
+export type Changed = {
+	read revision: number,
+}
+
+export type Client = {
+	-- Everything Collaborate shows.
+	read state: () -> Runtime.Result<CollaborateState, Failure>,
+	-- Adds a server by its address; it is asked about itself in the background.
+	read addServer: (url: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Forgets a server and signs out of it on this machine.
+	read forgetServer: (url: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Signs in through the browser with one of the server's providers.
+	read signIn: (url: string, provider: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Signs this device out of a server.
+	read signOut: (url: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Looks at an invite link (the server's page or asterune://collaborate/join): it shows as `invite`.
+	read inspectInvite: (link: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Accepts an invitation using the current account, a new `name` or a sign-in `provider`.
+	read acceptInvite: (name: string?, provider: string?) -> Runtime.Result<CollaborateState, Failure>,
+	-- Puts the invite looked at away.
+	read dismissInvite: () -> Runtime.Result<CollaborateState, Failure>,
+	-- Refreshes the account's project list.
+	read refresh: (url: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Clones a shared project into a local folder and reports it through `cloned`.
+	read clone: (url: string, project: string, parent: string?) -> Runtime.Result<CollaborateState, Failure>,
+	-- Puts away the last problem, the folder made and the invite link made.
+	read dismiss: () -> Runtime.Result<CollaborateState, Failure>,
+	-- Creates a sign-in code for another Studio installation and reports it through `deviceCode`.
+	read linkDevice: (url: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Signs in to a server with a code another Studio of the account made.
+	read claimDevice: (url: string, code: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Requests server members and, for administrators, pending invitations.
+	read members: (url: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Changes a member's role. Requires administrator access and preserves at least one administrator.
+	read setRole: (url: string, account: number, role: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Disables a member's account and signs out all their devices. Requires administrator access.
+	read removeMember: (url: string, account: number) -> Runtime.Result<CollaborateState, Failure>,
+	-- Stops an open invite working (admins only).
+	read revokeInvite: (url: string, id: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Locks the open project's workspace with a reason, or unlocks it (admins only): members cannot edit it while locked.
+	read lock: (reason: string?) -> Runtime.Result<CollaborateState, Failure>,
+	-- Shares this project on a server: the folder becomes the Collaborate project.
+	read share: (url: string, name: string) -> Runtime.Result<CollaborateState, Failure>,
+	-- Creates a project invite or a server invite for `url`. Read the result from `inviteLink`.
+	read invite: (url: string?, role: string, uses: number?, hours: number?) -> Runtime.Result<CollaborateState, Failure>,
+	-- Settles clashes from the Clash review.
+	read resolve: (clashes: { number }, mine: boolean) -> Runtime.Result<CollaborateState, Failure>,
+	-- Tries to reach the server again now.
+	read reconnect: () -> Runtime.Result<CollaborateState, Failure>,
+	-- Something Collaborate shows changed: read the state again.
+	read onChanged: (scope: Runtime.Scope, handler: (Changed) -> ()) -> (),
+}
+
+local CollaborateHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeCollaborateState: (value: unknown) -> Decoded<CollaborateState>
+local decodeServer: (value: unknown) -> Decoded<Server>
+local decodeProvider: (value: unknown) -> Decoded<Provider>
+local decodeAccount: (value: unknown) -> Decoded<Account>
+local decodeProject: (value: unknown) -> Decoded<Project>
+local decodeMemberRow: (value: unknown) -> Decoded<MemberRow>
+local decodeInviteRow: (value: unknown) -> Decoded<InviteRow>
+local decodeInvite: (value: unknown) -> Decoded<Invite>
+local decodeDeviceCode: (value: unknown) -> Decoded<DeviceCode>
+local decodeLive: (value: unknown) -> Decoded<Live>
+local decodePerson: (value: unknown) -> Decoded<Person>
+local decodeClashRow: (value: unknown) -> Decoded<ClashRow>
+local decodeChanged: (value: unknown) -> Decoded<Changed>
+
+decodeCollaborateState = function(value: unknown): Decoded<CollaborateState>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	local f_servers = try within(list(value.servers, decodeServer), ".servers")
+	local f_invite = if value.invite == nil then nil else try within(decodeInvite(value.invite), ".invite")
+	local f_busy = try within(texts(value.busy), ".busy")
+	local f_problem = value.problem
+	if f_problem ~= nil and type(f_problem) ~= "string" then
+		return invalid(".problem", "expected a string")
+	end
+	local f_cloned = value.cloned
+	if f_cloned ~= nil and type(f_cloned) ~= "string" then
+		return invalid(".cloned", "expected a string")
+	end
+	local f_inviteLink = value.inviteLink
+	if f_inviteLink ~= nil and type(f_inviteLink) ~= "string" then
+		return invalid(".inviteLink", "expected a string")
+	end
+	local f_deviceCode = if value.deviceCode == nil then nil else try within(decodeDeviceCode(value.deviceCode), ".deviceCode")
+	local f_live = if value.live == nil then nil else try within(decodeLive(value.live), ".live")
+	local f_canShare = value.canShare
+	if type(f_canShare) ~= "boolean" then
+		return invalid(".canShare", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ revision = f_revision, servers = f_servers, invite = f_invite, busy = f_busy, problem = f_problem, cloned = f_cloned, inviteLink = f_inviteLink, deviceCode = f_deviceCode, live = f_live, canShare = f_canShare }))
+end
+
+decodeServer = function(value: unknown): Decoded<Server>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_url = value.url
+	if type(f_url) ~= "string" then
+		return invalid(".url", "expected a string")
+	end
+	local f_name = value.name
+	if f_name ~= nil and type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_providers = try within(list(value.providers, decodeProvider), ".providers")
+	local f_account = if value.account == nil then nil else try within(decodeAccount(value.account), ".account")
+	local f_projects = try within(list(value.projects, decodeProject), ".projects")
+	local f_members = try within(list(value.members, decodeMemberRow), ".members")
+	local f_invites = try within(list(value.invites, decodeInviteRow), ".invites")
+	return Result.ok(table.freeze({ url = f_url, name = f_name, providers = f_providers, account = f_account, projects = f_projects, members = f_members, invites = f_invites }))
+end
+
+decodeProvider = function(value: unknown): Decoded<Provider>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, label = f_label }))
+end
+
+decodeAccount = function(value: unknown): Decoded<Account>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_initials = value.initials
+	if type(f_initials) ~= "string" then
+		return invalid(".initials", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_role = value.role
+	if type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name, initials = f_initials, colour = f_colour, role = f_role }))
+end
+
+decodeProject = function(value: unknown): Decoded<Project>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_slug = value.slug
+	if type(f_slug) ~= "string" then
+		return invalid(".slug", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, slug = f_slug, name = f_name }))
+end
+
+decodeMemberRow = function(value: unknown): Decoded<MemberRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_account = value.account
+	if type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_initials = value.initials
+	if type(f_initials) ~= "string" then
+		return invalid(".initials", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_email = value.email
+	if f_email ~= nil and type(f_email) ~= "string" then
+		return invalid(".email", "expected a string")
+	end
+	local f_role = value.role
+	if type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	local f_lastSeenMs = value.lastSeenMs
+	if f_lastSeenMs ~= nil and type(f_lastSeenMs) ~= "number" then
+		return invalid(".lastSeenMs", "expected a number")
+	end
+	local f_me = value.me
+	if type(f_me) ~= "boolean" then
+		return invalid(".me", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ account = f_account, name = f_name, initials = f_initials, colour = f_colour, email = f_email, role = f_role, lastSeenMs = f_lastSeenMs, me = f_me }))
+end
+
+decodeInviteRow = function(value: unknown): Decoded<InviteRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_role = value.role
+	if type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	local f_project = value.project
+	if f_project ~= nil and type(f_project) ~= "string" then
+		return invalid(".project", "expected a string")
+	end
+	local f_usesLeft = value.usesLeft
+	if type(f_usesLeft) ~= "number" then
+		return invalid(".usesLeft", "expected a number")
+	end
+	local f_expiresMs = value.expiresMs
+	if f_expiresMs ~= nil and type(f_expiresMs) ~= "number" then
+		return invalid(".expiresMs", "expected a number")
+	end
+	local f_note = value.note
+	if f_note ~= nil and type(f_note) ~= "string" then
+		return invalid(".note", "expected a string")
+	end
+	local f_createdBy = value.createdBy
+	if f_createdBy ~= nil and type(f_createdBy) ~= "string" then
+		return invalid(".createdBy", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, role = f_role, project = f_project, usesLeft = f_usesLeft, expiresMs = f_expiresMs, note = f_note, createdBy = f_createdBy }))
+end
+
+decodeInvite = function(value: unknown): Decoded<Invite>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_link = value.link
+	if type(f_link) ~= "string" then
+		return invalid(".link", "expected a string")
+	end
+	local f_server = value.server
+	if type(f_server) ~= "string" then
+		return invalid(".server", "expected a string")
+	end
+	local f_serverName = value.serverName
+	if type(f_serverName) ~= "string" then
+		return invalid(".serverName", "expected a string")
+	end
+	local f_project = value.project
+	if f_project ~= nil and type(f_project) ~= "string" then
+		return invalid(".project", "expected a string")
+	end
+	local f_role = value.role
+	if type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	local f_providers = try within(list(value.providers, decodeProvider), ".providers")
+	local f_needsProvider = value.needsProvider
+	if type(f_needsProvider) ~= "boolean" then
+		return invalid(".needsProvider", "expected a boolean")
+	end
+	local f_signedIn = value.signedIn
+	if type(f_signedIn) ~= "boolean" then
+		return invalid(".signedIn", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ link = f_link, server = f_server, serverName = f_serverName, project = f_project, role = f_role, providers = f_providers, needsProvider = f_needsProvider, signedIn = f_signedIn }))
+end
+
+decodeDeviceCode = function(value: unknown): Decoded<DeviceCode>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_server = value.server
+	if type(f_server) ~= "string" then
+		return invalid(".server", "expected a string")
+	end
+	local f_code = value.code
+	if type(f_code) ~= "string" then
+		return invalid(".code", "expected a string")
+	end
+	local f_expiresMs = value.expiresMs
+	if type(f_expiresMs) ~= "number" then
+		return invalid(".expiresMs", "expected a number")
+	end
+	return Result.ok(table.freeze({ server = f_server, code = f_code, expiresMs = f_expiresMs }))
+end
+
+decodeLive = function(value: unknown): Decoded<Live>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_server = value.server
+	if type(f_server) ~= "string" then
+		return invalid(".server", "expected a string")
+	end
+	local f_project = value.project
+	if type(f_project) ~= "string" then
+		return invalid(".project", "expected a string")
+	end
+	local f_status = value.status
+	if type(f_status) ~= "string" then
+		return invalid(".status", "expected a string")
+	end
+	local f_reason = value.reason
+	if f_reason ~= nil and type(f_reason) ~= "string" then
+		return invalid(".reason", "expected a string")
+	end
+	local f_waiting = value.waiting
+	if type(f_waiting) ~= "number" then
+		return invalid(".waiting", "expected a number")
+	end
+	local f_role = value.role
+	if f_role ~= nil and type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	local f_readOnly = value.readOnly
+	if f_readOnly ~= nil and type(f_readOnly) ~= "string" then
+		return invalid(".readOnly", "expected a string")
+	end
+	local f_locked = value.locked
+	if f_locked ~= nil and type(f_locked) ~= "string" then
+		return invalid(".locked", "expected a string")
+	end
+	local f_workspace = value.workspace
+	if type(f_workspace) ~= "string" then
+		return invalid(".workspace", "expected a string")
+	end
+	local f_people = try within(list(value.people, decodePerson), ".people")
+	local f_clashes = try within(list(value.clashes, decodeClashRow), ".clashes")
+	local f_refused = try within(texts(value.refused), ".refused")
+	return Result.ok(table.freeze({ server = f_server, project = f_project, status = f_status, reason = f_reason, waiting = f_waiting, role = f_role, readOnly = f_readOnly, locked = f_locked, workspace = f_workspace, people = f_people, clashes = f_clashes, refused = f_refused }))
+end
+
+decodePerson = function(value: unknown): Decoded<Person>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_initials = value.initials
+	if type(f_initials) ~= "string" then
+		return invalid(".initials", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_role = value.role
+	if type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	local f_agent = value.agent
+	if type(f_agent) ~= "boolean" then
+		return invalid(".agent", "expected a boolean")
+	end
+	local f_me = value.me
+	if type(f_me) ~= "boolean" then
+		return invalid(".me", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name, initials = f_initials, colour = f_colour, role = f_role, agent = f_agent, me = f_me }))
+end
+
+decodeClashRow = function(value: unknown): Decoded<ClashRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_subject = value.subject
+	if type(f_subject) ~= "string" then
+		return invalid(".subject", "expected a string")
+	end
+	local f_field = value.field
+	if type(f_field) ~= "string" then
+		return invalid(".field", "expected a string")
+	end
+	local f_mine = value.mine
+	if f_mine ~= nil and type(f_mine) ~= "string" then
+		return invalid(".mine", "expected a string")
+	end
+	local f_theirs = value.theirs
+	if f_theirs ~= nil and type(f_theirs) ~= "string" then
+		return invalid(".theirs", "expected a string")
+	end
+	local f_by = value.by
+	if type(f_by) ~= "string" then
+		return invalid(".by", "expected a string")
+	end
+	local f_timeMs = value.timeMs
+	if type(f_timeMs) ~= "number" then
+		return invalid(".timeMs", "expected a number")
+	end
+	return Result.ok(table.freeze({ index = f_index, kind = f_kind, subject = f_subject, field = f_field, mine = f_mine, theirs = f_theirs, by = f_by, timeMs = f_timeMs }))
+end
+
+decodeChanged = function(value: unknown): Decoded<Changed>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	return Result.ok(table.freeze({ revision = f_revision }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+CollaborateHost.schema = table.freeze({
+	CollaborateState = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CollaborateState>
+		return within(decodeCollaborateState(value), at)
+	end),
+	Server = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Server>
+		return within(decodeServer(value), at)
+	end),
+	Provider = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Provider>
+		return within(decodeProvider(value), at)
+	end),
+	Account = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Account>
+		return within(decodeAccount(value), at)
+	end),
+	Project = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Project>
+		return within(decodeProject(value), at)
+	end),
+	MemberRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<MemberRow>
+		return within(decodeMemberRow(value), at)
+	end),
+	InviteRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<InviteRow>
+		return within(decodeInviteRow(value), at)
+	end),
+	Invite = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Invite>
+		return within(decodeInvite(value), at)
+	end),
+	DeviceCode = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DeviceCode>
+		return within(decodeDeviceCode(value), at)
+	end),
+	Live = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Live>
+		return within(decodeLive(value), at)
+	end),
+	Person = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Person>
+		return within(decodePerson(value), at)
+	end),
+	ClashRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ClashRow>
+		return within(decodeClashRow(value), at)
+	end),
+	Changed = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Changed>
+		return within(decodeChanged(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CollaborateHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		addServer = function(url: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.addServer", { url = url })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.addServer")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		forgetServer = function(url: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.forgetServer", { url = url })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.forgetServer")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		signIn = function(url: string, provider: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.signIn", { url = url, provider = provider })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.signIn")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		signOut = function(url: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.signOut", { url = url })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.signOut")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		inspectInvite = function(link: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.inspectInvite", { link = link })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.inspectInvite")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		acceptInvite = function(name: string?, provider: string?): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.acceptInvite", { name = name, provider = provider })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.acceptInvite")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		dismissInvite = function(): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.dismissInvite", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.dismissInvite")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		refresh = function(url: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.refresh", { url = url })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.refresh")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		clone = function(url: string, project: string, parent: string?): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.clone", { url = url, project = project, parent = parent })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.clone")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		dismiss = function(): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.dismiss", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.dismiss")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		linkDevice = function(url: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.linkDevice", { url = url })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.linkDevice")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		claimDevice = function(url: string, code: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.claimDevice", { url = url, code = code })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.claimDevice")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		members = function(url: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.members", { url = url })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.members")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setRole = function(url: string, account: number, role: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.setRole", { url = url, account = account, role = role })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.setRole")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		removeMember = function(url: string, account: number): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.removeMember", { url = url, account = account })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.removeMember")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		revokeInvite = function(url: string, id: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.revokeInvite", { url = url, id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.revokeInvite")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		lock = function(reason: string?): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.lock", { reason = reason })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.lock")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		share = function(url: string, name: string): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.share", { url = url, name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.share")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		invite = function(url: string?, role: string, uses: number?, hours: number?): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.invite", { url = url, role = role, uses = uses, hours = hours })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.invite")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		resolve = function(clashes: { number }, mine: boolean): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.resolve", { clashes = clashes, mine = mine })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.resolve")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		reconnect = function(): Runtime.Result<CollaborateState, Failure>
+			local answer = transport.call("collaborate.reconnect", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CollaborateState> = within(decodeCollaborateState(answer.value), "collaborate.reconnect")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onChanged = function(scope: Runtime.Scope, handler: (Changed) -> ())
+			transport.subscribe("collaborateChanged", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Changed> = within(decodeChanged(event), "collaborateChanged")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(CollaborateHost)

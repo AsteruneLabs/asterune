@@ -1,0 +1,343 @@
+--!strict
+
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local ProfilerLooks = {}
+
+export type Category = { id: string, label: string, detail: string }
+
+export type Callee = { read kind: string, read name: string, read source: string, read line: number }
+
+local CATEGORIES: { Category } = {
+	{ id = "scripts", label = UI.mark("common.labels.scripts"), detail = UI.mark("profiler.labels.astra_events_systems_task_resumes") },
+	{ id = "physics", label = UI.mark("common.labels.physics"), detail = UI.mark("profiler.labels.world_simulation_characters_constraints") },
+	{ id = "animation", label = UI.mark("common.labels.animation"), detail = UI.mark("profiler.labels.animations_tweens_avatars") },
+	{ id = "rendering", label = UI.mark("profiler.labels.rendering"), detail = UI.mark("profiler.messages.scene_sync_render_prep_draw_calls") },
+	{ id = "ui", label = UI.mark("common.labels.interface"), detail = UI.mark("profiler.messages.gui_layout_core_ui_gui_drawing") },
+	{ id = "network", label = UI.mark("common.labels.network"), detail = UI.mark("profiler.labels.replication_remotes") },
+	{ id = "audio", label = UI.mark("common.labels.audio"), detail = UI.mark("profiler.labels.sounds_listener") },
+	{ id = "engine", label = UI.mark("common.labels.engine"), detail = UI.mark("profiler.labels.other_frame_activity") },
+	{ id = "wait", label = UI.mark("profiler.labels.present_wait"), detail = UI.mark("profiler.labels.waiting_swapchain_vsync") },
+	{ id = "idle", label = UI.mark("profiler.states.idle"), detail = UI.mark("profiler.messages.inter_frame_wait_frame_limit_vertical_sync") },
+}
+ProfilerLooks.CATEGORIES = CATEGORIES
+UI.I18n.lazy(CATEGORIES, { "label", "detail" })
+
+local BY_ID: { [string]: Category } = {}
+local INDEX: { [string]: number } = {}
+for index, category in ProfilerLooks.CATEGORIES do
+	BY_ID[category.id] = category
+	INDEX[category.id] = index
+end
+
+function ProfilerLooks.category(id: string): Category
+	return BY_ID[id] or BY_ID.engine
+end
+
+function ProfilerLooks.categoryIndex(id: string): number
+	return INDEX[id] or INDEX.engine
+end
+
+local function hex(value: string): Color
+	return Color.fromHex(value)
+end
+
+export type Palette = { id: string, label: string, colors: { [string]: Color } }
+
+local PALETTES: { Palette } = {
+	{
+		id = "vivid",
+		label = UI.mark("profiler.labels.vivid"),
+		colors = {
+			scripts = hex("#5C9DFF"),
+			physics = hex("#F59E4C"),
+			animation = hex("#B98BFF"),
+			rendering = hex("#3FD6A0"),
+			ui = hex("#F5CD4C"),
+			network = hex("#39C5DB"),
+			audio = hex("#F27FBD"),
+			engine = hex("#8B93A7"),
+			wait = hex("#4E5566"),
+			idle = hex("#2E333F"),
+		},
+	},
+	{
+		id = "accessible",
+		label = UI.mark("profiler.labels.colour_blind_safe"),
+		colors = {
+			scripts = hex("#3D8FD9"),
+			physics = hex("#E69F00"),
+			animation = hex("#CC79A7"),
+			rendering = hex("#009E73"),
+			ui = hex("#F0E442"),
+			network = hex("#56B4E9"),
+			audio = hex("#D55E00"),
+			engine = hex("#9A9A9A"),
+			wait = hex("#5A5A5A"),
+			idle = hex("#343434"),
+		},
+	},
+	{
+		id = "soft",
+		label = UI.mark("profiler.labels.soft"),
+		colors = {
+			scripts = hex("#8FB8F0"),
+			physics = hex("#F0B98A"),
+			animation = hex("#C9B0EE"),
+			rendering = hex("#93D9BF"),
+			ui = hex("#EBD68F"),
+			network = hex("#8FD0DC"),
+			audio = hex("#EDA9CB"),
+			engine = hex("#A7ADBA"),
+			wait = hex("#565C6B"),
+			idle = hex("#343844"),
+		},
+	},
+}
+ProfilerLooks.PALETTES = PALETTES
+
+local PALETTE_BY_ID: { [string]: Palette } = {}
+UI.I18n.lazy(PALETTES, { "label" })
+
+for _, palette in ProfilerLooks.PALETTES do
+	PALETTE_BY_ID[palette.id] = palette
+end
+
+function ProfilerLooks.palette(id: string?): Palette
+	return PALETTE_BY_ID[id or "vivid"] or PALETTE_BY_ID.vivid
+end
+
+function ProfilerLooks.color(palette: Palette, category: string): Color
+	return palette.colors[category] or palette.colors.engine
+end
+
+local GOOD = hex("#3FD6A0")
+local FAIR = hex("#F5CD4C")
+local POOR = hex("#F59E4C")
+local BAD = hex("#FA5252")
+
+function ProfilerLooks.heat(value: number, budget: number): Color
+	local ratio = value / math.max(budget, 1e-3)
+	if ratio <= 1.05 then
+		return GOOD
+	elseif ratio <= 1.5 then
+		return FAIR:Lerp(POOR, (ratio - 1.05) / 0.45)
+	elseif ratio <= 2 then
+		return POOR:Lerp(BAD, (ratio - 1.5) / 0.5)
+	end
+	return BAD
+end
+
+ProfilerLooks.GOOD = GOOD
+ProfilerLooks.FAIR = FAIR
+ProfilerLooks.BAD = BAD
+
+function ProfilerLooks.tone(value: number, budget: number): string
+	if value <= budget * 1.05 then
+		return "success"
+	elseif value <= budget * 1.5 then
+		return "warning"
+	end
+	return "danger"
+end
+
+function ProfilerLooks.toneColor(tone: string): Color
+	if tone == "success" then
+		return GOOD
+	elseif tone == "warning" then
+		return t.color.warning
+	elseif tone == "danger" then
+		return BAD
+	end
+	return t.color.textSoft
+end
+
+ProfilerLooks.BUDGETS = { 30, 60, 72, 90, 120, 144, 165, 240 }
+
+function ProfilerLooks.ms(value: number?): string
+	if value == nil then
+		return "–"
+	end
+	local v = value
+	if v <= 0 then
+		return tr("animation.messages.ms_ms", { ms = 0 })
+	elseif v < 0.01 then
+		return tr("profiler.messages.us_s", { us = UI.I18n.plain(v * 1000, 1) })
+	elseif v < 1 then
+		return tr("animation.messages.ms_ms", { ms = UI.I18n.plain(v, 2) })
+	elseif v < 100 then
+		return tr("animation.messages.ms_ms", { ms = UI.I18n.plain(v, 1) })
+	end
+	return tr("animation.messages.ms_ms", { ms = math.round(v) })
+end
+
+function ProfilerLooks.shortMs(value: number): string
+	if value < 1 then
+		return UI.I18n.plain(value, 2)
+	elseif value < 100 then
+		return UI.I18n.plain(value, 1)
+	end
+	return UI.I18n.plain(math.round(value), 0)
+end
+
+function ProfilerLooks.fps(frameMs: number?): string
+	if not frameMs or frameMs <= 0 then
+		return "–"
+	end
+	local fps = 1000 / frameMs
+	return if fps >= 100 then UI.I18n.plain(math.round(fps), 0) else UI.I18n.plain(fps, 1)
+end
+
+function ProfilerLooks.percent(share: number?): string
+	if share == nil then
+		return "–"
+	end
+	local value = share * 100
+	if value < 0.1 and value > 0 then
+		return "<" .. UI.I18n.percent(0.001, 1)
+	elseif value < 10 then
+		return UI.I18n.percent(share, 1)
+	end
+	return UI.I18n.percent(share, 0)
+end
+
+local function grouped(whole: number): string
+	return UI.I18n.number(math.floor(whole), 0)
+end
+
+function ProfilerLooks.count(value: number?): string
+	if value == nil then
+		return "–"
+	end
+	local v = value
+	if math.abs(v) >= 1e6 then
+		-- i18n: a count in millions, short ("1.5M")
+		return tr("profiler.messages.value_m", { value = UI.I18n.plain(v / 1e6, 1) })
+	elseif math.abs(v) >= 10000 then
+		-- i18n: a count in thousands, short ("12.5k")
+		return tr("profiler.messages.value_k", { value = UI.I18n.plain(v / 1e3, 1) })
+	end
+	if v ~= math.floor(v) then
+		return UI.I18n.plain(v, 1)
+	end
+	return grouped(v)
+		-- i18n: a count in millions, short ("1.5M")
+end
+
+		-- i18n: a count in thousands, short ("12.5k")
+function ProfilerLooks.bytes(value: number?): string
+	if value == nil then
+		return "–"
+	end
+	return UI.I18n.bytes(value)
+end
+
+function ProfilerLooks.value(unit: string, value: number?): string
+	if value == nil then
+		return "–"
+	end
+	if unit == "bytes" then
+		return ProfilerLooks.bytes(value)
+	elseif unit == "bytes/s" then
+		return tr("profiler.messages.size_s", { size = ProfilerLooks.bytes(value) })
+	elseif unit == "ms" then
+		return ProfilerLooks.ms(value)
+	elseif unit == "percent" then
+		return UI.I18n.percent(value / 100, 1)
+	elseif unit == "count/s" then
+		return tr("profiler.messages.count_s", { count = ProfilerLooks.count(value) })
+	end
+	return ProfilerLooks.count(value)
+end
+
+function ProfilerLooks.delta(value: number?, format: ((number) -> string)?, higherIsBetter: boolean?): (string, Color)
+	if value == nil then
+		return "", t.color.textSubtle
+	end
+	local v = value
+	local show: (number) -> string = format or ProfilerLooks.ms
+	local shown = show(math.abs(v))
+	if math.abs(v) < 0.005 then
+		return "±0", t.color.textSubtle
+	end
+	local worse = if higherIsBetter then v < 0 else v > 0
+	return (if v > 0 then "+" else "−") .. shown, if worse then BAD else GOOD
+end
+
+function ProfilerLooks.chunk(source: string?): (string, string)
+	local text = source or ""
+	text = string.gsub(text, "^[=@]", "")
+	local class, name = string.match(text, "^(%a+)%.(.+)$")
+	if (class == "Script" or class == "ModuleScript") and name then
+		return class, name
+	end
+	return "", text
+end
+
+function ProfilerLooks.scriptLabel(source: string?): string
+	if source == "(core scripts)" then
+		return tr("profiler.labels.core_scripts")
+	end
+	local class, name = ProfilerLooks.chunk(source)
+	if name == "" then
+		return if class == "" then tr("profiler.labels.engine") else class
+	end
+	return name
+end
+
+function ProfilerLooks.classGlyph(source: string?): (string, Color?)
+	if source == "(core scripts)" then
+		return "class/core-gui", hex("#7C8BB0")
+	end
+	local class = ProfilerLooks.chunk(source)
+	if class == "" then
+		return "class/engine", t.color.textMuted
+	end
+	return InsertCatalog.glyph(class, "code"), InsertCatalog.tint(class)
+end
+
+function ProfilerLooks.functionName(row: Callee): string
+	local kind = row.kind
+	local name = row.name
+	if kind == "core" then
+		return tr("profiler.labels.core_scripts_engine_ui")
+	elseif kind == "script" then
+		return tr("profiler.messages.script_script_body", { script = ProfilerLooks.scriptLabel(row.source) })
+	elseif kind == "native" then
+		return if name ~= "" then tr("profiler.messages.name_engine", { name = name }) else tr("profiler.labels.engine_call")
+	elseif kind == "other" then
+		return if name ~= "" then name else tr("profiler.labels.other")
+	end
+	if name == "" then
+		return tr("profiler.messages.anonymous_function_line_line", { line = if row.line > 0 then row.line else "?" })
+	end
+	return name
+end
+
+function ProfilerLooks.functionGlyph(row: Callee): (string, Color?)
+	local kind = row.kind
+	if kind == "native" then
+		return "class/engine", hex("#8B93A7")
+	elseif kind == "core" then
+		return "class/core-gui", hex("#7C8BB0")
+	elseif kind == "other" then
+		return "clock", t.color.textSubtle
+	elseif kind == "script" then
+		return ProfilerLooks.classGlyph(row.source)
+	end
+	return "class/code", hex("#9CC2FF")
+end
+
+function ProfilerLooks.where(source: string?, line: number?): string
+	local label = ProfilerLooks.scriptLabel(source)
+	if line and line > 0 then
+		return `{label}:{line}`
+	end
+	return label
+end
+
+return table.freeze(ProfilerLooks)

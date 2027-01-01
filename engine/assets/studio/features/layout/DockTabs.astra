@@ -1,0 +1,626 @@
+--!strict
+
+local Text = game:GetService("Text")
+
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+
+local AsteruneUI = require("@asterune/ui")
+local h = Astrux.h
+local t = UI.tokens
+
+local UIService = game:GetService("UI")
+local DockTabs = {}
+
+local PAD = 10
+local ICON = 14
+local ICON_GAP = 7
+local CLOSE = 18
+local CLOSE_GAP = 4
+local GAP = 2
+local INSET = 6
+local HEIGHT = 28
+local CHEVRON = 24
+
+DockTabs.INSET = INSET
+
+export type Tab = {
+	id: string,
+	label: string,
+	icon: string,
+	tint: Color?,
+	dirty: boolean?,
+	busy: boolean?,
+	closable: boolean?,
+	came: boolean?,
+}
+
+local widths: { [string]: number } = {}
+
+local function textWidth(text: string, bold: boolean): number
+	local key = `{if bold then "b" else "r"}{text}`
+	local cached = widths[key]
+	if cached then
+		return cached
+	end
+	local measured = Text:GetTextSize(
+		text,
+		t.type.body - 1,
+		if bold then t.font.medium else t.font.regular,
+		Vector2.new(1000, 0)
+	)
+	local width = math.ceil(measured.X)
+	widths[key] = width
+	return width
+end
+
+local function hasSlot(tab: Tab, open: boolean, everyClose: boolean?): boolean
+	if tab.closable == false then
+		return false
+	end
+	return open or everyClose == true
+end
+
+local function fullWidth(tab: Tab, open: boolean, everyClose: boolean?): number
+	local close = if hasSlot(tab, open, everyClose) then CLOSE_GAP + CLOSE - 4 else 0
+	return PAD + ICON + ICON_GAP + textWidth(tab.label, open) + close + PAD
+end
+
+local function compactWidth(): number
+	return PAD + ICON + PAD
+end
+
+DockTabs.fullWidth = fullWidth
+
+function DockTabs.fit(tabs: { Tab }, active: string, room: number, everyClose: boolean?): ({ [string]: number }, boolean, number)
+	local sized: { [string]: number } = {}
+	local total = 0
+	for _, tab in tabs do
+		sized[tab.id] = fullWidth(tab, tab.id == active, everyClose)
+		total += sized[tab.id] + GAP
+	end
+	if total <= room then
+		return sized, false, #tabs
+	end
+	total = 0
+	for _, tab in tabs do
+		sized[tab.id] = if tab.id == active then fullWidth(tab, true, everyClose) else compactWidth()
+		total += sized[tab.id] + GAP
+	end
+	if total <= room then
+		return sized, true, #tabs
+	end
+	local shown, used = 0, CHEVRON + GAP + sized[active] + GAP
+	for _, tab in tabs do
+		if tab.id == active then
+			shown += 1
+			continue
+		end
+		if used + sized[tab.id] + GAP <= room then
+			used += sized[tab.id] + GAP
+			shown += 1
+		else
+			sized[tab.id] = 0
+		end
+	end
+	return sized, true, shown
+end
+
+export type TabProps = {
+	key: string?,
+	tab: Tab,
+	open: boolean,
+	compact: boolean,
+	slot: boolean,
+	dim: boolean,
+	width: number,
+	lifted: boolean,
+	order: number,
+	activateOpen: boolean,
+	anchor: (Instance?) -> (),
+	bind: (Instance?) -> (),
+	onActivate: (string) -> (),
+	onClose: (string) -> (),
+	onPin: ((string) -> ())?,
+	onPress: (string, number, number) -> (),
+	onPointer: (number, number) -> (),
+	onRelease: () -> boolean,
+	onContext: (string, Instance?) -> (),
+	onMiddle: ((string) -> ())?,
+	onHint: AsteruneUI.Report,
+}
+
+type Binding = {
+	bind: (Instance?) -> (),
+	ref: (Instance?) -> (),
+}
+
+local DockTab = Astrux.component<<TabProps>>("DockTab", function(self)
+	local hostRef = Astrux.ref<<TextButton>>()
+	local labelRef = Astrux.ref<<TextLabel>>()
+	local glyphRef = Astrux.ref<<ImageLabel>>()
+	local closeRef = Astrux.ref<<GuiObject>>()
+	local dotRef = Astrux.ref<<Frame>>()
+	local pointer: "Idle" | "Held" | "Consumed" = "Idle"
+	local overTab, overClose, pressed = false, false, false
+	local refs: Binding? = nil
+
+	local function paint()
+		local props = self.props()
+		local tab = props.tab
+		local open = props.open
+		local dirty = tab.dirty == true
+		local tint = tab.tint or t.color.accentText
+		local hovered = overTab or overClose
+		local lit = hovered or pressed
+		local close = closeRef.current
+		if close then
+			close.Visible = hovered or not dirty
+			close.Opacity = if open or lit then 1 else 0.45
+		end
+		local dot = dotRef.current
+		if dot then
+			dot.Visible = dirty and not hovered
+		end
+		local host = hostRef.current
+		if host then
+			local fill = UI.fill({ hovered = hovered, pressed = pressed, disabled = false })
+			host.BackgroundColor = fill.BackgroundColor
+			host.BackgroundTransparency = if open then 1 else fill.BackgroundTransparency
+		end
+		local label = labelRef.current
+		if label then
+			label.TextColor = if open and not props.dim then t.color.text elseif open or lit then t.color.textSoft else t.color.textMuted
+		end
+		local glyph = glyphRef.current
+		if glyph then
+			glyph.ImageColor = if open then tint elseif lit then t.color.icon else t.color.textSubtle
+		end
+	end
+	self.afterDraw(paint)
+
+	return function(props: TabProps)
+		local tab = props.tab
+		local open = props.open
+		local dirty = tab.dirty == true
+		local tint = tab.tint or t.color.accentText
+		local slot = props.slot
+		local bind = props.bind
+		local binding = refs
+		if not binding or binding.bind ~= bind then
+			local anchor = props.anchor
+			binding = {
+				bind = bind,
+				ref = function(instance: Instance?)
+					hostRef.current = if instance and instance:IsA("TextButton") then instance else nil
+					anchor(instance)
+					bind(instance)
+				end,
+			}
+			refs = binding
+		end
+
+		local label = tab.label
+		local children: { Astrux.Child } = {
+			if tab.busy
+				then UI.Spinner({
+					key = "busy",
+					Name = "TabBusy",
+					size = ICON,
+					AnchorPoint = Vector2.new(0, 0.5),
+					Position = UDim2.new(0, PAD, 0.5, 0),
+				})
+				else UI.Icon({
+					key = "glyph",
+					Name = "TabIcon",
+					name = tab.icon,
+					color = if open then tint else t.color.textSubtle,
+					AnchorPoint = Vector2.new(0, 0.5),
+					Position = UDim2.new(0, PAD, 0.5, 0),
+					Size = UDim2.fromOffset(ICON, ICON),
+					[Astrux.Ref] = glyphRef,
+				}),
+		}
+		if not props.compact or open then
+			children[#children + 1] = UI.Text({
+				key = "label",
+				Name = "TabLabel",
+				Text = label,
+				TextSize = t.type.body - 1,
+				FontWeight = if open then t.font.medium else t.font.regular,
+				TextColor = if open and not props.dim then t.color.text elseif open then t.color.textSoft else t.color.textMuted,
+				Position = UDim2.fromOffset(PAD + ICON + ICON_GAP, 0),
+				Size = UDim2.new(1, -(PAD + ICON + ICON_GAP) - (if slot then CLOSE + CLOSE_GAP else 0), 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				CatchesPointer = false,
+				[Astrux.Ref] = labelRef,
+			})
+		end
+		local came = tab.came == true and props.onPin ~= nil
+		if tab.came then
+			children[#children + 1] = UI.Frame({
+				key = "came",
+				Name = "TabCame",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.new(0, PAD, 1, 0),
+				Size = UDim2.new(1, -PAD * 2, 0, 2),
+				BackgroundColor = t.color.accent,
+				BackgroundTransparency = 0.25,
+				CornerRadius = t.radius.pill,
+				CatchesPointer = false,
+			})
+		end
+		if slot then
+			children[#children + 1] = UI.IconButton({
+				key = "close",
+				Name = if came then `TabPin_{tab.id}` else `TabClose_{tab.id}`,
+				label = if came then UI.tr("shell.actions.keep_panel") else UI.tr("common.actions.close"),
+				icon = if came then "pin" else "close",
+				kind = "ghost",
+				Focusable = false,
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -(PAD - 6), 0.5, 0),
+				Size = UDim2.fromOffset(CLOSE, CLOSE),
+				iconSize = UDim2.fromOffset(12, 12),
+				Visible = not dirty,
+				Opacity = if open then 1 else 0.45,
+				[Astrux.Ref] = closeRef,
+				onState = function(state: AsteruneUI.State)
+					local over = state.hovered == true
+					if over ~= overClose then
+						overClose = over
+						paint()
+					end
+				end,
+				onActivated = function()
+					local pin = props.onPin
+					if came and pin then
+						pin(tab.id)
+					else
+						props.onClose(tab.id)
+					end
+				end,
+			})
+			if dirty then
+				children[#children + 1] = UI.Frame({
+					key = "dirty",
+					Name = "Unsaved",
+					AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, -(PAD - 6), 0.5, 0),
+					Size = UDim2.fromOffset(CLOSE, CLOSE),
+					CatchesPointer = false,
+					[Astrux.Ref] = dotRef,
+					children = {
+						UI.Frame({
+							key = "dot",
+							Name = "Dot",
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.fromScale(0.5, 0.5),
+							Size = UDim2.fromOffset(7, 7),
+							BackgroundColor = t.color.ember,
+							BackgroundTransparency = 0,
+							CornerRadius = t.radius.pill,
+							CatchesPointer = false,
+						}),
+					},
+				})
+			end
+		end
+
+		return h("TextButton", {
+			key = props.key,
+			Name = `Tab_{tab.id}`,
+			AccessibleRole = Enum.AccessibleRole.Tab,
+			AccessibleName = tab.label,
+			AccessibleSelected = open == true,
+			AccessibleDescription = if dirty then UI.tr("shell.labels.unsaved_changes") else "",
+			LayoutOrder = props.order,
+			Text = "",
+			AutoButtonColor = false,
+			Size = UDim2.fromOffset(props.width, HEIGHT),
+			BackgroundColor = t.color.surfaceHover,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			CornerRadius = t.radius.soft,
+			ClipsDescendants = true,
+			Opacity = if props.lifted then 0.35 else 1,
+			Visible = props.width > 0,
+			[Astrux.Ref] = binding.ref,
+			[Astrux.Event.PointerEntered] = function()
+				overTab = true
+				paint()
+				if props.compact and not open then
+					props.onHint({ label = label }, hostRef.current)
+				end
+			end,
+			[Astrux.Event.PointerExited] = function()
+				overTab = false
+				pressed = false
+				paint()
+				props.onHint(nil, nil)
+			end,
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				pointer = "Held"
+				pressed = true
+				paint()
+				props.onHint(nil, nil)
+				props.onPress(tab.id, x, y)
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				if pointer == "Held" then
+					props.onPointer(x, y)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				pointer = "Idle"
+				pressed = false
+				paint()
+				if props.onRelease() then
+					pointer = "Consumed"
+				end
+			end,
+			[Astrux.Event.Activated] = function()
+				if pointer == "Consumed" then
+					pointer = "Idle"
+					return
+				end
+				if not open or props.activateOpen then
+					props.onActivate(tab.id)
+				end
+			end,
+			[Astrux.Event.Focused] = function()
+				AsteruneUI.roving.focused(if open then nil else function()
+					props.onActivate(tab.id)
+				end)
+			end,
+			[Astrux.Event.ContextRequested] = function()
+				props.onContext(tab.id, hostRef.current)
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				local onMiddle = props.onMiddle
+				if input.UserInputType == Enum.UserInputType.MouseButton3 and tab.closable ~= false and onMiddle then
+					onMiddle(tab.id)
+				end
+			end,
+		}, children)
+	end
+end)
+
+type GripProps = {
+	read key: string?,
+	read stack: string,
+	read onPress: ((number, number) -> ())?,
+	read onPointer: (number, number) -> (),
+	read onRelease: () -> boolean,
+}
+
+local Grip = Astrux.component<<GripProps>>("DockTabGrip", function()
+	local held = false
+	return function(props: GripProps)
+		local onPress = props.onPress
+		return h("TextButton", {
+			key = props.key,
+			Name = `DockGrip_{props.stack}`,
+			LayoutOrder = 1000,
+			Focusable = false,
+			Text = "",
+			AutoButtonColor = false,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				held = true
+				if onPress then
+					onPress(x, y)
+				end
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				if held then
+					props.onPointer(x, y)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				held = false
+				props.onRelease()
+			end,
+		})
+	end
+end)
+
+export type Props = {
+	read key: string?,
+	read stack: string,
+	read tabs: { Tab },
+	read active: string,
+	read width: number,
+	read everyClose: boolean?,
+	read activateOpen: boolean?,
+	read dim: boolean?,
+	read lead: number?,
+	read leading: Astrux.Child,
+	read reserve: number?,
+	read trailing: Astrux.Child,
+	read rowName: string?,
+	read lifted: string?,
+	read bindTab: (string) -> (Instance?) -> (),
+	read onActivate: (string) -> (),
+	read onClose: (string) -> (),
+	read onPin: ((string) -> ())?,
+	read onMiddle: ((string) -> ())?,
+	read onPressTab: (string, number, number) -> (),
+	read onPressGrip: ((number, number) -> ())?,
+	read onPointer: (number, number) -> (),
+	read onRelease: () -> boolean,
+	read onContext: (string, Instance?) -> (),
+	read onOverflow: ({ Tab }, Instance?) -> (),
+}
+
+DockTabs.DockTabs = Astrux.component<<Props>>("DockTabs", function(self)
+	local marker = UI.Marker.scoped(self.scope, { fit = "box", ease = "responsive", stretch = true })
+	local chevronRef = Astrux.ref<<GuiObject>>()
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local hint, report = AsteruneUI.tooltipTracking(self, rootRef)
+
+	return function(props: Props)
+		local tabs = props.tabs
+		local active = props.active
+		marker.select(active)
+
+		local lead: number = props.lead or 0
+		local everyClose: boolean = props.everyClose == true
+		local room = math.max(props.width - INSET * 2 - lead - (props.reserve or 0), 0)
+		local sized, compact, shown = DockTabs.fit(tabs, active, room, everyClose)
+		local lifted: string? = props.lifted
+
+		local row: { Astrux.Child } = {
+			UI.stack({ gap = GAP, align = "center" }),
+		}
+		local hidden: { Tab } = {}
+		for order, tab in tabs do
+			local width = sized[tab.id] or 0
+			if width <= 0 then
+				hidden[#hidden + 1] = tab
+			end
+			row[#row + 1] = DockTab({
+				key = tab.id,
+				tab = tab,
+				open = tab.id == active,
+				compact = compact,
+				slot = hasSlot(tab, tab.id == active, everyClose) and (not compact or tab.id == active),
+				dim = props.dim == true,
+				activateOpen = props.activateOpen == true,
+				width = width,
+				lifted = lifted == "*" or lifted == tab.id,
+				order = order,
+				anchor = marker.anchor(tab.id),
+				bind = props.bindTab(tab.id),
+				onActivate = props.onActivate,
+				onClose = props.onClose,
+				onPin = props.onPin,
+				onPress = props.onPressTab,
+				onPointer = props.onPointer,
+				onRelease = props.onRelease,
+				onContext = props.onContext,
+				onMiddle = props.onMiddle,
+				onHint = report,
+			})
+		end
+		if shown < #tabs then
+			row[#row + 1] = UI.IconButton({
+				key = "more",
+				Name = `DockMore_{props.stack}`,
+				label = UI.tr("shell.labels.more_tabs"),
+				LayoutOrder = 999,
+				icon = "chevron-down",
+				kind = "ghost",
+				Size = UDim2.fromOffset(CHEVRON, CHEVRON),
+				iconSize = UDim2.fromOffset(12, 12),
+				[Astrux.Ref] = chevronRef,
+				onActivated = function()
+					props.onOverflow(hidden, chevronRef.current)
+				end,
+			})
+		end
+		row[#row + 1] = Grip({
+			key = "grip",
+			stack = props.stack,
+			onPress = props.onPressGrip,
+			onPointer = props.onPointer,
+			onRelease = props.onRelease,
+		})
+
+		return UI.Frame({
+			Name = "DockTabs",
+			Size = UDim2.fromScale(1, 1),
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.Tooltip({
+					key = "hint",
+					Name = "DockTabHint",
+					state = hint(),
+					ZIndex = 10,
+				}),
+				UI.Frame({
+					key = "mark",
+					Name = "DockTabMark",
+					Layout = Enum.Layout.Free,
+					Visible = false,
+					CatchesPointer = false,
+					ZIndex = 0,
+					[Astrux.Ref] = marker.ref,
+					children = {
+						UI.Frame({
+							key = "bar",
+							Name = "DockTabBar",
+							Size = UDim2.fromScale(1, 1),
+							BackgroundColor = UI.litColor(),
+							BackgroundTransparency = if lifted == active or lifted == "*" then 0.6 elseif props.dim then 0.45 else 0,
+							CornerRadius = t.radius.soft,
+							CatchesPointer = false,
+							children = { UI.lit() },
+						}),
+					},
+				}),
+				if props.leading
+					then UI.Frame({
+						key = "leading",
+						Name = "DockTabLeading",
+						Position = UDim2.fromOffset(INSET, 0),
+						Size = UDim2.new(0, lead, 1, 0),
+						ZIndex = 2,
+						children = { props.leading },
+					})
+					else nil,
+				if props.trailing
+					then UI.Frame({
+						key = "trailing",
+						Name = "DockTabTrailing",
+						AnchorPoint = Vector2.new(1, 0),
+						Position = UDim2.new(1, -INSET, 0, 0),
+						Size = UDim2.new(0, props.reserve or 0, 1, 0),
+						ZIndex = 2,
+						children = { props.trailing },
+					})
+					else nil,
+				UI.Frame({
+					key = "row",
+					Name = props.rowName or "DockTabRow",
+					AccessibleRole = Enum.AccessibleRole.TabList,
+					FocusScope = Enum.FocusScope.Group,
+					ArrowKeys = Enum.ArrowKeys.Horizontal,
+					[Astrux.Event.KeyDown] = function(key: Enum.KeyCode, modifiers: AsteruneUI.KeyModifiers): boolean
+						if key == Enum.KeyCode.Delete and not modifiers.Ctrl and not modifiers.Alt then
+							local focused = UIService.FocusedObject
+							local id = if focused then string.match(focused.Name, "^Tab_(.+)$") else nil
+							for _, tab in tabs do
+								if tab.id == id and tab.closable ~= false then
+									props.onClose(tab.id)
+									return true
+								end
+							end
+							return false
+						end
+						return AsteruneUI.roving.onKey(key, modifiers)
+					end,
+					Position = UDim2.fromOffset(INSET + lead, 0),
+					Size = UDim2.new(0, room, 1, 0),
+					ClipsDescendants = true,
+					ZIndex = 1,
+					children = { row },
+				}),
+				UI.Divider({
+					key = "edge",
+					Name = "DockTabEdge",
+					AnchorPoint = Vector2.new(0, 1),
+					Position = UDim2.fromScale(0, 1),
+					BackgroundTransparency = 0,
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(DockTabs)

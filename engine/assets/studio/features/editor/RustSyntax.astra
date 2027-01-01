@@ -1,0 +1,307 @@
+--!strict
+
+local Language = require("@studio-internal/shell/Language")
+
+local RustSyntax = {}
+
+local KEYWORDS: { [string]: boolean } = {}
+for word in string.gmatch(
+	"as async await break const continue crate dyn else enum extern fn for if impl in let loop "
+		.. "match mod move mut pub ref return static struct super trait type unsafe use where while "
+		.. "yield gen",
+	"%S+"
+) do
+	KEYWORDS[word] = true
+end
+
+local TYPES: { [string]: boolean } = {}
+for word in string.gmatch(
+	"bool char str i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64",
+	"%S+"
+) do
+	TYPES[word] = true
+end
+
+local LITERALS: { [string]: boolean } = { ["true"] = true, ["false"] = true }
+
+local SPACE, SLASH, QUOTE, APOSTROPHE, HASH, WORD, DIGIT, PUNCTUATION, OPERATOR = 1, 2, 3, 4, 5, 6, 7, 8, 9
+local CLASS: { [number]: number } = {}
+for _, b in { string.byte(" \t\r\n\v\f", 1, -1) } do
+	CLASS[b] = SPACE
+end
+for b = string.byte("a"), string.byte("z") do
+	CLASS[b] = WORD
+end
+for b = string.byte("A"), string.byte("Z") do
+	CLASS[b] = WORD
+end
+CLASS[string.byte("_")] = WORD
+for b = string.byte("0"), string.byte("9") do
+	CLASS[b] = DIGIT
+end
+for _, b in { string.byte("{}()[];,.", 1, -1) } do
+	CLASS[b] = PUNCTUATION
+end
+for _, b in { string.byte("+-*%=<>!&|^~@:?", 1, -1) } do
+	CLASS[b] = OPERATOR
+end
+CLASS[string.byte("/")] = SLASH
+CLASS[string.byte('"')] = QUOTE
+CLASS[string.byte("'")] = APOSTROPHE
+CLASS[string.byte("#")] = HASH
+local SLASH_BYTE, STAR_BYTE = string.byte("/"), string.byte("*")
+local B_BYTE, R_BYTE = string.byte("b"), string.byte("r")
+local QUOTE_BYTE, APOSTROPHE_BYTE = string.byte('"'), string.byte("'")
+local BACKSLASH_BYTE, OPEN_BRACKET_BYTE = string.byte("\\"), string.byte("[")
+
+export type Carry = { comment: number, raw: string?, string: boolean? }
+
+function RustSyntax.scan(text: string, carry: Carry?): ({ Language.HighlightToken }, Carry?)
+	local tokens: { Language.HighlightToken } = {}
+	local at = 1
+	local length = #text
+	local depth = if carry then carry.comment else 0
+	local raw: string? = if carry then carry.raw else nil
+	local inString = carry ~= nil and carry.string == true
+	local function push(from: number, to: number, kind: string)
+		if to >= from then
+			tokens[#tokens + 1] = { column = from, length = to - from + 1, kind = kind, modifiers = 0 }
+		end
+	end
+	local function finishString(from: number): boolean
+		local index = from
+		while index <= length do
+			local c = string.sub(text, index, index)
+			if c == "\\" then
+				index += 2
+			elseif c == '"' then
+				push(from, index, "string")
+				at = index + 1
+				return true
+			else
+				index += 1
+			end
+		end
+		push(from, length, "string")
+		at = length + 1
+		return false
+	end
+	while at <= length do
+		if depth > 0 then
+			local index = at
+			local start = at
+			while index <= length and depth > 0 do
+				local two = string.sub(text, index, index + 1)
+				if two == "/*" then
+					depth += 1
+					index += 2
+				elseif two == "*/" then
+					depth -= 1
+					index += 2
+				else
+					index += 1
+				end
+			end
+			push(start, index - 1, "comment")
+			at = index
+			continue
+		end
+		if raw then
+			local close = string.find(text, raw, at, true)
+			if close then
+				push(at, close + #raw - 1, "string")
+				at = close + #raw
+				raw = nil
+			else
+				push(at, length, "string")
+				return tokens, { comment = 0, raw = raw }
+			end
+			continue
+		end
+		if inString then
+			inString = false
+			if not finishString(at) then
+				return tokens, { comment = 0, string = true }
+			end
+			continue
+		end
+		local byte = string.byte(text, at)
+		local class = CLASS[byte]
+		if class == SPACE then
+			local _, stop = string.find(text, "^%s+", at)
+			at = assert(stop) + 1
+			continue
+		end
+		if class == SLASH then
+			local second = string.byte(text, at + 1)
+			if second == SLASH_BYTE then
+				local three = string.sub(text, at, at + 2)
+				local doc = (three == "///" and string.sub(text, at + 3, at + 3) ~= "/") or three == "//!"
+				push(at, length, if doc then "docComment" else "comment")
+				break
+			end
+			if second == STAR_BYTE then
+				depth = 1
+				local start = at
+				at += 2
+				while at <= length and depth > 0 do
+					local pair = string.sub(text, at, at + 1)
+					if pair == "/*" then
+						depth += 1
+						at += 2
+					elseif pair == "*/" then
+						depth -= 1
+						at += 2
+					else
+						at += 1
+					end
+				end
+				push(start, at - 1, "comment")
+				continue
+			end
+			push(at, at, "operator")
+			at += 1
+			continue
+		end
+		local c = string.char(byte)
+		if byte == B_BYTE or byte == R_BYTE then
+			local rawOpen = string.match(text, "^b?r(#*)\"", at)
+			if rawOpen then
+				local openerLength = #rawOpen + (if byte == B_BYTE then 3 else 2)
+				local closer = '"' .. rawOpen
+				local close = string.find(text, closer, at + openerLength, true)
+				if close then
+					push(at, close + #closer - 1, "string")
+					at = close + #closer
+				else
+					push(at, length, "string")
+					return tokens, { comment = 0, raw = closer }
+				end
+				continue
+			end
+		end
+		local second = string.byte(text, at + 1)
+		if class == QUOTE or (byte == B_BYTE and second == QUOTE_BYTE) then
+			local index = at + (if byte == B_BYTE then 2 else 1)
+			local closed = false
+			while index <= length do
+				local ch = string.byte(text, index)
+				if ch == BACKSLASH_BYTE then
+					index += 2
+				elseif ch == QUOTE_BYTE then
+					closed = true
+					break
+				else
+					index += 1
+				end
+			end
+			if closed then
+				push(at, index, "string")
+				at = index + 1
+				continue
+			end
+			push(at, length, "string")
+			return tokens, { comment = 0, string = true }
+		end
+		if class == APOSTROPHE or (byte == B_BYTE and second == APOSTROPHE_BYTE) then
+			local start = if byte == B_BYTE then at + 1 else at
+			local char = string.match(text, "^'\\.[^']*'", start) or string.match(text, "^'[^'\\]'", start)
+			if char then
+				push(at, start + #char - 1, "string")
+				at = start + #char
+				continue
+			end
+			local lifetime = string.match(text, "^'[%a_][%w_]*", start)
+			if lifetime and class == APOSTROPHE then
+				push(at, at + #lifetime - 1, "parameter")
+				at += #lifetime
+				continue
+			end
+		end
+		if class == HASH and (second == OPEN_BRACKET_BYTE or string.sub(text, at + 1, at + 2) == "![") then
+			local close = string.find(text, "]", at, true)
+			local stop = close or length
+			push(at, stop, "docComment")
+			at = stop + 1
+			continue
+		end
+		if class == WORD then
+			local word = string.match(text, "^[%a_][%w_]*", at) or string.sub(text, at, at)
+			local stop = at + #word - 1
+			local next = string.sub(text, stop + 1, stop + 1)
+			local after = string.match(text, "^%s*(.)", stop + 1)
+			local before = string.sub(text, at - 1, at - 1)
+			local kind: string? = nil
+			if word == "self" or word == "Self" then
+				kind = "selfName"
+			elseif KEYWORDS[word] then
+				kind = "keyword"
+			elseif LITERALS[word] then
+				kind = "literal"
+			elseif TYPES[word] then
+				kind = "type"
+			elseif next == "!" and string.sub(text, stop + 2, stop + 2) ~= "=" then
+				kind = "library"
+				stop += 1
+			elseif string.match(word, "^%u[%u%d_]+$") and #word > 1 then
+				kind = "constant"
+			elseif string.match(word, "^%u") then
+				kind = "type"
+			elseif before == "." and after == "(" then
+				kind = "method"
+			elseif before == "." then
+				kind = "field"
+			elseif after == "(" or (after == ":" and string.sub(text, stop + 1, stop + 4) == "::<") then
+				kind = "function"
+			elseif after == ":" and string.sub(text, stop + 1, stop + 2) == "::" then
+				kind = "class"
+			end
+			if kind then
+				push(at, stop, kind)
+			end
+			at = stop + 1
+			continue
+		end
+		if class == DIGIT then
+			local number = string.match(text, "^0[xX][%x_]+[iuf]?%d*", at)
+				or string.match(text, "^0[bB][01_]+[iu]?%d*", at)
+				or string.match(text, "^0[oO][0-7_]+[iu]?%d*", at)
+				or string.match(text, "^%d[%d_]*%.%d[%d_]*[eE][%+%-]?%d+[f]?%d*", at)
+				or string.match(text, "^%d[%d_]*%.%d[%d_]*[f]?%d*", at)
+				or string.match(text, "^%d[%d_]*[eE][%+%-]?%d+[f]?%d*", at)
+				or string.match(text, "^%d[%d_]*[iuf]?%d*", at)
+				or string.sub(text, at, at)
+			push(at, at + #number - 1, "number")
+			at += #number
+			continue
+		end
+		if class == PUNCTUATION then
+			push(at, at, "punctuation")
+		elseif class == OPERATOR then
+			push(at, at, "operator")
+		end
+		at += 1
+	end
+	if depth > 0 then
+		return tokens, { comment = depth }
+	end
+	return tokens, nil
+end
+
+function RustSyntax.carryKey(carry: Carry?): string
+	if carry == nil then
+		return ""
+	end
+	return `{carry.comment}|{carry.raw or ""}|{if carry.string then "s" else ""}`
+end
+
+function RustSyntax.highlight(lines: { string }): { [number]: { Language.HighlightToken } }
+	local out: { [number]: { Language.HighlightToken } } = {}
+	local carry: Carry? = nil
+	for line, text in lines do
+		out[line], carry = RustSyntax.scan(text, carry)
+	end
+	return out
+end
+
+return table.freeze(RustSyntax)

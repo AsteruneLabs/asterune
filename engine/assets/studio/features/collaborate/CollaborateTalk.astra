@@ -1,0 +1,1443 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local I18n = require("@studio-internal/i18n/I18n")
+local Desktop = require("@studio-internal/shell/Desktop")
+local Emoji = require("@studio-internal/ui/Emoji")
+local Markdown = require("@studio-internal/ui/markdown/Markdown")
+local MarkdownView = require("@studio-internal/ui/markdown/MarkdownView")
+local CollaborateLook = require("./CollaborateLook")
+local CollaborateSocial = require("./CollaborateSocial")
+
+local tr = UI.tr
+local t = UI.tokens
+
+local CollaborateTalk = {}
+
+export type Props = { read key: string?, read social: CollaborateSocial.Service }
+
+type Element = Astrux.Element
+
+local FACE = 24
+local GAP = 8
+local DRAFT_MOST = 150
+local INSET = 6
+local RUN = 5 * 60 * 1000
+local BIG_EMOJI = 32
+local MARKDOWN: MarkdownView.Options = table.freeze({
+	size = t.type.body,
+	text = function(markup: string): string
+		return Emoji.markup(markup)
+	end,
+})
+
+function CollaborateTalk.when(ms: number, nowMs: number): string
+	return CollaborateLook.when(ms, nowMs)
+end
+
+function CollaborateTalk.ago(ms: number, nowMs: number): string
+	local seconds = (nowMs - ms) / 1000
+	if seconds < 3600 then
+		return I18n.ago(math.max(0, seconds))
+	end
+	return CollaborateLook.when(ms, nowMs)
+end
+
+local function escapePattern(text: string): string
+	return (string.gsub(text, "[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"))
+end
+
+local function escapeLabel(text: string): string
+	return (string.gsub(text, "[%[%]\\]", "\\%0"))
+end
+
+local function decorate(text: string, links: { CollaborateSocial.Link }, members: { CollaborateSocial.Member }): string
+	for _, link in links do
+		text = string.gsub(text, "%f[%w]" .. escapePattern(link.subject) .. "%f[^%w]", function(): string
+			return `[{escapeLabel(link.label)}]({link.subject})`
+		end)
+	end
+	if not string.find(text, "@", 1, true) then
+		return text
+	end
+	local out: { string } = {}
+	local at = 1
+	while true do
+		local found = string.find(text, "@", at, true)
+		if not found then
+			break
+		end
+		local before = if found > 1 then string.sub(text, found - 1, found - 1) else " "
+		local best: CollaborateSocial.Member? = nil
+		if not string.match(before, "[%w_]") then
+			local rest = string.lower(string.sub(text, found + 1))
+			for _, member in members do
+				local name = string.lower(member.name)
+				local after = string.sub(rest, #name + 1, #name + 1)
+				if string.sub(rest, 1, #name) == name and not string.match(after, "[%w_]") then
+					if not best or #member.name > #best.name then
+						best = member
+					end
+				end
+			end
+		end
+		if best then
+			table.insert(out, string.sub(text, at, found - 1))
+			table.insert(out, `[@{escapeLabel(best.name)}](person:{best.account})`)
+			at = found + 1 + #best.name
+		else
+			table.insert(out, string.sub(text, at, found))
+			at = found + 1
+		end
+	end
+	table.insert(out, string.sub(text, at))
+	return table.concat(out)
+end
+
+function CollaborateTalk.prepare(text: string, links: { CollaborateSocial.Link }, members: { CollaborateSocial.Member }): string
+	local out: { string } = {}
+	local at = 1
+	while at <= #text do
+		local tick = string.find(text, "`", at, true)
+		if not tick then
+			table.insert(out, decorate(string.sub(text, at), links, members))
+			break
+		end
+		table.insert(out, decorate(string.sub(text, at, tick - 1), links, members))
+		local fence = if string.sub(text, tick, tick + 2) == "```" then "```" else "`"
+		local close = string.find(text, fence, tick + #fence, true)
+		if not close then
+			table.insert(out, string.sub(text, tick))
+			break
+		end
+		table.insert(out, string.sub(text, tick, close + #fence - 1))
+		at = close + #fence
+	end
+	return table.concat(out)
+end
+
+local function excerpt(text: string): string
+	local plain = Markdown.text(Markdown.parse(text))
+	local line = string.match(plain, "^%s*([^\n]*)") or ""
+	local length = utf8.len(line)
+	if length and length > 90 then
+		local cut = utf8.offset(line, 88) or #line
+		line = string.sub(line, 1, cut - 1) .. "…"
+	end
+	return line
+end
+
+type Laid = { document: Markdown.Document, box: MarkdownView.Box }
+
+local function layoutCache(): (source: string, width: number) -> Laid
+	local held: { [string]: Laid } = {}
+	local count = 0
+	return function(source: string, width: number): Laid
+		local key = `{width}\0{source}`
+		local laid = held[key]
+		if laid then
+			return laid
+		end
+		if count > 600 then
+			held, count = {}, 0
+		end
+		local document = Markdown.parse(source)
+		laid = { document = document, box = MarkdownView.layout(document, width, MARKDOWN) }
+		held[key] = laid
+		count += 1
+		return laid
+	end
+end
+
+local function follow(social: CollaborateSocial.Service): (href: string) -> ()
+	local outside = MarkdownView.openOutside(Desktop.openUrl)
+	return function(href: string)
+		local scheme = string.lower(string.match(href, "^(%a[%w+.-]*):") or "")
+		if scheme == "https" or scheme == "http" or scheme == "mailto" then
+			outside(href)
+		elseif scheme ~= "" then
+			social.open(href)
+		end
+	end
+end
+
+local function words(key: string, order: number, text: string, links: { CollaborateSocial.Link }, social: CollaborateSocial.Service, width: number, laid: (string, number) -> Laid): Element
+	local alone = Emoji.only(text)
+	if alone then
+		local pictures: { Element? } = {}
+		for index, entry in alone do
+			pictures[index] = Emoji.Image({ key = `emoji-{index}`, emoji = entry.emoji, size = BIG_EMOJI, order = index })
+		end
+		return CollaborateLook.row(key, order, pictures, { name = "TalkEmoji", gap = 2, height = BIG_EMOJI + 4 })
+	end
+	local drawn = laid(CollaborateTalk.prepare(text, links, social.members()), width)
+	return MarkdownView.Markdown({
+		key = key,
+		Name = "TalkMarkdown",
+		LayoutOrder = order,
+		document = drawn.document,
+		width = width,
+		laid = drawn.box,
+		onLink = follow(social),
+	})
+end
+
+local function tally(name: string, order: number, emoji: string, count: number, mine: boolean, run: () -> ()): Element
+	local entry = Emoji.find(emoji)
+	return UI.Pressable({
+		key = name,
+		Name = name,
+		LayoutOrder = order,
+		AccessibleName = if entry then `{entry.name} {count}` else `{emoji} {count}`,
+		Size = UDim2.fromOffset(0, 24),
+		AutomaticSize = Enum.AutomaticSize.X,
+		CornerRadius = t.radius.pill,
+		onActivated = run,
+		paint = function(state)
+			local hot = state.hovered or state.pressed
+			return {
+				BackgroundColor = if mine then t.color.accentSoft elseif hot then t.color.surfaceHover else t.color.surfaceRaised,
+				BackgroundTransparency = 0,
+			}
+		end,
+		deps = { mine },
+		children = {
+			UI.stack({ flow = "row", gap = 4, align = "center" }),
+			UI.inset({ left = 6, right = 8 }),
+			UI.stroke({
+				key = "edge",
+				color = if mine then t.color.accent else t.color.border,
+				opacity = if mine then 0.7 else 0.6,
+				thickness = 1,
+				align = "inside",
+			}),
+			Emoji.Image({ key = "emoji", emoji = emoji, size = 16, order = 1 }),
+			UI.Text({
+				key = "count",
+				LayoutOrder = 2,
+				Text = tostring(count),
+				TextSize = t.type.micro,
+				FontWeight = t.font.semibold,
+				TextColor = if mine then t.color.accentText else t.color.textMuted,
+				Size = UDim2.fromOffset(0, 24),
+				AutomaticSize = Enum.AutomaticSize.X,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				CatchesPointer = false,
+			}),
+		},
+	})
+end
+
+local function reactions(prefix: string, order: number, given: { CollaborateSocial.Tally }, react: (emoji: string) -> (), more: (anchor: Instance?) -> (), ref: Astrux.Ref<GuiObject>): Element?
+	if #given == 0 then
+		return nil
+	end
+	local cells: { Element? } = {}
+	for index, each in given do
+		cells[index] = tally(`{prefix}Tally_{index}`, index, each.emoji, each.count, each.mine, function()
+			react(each.emoji)
+		end)
+	end
+	cells[#cells + 1] = CollaborateLook.glyph(`{prefix}AddReaction`, 100, "reaction", tr("collaborate.social.react"), function()
+		more(ref.current)
+	end, { size = 24, ref = ref })
+	return CollaborateLook.row("reactions", order, cells, { name = `{prefix}Reactions`, wrap = true, gap = 4 })
+end
+
+local function chosenOf(given: { CollaborateSocial.Tally }): { [string]: boolean }
+	local chosen: { [string]: boolean } = {}
+	for _, each in given do
+		if each.mine then
+			chosen[each.emoji] = true
+		end
+	end
+	return chosen
+end
+
+local function hoverBar(name: string, buttons: { Element? }): Element
+	return UI.Frame({
+		key = "actions",
+		Name = name,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -4, 0, -10),
+		Size = UDim2.fromOffset(0, 30),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.soft,
+		ZIndex = 5,
+		children = {
+			UI.shadow({ key = "shadow", color = t.color.overlay, opacity = 0.35, blur = 8, spread = 0, cast = Vector2.new(0, 2) }),
+			UI.stroke({ key = "edge", color = t.color.border, opacity = 0.8, thickness = 1, align = "inside" }),
+			UI.stack({ flow = "row", gap = 0, align = "center" }),
+			UI.inset({ x = 3 }),
+			buttons,
+		},
+	})
+end
+
+export type ComposerProps = {
+	read key: string?,
+	read name: string,
+	read order: number?,
+	read social: CollaborateSocial.Service,
+	read value: string?,
+	read placeholder: string,
+	read submit: (text: string) -> boolean,
+	read draft: ((text: string) -> ())?,
+	read cancel: (() -> ())?,
+	read formatting: boolean?,
+	read focus: boolean?,
+	read replying: { read name: string, read colour: string, read text: string, read stop: () -> () }?,
+	read saving: boolean?,
+}
+
+local function suggestions(members: { CollaborateSocial.Member }, query: string): { CollaborateSocial.Member }
+	local needle = string.lower(query)
+	local found: { CollaborateSocial.Member } = {}
+	for _, member in members do
+		local name = string.lower(member.name)
+		if string.sub(name, 1, #needle) == needle or string.find(name, " " .. needle, 1, true) then
+			table.insert(found, member)
+		end
+		if #found >= 6 then
+			break
+		end
+	end
+	return found
+end
+
+local function formatButton(name: string, order: number, icon: string, label: string, run: () -> ()): Element
+	return CollaborateLook.glyph(name, order, icon, label, run, { size = 24 })
+end
+
+local function barRule(key: string, order: number): Element
+	return UI.Frame({
+		key = key,
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(1, 14),
+		BackgroundColor = t.color.border,
+		BackgroundTransparency = 0.2,
+	})
+end
+
+type Mention = { query: string, at: number }
+
+CollaborateTalk.Composer = Astrux.component<<ComposerProps>>("CollaborateTalk.Composer", function(self)
+	local box = Astrux.ref<<TextBox>>()
+	local emojiButton = Astrux.ref<<GuiObject>>()
+	local mention = self.state<<Mention?>>(nil)
+	local picked = self.state(1)
+	local typing = self.state(false)
+	local tall = self.state(24)
+	local scroller = Astrux.ref<<ScrollingFrame>>()
+	local formatBar = self.state(false)
+	local shown: { CollaborateSocial.Member } = {}
+	local focusedOnce = false
+	local focused = false
+	local pending: { selection: number, cursor: number }? = nil
+
+	local function place(b: TextBox, selection: number, cursor: number)
+		if focused then
+			b.CursorPosition = cursor
+			b.SelectionStart = selection
+			return
+		end
+		pending = { selection = selection, cursor = cursor }
+		b:CaptureFocus()
+	end
+
+	local function caret(b: TextBox): number
+		local at = b.CursorPosition
+		return if at == -1 then #b.Text + 1 else at
+	end
+
+	local function refresh()
+		local b = box.current
+		if not b then
+			return
+		end
+		local before = string.sub(b.Text, 1, caret(b) - 1)
+		local next: Mention? = nil
+		local found, _, query = string.find(before, "@([%w_%-%.]*)$")
+		if found and query and (found == 1 or string.match(string.sub(before, found - 1, found - 1), "%s") ~= nil) then
+			next = { query = query, at = found }
+		end
+		local now = mention.get()
+		if (next == nil) ~= (now == nil) or (next and now and (next.query ~= now.query or next.at ~= now.at)) then
+			mention.set(next)
+			picked.set(1)
+		end
+	end
+
+	local function wrap(left: string, right: string, inner: string?)
+		local b = box.current
+		if not b then
+			return
+		end
+		local text = b.Text
+		local at = caret(b)
+		local from, to = at, at
+		local selected = b.SelectionStart
+		if selected ~= -1 and selected ~= at then
+			from, to = math.min(selected, at), math.max(selected, at)
+		end
+		local middle = string.sub(text, from, to - 1)
+		if middle == "" then
+			middle = inner or ""
+		end
+		b.Text = string.sub(text, 1, from - 1) .. left .. middle .. right .. string.sub(text, to)
+		local start = from + #left
+		place(b, if #middle > 0 then start else -1, start + #middle)
+	end
+
+	local function prefixLines(mark: string)
+		local b = box.current
+		if not b then
+			return
+		end
+		local text = b.Text
+		local at = caret(b)
+		local lineStart = at
+		while lineStart > 1 and string.sub(text, lineStart - 1, lineStart - 1) ~= "\n" do
+			lineStart -= 1
+		end
+		b.Text = string.sub(text, 1, lineStart - 1) .. mark .. string.sub(text, lineStart)
+		place(b, -1, at + #mark)
+	end
+
+	local function insert(piece: string)
+		wrap(piece, "", "")
+	end
+
+	local function accept(member: CollaborateSocial.Member)
+		local b = box.current
+		local now = mention.get()
+		if not b or not now then
+			return
+		end
+		local text = b.Text
+		local at = caret(b)
+		local name = `@{member.name} `
+		b.Text = string.sub(text, 1, now.at - 1) .. name .. string.sub(text, at)
+		mention.set(nil)
+		place(b, -1, now.at + #name)
+	end
+
+	local function send()
+		local b = box.current
+		if not b then
+			return
+		end
+		local props = self.props()
+		if props.submit(b.Text) then
+			b.Text = ""
+			mention.set(nil)
+		end
+	end
+
+	CoreUI.LayoutReads.watch(self.scope, function()
+		local b = box.current
+		if not b then
+			return nil
+		end
+		local height = math.max(24, math.floor(b.AbsoluteSize.Y))
+		if height == tall.get() then
+			return nil
+		end
+		local frame = scroller.current
+		local follow = height > DRAFT_MOST and b.CursorPosition > #b.Text
+		return function()
+			tall.set(height)
+			if follow and frame then
+				frame.CanvasPosition = Vector2.new(0, height - DRAFT_MOST)
+			end
+		end
+	end)
+
+	CoreUI.LayoutReads.watch(self.scope, function()
+		local b = box.current
+		if focusedOnce or not b or not self.props().focus then
+			return nil
+		end
+		focusedOnce = true
+		return function()
+			pcall(function()
+				b:CaptureFocus()
+				b.CursorPosition = #b.Text + 1
+			end)
+		end
+	end)
+
+	return function(props: ComposerProps)
+		local social = props.social
+		local name = props.name
+		local now = mention.get()
+		shown = if now then suggestions(social.members(), now.query) else {}
+		local rows: { Element? } = {}
+		if props.replying then
+			local replying = props.replying
+			rows[#rows + 1] = CollaborateLook.row("replying", 1, {
+				UI.Icon({ key = "glyph", name = "reply", color = t.color.textMuted, LayoutOrder = 1, Size = UDim2.fromOffset(14, 14) }),
+				CollaborateLook.label("who", 2, tr("collaborate.social.replying_to", { name = replying.name }), "meta", { ink = CollaborateLook.colour(replying.colour) }),
+				CollaborateLook.label("what", 3, replying.text, "meta", { name = `{name}Replying`, grow = true, emoji = true }),
+				CollaborateLook.glyph(`{name}StopReply`, 4, "close", tr("common.actions.cancel"), replying.stop, { size = 20 }),
+			}, { name = `{name}ReplyLine`, gap = 6 })
+		end
+		if #shown > 0 then
+			local choices: { Element? } = {}
+			for index, member in shown do
+				local lit = index == picked.get()
+				choices[index] = UI.Pressable({
+					key = `member-{member.account}`,
+					Name = `{name}Mention_{member.account}`,
+					LayoutOrder = index,
+					AccessibleName = member.name,
+					Size = UDim2.new(1, 0, 0, 28),
+					CornerRadius = t.radius.tight,
+					onActivated = function()
+						accept(member)
+					end,
+					paint = function(state)
+						return {
+							BackgroundColor = if lit then t.color.accentSoft else t.color.surfaceHover,
+							BackgroundTransparency = if lit or state.hovered then 0 else 1,
+						}
+					end,
+					deps = { lit },
+					children = {
+						UI.stack({ flow = "row", gap = 8, align = "center" }),
+						UI.inset({ x = 6 }),
+						CollaborateLook.face("face", 1, member.name, member.colour, 20, { dot = if member.here then "here" else nil }),
+						CollaborateLook.label("name", 2, member.name, "name"),
+					},
+				})
+			end
+			rows[#rows + 1] = UI.Frame({
+				key = "mentions",
+				Name = `{name}Mentions`,
+				LayoutOrder = 2,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				BackgroundColor = t.color.surfaceRaised,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.soft,
+				children = {
+					UI.stroke({ key = "edge", color = t.color.border, opacity = 0.8, thickness = 1, align = "inside" }),
+					UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+					UI.inset({ x = 3, y = 3 }),
+					choices,
+				},
+			})
+		end
+		local ending: { Element? } = {}
+		if props.formatting then
+			ending[#ending + 1] = CollaborateLook.glyph(`{name}Emoji`, 1, "reaction", tr("collaborate.social.format_emoji"), function()
+				social.pickEmoji(emojiButton.current, nil, function(emoji: string)
+					insert(emoji)
+				end)
+			end, { size = 26, ref = emojiButton })
+			ending[#ending + 1] = CollaborateLook.glyph(`{name}Format`, 2, "text-format", tr("collaborate.social.formatting"), function()
+				formatBar.set(not formatBar.get())
+			end, { size = 26, active = formatBar.get() })
+		end
+		if not props.saving then
+			ending[#ending + 1] = CollaborateLook.glyph(`{name}Send`, 3, "send", tr("collaborate.social.send"), send, { size = 26 })
+		end
+		local ends = #ending
+		local lit = typing.get()
+		rows[#rows + 1] = UI.Well({
+			key = "well",
+			edge = UI.controlEdge({ focused = lit }),
+			hostProps = {
+				Name = `{name}Well`,
+				LayoutOrder = 3,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				CornerRadius = t.radius.soft,
+			},
+			children = {
+				UI.inset({ left = 10, right = 4, top = 4, bottom = 4 }),
+				Astrux.h("ScrollingFrame", {
+					key = "draft",
+					Name = `{name}Draft`,
+					LayoutOrder = 1,
+					Size = UDim2.new(1, -(8 + ends * 26), 0, math.min(tall.get(), DRAFT_MOST)),
+					CanvasSize = UDim2.fromOffset(0, tall.get()),
+					BackgroundTransparency = 1,
+					ScrollBarThickness = if tall.get() > DRAFT_MOST then 4 else 0,
+					[Astrux.Ref] = scroller,
+				}, {
+					Astrux.h("TextBox", {
+						key = "box",
+						Name = `{name}Box`,
+						LayoutOrder = 1,
+						Size = UDim2.new(1, -6, 0, 24),
+						AutomaticSize = Enum.AutomaticSize.Y,
+						BackgroundTransparency = 1,
+						ClearTextOnFocus = false,
+						MultiLine = true,
+						TextWrapped = true,
+						Text = props.value or "",
+						TextSize = t.type.body,
+						TextColor = t.color.text,
+						TextXAlignment = Enum.TextXAlignment.Left,
+						TextYAlignment = Enum.TextYAlignment.Center,
+						Placeholder = props.placeholder,
+						PlaceholderColor = t.color.textSubtle,
+						[Astrux.Ref] = box,
+						[Astrux.Event.Focused] = function()
+							focused = true
+							local b, wanted = box.current, pending
+							pending = nil
+							if b and wanted then
+								b.CursorPosition = wanted.cursor
+								b.SelectionStart = wanted.selection
+							end
+							typing.set(true)
+						end,
+						[Astrux.Event.FocusLost] = function()
+							focused = false
+							typing.set(false)
+						end,
+						[Astrux.Change.Text] = function(instance: TextBox)
+							local draft = self.props().draft
+							if draft then
+								draft(instance.Text)
+							end
+							refresh()
+						end,
+						[Astrux.Event.KeyDown] = function(key: Enum.KeyCode, modifiers: UI.KeyModifiers): boolean
+							if #shown > 0 then
+								if key == Enum.KeyCode.Down or key == Enum.KeyCode.Up then
+									local step = if key == Enum.KeyCode.Down then 1 else -1
+									picked.set((picked.get() - 1 + step) % #shown + 1)
+									return true
+								elseif key == Enum.KeyCode.Return or key == Enum.KeyCode.Tab then
+									local member = shown[picked.get()]
+									if member then
+										accept(member)
+									end
+									return true
+								elseif key == Enum.KeyCode.Escape then
+									mention.set(nil)
+									return true
+								end
+							end
+							if key == Enum.KeyCode.Return and not modifiers.Shift then
+								send()
+								return true
+							elseif key == Enum.KeyCode.Escape then
+								local cancel = self.props().cancel
+								if cancel then
+									cancel()
+									return true
+								end
+							elseif modifiers.Ctrl and not modifiers.Alt then
+								if key == Enum.KeyCode.B then
+									wrap("**", "**")
+									return true
+								elseif key == Enum.KeyCode.I then
+									wrap("_", "_")
+									return true
+								elseif key == Enum.KeyCode.E then
+									wrap("`", "`")
+									return true
+								end
+							end
+							return false
+						end,
+					}),
+				}),
+				if #ending > 0
+					then UI.Frame({
+						key = "ends",
+						Name = `{name}Ends`,
+						Layout = Enum.Layout.Free,
+						AnchorPoint = Vector2.new(1, 1),
+						Position = UDim2.fromScale(1, 1),
+						Size = UDim2.fromOffset(ends * 26, 26),
+						children = { UI.stack({ flow = "row", gap = 0, align = "center" }), ending },
+					})
+					else nil,
+			},
+		})
+		local showBar = props.formatting == true and formatBar.get()
+		if showBar or props.saving then
+			local tools: { Element? } = {}
+			if showBar then
+				tools = {
+					formatButton(`{name}Bold`, 1, "bold", tr("collaborate.social.format_bold"), function()
+						wrap("**", "**")
+					end),
+					formatButton(`{name}Italic`, 2, "italic", tr("collaborate.social.format_italic"), function()
+						wrap("_", "_")
+					end),
+					formatButton(`{name}Strike`, 3, "strikethrough", tr("collaborate.social.format_strike"), function()
+						wrap("~~", "~~")
+					end),
+					barRule("rule1", 4),
+					formatButton(`{name}Code`, 5, "code", tr("collaborate.social.format_code"), function()
+						wrap("`", "`")
+					end),
+					formatButton(`{name}CodeBlock`, 6, "code-block", tr("collaborate.social.format_code_block"), function()
+						wrap("```\n", "\n```")
+					end),
+					formatButton(`{name}Quote`, 7, "quote", tr("collaborate.social.format_quote"), function()
+						prefixLines("> ")
+					end),
+					formatButton(`{name}List`, 8, "list-bullets", tr("collaborate.social.format_list"), function()
+						prefixLines("- ")
+					end),
+					barRule("rule2", 9),
+					formatButton(`{name}Link`, 10, "link", tr("collaborate.social.format_link"), function()
+						local link = social.selectionLink()
+						if link then
+							insert(link .. " ")
+						else
+							wrap("[", "](https://)", tr("collaborate.social.format_link_text"))
+						end
+					end),
+					formatButton(`{name}Mention`, 11, "at", tr("collaborate.social.format_mention"), function()
+						insert("@")
+						refresh()
+					end),
+				}
+			end
+			if props.saving then
+				tools[#tools + 1] = UI.Frame({ key = "spacer", LayoutOrder = 50, Grow = 1, Size = UDim2.fromOffset(0, 1) })
+				tools[#tools + 1] = CollaborateLook.button(`{name}Cancel`, 51, tr("common.actions.cancel"), function()
+					local cancel = self.props().cancel
+					if cancel then
+						cancel()
+					end
+				end, { kind = "ghost" })
+				tools[#tools + 1] = CollaborateLook.button(`{name}Save`, 52, tr("common.actions.save"), send, { kind = "primary" })
+			end
+			rows[#rows + 1] = CollaborateLook.row("format", 4, tools, { name = `{name}Bar`, gap = 0 })
+		end
+		return UI.Frame({
+			key = props.key,
+			Name = name,
+			LayoutOrder = props.order,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = {
+				UI.stack({ flow = "column", gap = 4, align = "stretch" }),
+				rows,
+			},
+		})
+	end
+end)
+
+local function byline(order: number, name: string, colour: string, time: number, nowMs: number, extra: string?): Element
+	local when = CollaborateTalk.ago(time, nowMs)
+	return CollaborateLook.row("byline", order, {
+		CollaborateLook.label("name", 1, name, "name", { name = "TalkMessageName", ink = CollaborateLook.colour(colour) }),
+		CollaborateLook.label("time", 2, if extra then `{when} · {extra}` else when, "meta", { name = "TalkMessageTime" }),
+	}, { gap = 6, height = 18 })
+end
+
+local function dayRule(key: string, order: number, label: string): Element
+	local function line(side: string, at: number): Element
+		return UI.Frame({
+			key = side,
+			LayoutOrder = at,
+			Grow = 1,
+			Size = UDim2.fromOffset(0, 1),
+			BackgroundColor = t.color.border,
+			BackgroundTransparency = 0.3,
+		})
+	end
+	return CollaborateLook.row(key, order, {
+		line("left", 1),
+		CollaborateLook.label("day", 2, label, "meta", { name = "TalkDay" }),
+		line("right", 3),
+	}, { name = "TalkDayRule", gap = 8, height = 22 })
+end
+
+type MessageArgs = {
+	social: CollaborateSocial.Service,
+	said: CollaborateSocial.ChatRow,
+	first: boolean,
+	nowMs: number,
+	width: number,
+	hovered: boolean,
+	editing: boolean,
+	replied: CollaborateSocial.ChatRow?,
+	laid: (string, number) -> Laid,
+	hover: (id: number?) -> (),
+	ref: (id: number, what: string) -> Astrux.Ref<GuiObject>,
+}
+
+local function message(order: number, args: MessageArgs): Element
+	local social, said = args.social, args.said
+	local column: { Element? } = {}
+	if args.first then
+		column[#column + 1] = byline(1, said.name, said.colour, said.time, args.nowMs)
+	end
+	local replied = args.replied
+	if said.replyTo then
+		column[#column + 1] = CollaborateLook.row("quote", 2, {
+			UI.Icon({ key = "glyph", name = "reply", color = t.color.textSubtle, LayoutOrder = 1, Size = UDim2.fromOffset(12, 12) }),
+			CollaborateLook.label("who", 2, if replied then replied.name else "", "meta", { ink = if replied then CollaborateLook.colour(replied.colour) else nil }),
+			CollaborateLook.label("what", 3, if replied and not replied.deleted then excerpt(replied.text) else tr("collaborate.social.deleted"), "meta", { name = "TalkQuote", grow = true, emoji = true }),
+		}, { name = "TalkReplyQuote", gap = 5, height = 18 })
+	end
+	if args.editing then
+		column[#column + 1] = CollaborateTalk.Composer({
+			key = `edit-{said.id}`,
+			name = "TalkEdit",
+			order = 3,
+			social = social,
+			value = said.text,
+			placeholder = tr("collaborate.social.say"),
+			focus = true,
+			saving = true,
+			submit = function(text: string): boolean
+				return social.saveEdit(said.id, text)
+			end,
+			cancel = function()
+				social.startEdit(nil)
+			end,
+		})
+	elseif said.deleted then
+		column[#column + 1] = CollaborateLook.label("gone", 3, tr("collaborate.social.deleted"), "meta", { name = "TalkDeleted" })
+	else
+		column[#column + 1] = words("words", 3, said.text, said.links, social, args.width, args.laid)
+		if said.edited then
+			column[#column + 1] = CollaborateLook.label("edited", 4, tr("collaborate.social.edited"), "meta", { name = "TalkEdited", height = 14 })
+		end
+	end
+	local reactRef = args.ref(said.id, "react")
+	local function react(emoji: string)
+		social.reactChat(said.id, emoji)
+	end
+	local function pick(anchor: Instance?)
+		social.pickEmoji(anchor, chosenOf(said.reactions), react)
+	end
+	if not said.deleted then
+		column[#column + 1] = reactions("Talk", 5, said.reactions, react, pick, args.ref(said.id, "more"))
+	end
+	local gutter: Element
+	if args.first then
+		gutter = CollaborateLook.face("face", 1, said.name, said.colour, FACE)
+	else
+		gutter = UI.Frame({
+			key = "face",
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(FACE, 18),
+			children = {
+				if args.hovered
+					then UI.Text({
+						key = "time",
+						Name = "TalkHoverTime",
+						Text = CollaborateLook.clock(said.time),
+						TextSize = t.type.micro,
+						TextColor = t.color.textSubtle,
+						Size = UDim2.new(1, 4, 1, 0),
+						Position = UDim2.fromOffset(-2, 0),
+						TextXAlignment = Enum.TextXAlignment.Center,
+					})
+					else nil,
+			},
+		})
+	end
+	local actions: { Element? } = {}
+	if args.hovered and not args.editing and not said.deleted then
+		actions = {
+			CollaborateLook.glyph("TalkReactTo", 1, "reaction", tr("collaborate.social.react"), function()
+				pick(reactRef.current)
+			end, { size = 24, ref = reactRef }),
+			CollaborateLook.glyph("TalkReplyTo", 2, "reply", tr("collaborate.social.reply"), function()
+				social.replyTo(said.id)
+			end, { size = 24 }),
+			if said.mine
+				then CollaborateLook.glyph("TalkEditMessage", 3, "edit", tr("collaborate.social.edit"), function()
+					social.startEdit(said.id)
+				end, { size = 24 })
+				else nil,
+			if said.canDelete
+				then CollaborateLook.glyph("TalkDeleteMessage", 4, "trash", tr("collaborate.social.delete"), function()
+					social.remove(said.id)
+				end, { size = 24 })
+				else nil,
+		}
+	end
+	return UI.Frame({
+		key = `message-{said.id}`,
+		Name = `TalkMessage_{said.id}`,
+		LayoutOrder = order,
+		AccessibleName = `{said.name}: {said.text}`,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		CornerRadius = t.radius.soft,
+		BackgroundColor = if said.mentionsMe then t.color.accentSoft else t.color.surfaceHover,
+		BackgroundTransparency = if said.mentionsMe then 0.35 elseif args.hovered then 0.4 else 1,
+		[Astrux.Event.PointerEntered] = function()
+			args.hover(said.id)
+		end,
+		[Astrux.Event.PointerExited] = function()
+			args.hover(nil)
+		end,
+		children = {
+			UI.Frame({
+				key = "row",
+				Name = "TalkMessageRow",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.stack({ flow = "row", gap = GAP, align = "start" }),
+					UI.inset({ x = INSET, top = if args.first then 6 else 2, bottom = 2 }),
+					gutter,
+					CollaborateLook.column("column", 2, column, { gap = 3, grow = true }),
+				},
+			}),
+			if #actions > 0 then hoverBar("TalkMessageActions", actions) else nil,
+		},
+	})
+end
+
+local function useWidth<P>(self: Astrux.Self<P>, scroll: Astrux.Ref<ScrollingFrame>, also: (() -> (() -> ())?)?): Astrux.Cell<number>
+	local width = self.state<<number>>(0)
+	CoreUI.LayoutReads.watch(self.scope, function()
+		local view = scroll.current
+		local more = if also then also() else nil
+		local seen = if view then math.floor(view.AbsoluteSize.X) else 0
+		if seen == width.get() and not more then
+			return nil
+		end
+		return function()
+			if seen ~= width.get() and seen > 0 then
+				width.set(seen)
+			end
+			if more then
+				more()
+			end
+		end
+	end)
+	return width
+end
+
+type ChatProps = Props
+
+CollaborateTalk.Chat = Astrux.component<<ChatProps>>("CollaborateTalk.Chat", function(self)
+	local scroll = Astrux.ref<<ScrollingFrame>>()
+	local hovered = self.state<<number?>>(nil)
+	local refs: { [string]: Astrux.Ref<GuiObject> } = {}
+	local laid = layoutCache()
+	local newest = -1
+	local stick = 0
+	local width = useWidth(self, scroll, function(): (() -> ())?
+		local view = scroll.current
+		if stick <= 0 or not view then
+			return nil
+		end
+		return function()
+			stick -= 1
+			view.CanvasPosition = Vector2.new(0, 1e7)
+		end
+	end)
+	local function ref(id: number, what: string): Astrux.Ref<GuiObject>
+		local key = `{id}:{what}`
+		local held = refs[key]
+		if not held then
+			held = Astrux.ref<<GuiObject>>()
+			refs[key] = held
+		end
+		return held
+	end
+	return function(props: ChatProps)
+		local social = props.social
+		local state = social.state()
+		local nowMs = os.time() * 1000
+		local room = math.max(width.get() - CollaborateLook.PAD * 2 - INSET * 2 - FACE - GAP, 120)
+		local rows: { Element? } = {}
+		if state.more then
+			rows[#rows + 1] = CollaborateLook.button("TalkOlder", 0, tr("collaborate.social.older"), function()
+				social.older()
+			end, { kind = "ghost", width = -1, icon = "chevron-up" })
+		end
+		local byId: { [number]: CollaborateSocial.ChatRow } = {}
+		for _, said in state.chat do
+			byId[said.id] = said
+		end
+		local editing = social.editing()
+		local over = hovered.get()
+		local last: CollaborateSocial.ChatRow? = nil
+		local day = ""
+		for index, said in state.chat do
+			local thisDay = CollaborateLook.day(said.time, nowMs)
+			if thisDay ~= day then
+				day = thisDay
+				rows[#rows + 1] = dayRule(`day-{index}`, index * 2 - 1, thisDay)
+				last = nil
+			end
+			local first = last == nil or last.account ~= said.account or said.time - last.time > RUN or said.replyTo ~= nil
+			rows[#rows + 1] = message(index * 2, {
+				social = social,
+				said = said,
+				first = first,
+				nowMs = nowMs,
+				width = room,
+				hovered = over == said.id,
+				editing = editing == said.id,
+				replied = if said.replyTo then byId[said.replyTo] else nil,
+				laid = laid,
+				hover = function(id: number?)
+					if id then
+						hovered.set(id)
+					elseif hovered.get() == said.id then
+						hovered.set(nil)
+					end
+				end,
+				ref = ref,
+			})
+			last = said
+		end
+		if #state.chat == 0 then
+			rows[#rows + 1] = CollaborateLook.empty("noMessages", 1, "chat", tr("collaborate.social.no_messages"), tr("collaborate.social.no_messages_how"))
+		end
+		local id = if last then last.id else 0
+		if id ~= newest then
+			newest = id
+			stick = 4
+		end
+		if state.unread > 0 then
+			task.defer(social.markRead)
+		end
+		local replying = social.replying()
+		return CollaborateLook.page(props.key, rows, {
+			name = "CollaborateChat",
+			gap = 2,
+			scrollRef = scroll,
+			footGrows = true,
+			foot = {
+				CollaborateTalk.Composer({
+					key = `say-{social.sent()}`,
+					name = "TalkSay",
+					social = social,
+					value = social.draft(),
+					placeholder = tr("collaborate.social.say"),
+					formatting = true,
+					focus = replying ~= nil,
+					draft = social.setDraft,
+					submit = social.say,
+					cancel = if replying
+						then function()
+							social.replyTo(nil)
+						end
+						else nil,
+					replying = if replying
+						then {
+							name = replying.name,
+							colour = replying.colour,
+							text = excerpt(replying.text),
+							stop = function()
+								social.replyTo(nil)
+							end,
+						}
+						else nil,
+				}),
+			},
+		})
+	end
+end)
+
+local FILTERS: { { id: CollaborateSocial.Filter, label: string } } = {
+	{ id = "open", label = I18n.mark("collaborate.social.filter_open") },
+	{ id = "mine", label = I18n.mark("collaborate.social.filter_mine") },
+	{ id = "mentions", label = I18n.mark("collaborate.social.filter_mentions") },
+	{ id = "scene", label = I18n.mark("collaborate.social.filter_scene") },
+	{ id = "resolved", label = I18n.mark("collaborate.social.filter_resolved") },
+}
+
+type CommentArgs = {
+	social: CollaborateSocial.Service,
+	thread: CollaborateSocial.ThreadRow,
+	said: CollaborateSocial.CommentRow,
+	nowMs: number,
+	width: number,
+	hovered: boolean,
+	laid: (string, number) -> Laid,
+	hover: (id: number?) -> (),
+	ref: (id: number, what: string) -> Astrux.Ref<GuiObject>,
+}
+
+local function comment(order: number, args: CommentArgs): Element
+	local social, thread, said = args.social, args.thread, args.said
+	local editing = social.editingComment() == said.id
+	local function react(emoji: string)
+		social.react(thread.id, said.id, emoji)
+	end
+	local reactRef = args.ref(said.id, "react")
+	local function pick(anchor: Instance?)
+		social.pickEmoji(anchor, chosenOf(said.reactions), react)
+	end
+	local column: { Element? } = {
+		byline(1, said.name, said.colour, said.time, args.nowMs, if said.edited then tr("collaborate.social.edited") else nil),
+	}
+	if editing then
+		column[#column + 1] = CollaborateTalk.Composer({
+			key = `edit-{said.id}`,
+			name = "TalkCommentEdit",
+			order = 2,
+			social = social,
+			value = said.text,
+			placeholder = tr("collaborate.social.reply"),
+			focus = true,
+			saving = true,
+			submit = function(text: string): boolean
+				return social.editComment(thread.id, said.id, text)
+			end,
+			cancel = function()
+				social.startCommentEdit(nil)
+			end,
+		})
+	else
+		column[#column + 1] = words("words", 2, said.text, said.links, social, args.width, args.laid)
+	end
+	column[#column + 1] = reactions("TalkComment", 3, said.reactions, react, pick, args.ref(said.id, "more"))
+	local actions: { Element? } = {}
+	if args.hovered and not editing then
+		actions = {
+			CollaborateLook.glyph("TalkReact", 1, "reaction", tr("collaborate.social.react"), function()
+				pick(reactRef.current)
+			end, { size = 24, ref = reactRef }),
+			if said.mine
+				then CollaborateLook.glyph("TalkEditComment", 2, "edit", tr("collaborate.social.edit"), function()
+					social.startCommentEdit(said.id)
+				end, { size = 24 })
+				else nil,
+			if said.mine
+				then CollaborateLook.glyph("TalkDelete", 3, "trash", tr("collaborate.social.delete"), function()
+					social.delete(thread.id, said.id)
+				end, { size = 24 })
+				else nil,
+		}
+	end
+	return UI.Frame({
+		key = `comment-{said.id}`,
+		Name = `TalkComment_{said.id}`,
+		LayoutOrder = order,
+		AccessibleName = `{said.name}: {said.text}`,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		CornerRadius = t.radius.soft,
+		BackgroundColor = t.color.surfaceHover,
+		BackgroundTransparency = if args.hovered then 0.5 else 1,
+		[Astrux.Event.PointerEntered] = function()
+			args.hover(said.id)
+		end,
+		[Astrux.Event.PointerExited] = function()
+			if args.hovered then
+				args.hover(nil)
+			end
+		end,
+		children = {
+			UI.Frame({
+				key = "row",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.stack({ flow = "row", gap = GAP, align = "start" }),
+					UI.inset({ x = 4, y = 4 }),
+					CollaborateLook.face("face", 1, said.name, said.colour, FACE),
+					CollaborateLook.column("words", 2, column, { gap = 3, grow = true }),
+				},
+			}),
+			if #actions > 0 then hoverBar("TalkCommentActions", actions) else nil,
+		},
+	})
+end
+
+function CollaborateTalk.where(thread: CollaborateSocial.ThreadRow): string
+	if thread.orphaned then
+		return tr("collaborate.social.orphaned", { name = thread.pin.label })
+	end
+	return thread.pin.label
+end
+
+local PIN_ICONS: { [string]: string } = {
+	instance = "box",
+	point = "pin",
+	script = "code",
+	asset = "assets",
+	setting = "gear",
+	version = "class/clock-counter-clockwise",
+}
+
+type ThreadArgs = {
+	social: CollaborateSocial.Service,
+	thread: CollaborateSocial.ThreadRow,
+	nowMs: number,
+	width: number,
+	hovered: number?,
+	laid: (string, number) -> Laid,
+	hover: (id: number?) -> (),
+	ref: (id: number, what: string) -> Astrux.Ref<GuiObject>,
+}
+
+local function threadCard(order: number, args: ThreadArgs): Element
+	local social, thread = args.social, args.thread
+	local pin = thread.pin
+	local children: { Element? } = {
+		CollaborateLook.row("head", 0, {
+			UI.Pressable({
+				key = "jump",
+				Name = "TalkThreadPin",
+				LayoutOrder = 1,
+				AccessibleName = CollaborateTalk.where(thread),
+				disabled = thread.orphaned,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 0, 28),
+				CornerRadius = t.radius.tight,
+				onActivated = function()
+					social.jump(pin)
+				end,
+				paint = function(state)
+					return {
+						BackgroundColor = t.color.surfaceHover,
+						BackgroundTransparency = if state.hovered or state.pressed then 0.3 else 1,
+					}
+				end,
+				children = {
+					UI.stack({ flow = "row", gap = 6, align = "center" }),
+					UI.inset({ x = 4 }),
+					UI.Icon({
+						key = "glyph",
+						name = PIN_ICONS[pin.kind] or "pin",
+						color = if thread.resolved then t.color.success else t.color.accentText,
+						LayoutOrder = 1,
+						Size = UDim2.fromOffset(14, 14),
+					}),
+					CollaborateLook.label("on", 2, tr("collaborate.social.on_anchor"), "meta"),
+					CollaborateLook.label("where", 3, CollaborateTalk.where(thread), "name", {
+						name = "TalkThreadWhere",
+						ink = if thread.orphaned then t.color.textMuted else nil,
+					}),
+					if thread.resolved then CollaborateLook.badge("resolved", 4, tr("collaborate.social.resolved"), "success") else nil,
+				},
+			}),
+			CollaborateLook.button("TalkThreadResolve", 2, if thread.resolved then tr("collaborate.social.reopen") else tr("collaborate.social.resolve"), function()
+				social.resolve(thread.id, not thread.resolved)
+			end, { kind = "ghost", icon = if thread.resolved then "reset" else "check-circle" }),
+		}, { gap = 4 }),
+		CollaborateLook.rule("rule", 1),
+	}
+	for index, said in thread.comments do
+		children[#children + 1] = comment(1 + index, {
+			social = social,
+			thread = thread,
+			said = said,
+			nowMs = args.nowMs,
+			width = args.width,
+			hovered = args.hovered == said.id,
+			laid = args.laid,
+			hover = args.hover,
+			ref = args.ref,
+		})
+	end
+	if not thread.resolved then
+		children[#children + 1] = CollaborateTalk.Composer({
+			key = `reply-{thread.id}-{#thread.comments}`,
+			name = `TalkReply_{thread.id}`,
+			order = 1000,
+			social = social,
+			placeholder = tr("collaborate.social.reply"),
+			submit = function(text: string): boolean
+				return social.reply(thread.id, text)
+			end,
+		})
+	end
+	return CollaborateLook.card(`thread-{thread.id}`, order, children, {
+		name = `TalkThread_{thread.id}`,
+		gap = 6,
+		lit = social.focused() == thread.id,
+	})
+end
+
+local function commentRoom(width: number): number
+	return math.max(width - CollaborateLook.PAD * 4 - 8 - FACE - GAP, 120)
+end
+
+type Keep = {
+	hovered: Astrux.Cell<number?>,
+	laid: (string, number) -> Laid,
+	hover: (id: number?) -> (),
+	ref: (id: number, what: string) -> Astrux.Ref<GuiObject>,
+}
+
+local function commentKeep<P>(self: Astrux.Self<P>): Keep
+	local hovered = self.state<<number?>>(nil)
+	local refs: { [string]: Astrux.Ref<GuiObject> } = {}
+	return {
+		hovered = hovered,
+		laid = layoutCache(),
+		hover = function(id: number?)
+			hovered.set(id)
+		end,
+		ref = function(id: number, what: string): Astrux.Ref<GuiObject>
+			local key = `{id}:{what}`
+			local held = refs[key]
+			if not held then
+				held = Astrux.ref<<GuiObject>>()
+				refs[key] = held
+			end
+			return held
+		end,
+	}
+end
+
+export type ThreadProps = { read key: string?, read social: CollaborateSocial.Service, read thread: CollaborateSocial.ThreadRow }
+
+CollaborateTalk.Thread = Astrux.component<<ThreadProps>>("CollaborateTalk.Thread", function(self)
+	local scroll = Astrux.ref<<ScrollingFrame>>()
+	local width = useWidth(self, scroll)
+	local keep = commentKeep(self)
+	return function(props: ThreadProps)
+		return CollaborateLook.page(props.key, {
+			threadCard(1, {
+				social = props.social,
+				thread = props.thread,
+				nowMs = os.time() * 1000,
+				width = commentRoom(width.get()),
+				hovered = keep.hovered.get(),
+				laid = keep.laid,
+				hover = keep.hover,
+				ref = keep.ref,
+			}),
+		}, { name = "CollaborateThread", scrollRef = scroll })
+	end
+end)
+
+CollaborateTalk.Comments = Astrux.component<<Props>>("CollaborateTalk.Comments", function(self)
+	local scroll = Astrux.ref<<ScrollingFrame>>()
+	local width = useWidth(self, scroll)
+	local keep = commentKeep(self)
+	return function(props: Props)
+		local social = props.social
+		local filter = social.filter()
+		local nowMs = os.time() * 1000
+		local filters: { Element? } = {}
+		for index, each in FILTERS do
+			filters[#filters + 1] = UI.Chip({
+				key = `filter-{each.id}`,
+				label = tr(each.label),
+				selected = filter == each.id,
+				hostProps = { Name = `TalkChip_filter-{each.id}`, LayoutOrder = index },
+				onActivated = function()
+					social.setFilter(each.id)
+				end,
+			})
+		end
+		local rows: { Element? } = { CollaborateLook.row("filters", 0, filters, { wrap = true }) }
+		local starting = social.starting()
+		if starting then
+			rows[#rows + 1] = CollaborateLook.card("starting", 1, {
+				CollaborateLook.row("where", 1, {
+					UI.Icon({ key = "glyph", name = "pin", color = t.color.accentText, LayoutOrder = 1, Size = UDim2.fromOffset(14, 14) }),
+					CollaborateLook.label("words", 2, tr("collaborate.social.new_on", { name = starting.label }), "name"),
+				}, { gap = 6 }),
+				CollaborateTalk.Composer({
+					key = "start",
+					name = "TalkStart",
+					order = 2,
+					social = social,
+					placeholder = tr("collaborate.social.comment_placeholder"),
+					formatting = true,
+					focus = true,
+					submit = social.start,
+					cancel = social.cancelComment,
+				}),
+				CollaborateLook.row("cancel", 3, {
+					CollaborateLook.button("TalkStartCancel", 1, tr("common.actions.cancel"), function()
+						social.cancelComment()
+					end, { kind = "ghost" }),
+				}),
+			}, { name = "TalkStarting", lit = true, gap = 8 })
+		end
+		local threads = social.threads(filter)
+		local room = commentRoom(width.get())
+		for index, thread in threads do
+			rows[#rows + 1] = threadCard(10 + index, {
+				social = social,
+				thread = thread,
+				nowMs = nowMs,
+				width = room,
+				hovered = keep.hovered.get(),
+				laid = keep.laid,
+				hover = keep.hover,
+				ref = keep.ref,
+			})
+		end
+		if #threads == 0 and not starting then
+			rows[#rows + 1] = CollaborateLook.empty("noComments", 10, "pin", tr("collaborate.social.no_comments"), tr("collaborate.social.no_comments_how"))
+		end
+		return CollaborateLook.page(props.key, rows, {
+			name = "CollaborateComments",
+			gap = t.space.sm,
+			scrollRef = scroll,
+			foot = {
+				CollaborateLook.button("TalkNewComment", 1, tr("collaborate.social.comment_here"), function()
+					social.startComment(nil, nil)
+				end, { kind = "secondary", icon = "pin", width = -1 }),
+			},
+			footHeight = CollaborateLook.BUTTON + CollaborateLook.PAD * 2,
+		})
+	end
+end)
+
+export type PanelProps = {
+	read key: string?,
+	read collaborate: CollaboratePanelPort,
+	read social: CollaborateSocial.Service,
+	read popOut: (() -> ())?,
+}
+
+export type CollaboratePanelPort = { read chatTab: () -> string, read setChatTab: (tab: string) -> () }
+
+function CollaborateTalk.tabs(social: CollaborateSocial.Service): { CollaborateLook.Tab }
+	local open = #social.threads("open")
+	return {
+		{ id = "chat", label = tr("collaborate.social.chat"), icon = "chat", count = social.state().unread, alert = true },
+		{ id = "comments", label = tr("collaborate.social.comments"), icon = "pin", count = open },
+	}
+end
+
+function CollaborateTalk.body(social: CollaborateSocial.Service, tab: string): Element
+	return if tab == "comments"
+		then CollaborateTalk.Comments({ key = "comments", social = social })
+		else CollaborateTalk.Chat({ key = "chat", social = social })
+end
+
+CollaborateTalk.Panel = Astrux.view<<PanelProps>>("CollaborateTalk.Panel", function(props: PanelProps)
+	local social = props.social
+	local tab = props.collaborate.chatTab()
+	local popOut = props.popOut
+	local tail: { Element? } = {}
+	if popOut then
+		tail[1] = CollaborateLook.glyph("TalkPopOut", 1, "open-external", tr("collaborate.social.pop_out"), function()
+			popOut()
+		end, { size = 26 })
+	end
+	return UI.Frame({
+		key = props.key,
+		Name = "TalkPanel",
+		Size = UDim2.fromScale(1, 1),
+		children = {
+			CollaborateLook.tabs("TalkTab", CollaborateTalk.tabs(social), tab, props.collaborate.setChatTab, { tail = tail, inset = 6 }),
+			UI.Frame({
+				key = "body",
+				Name = "TalkBody",
+				Position = UDim2.fromOffset(0, CollaborateLook.TABS),
+				Size = UDim2.new(1, 0, 1, -CollaborateLook.TABS),
+				children = { CollaborateTalk.body(social, tab) },
+			}),
+		},
+	})
+end)
+
+return table.freeze(CollaborateTalk)

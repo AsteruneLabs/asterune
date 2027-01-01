@@ -1,0 +1,231 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local CoreUI = require("@asterune/ui")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Result = Runtime.Result
+
+local Commands = {}
+
+export type Source = "shortcut" | "ribbon" | "menu" | "palette" | "nativeMenu" | "toast" | "view" | "test"
+
+export type Context<T> = { read source: Source, read target: T }
+
+export type Availability = { read kind: "ready" } | { read kind: "blocked", read reason: string }
+
+export type Description = {
+	read id: string,
+	read title: string,
+	read icon: string?,
+	read shortcut: string?,
+}
+
+export type Command<T> = Description & {
+	read available: ((Context<T>) -> Availability)?,
+	read run: (Context<T>) -> (),
+}
+
+local ready: Availability = table.freeze({ kind = "ready" })
+Commands.ready = ready
+
+function Commands.blocked(reason: string): Availability
+	return table.freeze({ kind = "blocked", reason = reason })
+end
+
+type Entry = Description & {
+	read available: (source: Source, target: unknown) -> Availability,
+	read run: (source: Source, target: unknown) -> (),
+}
+
+export type Accepts<T> = (unknown) -> Runtime.Result<T, Runtime.Unit>
+
+export type Registry = {
+	read register: <T>(scope: Runtime.Scope, command: Command<T>, accepts: Accepts<T>) -> (),
+	read has: (id: string) -> boolean,
+	read title: (id: string) -> string?,
+	read describe: (id: string) -> Description?,
+	read available: (id: string, source: Source, target: unknown) -> Availability,
+	read run: (id: string, source: Source, target: unknown) -> boolean,
+	read ids: () -> { string },
+}
+
+local UNKNOWN_TARGET = I18n.mark("shell.reasons.not_this_target")
+local NO_SUCH = I18n.mark("shell.reasons.no_such_command")
+
+function Commands.registry(ran: ((id: string, source: Source) -> ())?): Registry
+	local entries: { [string]: Entry } = {}
+	local order: { string } = {}
+
+	local function register<T>(scope: Runtime.Scope, command: Command<T>, accepts: Accepts<T>)
+		assert(entries[command.id] == nil, `the command {command.id} is registered twice`)
+		local icon = command.icon
+		assert(icon == nil or CoreUI.Icons.names[icon], `the command {command.id} names no icon called {icon}`)
+		local check = command.available
+		local function context(source: Source, target: unknown): Context<T>?
+			local typed = accepts(target)
+			if not typed.ok then
+				return nil
+			end
+			return { source = source, target = typed.value }
+		end
+		entries[command.id] = table.freeze({
+			id = command.id,
+			title = command.title,
+			icon = command.icon,
+			shortcut = command.shortcut,
+			available = function(source: Source, target: unknown): Availability
+				local ctx = context(source, target)
+				if ctx == nil then
+					return Commands.blocked(UNKNOWN_TARGET)
+				end
+				return if check then check(ctx) else Commands.ready
+			end,
+			run = function(source: Source, target: unknown)
+				local ctx = context(source, target)
+				if ctx then
+					command.run(ctx)
+				end
+			end,
+		})
+		table.insert(order, command.id)
+		scope:add(function()
+			entries[command.id] = nil
+			local index = table.find(order, command.id)
+			if index then
+				table.remove(order, index)
+			end
+		end)
+	end
+
+	local function available(id: string, source: Source, target: unknown): Availability
+		local entry = entries[id]
+		if not entry then
+			return Commands.blocked(NO_SUCH)
+		end
+		return entry.available(source, target)
+	end
+
+	return table.freeze({
+		register = register,
+		has = function(id: string): boolean
+			return entries[id] ~= nil
+		end,
+		title = function(id: string): string?
+			local entry = entries[id]
+			return if entry then entry.title else nil
+		end,
+		describe = function(id: string): Description?
+			return entries[id]
+		end,
+		available = available,
+		run = function(id: string, source: Source, target: unknown): boolean
+			local entry = entries[id]
+			if not entry or available(id, source, target).kind ~= "ready" then
+				return false
+			end
+			entry.run(source, target)
+			if ran then
+				ran(id, source)
+			end
+			return true
+		end,
+		ids = function(): { string }
+			return table.clone(order)
+		end,
+	})
+end
+
+function Commands.gated(registry: Registry, on: () -> boolean, reason: string): Registry
+	local off = Commands.blocked(reason)
+	local function register<T>(scope: Runtime.Scope, command: Command<T>, accepts: Accepts<T>)
+		local check = command.available
+		registry.register(scope, {
+			id = command.id,
+			title = command.title,
+			icon = command.icon,
+			shortcut = command.shortcut,
+			available = function(context: Context<T>): Availability
+				if not on() then
+					return off
+				end
+				return if check then check(context) else ready
+			end,
+			run = command.run,
+		}, accepts)
+	end
+	return table.freeze({
+		register = register,
+		has = registry.has,
+		title = registry.title,
+		describe = registry.describe,
+		available = registry.available,
+		run = registry.run,
+		ids = registry.ids,
+	})
+end
+
+function Commands.bind<T>(
+	registry: Registry, scope: Runtime.Scope, description: Description, accepts: Accepts<T>, run: (T) -> ()
+): (T) -> ()
+	local id = description.id
+	registry.register(scope, {
+		id = id,
+		title = description.title,
+		icon = description.icon,
+		shortcut = description.shortcut,
+		available = function(): Availability
+			return Commands.ready
+		end,
+		run = function(ctx: Context<T>)
+			run(ctx.target)
+		end,
+	}, accepts)
+	return function(target: T)
+		registry.run(id, "view", target)
+	end
+end
+
+function Commands.action(
+	registry: Registry, scope: Runtime.Scope, description: Description, run: () -> (), available: (() -> Availability)?
+)
+	registry.register(scope, {
+		id = description.id,
+		title = description.title,
+		icon = description.icon,
+		shortcut = description.shortcut,
+		available = if available then function(_: Context<nil>): Availability return available() end else nil,
+		run = function(_: Context<nil>) run() end,
+	}, Commands.nothing)
+end
+
+function Commands.choice<T>(
+	registry: Registry, scope: Runtime.Scope, description: Description, schema: Runtime.Schema<T>, run: (T) -> ()
+)
+	registry.register(scope, {
+		id = description.id,
+		title = description.title,
+		icon = description.icon,
+		shortcut = description.shortcut,
+		run = function(ctx: Context<T>) run(ctx.target) end,
+	}, Commands.decoded(schema))
+end
+
+function Commands.decoded<T>(schema: Runtime.Schema<T>): Accepts<T>
+	return function(target: unknown): Runtime.Result<T, Runtime.Unit>
+		local decoded = schema.decode(target, "target")
+		if decoded.ok then
+			return Result.ok(decoded.value)
+		end
+		return Result.err(Result.unit)
+	end
+end
+
+function Commands.nothing(target: unknown): Runtime.Result<nil, Runtime.Unit>
+	if target == nil then
+		return Result.ok(nil)
+	end
+	return Result.err(Result.unit)
+end
+
+return table.freeze(Commands)

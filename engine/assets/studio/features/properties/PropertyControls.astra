@@ -1,0 +1,946 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local DropTarget = require("@studio-internal/ui/setup/DropTarget")
+local PropertyModel = require("./PropertyModel")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local MaterialPicker = require("@studio-internal/features/pickers/MaterialPicker")
+local Metrics = require("./PropertyMetrics")
+local ReferenceField = require("./ReferenceField")
+local CurveField = require("./CurveField")
+local NumberExpression = require("@studio-internal/ui/NumberExpression")
+local NumberScrub = require("@studio-internal/ui/NumberScrub")
+
+local t = UI.tokens
+
+local CONTROL = Metrics.CONTROL
+local VALUE_MAX = Metrics.VALUE_MAX
+local AXIS_LETTER = Metrics.AXIS_LETTER
+local AXES = Metrics.AXES
+local CHANNELS = Metrics.CHANNELS
+local UDIM_PARTS = Metrics.UDIM_PARTS
+local UDIM_ONE = Metrics.UDIM_ONE
+local RANGE = { "Min", "Max" }
+local LAYERS = 8
+
+local function PropertyRowsWords(entry: PropertyModel.Property): string
+	return if entry.label and entry.label ~= entry.name then entry.label else entry.name
+end
+
+local AXIS_TINT: { [string]: Color } = {
+	X = UI.axis.X,
+	Y = UI.axis.Y,
+	Z = UI.axis.Z,
+	R = UI.axis.X,
+	G = UI.axis.Y,
+	B = UI.axis.Z,
+}
+
+local PropertyControls = {}
+
+
+local MATERIAL_ROWS: { [string]: boolean } = {
+	Material = true,
+	["Renderable.Material"] = true,
+	BaseMaterial = true,
+}
+
+export type Property = PropertyModel.Property
+export type Context = PropertyModel.Context
+
+type Drag = { x: number, value: number, moved: boolean }
+type NumberInput = number | string
+
+export type AxisProps = { read key: string?, read text: string, read width: number, read color: Color, read scrub: Scrub? }
+export type NumberProps = {
+	read key: string?, read value: number?, read commit: (NumberInput) -> (), read boxName: string?,
+	read flush: boolean?, read LayoutOrder: number?, read scrub: Scrub?,
+}
+export type SwatchProps = { read key: string?, read value: unknown, read open: (Instance?) -> () }
+type MaterialProps = {
+	read key: string?, read entry: Property, read colour: Color?,
+	read open: (Instance?) -> (), read onDrop: ((DragDrop.Payload) -> ())?,
+}
+export type SuggestedProps = {
+	read key: string?, read entry: Property, read field: Astrux.Element, read onSuggest: (Property, Instance?) -> (),
+}
+export type ReadOnlyProps = { read key: string?, read entry: Property, read context: Context }
+
+export type Readout = PropertyModel.Readout
+export type Warning = PropertyModel.Warning
+export type ComponentInfo = PropertyModel.ComponentInfo
+export type Group = PropertyModel.Group
+
+local INFINITE = "\u{221e}"
+
+local function numberText(value: number?): string
+	if value == nil then
+		return INFINITE
+	end
+	if value ~= value then
+		return "0"
+	end
+	if math.abs(value) == math.huge then
+		return if value > 0 then INFINITE else `-{INFINITE}`
+	end
+	if value == math.floor(value) and math.abs(value) < 1e9 then
+		return string.format("%d", value)
+	end
+	local text = string.format("%.3f", value)
+	text = (text:gsub("0+$", ""))
+	return (text:gsub("%.$", ""))
+end
+
+local function readable(entry: Property): string
+	local value = entry.value
+	if type(value) == "table" then
+		local axes = {}
+		for index = 1, #value do
+			axes[index] = numberText(tonumber(value[index]) or 0)
+		end
+		return table.concat(axes, ", ")
+	end
+	if value == nil then
+		return INFINITE
+	end
+	if type(value) == "boolean" then
+		return if value then "true" else "false"
+	end
+	if type(value) == "number" then
+		return numberText(value)
+	end
+	return tostring(value)
+end
+
+local function infiniteText(text: string): string?
+	local trimmed = text:gsub("%s", "")
+	if trimmed == INFINITE or trimmed:lower() == "inf" then
+		return "inf"
+	end
+	if trimmed == `-{INFINITE}` or trimmed:lower() == "-inf" then
+		return "-inf"
+	end
+	return nil
+end
+
+local scrubStep = NumberScrub.step
+local rounded = NumberScrub.rounded
+export type Scrub = NumberScrub.Scrub
+
+local function scrubEvents<P>(
+	self: Astrux.Self<P>,
+	ref: Astrux.Ref<Instance>,
+	read: () -> Scrub?
+): Astrux.Props
+	local held = Astrux.ref<<Drag>>()
+	self.watch(function()
+		return read() ~= nil
+	end, function(active)
+		local host = ref.current
+		if host then
+			host:SetAttribute("Cursor", if active then "EwResize" else nil)
+		end
+	end)
+	return {
+		[Astrux.Event.Pressed] = function(x: number)
+			local now = read()
+			if now then
+				held.current = { x = x, value = now.value, moved = false }
+			end
+		end,
+		[Astrux.Event.PointerMoved] = function(x: number)
+			local drag = held.current
+			local now = read()
+			if not drag or not now then
+				return
+			end
+			local travel = x - drag.x
+			if not drag.moved and math.abs(travel) < 3 then
+				return
+			end
+			drag.moved = true
+			now.commit(NumberScrub.at(now, drag.value, travel))
+		end,
+		[Astrux.Event.Released] = function()
+			held.current = nil
+		end,
+	}
+end
+
+local function scrubber(entry: Property, context: Context): Scrub?
+	local value = tonumber(entry.value)
+	local onChange = context.onChange
+	if value == nil or value ~= value or math.abs(value) == math.huge or not onChange then
+		return nil
+	end
+	return {
+		value = value,
+		step = scrubStep(value, entry.unit == "\u{b0}"),
+		min = entry.min,
+		max = entry.max,
+		commit = function(next: number)
+			onChange(entry.name, next)
+		end,
+	}
+end
+
+local AxisLetter = Astrux.component<<AxisProps>>("PropertyControls.AxisLetter", function(self)
+	local ref = Astrux.ref<<Instance>>()
+	local scrub = scrubEvents(self, ref, function()
+		return self.props().scrub
+	end)
+
+	return function(props: AxisProps)
+		local pressable: { [unknown]: unknown } = {
+			Name = "AxisLetter",
+			Focusable = false,
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(props.width, CONTROL),
+			[Astrux.Ref] = ref,
+			paint = function()
+				return { BackgroundTransparency = 1 }
+			end,
+		}
+		if props.scrub then
+			for event, handler in scrub do
+				pressable[event] = handler
+			end
+		end
+		pressable.children = {
+			UI.Text({
+				key = "letter",
+				Name = "AxisLetterText",
+				Text = props.text,
+				TextSize = t.type.label,
+				FontMono = true,
+				TextColor = props.color,
+				Size = UDim2.fromScale(1, 1),
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				CatchesPointer = false,
+			}),
+		}
+		return UI.Pressable(pressable)
+	end
+end)
+
+local NumberField = Astrux.component<<NumberProps>>("PropertyControls.NumberField", function(self)
+	local typingState = self.state(false)
+	local wrapRef = Astrux.ref<<Frame>>()
+
+	return function(props: NumberProps)
+		local typing = typingState.get()
+		local scrubs = props.scrub ~= nil and not typing
+		local commit: (NumberInput) -> () = props.commit
+		local function boxOf(): TextBox?
+			local wrap = wrapRef.current
+			local box = if wrap then wrap:FindFirstChildWhichIsA("TextBox", true) else nil
+			return if box and box:IsA("TextBox") then box else nil
+		end
+		local function type_()
+			local box = boxOf()
+			if box then
+				box:CaptureFocus()
+			end
+		end
+		return UI.Frame({
+			Name = "NumberField",
+			LayoutOrder = props.LayoutOrder or 2,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			[Astrux.Ref] = wrapRef,
+			children = {
+				UI.Field({
+					key = "field",
+					Name = "NumberBox",
+					boxProps = {
+						Name = props.boxName,
+						[Astrux.Event.KeyDown] = function(key: Enum.KeyCode, modifiers: UI.KeyModifiers): boolean
+							local scrub = self.props().scrub
+							if not scrub or (key ~= Enum.KeyCode.Up and key ~= Enum.KeyCode.Down) or modifiers.Ctrl then
+								return false
+							end
+							local box = boxOf()
+							local from = (if box then NumberExpression.evaluate(box.Text, scrub.value) else nil) or scrub.value
+							local step = scrub.step * (if modifiers.Shift then 10 else 1)
+							local next = rounded(from + (if key == Enum.KeyCode.Up then step else -step), scrub.step)
+							if scrub.min then
+								next = math.max(next, scrub.min)
+							end
+							if scrub.max then
+								next = math.min(next, scrub.max)
+							end
+							scrub.commit(next)
+							if box then
+								box.Text = numberText(next)
+							end
+							return true
+						end,
+					},
+					value = numberText(props.value),
+					mono = true,
+					flush = props.flush,
+					commitOnBlur = true,
+					Size = UDim2.fromScale(1, 1),
+					onFocus = function()
+						typingState.set(true)
+						local box = boxOf()
+						if box then
+							pcall(function()
+								box.SelectionStart = 1
+								box.CursorPosition = #box.Text + 1
+							end)
+						end
+					end,
+					onBlur = function()
+						typingState.set(false)
+					end,
+					onSubmit = function(text: string)
+						local infinite = infiniteText(text)
+						if infinite then
+							commit(infinite)
+							return
+						end
+						local parsed = NumberExpression.evaluate(text, self.props().value)
+						if parsed then
+							commit(parsed)
+						end
+					end,
+				}),
+				if scrubs
+					then NumberScrub.Grip({
+						key = "grip",
+						scrub = function(): Scrub? return self.props().scrub end,
+						type = type_,
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+local function numberField(
+	key: string,
+	value: number?,
+	commit: (NumberInput) -> (),
+	boxName: string?,
+	flush: boolean?,
+	scrub: Scrub?
+): Astrux.Element
+	return NumberField({
+		key = key,
+		value = value,
+		commit = commit,
+		boxName = boxName,
+		flush = flush,
+		scrub = scrub,
+	})
+end
+
+local function axisFields(
+	count: number,
+	value: unknown,
+	commit: ({ NumberInput }) -> (),
+	letters: { string }?,
+	boxName: string?,
+	scrubbing: { degrees: boolean, min: number? }?
+): { Astrux.Element }
+	local axes: { number } = {}
+	if type(value) == "table" then
+		for index = 1, count do
+			axes[index] = tonumber(value[index]) or 0
+		end
+	end
+	local names: { string } = letters or AXES
+	local cells: { Astrux.Element } = { UI.stack({ gap = 0, align = "stretch" }) }
+	for index = 1, count do
+		local name = names[index] or ""
+		local axisScrub: Scrub? = if scrubbing
+			then {
+				value = axes[index] or 0,
+				step = scrubStep(axes[index] or 0, scrubbing.degrees),
+				min = scrubbing.min,
+				commit = function(value: number)
+					local next = {}
+					for axis = 1, count do
+						next[axis] = axes[axis] or 0
+					end
+					next[index] = value
+					commit(next)
+				end,
+			}
+			else nil
+		if index > 1 then
+			cells[#cells + 1] = UI.Frame({
+				key = `seam-{index}`,
+				Name = "AxisSeam",
+				LayoutOrder = index * 2 - 1,
+				Size = UDim2.new(0, 1, 1, 0),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0,
+				CatchesPointer = false,
+			})
+		end
+		cells[#cells + 1] = UI.Frame({
+			key = `axis-{index}`,
+			Name = `Axis_{name}`,
+			LayoutOrder = index * 2,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = {
+				UI.stack({ gap = 0, align = "center" }),
+				UI.inset({ left = 6 }),
+				AxisLetter({
+					key = "letter",
+					text = name,
+					color = AXIS_TINT[string.sub(name, 1, 1)] or t.color.textSubtle,
+					width = if #name > 2 then AXIS_LETTER + 16 elseif #name > 1 then AXIS_LETTER + 7 else AXIS_LETTER,
+					scrub = axisScrub,
+				}),
+				numberField("field", axes[index] or 0, function(value: NumberInput)
+					local next: { NumberInput } = {}
+					for axis = 1, count do
+						next[axis] = axes[axis] or 0
+					end
+					next[index] = value
+					commit(next)
+				end, if boxName then `{boxName}_{name}` else nil, true, axisScrub),
+			},
+		})
+	end
+	return {
+		UI.stack({ gap = 0, align = "center" }),
+		UI.Well({
+			key = "axes",
+			Name = "Axes",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			CornerRadius = t.radius.soft,
+			ClipsDescendants = true,
+			control = true,
+			children = { cells },
+		}),
+	}
+end
+
+local Swatch = Astrux.component<<SwatchProps>>("PropertyControls.Swatch", function(self)
+	local hostRef = Astrux.ref<<Instance>>()
+	local edgeRef = Astrux.ref<<Stroke>>()
+
+	return function(props: SwatchProps)
+		local value: unknown = props.value
+		local open: (Instance?) -> () = props.open
+		local channels = if type(value) == "table" then value else { 0, 0, 0 }
+		local colour = Color.fromRGB(
+			math.clamp(tonumber(channels[1]) or 0, 0, 255),
+			math.clamp(tonumber(channels[2]) or 0, 0, 255),
+			math.clamp(tonumber(channels[3]) or 0, 0, 255)
+		)
+		return UI.Pressable({
+			key = "value",
+			Name = "Swatch",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = hostRef,
+			onActivated = function()
+				open(hostRef.current)
+			end,
+			paint = function(state)
+				if state.hovered or state.pressed then
+					return UI.fill(state)
+				end
+				return { BackgroundColor = t.color.well, BackgroundTransparency = 0 }
+			end,
+			onState = function(state)
+				UI.followControlEdge(edgeRef, state)
+			end,
+			deps = { colour },
+			children = {
+				UI.controlStroke(edgeRef),
+				UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+				UI.inset({ left = 3, right = t.space.sm }),
+				UI.Frame({
+					key = "chip",
+					Name = "SwatchChip",
+					Size = UDim2.fromOffset(CONTROL - 6, CONTROL - 6),
+					BackgroundColor = colour,
+					BackgroundTransparency = 0,
+					CornerRadius = 3,
+					CatchesPointer = false,
+					children = {
+						UI.stroke({
+							key = "edge",
+							color = Color.fromHex("#000000"),
+							opacity = 0.35,
+							thickness = t.size.hairline,
+							align = "inside",
+						}),
+					},
+				}),
+				UI.Text({
+					key = "hex",
+					Name = "SwatchHex",
+					Text = string.format(
+						"#%02X%02X%02X",
+						math.round(colour.R * 255),
+						math.round(colour.G * 255),
+						math.round(colour.B * 255)
+					),
+					TextSize = t.type.caption,
+					FontMono = true,
+					TextColor = t.color.textMuted,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+end)
+
+local MaterialField = Astrux.component<<MaterialProps>>("PropertyControls.MaterialField", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local edgeRef = Astrux.ref<<Stroke>>()
+	local readLook = DropTarget.track(self, hostRef, function(props: MaterialProps, payload: DragDrop.Payload)
+		return payload.kind == "content" and payload.assetKind == "material" and props.onDrop ~= nil
+	end, function(props: MaterialProps, payload: DragDrop.Payload)
+		local drop = props.onDrop
+		if drop then
+			drop(payload)
+		end
+	end)
+
+	return function(props: MaterialProps)
+		local entry = props.entry
+		local material = tostring(entry.value)
+		local dropLook = readLook()
+		return UI.Pressable({
+			Name = "MaterialField",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = hostRef,
+			onActivated = function()
+				props.open(hostRef.current)
+			end,
+			paint = function(state)
+				if dropLook == "over" then
+					return { BackgroundColor = t.color.accentSoft, BackgroundTransparency = 0 }
+				end
+				if state.hovered or state.pressed then
+					return UI.fill(state)
+				end
+				return { BackgroundColor = t.color.well, BackgroundTransparency = 0 }
+			end,
+			onState = function(state)
+				UI.followControlEdge(edgeRef, state)
+			end,
+			deps = { material, dropLook },
+			children = {
+				UI.controlStroke(edgeRef),
+				UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+				UI.inset({ left = 2, right = t.space.sm }),
+				UI.Frame({
+					key = "ball",
+					Name = "MaterialBall",
+					Size = UDim2.fromOffset(CONTROL - 2, CONTROL - 2),
+					CatchesPointer = false,
+					children = {
+						MaterialPicker.Sphere({
+							key = "sphere",
+							material = material,
+							color = props.colour,
+							size = CONTROL - 4,
+							Position = UDim2.fromScale(0.5, 0.5),
+						}),
+					},
+				}),
+				UI.Text({
+					key = "name",
+					Name = "MaterialName",
+					LayoutOrder = 2,
+					Text = if dropLook ~= "idle" then UI.tr("materials.messages.drop_to_apply") else material,
+					TextSize = t.type.body,
+					TextColor = if dropLook ~= "idle" then t.color.accentText else t.color.text,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.Icon({
+					key = "chevron",
+					LayoutOrder = 3,
+					name = "chevron-down",
+					color = t.color.textSubtle,
+					Size = UDim2.fromOffset(10, 10),
+				}),
+			},
+		})
+	end
+end)
+
+local SuggestedField = Astrux.component<<SuggestedProps>>("PropertyControls.SuggestedField", function(self)
+	local ref = Astrux.ref<<Instance>>()
+
+	return function(props: SuggestedProps)
+		local entry = props.entry
+		return UI.Frame({
+			Name = "Value",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = {
+				UI.stack({ flow = "row", gap = 2, align = "center" }),
+				props.field,
+				UI.IconButton({
+					key = "suggest",
+					Name = `Suggest_{entry.label or entry.name}`,
+					label = UI.tr("properties.actions.use_suggestion"),
+					icon = "chevron-down",
+					kind = "ghost",
+					LayoutOrder = 2,
+					Size = UDim2.fromOffset(CONTROL, CONTROL),
+					iconSize = UDim2.fromOffset(10, 10),
+					iconColor = t.color.textSubtle,
+					[Astrux.Ref] = ref,
+					onActivated = function()
+						props.onSuggest(entry, ref.current)
+					end,
+				}),
+			},
+		})
+	end
+end)
+
+local ReadOnlyValue = Astrux.component<<ReadOnlyProps>>("PropertyControls.ReadOnlyValue", function(self)
+	local ref = Astrux.ref<<Instance>>()
+	local hintForEnter: CoreUI.TooltipHint? = nil
+	local reportForEnter: CoreUI.Report? = nil
+	local enter, leave = UI.hinting(self, function()
+		return hintForEnter, reportForEnter
+	end, ref)
+
+	return function(props: ReadOnlyProps)
+		local entry: Property = props.entry
+		local context = props.context
+		local action = entry.action
+		local onAction: ((string, string) -> ())? = context.onAction
+		local why: string? = entry.lockedBecause
+		hintForEnter = if why and why ~= ""
+			then { label = UI.tr("properties.labels.read_only"), detail = why }
+			else nil
+		reportForEnter = context.report or function() end
+		return UI.Frame({
+			Name = "Value",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			LayoutOrder = 2,
+			CatchesPointer = why ~= nil,
+			[Astrux.Ref] = ref,
+			[Astrux.Event.PointerEntered] = if why then enter else nil,
+			[Astrux.Event.PointerExited] = if why then leave else nil,
+			children = {
+				UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+				UI.Text({
+					key = "value",
+					Name = "Value",
+					LayoutOrder = 1,
+					Text = readable(entry),
+					TextSize = t.type.body,
+					TextColor = t.color.textMuted,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+				}),
+				if why
+					then UI.Icon({
+						key = "lock",
+						Name = "Locked",
+						LayoutOrder = 2,
+						name = "lock",
+						color = t.color.textSubtle,
+						Size = UDim2.fromOffset(12, 12),
+					})
+					else nil,
+				if action and onAction
+					then UI.Button({
+						key = "action",
+						Name = `Action_{action.id}`,
+						LayoutOrder = 3,
+						Text = action.label,
+						kind = "secondary",
+						TextSize = t.type.caption,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 0, CONTROL),
+						onActivated = function()
+							onAction(entry.name, action.id)
+						end,
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+local function control(entry: Property, context: Context): Astrux.Element
+	local layer: string? = context.layer
+	local onChange: ((string, unknown) -> ())? = context.onChange
+	local onPickColour: ((string, Instance?) -> ())? = context.onPickColour
+	local onPickMaterial: ((Instance?, string?) -> ())? = context.onPickMaterial
+	local colour: Color? = context.colour
+	local writable = entry.readOnly ~= true and onChange ~= nil
+	local kind = entry.kind or "text"
+	local function commit(value: unknown)
+		if onChange then
+			onChange(entry.name, value)
+		end
+	end
+
+	if kind == "ref" or kind == "content" then
+		return ReferenceField.ReferenceField({
+			key = "value",
+			entry = entry,
+			context = context,
+			writable = writable,
+		})
+	end
+
+	if not writable then
+		return ReadOnlyValue({ key = "value", entry = entry, context = context })
+	end
+	if kind == "bool" then
+		return UI.Checkbox({
+			key = "value",
+			Name = "Value",
+			AccessibleName = entry.label or entry.name,
+			state = if entry.value == true then "checked" else "unchecked",
+			onChange = commit,
+		})
+	end
+	if kind == "select" then
+		local value = entry.value
+		local select = UI.Select({
+			key = "select",
+			Name = "Value",
+			AccessibleName = entry.label or entry.name,
+			items = entry.options or {},
+			value = if type(value) == "string" then value else nil,
+			layer = layer,
+			onChange = commit,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			Grow = 1,
+		})
+		if MATERIAL_ROWS[entry.name] and onPickMaterial then
+			local surface = entry.name ~= "BaseMaterial"
+			return MaterialField({
+				key = "value",
+				entry = entry,
+				colour = colour,
+				open = function(anchor: Instance?)
+					onPickMaterial(anchor, entry.name)
+				end,
+				onDrop = if surface then context.onDropMaterial else nil,
+			})
+		end
+		return select
+	end
+	local boxName = `Field_{entry.label or entry.name}`
+	if kind == "number" then
+		return numberField("value", tonumber(entry.value), function(value: unknown)
+			if type(value) ~= "number" then
+				commit(value)
+				return
+			end
+			local clamped = value
+			if entry.min then
+				clamped = math.max(clamped, entry.min)
+			end
+			if entry.max then
+				clamped = math.min(clamped, entry.max)
+			end
+			commit(clamped)
+		end, boxName, nil, scrubber(entry, context))
+	end
+	if kind == "color" and onPickColour then
+		return Swatch({
+			key = "value",
+			value = entry.value,
+			open = function(anchor: Instance?)
+				onPickColour(entry.name, anchor)
+			end,
+		})
+	end
+	if kind == "mask" then
+		local mask = bit32.band(tonumber(entry.value) or 0, 0xFFFFFFFF)
+		local cells: { Astrux.Element } = { UI.stack({ gap = 0, align = "stretch" }) }
+		for layer = 1, LAYERS do
+			local bit = bit32.lshift(1, layer - 1)
+			local on = bit32.band(mask, bit) ~= 0
+			if layer > 1 then
+				cells[#cells + 1] = UI.Frame({
+					key = `seam-{layer}`,
+					LayoutOrder = layer * 2 - 1,
+					Size = UDim2.new(0, 1, 1, 0),
+					BackgroundColor = t.color.border,
+					BackgroundTransparency = 0,
+					CatchesPointer = false,
+				})
+			end
+			cells[#cells + 1] = UI.Pressable({
+				key = `layer-{layer}`,
+				Name = `Layer_{layer}`,
+				LayoutOrder = layer * 2,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				onActivated = function()
+					local next = bit32.bxor(mask, bit)
+					commit(if next >= 0x80000000 then next - 0x100000000 else next)
+				end,
+				paint = function(state)
+					if on then
+						return {
+							BackgroundColor = t.color.accent,
+							BackgroundTransparency = if state.hovered then 0.15 else 0.3,
+						}
+					end
+					if state.hovered or state.pressed then
+						return UI.fill(state)
+					end
+					return { BackgroundTransparency = 1 }
+				end,
+				deps = { on },
+				children = {
+					UI.Text({
+						key = "number",
+						Text = tostring(layer),
+						TextSize = t.type.caption,
+						FontMono = true,
+						TextColor = if on then t.color.text else t.color.textSubtle,
+						Size = UDim2.fromScale(1, 1),
+						TextXAlignment = Enum.TextXAlignment.Center,
+						TextYAlignment = Enum.TextYAlignment.Center,
+						CatchesPointer = false,
+					}),
+				},
+			})
+		end
+		return UI.Well({
+			key = "value",
+			Name = "LayerMask",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			CornerRadius = t.radius.soft,
+			ClipsDescendants = true,
+			control = true,
+			children = { cells },
+		})
+	end
+	if kind == "range" then
+		return UI.Frame({
+			key = "value",
+			Name = "Value",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = {
+				axisFields(2, entry.value or { 0, 0 }, commit, RANGE, boxName, {
+				degrees = string.find(entry.name, "Rot", 1, true) ~= nil,
+			}),
+			},
+		})
+	end
+	if kind == "numberSequence" or kind == "colorSequence" then
+		return CurveField.Field({
+			key = "value",
+			entry = entry,
+			open = function(anchor: Instance?)
+				local host: string = layer or UI.popoverLayer
+				UI.openPopover(host, {
+					anchor = anchor,
+					size = CurveField.size(kind, entry.value),
+					placement = "below",
+					alignEnd = true,
+					render = function()
+						return CurveField.Editor({
+							kind = kind,
+							value = entry.value,
+							subject = UI.tr("properties.curves.edit", { property = PropertyRowsWords(entry) }),
+							onCommit = commit,
+							onDismiss = function()
+								UI.closePopover(host)
+							end,
+						})
+					end,
+				})
+			end,
+		})
+	end
+	if kind == "udim" then
+		return UI.Frame({
+			key = "value",
+			Name = "Value",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = { axisFields(2, entry.value or { 0, 0 }, commit, UDIM_ONE, boxName) },
+		})
+	end
+	if kind == "udim2" then
+		return UI.Frame({
+			key = "value",
+			Name = "Value",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = { axisFields(4, entry.value or { 0, 0, 0, 0 }, commit, UDIM_PARTS, boxName) },
+		})
+	end
+	if kind == "vector3" or kind == "color" or kind == "vector2" then
+		return UI.Frame({
+			key = "value",
+			Name = "Value",
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = {
+				axisFields(
+				if kind == "vector2" then 2 else 3,
+				entry.value or { 0, 0, 0 },
+				commit,
+				if kind == "color" then CHANNELS else nil,
+				boxName,
+				if kind == "color"
+					then nil
+					else {
+						degrees = entry.unit == "\u{b0}" or string.find(entry.name, "Rotation", 1, true) ~= nil,
+						min = if string.find(entry.name, "Size", 1, true) then 0.05 else nil,
+					}
+			),
+			},
+		})
+	end
+	local field = UI.Field({
+		key = "value",
+		Name = "Value",
+		LayoutOrder = 1,
+		boxProps = { Name = boxName },
+		value = tostring(entry.value),
+		commitOnBlur = true,
+		Size = UDim2.new(0, 0, 0, CONTROL),
+		Grow = 1,
+		onSubmit = commit,
+	})
+	local suggestions: { string }? = entry.suggestions
+	local onSuggest: ((Property, Instance?) -> ())? = context.onSuggest
+	if not suggestions or #suggestions == 0 or not onSuggest then
+		return field
+	end
+	return SuggestedField({ key = "value", field = field, entry = entry, onSuggest = onSuggest })
+end
+
+PropertyControls.numberText = numberText
+PropertyControls.scrubber = scrubber
+PropertyControls.readable = readable
+PropertyControls.control = control
+
+return table.freeze(PropertyControls)

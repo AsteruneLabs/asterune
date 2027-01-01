@@ -1,0 +1,197 @@
+--!strict
+
+local Studio = require("@studio")
+local UI = require("@studio/ui")
+local Arrange = require("@self/Arrange")
+
+type Axis = Arrange.Axis
+
+return function(plugin: Studio.Plugin)
+	local subscriptions = plugin:scope("observations")
+	local defaultAxis: Axis = "X"
+	local axis: Axis = plugin.settings:get("axis", defaultAxis)
+	local gap: number = plugin.settings:get("gap", 2)
+
+	local parts: { Studio.Instance } = {}
+	local boxes: { Arrange.Box } = {}
+	local function refresh()
+		parts, boxes = {}, {}
+		local selected = plugin.selection:get()
+		if not selected.ok then
+			plugin:notify(Studio.documentErrorMessage(selected.error), { tone = "error" })
+			return
+		end
+		for _, instance in selected.value do
+			local geometry = instance.Geometry
+			local size = if geometry then geometry.Size else nil
+			if not size then
+				continue
+			end
+			local position = instance.Position
+			if position then
+				table.insert(parts, instance)
+				table.insert(boxes, { position = position, size = size })
+			end
+		end
+	end
+	refresh()
+	assert(plugin.selection.changed:subscribe(subscriptions, refresh).ok)
+	assert(plugin.document.changed:subscribe(subscriptions, refresh).ok)
+
+	local function place(label: string, positions: { Vector3 }, merge: boolean?)
+		local edited = plugin.document:edit(label, function(edit)
+			for index, part in parts do
+				edit:set(part, { Position = positions[index] })
+			end
+		end, { merge = merge })
+		if not edited.ok then
+			plugin:notify(Studio.documentErrorMessage(edited.error), { tone = "error" })
+		end
+	end
+
+	local function align(edge: string)
+		if #parts < 2 then
+			plugin:notify("Select two Objects or more to align", { tone = "warning" })
+			return
+		end
+		place(`Align {edge} on {axis}`, Arrange.align(boxes, axis, edge))
+	end
+
+	local function space()
+		if #parts < 2 then
+			plugin:notify("Select two Objects or more to space", { tone = "warning" })
+			return
+		end
+		place(`Space on {axis}`, Arrange.space(boxes, axis, gap))
+	end
+
+	local alignCenter = plugin:command({
+		id = "align-center",
+		title = "Align selection to its centre",
+		label = "Align",
+		icon = "class/arrows-in-line-vertical",
+		shortcut = "Ctrl+Alt+A",
+		when = "selection",
+		run = function()
+			align("center")
+		end,
+	})
+	local spaceEvenly = plugin:command({
+		id = "space",
+		title = "Space selection evenly",
+		label = "Space",
+		icon = "class/arrows-horizontal",
+		shortcut = "Ctrl+Alt+S",
+		when = "selection",
+		run = space,
+	})
+
+	local panel = plugin:dock({
+		id = "align",
+		title = "Align",
+		icon = "class/arrows-in-line-vertical",
+		side = "right",
+		render = UI.component(function(self)
+			local selection = self.selection()
+			local savedAxis = self.setting("axis", axis)
+			local savedGap = self.setting("gap", gap)
+			return function()
+				local chosen, spacing = savedAxis.get(), savedGap.get()
+				axis, gap = chosen, spacing
+				local count = 0
+				for _, instance in selection() do
+					if instance.Geometry then
+						count += 1
+					end
+				end
+				return UI.Scroll({
+					padding = 12,
+					gap = 12,
+					UI.Heading({ text = "Align", icon = "class/arrows-in-line-vertical", detail = `{count} Objects` }),
+					count < 2 and UI.Callout({
+						tone = "info",
+						text = "Select two Objects or more. Drag the green handle in the viewport to space them.",
+					}),
+					UI.Section({
+						title = "Axis",
+						UI.Segmented({ value = chosen, options = { "X", "Y", "Z" }, onChange = function(nextAxis: string)
+								if nextAxis == "X" or nextAxis == "Y" or nextAxis == "Z" then
+									savedAxis.set(nextAxis)
+								end
+							end }),
+					}),
+					UI.Section({
+						title = "Line up",
+						UI.Row({
+							UI.Button({ label = "Min", grow = true, disabled = count < 2, onClick = function() align("min") end }),
+							UI.Button({ label = "Centre", grow = true, disabled = count < 2, onClick = function() align("center") end }),
+							UI.Button({ label = "Max", grow = true, disabled = count < 2, onClick = function() align("max") end }),
+						}),
+					}),
+					UI.Section({
+						title = "Space out",
+						UI.Slider({ label = "Gap", value = spacing, min = 0, max = 32, step = 0.5, unit = "m", onChange = savedGap.set }),
+						UI.Button({ label = "Space evenly", icon = "class/arrows-horizontal", kind = "primary", disabled = count < 2, onClick = space }),
+					}),
+				})
+			end
+		end),
+	})
+
+	plugin:ribbon({
+		group = "Align",
+		items = {
+			alignCenter,
+			spaceEvenly,
+			{
+				label = "Panel",
+				icon = "panel-left",
+				size = "small",
+				run = function()
+					panel:toggle()
+				end,
+				active = function()
+					return panel:isOpen()
+				end,
+			},
+		},
+	})
+
+	local dragFrom: { Arrange.Box }? = nil
+	plugin:gizmo({
+		id = "bounds",
+		visible = function()
+			return #parts >= 2
+		end,
+		draw = function(draw)
+			local low, high = Arrange.bounds(boxes)
+			local centre, size = (low + high) / 2, high - low
+			draw:box(centre, size, { color = Color.fromRGB(255, 196, 64), thickness = 1.5, transparency = 0.2 })
+			local unit = Arrange.unit(axis)
+			local tip = centre + unit * (size:Dot(unit) / 2 + 2)
+			draw:line(centre, tip, { color = Color.fromRGB(120, 255, 160), thickness = 2 })
+			draw:label(tip + Vector3.new(0, 1.5, 0), `gap {gap}`, { color = Color.fromRGB(120, 255, 160) })
+			draw:handle("gap", {
+				position = tip,
+				axis = unit,
+				color = Color.fromRGB(120, 255, 160),
+				onPress = function()
+					dragFrom = table.clone(boxes)
+				end,
+				onDrag = function(event)
+					local from = dragFrom
+					if not from then
+						return
+					end
+					local stretch = event.delta:Dot(unit) / math.max(#from - 1, 1)
+					gap = math.max(0, math.floor((plugin.settings:get("gap", 2) + stretch) * 2 + 0.5) / 2)
+					place(`Space on {axis}`, Arrange.space(from, axis, gap), true)
+				end,
+				onRelease = function()
+					dragFrom = nil
+					plugin.settings:set("gap", gap)
+				end,
+			})
+		end,
+	})
+end

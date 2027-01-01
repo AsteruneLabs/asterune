@@ -1,0 +1,557 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Subject = require("@studio-internal/shell/Subject")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local Notice = require("@studio-internal/shell/Notice")
+local TextureGraphHost = require("@studio-internal/host/generated/TextureGraphHost")
+local Transport = require("@studio-internal/host/Transport")
+local Model = require("./TextureGraphModel")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local TextureGraph = {}
+
+export type View = TextureGraphHost.GraphView
+export type NodeView = TextureGraphHost.NodeView
+export type NodeKind = TextureGraphHost.NodeKind
+export type Edit = TextureGraphHost.Edit
+
+export type State = {
+	view: View?,
+	catalog: { NodeKind },
+	selected: { [string]: boolean },
+	fitKey: string,
+	problem: string?,
+}
+
+export type Shell = {
+	read graphs: () -> { { read source: string, read label: string } },
+	read images: () -> { { read source: string, read label: string } },
+	read openImage: (source: string, label: string) -> (),
+	read reveal: () -> (),
+	read held: () -> { read shift: boolean, read ctrl: boolean },
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+	read subjectRows: (subject: string) -> { MenuEntry.Entry },
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read host: TextureGraphHost.Client,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read state: () -> State,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read redraws: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read open: (path: string) -> (),
+	read load: (path: string, node: number?) -> (),
+	read takesImage: (payload: DragDrop.Payload) -> boolean,
+	read addImage: (source: string, at: { number }) -> (),
+	read create: (name: string, template: TextureGraphHost.Template) -> (),
+	read close: () -> (),
+	read edit: (label: string, edits: { Edit }, coalesce: string?) -> { number },
+	read select: (ids: { string }, additive: boolean) -> (),
+	read selectedIds: () -> { number },
+	read addNode: (kind: string, at: { number }, from: number?) -> (),
+	read removeSelected: () -> (),
+	read duplicateSelected: () -> (),
+	read connect: (from: number, to: number, input: string) -> (),
+	read disconnect: (to: number, input: string) -> (),
+	read splice: (id: number, at: { number }, from: number, to: number, input: string) -> (),
+	read move: (moves: { { read id: number, read at: { number } } }) -> (),
+	read setValue: (id: number, name: string, value: unknown, coalesce: string?) -> (),
+	read expose: (id: number, name: string) -> (),
+	read unexpose: (id: number, name: string) -> (),
+	read setParameter: (name: string, value: unknown, coalesce: string?) -> (),
+	read removeParameter: (name: string) -> (),
+	read settings: (width: number?, height: number?, seed: number?) -> (),
+	read frame: () -> (),
+	read show: (id: number) -> (),
+	read export: (format: string) -> (),
+	read apply: () -> (),
+	read preview: (on: boolean, keep: boolean?) -> (),
+	read openMenu: (target: Model.MenuTarget, screen: Vector2) -> (),
+	read openAddMenu: (at: { number }, from: number?, screen: Vector2?, anchor: Instance?) -> (),
+	read openGraphMenu: (anchor: Instance?) -> (),
+	read openExportMenu: (anchor: Instance?) -> (),
+	read kind: (name: string) -> NodeKind?,
+	read held: () -> { read shift: boolean, read ctrl: boolean },
+	read images: () -> { { read source: string, read label: string } },
+	read tick: () -> (),
+}
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host = deps.shell, deps.host
+	local state: State = { view = nil, catalog = {}, selected = {}, fitKey = "", problem = nil }
+	local listeners: { () -> () } = {}
+	local function set(change: (State) -> ())
+		local next = table.clone(state)
+		change(next)
+		state = next
+		deps.region.mark()
+		for _, listener in table.clone(listeners) do
+			listener()
+		end
+	end
+	local revision = -1
+	local fits = 0
+
+	local function say(problem: string)
+		deps.notify(Notice.make(problem, "warning"))
+	end
+
+	local function catalog(): { NodeKind }
+		if #state.catalog == 0 then
+			local answer = host.catalog()
+			if answer.ok then
+				state.catalog = answer.value
+			end
+		end
+		return state.catalog
+	end
+
+	local function shown(view: View?)
+		set(function(next)
+			next.view = view
+			next.problem = nil
+			local kept: { [string]: boolean } = {}
+			if view then
+				for _, node in view.nodes do
+					local key = tostring(node.id)
+					if next.selected[key] then
+						kept[key] = true
+					end
+				end
+			end
+			next.selected = kept
+		end)
+		if view then
+			revision = view.revision
+		end
+	end
+
+	local function refit()
+		fits += 1
+		set(function(next)
+			next.fitKey = `{if next.view then next.view.path else ""}#{fits}`
+		end)
+	end
+
+	local service: Service
+	service = {
+		state = function(): State
+			return state
+		end,
+		redraws = deps.region.subscribe,
+		subscribe = function(lifetime: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			lifetime:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		open = function(path: string)
+			local answer = host.open(path)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			catalog()
+			set(function(next)
+				next.selected = {}
+			end)
+			shown(answer.value)
+			refit()
+			shell.reveal()
+		end,
+		load = function(path: string, node: number?)
+			local answer = host.open(path)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			catalog()
+			set(function(next)
+				next.selected = if node then { [tostring(node)] = true } else {}
+			end)
+			shown(answer.value)
+			refit()
+		end,
+		create = function(name: string, template: TextureGraphHost.Template)
+			local answer = host.create(name, nil, template)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			catalog()
+			shown(answer.value)
+			refit()
+			shell.reveal()
+		end,
+		close = function()
+			local _ = host.close()
+			shown(nil)
+		end,
+		edit = function(label: string, edits: { Edit }, coalesce: string?): { number }
+			if not state.view then
+				return {}
+			end
+			local answer = host.edit(label, edits, coalesce)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return {}
+			end
+			shown(answer.value.view)
+			return answer.value.made
+		end,
+		select = function(ids: { string }, additive: boolean)
+			set(function(next)
+				local chosen: { [string]: boolean } = if additive then table.clone(next.selected) else {}
+				for _, id in ids do
+					if additive and chosen[id] and #ids == 1 then
+						chosen[id] = nil
+					else
+						chosen[id] = true
+					end
+				end
+				next.selected = chosen
+			end)
+		end,
+		selectedIds = function(): { number }
+			return Model.ids(state.selected)
+		end,
+		takesImage = function(payload: DragDrop.Payload): boolean
+			local view = state.view
+			local source = payload.contentId
+			return view ~= nil and payload.kind == "content" and source ~= nil
+				and (payload.assetKind == "image" or payload.assetKind == "textureGraph")
+				and (string.match(source, "^([^#]+)") or source) ~= view.path
+		end,
+		addImage = function(source: string, at: { number })
+			local made = service.edit(tr("texgraph.actions.add_node_kind", { kind = "Image" }), {
+				{ op = "add", kind = "Image", at = at, values = { image = source } },
+			})
+			if #made > 0 then
+				service.select({ tostring(made[1]) }, false)
+			end
+		end,
+		addNode = function(kind: string, at: { number }, from: number?)
+			local made = service.edit(tr("texgraph.actions.add_node_kind", { kind = kind }), { { op = "add", kind = kind, at = at, from = from } })
+			if #made > 0 then
+				service.select({ tostring(made[1]) }, false)
+			end
+		end,
+		removeSelected = function()
+			local ids = service.selectedIds()
+			if #ids > 0 then
+				service.edit(tr("texgraph.actions.delete_nodes"), { { op = "remove", ids = ids } })
+			end
+		end,
+		duplicateSelected = function()
+			local ids = service.selectedIds()
+			if #ids == 0 then
+				return
+			end
+			local made = service.edit(tr("texgraph.actions.duplicate_nodes"), { { op = "duplicate", ids = ids } })
+			local keys: { string } = {}
+			for _, id in made do
+				table.insert(keys, tostring(id))
+			end
+			service.select(keys, false)
+		end,
+		connect = function(from: number, to: number, input: string)
+			service.edit(tr("texgraph.actions.connect"), { { op = "connect", from = from, to = to, input = input } })
+		end,
+		disconnect = function(to: number, input: string)
+			service.edit(tr("texgraph.actions.disconnect"), { { op = "disconnect", to = to, input = input } })
+		end,
+		splice = function(id: number, at: { number }, from: number, to: number, input: string)
+			local view = state.view
+			local node = if view then Model.node(view, id) else nil
+			local kind = if node then service.kind(node.kind) else nil
+			local first = if kind then kind.inputs[1] else nil
+			if not first then
+				return
+			end
+			service.edit(tr("texgraph.actions.connect"), {
+				{ op = "move", moves = { { id = id, at = at } } },
+				{ op = "connect", from = from, to = id, input = first },
+				{ op = "connect", from = id, to = to, input = input },
+			})
+		end,
+		move = function(moves)
+			local placed: { TextureGraphHost.Placed } = {}
+			for _, each in moves do
+				table.insert(placed, { id = each.id, at = each.at })
+			end
+			service.edit(tr("texgraph.actions.move_nodes"), { { op = "move", moves = placed } })
+		end,
+		setValue = function(id: number, name: string, value: unknown, coalesce: string?)
+			service.edit(tr("texgraph.actions.set_value", { name = name }), { { op = "set", id = id, name = name, value = value } }, coalesce)
+		end,
+		expose = function(id: number, name: string)
+			service.edit(tr("texgraph.actions.expose_value", { name = name }), { { op = "expose", id = id, name = name } })
+		end,
+		unexpose = function(id: number, name: string)
+			service.edit(tr("texgraph.actions.unexpose_value", { name = name }), { { op = "unexpose", id = id, name = name } })
+		end,
+		setParameter = function(name: string, value: unknown, coalesce: string?)
+			service.edit(tr("texgraph.actions.set_value", { name = name }), { { op = "setParameter", name = name, default = value } }, coalesce)
+		end,
+		removeParameter = function(name: string)
+			service.edit(tr("texgraph.actions.remove_parameter", { name = name }), { { op = "removeParameter", name = name } })
+		end,
+		settings = function(width: number?, height: number?, seed: number?)
+			service.edit(tr("texgraph.actions.graph_settings"), { { op = "settings", width = width, height = height, seed = seed } })
+		end,
+		frame = refit,
+		show = function(id: number)
+			local answer = host.show(id)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			local view = state.view
+			local node = if view then Model.node(view, id) else nil
+			shell.openImage(answer.value, if node and view then Model.title(view, node) else answer.value)
+		end,
+		export = function(format: string)
+			local answer = host.export({}, format)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			if answer.value.kind == "exported" then
+				deps.notify(Notice.make(tr("texgraph.messages.exported_count", { count = #answer.value.files }), "info"))
+			end
+		end,
+		apply = function()
+			local answer = host.apply({})
+			if not answer.ok then
+				say(Transport.message(answer.error))
+			end
+		end,
+		preview = function(on: boolean, keep: boolean?)
+			local answer = host.preview(on, keep)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+			elseif on and not answer.value then
+				say(tr("texgraph.messages.select_to_preview"))
+			end
+			local view = host.view()
+			if view.ok then
+				shown(view.value)
+			end
+		end,
+		openMenu = function(target: Model.MenuTarget, screen: Vector2)
+			local view = state.view
+			if not view then
+				return
+			end
+			if target.kind == "canvas" then
+				service.openAddMenu(target.at, nil, screen, nil)
+				return
+			end
+			local entries: { MenuEntry.Entry } = {}
+			if target.kind == "wire" and target.id and target.input then
+				local to, input = tonumber(target.id) or 0, target.input
+				table.insert(entries, { id = "texgraph-disconnect", label = tr("texgraph.actions.disconnect"), run = function()
+					service.disconnect(to, input)
+				end })
+				shell.showMenu(entries, nil, screen)
+				return
+			end
+			local id = tonumber(target.id or "") or 0
+			for _, entry in shell.subjectRows(Subject.node(view.path, id)) do
+				table.insert(entries, entry)
+			end
+			table.insert(entries, MenuEntry.separator("texgraph-subject-sep"))
+			table.insert(entries, MenuEntry.command(deps.commands, "texgraph.show2d", id, { key = "texgraph-show", icon = false }))
+			table.insert(entries, MenuEntry.command(deps.commands, "texgraph.duplicate", nil, { key = "texgraph-duplicate", icon = false }))
+			table.insert(entries, MenuEntry.command(deps.commands, "texgraph.delete", nil, { key = "texgraph-delete", icon = false }))
+			local node = Model.node(view, id)
+			local kind = if node then service.kind(node.kind) else nil
+			if node and kind and #kind.values > 0 then
+				table.insert(entries, MenuEntry.separator("texgraph-expose-sep"))
+				for _, value in kind.values do
+					if not Model.exposable(value) then
+						continue
+					end
+					local bound = Model.bound(node, value.name)
+					table.insert(entries, {
+						id = `texgraph-expose-{value.name}`,
+						label = if bound
+							then tr("texgraph.actions.unexpose_value", { name = value.name })
+							else tr("texgraph.actions.expose_value", { name = value.name }),
+						run = function()
+							if bound then
+								service.unexpose(id, value.name)
+							else
+								service.expose(id, value.name)
+							end
+						end,
+					})
+				end
+			end
+			shell.showMenu(entries, nil, screen)
+		end,
+		openAddMenu = function(at: { number }, from: number?, screen: Vector2?, anchor: Instance?)
+			local entries: { MenuEntry.Entry } = {}
+			for _, group in Model.byCategory(catalog()) do
+				local children: { MenuEntry.Entry } = {}
+				for _, kind in group.kinds do
+					table.insert(children, {
+						id = `texgraph-add-{kind.kind}`,
+						label = kind.kind,
+						hint = kind.doc,
+						run = function()
+							service.addNode(kind.kind, at, from)
+						end,
+					})
+				end
+				table.insert(entries, { id = `texgraph-category-{group.category}`, label = group.category, submenu = true, items = children })
+			end
+			shell.showMenu(entries, anchor, screen)
+		end,
+		openGraphMenu = function(anchor: Instance?)
+			local entries: { MenuEntry.Entry } = {
+				MenuEntry.command(deps.commands, "texgraph.new", "Material", {
+					key = "texgraph-new-material", label = tr("texgraph.labels.new_material_graph"), icon = false,
+				}),
+				MenuEntry.command(deps.commands, "texgraph.new", "Blank", {
+					key = "texgraph-new-blank", label = tr("texgraph.labels.new_blank_graph"), icon = false,
+				}),
+			}
+			local graphs = shell.graphs()
+			if #graphs > 0 then
+				table.insert(entries, MenuEntry.separator("texgraph-open-sep"))
+			end
+			local current = if state.view then state.view.path else nil
+			for index, graph in graphs do
+				table.insert(entries, MenuEntry.command(deps.commands, "texgraph.open", graph.source, {
+					key = `texgraph-open-{index}`, label = graph.label, checked = graph.source == current, icon = false,
+				}))
+			end
+			shell.showMenu(entries, anchor, nil)
+		end,
+		openExportMenu = function(anchor: Instance?)
+			local entries: { MenuEntry.Entry } = {}
+			for _, format in Model.EXPORT_FORMATS do
+				table.insert(entries, MenuEntry.command(deps.commands, "texgraph.export", format.id, {
+					key = `texgraph-export-{format.id}`, label = tr(format.label), icon = false,
+				}))
+			end
+			shell.showMenu(entries, anchor, nil)
+		end,
+		kind = function(name: string): NodeKind?
+			for _, kind in catalog() do
+				if kind.kind == name then
+					return kind
+				end
+			end
+			return nil
+		end,
+		held = function()
+			return shell.held()
+		end,
+		images = function()
+			return shell.images()
+		end,
+		tick = function()
+			if not state.view then
+				return
+			end
+			local now = host.revision()
+			if now.ok and now.value ~= revision then
+				revision = now.value
+				local view = host.view()
+				if view.ok then
+					shown(view.value)
+				end
+			end
+		end,
+	}
+
+	local function hasGraph(): Commands.Availability
+		if state.view then
+			return { kind = "ready" }
+		end
+		return { kind = "blocked", reason = tr("texgraph.messages.open_graph_first") }
+	end
+	local function hasSelection(): Commands.Availability
+		if not state.view then
+			return { kind = "blocked", reason = tr("texgraph.messages.open_graph_first") }
+		end
+		if next(state.selected) == nil then
+			return { kind = "blocked", reason = tr("texgraph.messages.select_node_first") }
+		end
+		return { kind = "ready" }
+	end
+
+	Commands.choice(deps.commands, scope, { id = "texgraph.new", title = mark("texgraph.labels.new_texture_graph"), icon = "class/graph" },
+		Schema.refine(Schema.string(), function(template: string): boolean
+			return template == "Material" or template == "Blank"
+		end, "Material or Blank"), function(template: string)
+			service.create(tr("texgraph.labels.texture_graph"), if template == "Blank" then "Blank" else "Material")
+		end)
+	Commands.choice(deps.commands, scope, { id = "texgraph.open", title = mark("texgraph.labels.open_texture_graph"), icon = "class/graph" },
+		Schema.string(), service.open)
+	Commands.choice(deps.commands, scope, { id = "texgraph.addNode", title = mark("texgraph.actions.add_node"), icon = "plus" },
+		Schema.string(), function(kind: string)
+			local view = state.view
+			local at = if view then Model.freeSpot(view) else { 0, 0 }
+			local chosen = service.selectedIds()
+			service.addNode(kind, at, if #chosen == 1 then chosen[1] else nil)
+		end)
+	Commands.action(deps.commands, scope, { id = "texgraph.delete", title = mark("texgraph.actions.delete_nodes"), icon = "trash" },
+		service.removeSelected, hasSelection)
+	Commands.action(deps.commands, scope, { id = "texgraph.duplicate", title = mark("texgraph.actions.duplicate_nodes"), icon = "copy" },
+		service.duplicateSelected, hasSelection)
+	Commands.action(deps.commands, scope, { id = "texgraph.frame", title = mark("texgraph.actions.frame_graph"), icon = "fullscreen" },
+		service.frame, hasGraph)
+	Commands.choice(deps.commands, scope, { id = "texgraph.show2d", title = mark("texgraph.actions.show_in_2d_view"), icon = "class/image" },
+		Schema.number(), function(id: number)
+			if id <= 0 then
+				local chosen = service.selectedIds()
+				id = chosen[1] or 0
+			end
+			service.show(id)
+		end)
+	Commands.choice(deps.commands, scope, { id = "texgraph.export", title = mark("texgraph.actions.export"), icon = "export" },
+		Schema.refine(Schema.string(), function(format: string): boolean
+			return Model.exportFormat(format) ~= nil
+		end, "Png, Exr, Bc1, Bc3, Bc4, Bc5 or Auto"), service.export)
+	Commands.action(deps.commands, scope, { id = "texgraph.apply", title = mark("texgraph.actions.apply_to_selection"), icon = "material" },
+		service.apply, hasGraph)
+	Commands.choice(deps.commands, scope, { id = "texgraph.preview", title = mark("texgraph.actions.preview_on_selection"), icon = "eye" },
+		Schema.boolean(), function(on: boolean) service.preview(on, nil) end)
+	Commands.action(deps.commands, scope, { id = "texgraph.keepPreview", title = mark("texgraph.actions.keep_preview"), icon = "check" },
+		function() service.preview(false, true) end, function(): Commands.Availability
+			if state.view and state.view.previewing then
+				return { kind = "ready" }
+			end
+			return { kind = "blocked", reason = tr("texgraph.messages.nothing_previewed") }
+		end)
+	scope:add(function()
+		local _ = host.close()
+	end)
+	return table.freeze(service)
+end
+
+TextureGraph.layer = Layer.make("textureGraph", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(TextureGraph)

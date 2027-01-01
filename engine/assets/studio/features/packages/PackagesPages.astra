@@ -1,0 +1,507 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local PackagesHost = require("@studio-internal/host/generated/PackagesHost")
+local PanelBar = require("@studio-internal/ui/PanelBar")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local Plugin = require("@studio-internal/features/plugin/Plugin")
+local SettingsKit = require("@studio-internal/features/settings/SettingsKit")
+local SettingsSheet = require("@studio-internal/features/settings/SettingsSheet")
+local SettingsSpecs = require("@studio-internal/features/settings/SettingsSpecs")
+local UI = require("@studio-internal/ui/StudioUI")
+local StudioWindow = require("@studio-internal/shell/Window")
+local PackagesSheets = require("./PackagesSheets")
+local PackagesState = require("./PackagesState")
+
+local PackagesPages = {}
+local tr = I18n.tr
+
+type Spec = SettingsSpecs.Spec
+type Section = SettingsKit.SectionProps
+export type Provided = SettingsSheet.Provided
+
+export type Props = PackagesSheets.Actions & {
+	read snapshot: PackagesState.Snapshot,
+	read layer: string?,
+	read run: (command: string, target: number) -> (),
+	read preview: (action: "update" | "remove" | "publish", name: string?, to: string?) -> (),
+	read checkUpdates: () -> (),
+	read setFeature: (key: string, scope: "project" | "scene", on: boolean) -> (),
+}
+
+export type PluginProps = {
+	read controller: Plugin.PanelController?,
+	read chosen: string?,
+	read choose: (key: string?) -> (),
+	read layer: string?,
+}
+
+local sourceLabel = PackagesSheets.sourceLabel
+
+local function joined(items: { string }, none: string): string
+	return if #items == 0 then none else table.concat(items, ", ")
+end
+
+PackagesPages.permissions = PackagesSheets.permissions
+
+local function fact(id: string, title: string, detail: string, hint: string?): Spec
+	return { id = id, kind = "fact", title = title, detail = detail, hint = hint }
+end
+
+local function actionRow(id: string, title: string, hint: string?, actions: { SettingsSpecs.Action }): Spec
+	return { id = id, kind = "action", title = title, hint = hint, actions = actions }
+end
+
+local function lead(text: string): string?
+	if text == "" then
+		return nil
+	end
+	local cut = #text
+	for _, mark in { ": ", ". ", " (", "; " } do
+		local at = string.find(text, mark, 1, true)
+		if at and at - 1 < cut then
+			cut = at - 1
+		end
+	end
+	local short = string.gsub(string.sub(text, 1, cut), "%.$", "")
+	if (utf8.len(short) or #short) > 90 then
+		local clipped = string.match(string.sub(short, 1, 88), "^(.*)%s") or string.sub(short, 1, 88)
+		return `{clipped}…`
+	end
+	return short
+end
+
+PackagesPages.lead = lead
+
+local function draw(layer: string?, sections: { Section }): { Astrux.Element? }
+	local body: { Astrux.Element? } = {}
+	for index, section in sections do
+		for _, element in SettingsKit.section(section, index, { layer = layer }) do
+			table.insert(body, element)
+		end
+	end
+	return body
+end
+
+local function button(name: string, label: string, icon: string, kind: "primary" | "secondary", run: (anchor: Instance?) -> ()): Astrux.Element
+	return UI.ToolButton({ key = name, Name = name, kind = kind, icon = icon, label = label, onActivated = run })
+end
+
+local function list(props: Props, tree: PackagesHost.Tree): Provided
+	local noted: { [number]: boolean } = {}
+	for _, note in tree.notes do
+		if note.package then
+			noted[note.package] = true
+		end
+	end
+	local function open(id: number): () -> ()
+		return function() props.patch({ project = tostring(id) }) end
+	end
+	local sections: { Section } = {}
+	if tree.status then
+		table.insert(sections, { id = "status", note = tree.status.text, noteTone = "danger", rows = {} })
+	end
+	for _, direct in { true, false } do
+		local rows: { Spec } = {}
+		for _, package in tree.packages do
+			if package.direct == direct then
+				local newer = package.update
+				table.insert(rows, {
+					id = `package.{package.id}`,
+					kind = "link",
+					title = package.name,
+					hint = lead(package.description),
+					icon = "box",
+					detail = if newer then tr("packages.window.update_ready", { version = newer.version }) else package.version,
+					badge = if noted[package.id] then tr("packages.window.attention") else nil,
+					badgeTone = if noted[package.id] then "warning" else nil,
+					controlName = `PackageRow_{package.name}`,
+					keywords = package.description,
+					open = open(package.id),
+				})
+			end
+		end
+		if #rows > 0 then
+			table.insert(sections, {
+				id = if direct then "direct" else "needed",
+				title = if direct then tr("packages.window.in_project") else tr("packages.window.needed"),
+				rows = rows,
+			})
+		end
+	end
+	local engine: { Spec } = {}
+	for _, available in tree.available do
+		table.insert(engine, {
+			id = `available.{available.id}`,
+			kind = "link",
+			title = available.name,
+			hint = lead(available.description),
+			icon = "plus",
+			detail = available.version,
+			controlName = `PackageRow_{available.name}`,
+			open = open(available.id),
+		})
+	end
+	if #engine > 0 then
+		table.insert(sections, { id = "engine", title = tr("packages.window.from_engine"), rows = engine })
+	end
+	local body = draw(props.layer, sections)
+	if #tree.packages == 0 then
+		table.insert(body, 1, SettingsKit.empty("packages", tr("packages.window.none_yet"), tr("packages.window.none_yet_hint"), 0))
+	end
+	return {
+		header = {
+			status = if tree.checked then tr("packages.window.checked") else nil,
+			statusTone = "neutral",
+			actions = {
+				button("PackagesCheck", tr("packages.window.check_updates"), "sync", "secondary", function()
+					props.checkUpdates()
+				end),
+				button("PackagesAdd", tr("packages.window.add_package"), "plus", "primary", function()
+					props.patch({ adding = "engine" })
+				end),
+			},
+		},
+		body = body,
+		key = "list",
+	}
+end
+
+local function featureSection(props: Props, package: PackagesHost.Package): Section?
+	if #package.features == 0 then
+		return nil
+	end
+	local rows: { Spec } = {}
+	for _, feature in package.features do
+		local hint = if feature.description ~= "" then feature.description else nil
+		if not feature.on and feature.reason then
+			hint = if hint then `{hint} · {feature.reason}` else feature.reason
+		end
+		table.insert(rows, {
+			id = `feature.{feature.key}.project`,
+			kind = "switch",
+			title = feature.name,
+			hint = hint,
+			value = feature.project,
+			controlName = `FeatureProject_{feature.key}`,
+			badge = if #feature.slots > 0 then table.concat(feature.slots, " · ") else nil,
+			write = function(value: unknown)
+				if type(value) == "boolean" then props.setFeature(feature.key, "project", value) end
+			end,
+		})
+		local scene = feature.scene
+		if scene ~= nil then
+			table.insert(rows, {
+				id = `feature.{feature.key}.scene`,
+				kind = "switch",
+				title = tr("packages.window.in_this_scene", { feature = feature.name }),
+				value = scene,
+				controlName = `FeatureScene_{feature.key}`,
+				write = function(value: unknown)
+					if type(value) == "boolean" then props.setFeature(feature.key, "scene", value) end
+				end,
+			})
+		end
+	end
+	return { id = "features", title = tr("packages.labels.features"), note = tr("packages.window.features_note"), rows = rows }
+end
+
+local function changedSection(props: Props, package: PackagesHost.Package): Section?
+	local rows: { Spec } = {}
+	for _, file in package.files do
+		local copy = file.copy
+		if copy then
+			table.insert(rows, actionRow(`changed.{file.path}`, file.path, tr("packages.window.changed_hint"), {
+				{ label = tr("packages.actions.compare"), icon = "copy", run = function() props.run("packages.compare", file.id) end },
+				{ label = tr("packages.actions.revert"), icon = "undo", kind = "secondary", run = function() props.run("packages.revert", file.id) end },
+			}))
+		elseif file.off then
+			table.insert(rows, actionRow(`off.{file.path}`, file.path, tr("packages.window.off_hint"), {
+				{ label = tr("packages.actions.turn_on"), icon = "eye", kind = "secondary", run = function() props.run("packages.turnOn", file.id) end },
+			}))
+		end
+	end
+	if #rows == 0 then
+		return nil
+	end
+	return { id = "changed", title = tr("packages.window.this_project_changed"), rows = rows }
+end
+
+local function contentsSection(props: Props, package: PackagesHost.Package): Section
+	local rows: { Spec } = {}
+	for _, scene in package.scenes do
+		table.insert(rows, actionRow(`scene.{scene.key}`, scene.key, tr("packages.window.scene_hint"), {
+			{ label = tr("common.actions.open"), icon = "class/map-trifold", kind = "secondary", run = function() props.run("packages.openScene", scene.id) end },
+		}))
+	end
+	local scripts = 0
+	for _, file in package.files do
+		if file.file then
+			scripts += 1
+		end
+	end
+	table.insert(rows, fact("scripts", tr("packages.window.scripts"), tostring(scripts)))
+	if table.find(package.roles, "editor") then
+		table.insert(rows, fact("plugin", tr("packages.labels.studio_plugin"), tr("packages.window.plugin_detail")))
+	end
+	return { id = "contents", title = tr("packages.window.contents"), rows = rows }
+end
+
+local function packagePage(props: Props, tree: PackagesHost.Tree, package: PackagesHost.Package, back: SettingsSheet.Crumb): Provided
+	local sections: { Section } = {}
+	for index, note in tree.notes do
+		if note.package == package.id then
+			table.insert(sections, { id = `note{index}`, note = note.text, noteTone = "warning", rows = {} })
+		end
+	end
+	table.insert(sections, {
+		id = "about",
+		title = tr("packages.window.about"),
+		rows = {
+			fact("source", tr("packages.window.source"), sourceLabel(package.source), package.origin),
+			fact("may", tr("packages.window.may_use"), PackagesPages.permissions(package.permissions)),
+			fact("roles", tr("packages.window.roles"), joined(package.roles, tr("packages.labels.none")),
+				tr("packages.window.languages", { languages = joined(package.languages, tr("packages.labels.none")) })),
+			fact("depends", tr("packages.window.depends_on"), joined(package.dependencies, tr("packages.labels.none"))),
+			fact("needed", tr("packages.window.needed_by"), joined(package.neededBy, tr("packages.labels.none"))),
+		},
+	})
+	local features = featureSection(props, package)
+	if features then table.insert(sections, features) end
+	table.insert(sections, contentsSection(props, package))
+	local changed = changedSection(props, package)
+	if changed then table.insert(sections, changed) end
+
+	local newer = package.update
+	local actions: { Astrux.Element? } = {}
+	if package.source == "folder" then
+		table.insert(actions, button("PackagePublish", tr("packages.window.publish"), "export", "secondary", function()
+			props.preview("publish", package.name)
+		end))
+	end
+	if package.direct then
+		table.insert(actions, UI.ToolButton({
+			key = "PackageRemove",
+			Name = "PackageRemove",
+			kind = "secondary",
+			icon = "trash",
+			hint = tr("common.actions.remove"),
+			onActivated = function() props.preview("remove", package.name) end,
+		}))
+	end
+	table.insert(actions, button(
+		"PackageUpdate",
+		if newer and newer.inRange then tr("packages.window.update_to", { version = newer.version })
+			elseif newer then tr("packages.window.move_to", { version = newer.version })
+			else tr("packages.window.update"),
+		"sync",
+		if newer then "primary" else "secondary",
+		function()
+			props.preview("update", package.name, if newer and not newer.inRange then newer.version else nil)
+		end
+	))
+	return {
+		header = {
+			title = package.name,
+			caption = if package.description ~= "" then `{package.version} · {package.description}` else package.version,
+			icon = "box",
+			crumb = back,
+			status = if newer then tr("packages.window.update_ready", { version = newer.version }) else nil,
+			statusTone = "brand",
+			actions = actions,
+		},
+		body = draw(props.layer, sections),
+		key = `package-{package.id}`,
+	}
+end
+
+local function availablePage(props: Props, available: PackagesHost.Available, back: SettingsSheet.Crumb): Provided
+	local rows: { Spec } = {
+		fact("source", tr("packages.window.source"), tr("packages.sources.engine")),
+		fact("may", tr("packages.window.may_use"), PackagesPages.permissions(available.permissions)),
+		fact("roles", tr("packages.window.roles"), joined(available.roles, tr("packages.labels.none"))),
+	}
+	return {
+		header = {
+			title = available.name,
+			caption = if available.description ~= "" then `{available.version} · {available.description}` else available.version,
+			icon = "box",
+			crumb = back,
+			actions = {
+				button("PackageAdd", `{tr("packages.window.add")}…`, "plus", "primary", function()
+					props.offer({ kind = "engine", name = available.name })
+				end),
+			},
+		},
+		body = draw(props.layer, { { id = "about", title = tr("packages.window.about"), note = tr("packages.window.not_added"), rows = rows } }),
+		key = `available-{available.id}`,
+	}
+end
+
+function PackagesPages.packages(props: Props): Provided
+	local snapshot = props.snapshot
+	local tree = snapshot.tree
+	local window = snapshot.window
+	if not tree then
+		return { header = {}, body = { SettingsKit.empty("packages", tr("packages.window.none_yet"), nil, 1) }, key = "none" }
+	end
+	local back: SettingsSheet.Crumb = {
+		label = tr("packages.labels.packages"),
+		run = function()
+			if tree.sheet then
+				props.dismiss()
+			end
+			props.patch({ project = "", adding = "none" })
+		end,
+	}
+	local sheet = tree.sheet
+	if sheet then
+		local header, sections = PackagesSheets.sheet(props, sheet)
+		local given = table.clone(header)
+		given.crumb = back
+		return { header = given, body = draw(props.layer, sections), key = `sheet-{sheet.kind}` }
+	elseif window.adding ~= "none" then
+		local header, sections = PackagesSheets.add(props, window, tree)
+		local given = table.clone(header)
+		given.crumb = back
+		return { header = given, body = draw(props.layer, sections), key = `add-{window.adding}` }
+	end
+	local chosen = window.project
+	if chosen and chosen ~= "" then
+		for _, package in tree.packages do
+			if tostring(package.id) == chosen then
+				return packagePage(props, tree, package, back)
+			end
+		end
+		for _, available in tree.available do
+			if tostring(available.id) == chosen then
+				return availablePage(props, available, back)
+			end
+		end
+	end
+	return list(props, tree)
+end
+
+local GROUPS: { { read kind: string, read label: string } } = {
+	{ kind = "user", label = I18n.mark("packages.window.your_plugins") },
+	{ kind = "linked", label = I18n.mark("packages.window.linked_plugins") },
+	{ kind = "package", label = I18n.mark("packages.window.git_plugins") },
+	{ kind = "project", label = I18n.mark("packages.window.project_plugins") },
+}
+
+local function status(entry: PluginsHost.Entry): string?
+	local kind = entry.activation.kind
+	if kind == "waiting" then
+		return tr("packages.window.needs_approval")
+	end
+	return nil
+end
+
+function PackagesPages.plugins(props: PluginProps): Provided
+	local controller = props.controller
+	if not controller then
+		return { header = {}, body = {}, key = "none" }
+	end
+	local catalog = controller.catalog()
+	local function run(id: string)
+		controller.actions.run(id, "view", nil)
+	end
+	local add = UI.ToolButton({
+		key = "PluginsAdd",
+		Name = "PluginsAdd",
+		kind = "primary",
+		icon = "plus",
+		label = tr("packages.window.add_plugin"),
+		chevron = true,
+		onActivated = function(anchor: Instance?)
+			local entries: { MenuEntry.Entry } = {
+				{ id = "new", label = tr("plugins.actions.new_plugin"), icon = "plus", run = function() run("plugins.newForm") end },
+			}
+			if not StudioWindow.inPage() then
+				table.insert(entries, { id = "install", label = tr("plugins.actions.install_git"), icon = "download", run = function() run("plugins.installForm") end })
+				table.insert(entries, { id = "link", label = tr("packages.window.link_folder"), icon = "link", run = function() run("plugins.linkForm") end })
+			end
+			PanelBar.openMenu(props.layer or "modal", entries, anchor, true)
+		end,
+	})
+	local reload = UI.ToolButton({
+		key = "PluginsReload",
+		Name = "PluginsReload",
+		kind = "secondary",
+		icon = "reset",
+		hint = tr("packages.window.reload"),
+		onActivated = function() run("plugins.reloadAll") end,
+	})
+	local body: { Astrux.Element? } = {}
+	local form = controller.state.get().form
+	if form then
+		table.insert(body, Plugin.Form({ key = `form-{form}`, LayoutOrder = 0, form = form, controller = controller }))
+	end
+	local chosen: PluginsHost.Entry? = nil
+	for _, entry in catalog.plugins do
+		if entry.key == props.chosen then
+			chosen = entry
+		end
+	end
+	if chosen then
+		local entry = chosen
+		if entry.activation.kind == "waiting" then
+			table.insert(body, Plugin.Approval({ key = `approve-{entry.key}`, LayoutOrder = 2, entry = entry, controller = controller }))
+		end
+		table.insert(body, Plugin.Card({ key = `card-{entry.key}`, LayoutOrder = 3, entry = entry, controller = controller }))
+		return {
+			header = {
+				title = entry.name,
+				caption = entry.description,
+				icon = "class/puzzle-piece",
+				crumb = { label = tr("common.labels.plugins"), run = function() props.choose(nil) end },
+				status = status(entry),
+				statusTone = "warning",
+				actions = { reload },
+			},
+			body = body,
+			key = `plugin-{entry.key}`,
+		}
+	end
+	for index, entry in catalog.plugins do
+		if entry.activation.kind == "waiting" then
+			table.insert(body, Plugin.Approval({ key = `approve-{entry.key}`, LayoutOrder = index - 1000, entry = entry, controller = controller }))
+		end
+	end
+	local sections: { Section } = {}
+	for _, group in GROUPS do
+		local rows: { Spec } = {}
+		for _, entry in catalog.plugins do
+			if entry.source.kind == group.kind then
+				table.insert(rows, {
+					id = `plugin.{entry.key}`,
+					kind = "link",
+					title = entry.name,
+					hint = entry.description,
+					icon = "class/puzzle-piece",
+					badge = status(entry),
+					badgeTone = "warning",
+					detail = entry.version,
+					controlName = `PluginRow_{entry.key}`,
+					keywords = entry.id,
+					open = function() props.choose(entry.key) end,
+				})
+			end
+		end
+		if #rows > 0 then
+			table.insert(sections, { id = group.kind, title = tr(group.label), rows = rows })
+		end
+	end
+	for _, element in draw(props.layer, sections) do
+		table.insert(body, element)
+	end
+	if #sections == 0 and not form then
+		table.insert(body, SettingsKit.empty("plugins", tr("packages.window.no_plugins_title"),
+			tr("packages.window.no_plugins", { folder = catalog.projectDir }), 1))
+	end
+	return { header = { actions = if #catalog.plugins > 0 then { reload, add } else { add } }, body = body, key = if form then `list-{form}` else "list" }
+end
+
+return table.freeze(PackagesPages)

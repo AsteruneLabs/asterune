@@ -1,0 +1,168 @@
+--!strict
+
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local Commands = require("@studio-internal/shell/Commands")
+local Notice = require("@studio-internal/shell/Notice")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local OutputMenu = require("./OutputMenu")
+local OutputCommands = require("./OutputCommands")
+local OutputError = require("./OutputError")
+local OutputLog = require("./OutputLog")
+local OutputState = require("./OutputState")
+
+local Output = {}
+local Result = Runtime.Result
+
+export type Display = {
+	read collapse: boolean,
+	read timestamps: boolean,
+	read fontSize: number,
+	read show: { [string]: boolean },
+	read limit: number,
+}
+
+export type MenuContext = {
+	read selected: string,
+	read all: string,
+	read selection: OutputCommands.Selection?,
+	read at: Vector2,
+}
+
+export type Shell = {
+	read display: () -> Display,
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+	read scripts: {
+		read go: (id: number, line: number?, column: number?) -> (),
+		read open: (id: number) -> boolean,
+		read goToLine: (line: number) -> (),
+	},
+	read openPluginSource: (chunk: string, line: number?) -> boolean,
+	read toggleOutput: (name: string) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read host: OutputHost.Client,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+	read findScript: (string) -> Runtime.Result<DocumentHost.FoundScript?, DocumentHost.Failure>,
+	read findCode: (string) -> Runtime.Result<CodeHost.Made, CodeHost.Failure>,
+	read copyText: (string) -> Runtime.Result<Runtime.Unit, DesktopHost.Failure>,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Reader = OutputState.Reader
+
+export type Service = {
+	read state: OutputState.Reader,
+	read display: () -> Display,
+	read say: (event: OutputLog.Event) -> (),
+	read clear: () -> (),
+	read applyLimit: () -> (),
+	read copy: (text: string) -> (),
+	read goTo: (chunk: string, line: number, column: number?) -> (),
+	read toggle: (name: string) -> (),
+	read query: (text: string) -> (),
+	read scroll: (OutputState.Window) -> (),
+	read openMenu: (context: MenuContext) -> (),
+}
+
+local function stamp(): string?
+	local ok, time = pcall(function(): string
+		return os.date("%H:%M:%S")
+	end)
+	return if ok and type(time) == "string" then time else nil
+end
+
+local function goTo(deps: Requires, target: OutputCommands.Location): Runtime.Result<Runtime.Unit, OutputError.Error>
+	local chunk, line, column = target.chunk, target.line, target.column
+	local shell = deps.shell
+	if string.sub(chunk, -3) == ".rs" then
+		local found = deps.findCode(chunk)
+		if found.ok then
+			shell.scripts.go(found.value.id, line, column)
+			return Result.ok(Result.unit)
+		elseif found.error.kind ~= "Rejected" then
+			return Result.err(table.freeze({ kind = "CodeLookup", cause = found.error }))
+		end
+	elseif shell.openPluginSource(chunk, line) then
+		return Result.ok(Result.unit)
+	else
+		local function lookup(name: string): Runtime.Result<DocumentHost.FoundScript?, OutputError.Error>
+			return deps.findScript(name) |> Result.mapError(function(cause): OutputError.Error
+				return table.freeze({ kind = "Lookup", cause = cause })
+			end)
+		end
+		local found = try lookup(chunk)
+		local base = string.match(chunk, "([^%.]+)$")
+		if not found and base and base ~= chunk then
+			found = try lookup(base)
+		end
+		if found and shell.scripts.open(found.id) then
+			shell.scripts.goToLine(line)
+			return Result.ok(Result.unit)
+		end
+	end
+	return Result.err(table.freeze({ kind = "MissingSource", chunk = chunk }))
+end
+
+Output.layer = Runtime.Layer.make("output", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = OutputState.create(deps.region)
+	local shell = deps.shell
+	local actions = OutputCommands.register(deps.commands, scope, {
+		state = state,
+		toggle = shell.toggleOutput,
+		notify = deps.notify,
+		copy = function(text: string): Runtime.Result<Runtime.Unit, OutputError.Error>
+			return deps.copyText(text) |> Result.mapError(function(cause): OutputError.Error
+				return table.freeze({ kind = "Clipboard", cause = cause })
+			end)
+		end,
+		go = function(target: OutputCommands.Location): Runtime.Result<Runtime.Unit, OutputError.Error>
+			return goTo(deps, target)
+		end,
+	})
+	local function say(event: OutputLog.Event)
+		state.push(event, stamp())
+	end
+	deps.host.onMessage(scope, say)
+	deps.host.onOpenSource(scope, function(location: OutputHost.SourceLocation)
+		actions.go(location)
+	end)
+	return {
+		service = table.freeze({
+			state = state.reader,
+			display = shell.display,
+			say = say,
+			clear = actions.clear,
+			applyLimit = function()
+				state.setLimit(shell.display().limit)
+			end,
+			copy = actions.copy,
+			goTo = function(chunk: string, line: number, column: number?)
+				actions.go(table.freeze({ chunk = chunk, line = line, column = column }))
+			end,
+			toggle = actions.toggle,
+			query = actions.query,
+			scroll = actions.scroll,
+			openMenu = function(context: MenuContext)
+				local display = shell.display()
+				shell.showMenu(OutputMenu.entries(deps.commands, {
+					selected = context.selected,
+					all = context.all,
+					empty = state.reader.get().size == 0,
+					collapse = display.collapse,
+					timestamps = display.timestamps,
+					selection = context.selection,
+				}), nil, context.at)
+			end,
+		}),
+	}
+end)
+
+return table.freeze(Output)

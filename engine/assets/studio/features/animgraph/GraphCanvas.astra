@@ -1,0 +1,885 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Geometry = require("@studio-internal/ui/graph/GraphGeometry")
+local GraphPaint = require("@studio-internal/ui/graph/GraphPaint")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./GraphLooks")
+local tr = UI.tr
+local Drawing = require("./AnimGraphCanvasDrawing")
+local Cards = require("./AnimGraphCanvasCards")
+
+local Canvas = require("@studio-internal/ui/Canvas")
+local CanvasKit = require("@studio-internal/ui/canvas/CanvasKit")
+local CanvasMinimap = require("@studio-internal/ui/canvas/CanvasMinimap")
+local UIRef = require("@asterune/ui")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraph = require("./AnimGraph")
+
+type Element = Astrux.Element
+
+export type Props = {
+	ag: AnimGraph.Panel,
+	model: AnimGraphHost.Model,
+	view: AnimGraph.View,
+	width: number,
+	height: number,
+	report: UIRef.Report,
+	Position: UDim2?,
+	Size: UDim2?,
+	overlay: Element?,
+}
+
+local t = UI.tokens
+
+local GraphCanvas = {}
+
+local DOUBLE_CLICK = 0.35
+local PORT = 7
+type Box = Geometry.Box
+type Move = Drawing.Move
+type Node = Drawing.Node
+type Edge = Drawing.Edge
+type PanDrag = { kind: "pan" | "marquee", x: number, y: number, lx: number, ly: number, moved: boolean }
+type Drag =
+	{ kind: "wire", from: Node, x: number, y: number, moved: boolean? }
+	| { kind: "move", node: Node, keys: { [string]: boolean }, x: number, y: number, moved: boolean }
+	| PanDrag
+type Hover = { node: Node?, edge: Edge?, port: boolean?, x: number?, y: number? }
+
+GraphCanvas.Canvas = Astrux.component<<Props>>("GraphCanvas.Canvas", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local hoverRef = Astrux.ref<<GuiObject>>()
+	local tipRef = Astrux.ref<<GuiObject>>()
+	local tipKey = { current = "" }
+	local liveRef = Astrux.ref<<GuiObject>>()
+	local hoverPool = Astrux.ref<<Canvas.Pool>>()
+	local livePool = Astrux.ref<<Canvas.Pool>>()
+	local press = Astrux.ref<<Drag>>()
+	local hover: { current: Hover } = { current = {} }
+	local lastClick = { current = { at = 0, key = "" } }
+	local moving = Astrux.ref<<Move>>()
+	local repaintPreview: ((AnimGraphHost.Debug?) -> ())? = nil
+	local repaintHover: (() -> ())? = nil
+	local minimapState = self.state(false)
+	local cameraMoves = self.state(0)
+	local cardsRef = Astrux.ref<<GuiObject>>()
+	local paintRef: { current: (() -> ())? } = { current = nil }
+	local shown: {
+		nodes: { Node },
+		arrows: { Edge },
+		camera: Geometry.Camera,
+		width: number,
+		height: number,
+		origin: { number },
+		drawnZoom: number,
+		shift: { number },
+		drawn: { camera: Geometry.Camera },
+	} = { drawn = { camera = { x = 0, y = 0, zoom = 1 } }, nodes = {}, arrows = {}, camera = { x = 0, y = 0, zoom = 1 }, width = 0, height = 0, origin = { 0, 0 }, drawnZoom = 1, shift = { 0, 0, 1 } }
+	local layerScale: Scale? = nil
+	local movedThisFrame = false
+
+	local function glide(): boolean
+		local camera = self.props().ag.camera()
+		local cards, scale = cardsRef.current, layerScale
+		if shown.width <= 0 or minimapState.get() or not (cards and scale) then
+			return false
+		end
+		local ox, oy = Geometry.toScreen(camera, shown.width, shown.height, 0, 0)
+		local k = camera.zoom / shown.drawnZoom
+		local px = math.floor(ox - shown.origin[1] * k + 0.5)
+		local py = math.floor(oy - shown.origin[2] * k + 0.5)
+		local was = shown.shift
+		local ratio = k / was[3]
+		local function x(at: number): number
+			return px + (at - was[1]) * ratio
+		end
+		local function y(at: number): number
+			return py + (at - was[2]) * ratio
+		end
+		shown.camera = camera
+		shown.drawn.camera = camera
+		if px ~= was[1] or py ~= was[2] or ratio ~= 1 then
+			shown.shift = { px, py, k }
+			for _, node in shown.nodes do
+				local box = node.box
+				box.x, box.y, box.w, box.h = x(box.x), y(box.y), box.w * ratio, box.h * ratio
+			end
+			for _, edge in shown.arrows do
+				for _, point in edge.points do
+					point[1], point[2] = x(point[1]), y(point[2])
+				end
+				edge.x1, edge.y1, edge.x2, edge.y2 = x(edge.x1), y(edge.y1), x(edge.x2), y(edge.y2)
+				local chip = edge.chip
+				if chip then
+					local box = chip.box
+					box.x, box.y, box.w, box.h = x(box.x), y(box.y), box.w * ratio, box.h * ratio
+					chip.size *= ratio
+				end
+			end
+			cards.Position = UDim2.fromOffset(px, py)
+			scale.Value = k
+		end
+		local paint, hoverPaint, previewPaint = paintRef.current, repaintHover, repaintPreview
+		if paint then
+			paint()
+		end
+		if hoverPaint then
+			hoverPaint()
+		end
+		if previewPaint then
+			previewPaint(self.props().ag.debug())
+		end
+		return true
+	end
+	self.props().ag.onCamera(self.scope, function()
+		movedThisFrame = true
+		if not glide() then
+			cameraMoves.set(cameraMoves.get() + 1)
+		end
+	end)
+	local function graphBoxes(only: { [string]: boolean }?): { Geometry.Box }
+		local boxes: { Geometry.Box } = {}
+		local camera = shown.camera
+		for _, node in shown.nodes do
+			if not only or only[node.key] then
+				local x, y = Geometry.toGraph(camera, shown.width, shown.height, node.box.x, node.box.y)
+				table.insert(boxes, { x = x, y = y, w = node.box.w / camera.zoom, h = node.box.h / camera.zoom })
+			end
+		end
+		return boxes
+	end
+	local kit: CanvasKit.Handlers = {
+		frameSelection = function()
+			local props = self.props()
+			props.ag.setCamera(CanvasKit.frame(graphBoxes(), graphBoxes(props.view.states), shown.width, shown.height, Looks.MIN_ZOOM, 1), true)
+		end,
+		frameAll = function()
+			self.props().ag.frame()
+		end,
+		toggleMinimap = function()
+			minimapState.set(not minimapState.get())
+		end,
+	}
+	self.scope:add(function()
+		CanvasKit.leave(kit)
+	end)
+	self.scope:connect(game:GetService("Time").Render, function(delta: number?)
+		local ag = self.props().ag
+		movedThisFrame = false
+		ag.easeCamera(math.clamp(delta or 1 / 60, 0, 0.1))
+		if not movedThisFrame and shown.width > 0 and ag.camera().zoom ~= shown.drawnZoom then
+			cameraMoves.set(cameraMoves.get() + 1)
+		end
+	end)
+	self.watch(function(props: Props)
+		return props.ag
+	end, function(ag, scope)
+		ag.paint.subscribe(scope, function(debug: AnimGraphHost.Debug?)
+			local repaint = repaintPreview
+			if repaint then
+				repaint(debug)
+			end
+		end)
+	end)
+
+	self.afterDraw(function()
+		local cards = cardsRef.current
+		if cards then
+			cards.Position = UDim2.fromOffset(0, 0)
+			local scale = layerScale
+			if not scale then
+				local made: Scale = cards:AddComponent(Scale, { Value = 1 })
+				layerScale = made
+			else
+				scale.Value = 1
+			end
+		end
+		local drawHover, drawPreview = repaintHover, repaintPreview
+		if drawHover then
+			drawHover()
+		end
+		if drawPreview then
+			drawPreview(self.props().ag.debug())
+		end
+	end)
+
+	return function(props: Props)
+		local ag = props.ag
+		local model = props.model
+		local view = props.view
+		local width: number = props.width
+		local height: number = props.height
+		ag.measure(width, height)
+		local camera = ag.camera()
+		local layer: AnimGraphHost.LayerDef = Drawing.layerOf(model, view) or { name = view.layer, machine = { states = {}, transitions = {}, entryAt = { -260, 0 }, anyAt = { -260, 120 } } }
+
+
+		local nodes, byKey = Drawing.layout(layer, camera, width, height, moving.current)
+		local arrows = Drawing.edges(layer, byKey, camera.zoom)
+		local plan = Drawing.planEdges(arrows, view, camera.zoom, nodes)
+		local geometry = { nodes = nodes, byKey = byKey, arrows = arrows, camera = camera, layer = layer }
+		cameraMoves.get()
+		shown.nodes, shown.arrows, shown.camera, shown.width, shown.height = nodes, arrows, camera, width, height
+		shown.origin = { Geometry.toScreen(camera, width, height, 0, 0) }
+		shown.drawnZoom = camera.zoom
+		shown.shift = { 0, 0, 1 }
+		shown.drawn = geometry
+		local latest = geometry
+
+		local issueCount: { [string]: number } = {}
+		for _, issue in model.issues or {} do
+			if issue.error and issue.layer == view.layer and issue.state then
+				issueCount[issue.state] = (issueCount[issue.state] or 0) + 1
+			end
+		end
+
+		local function poolOf(ref: UIRef.Ref<GuiObject>, store: UIRef.Ref<Canvas.Pool>): Canvas.Pool?
+			local layerFrame = ref.current
+			if not layerFrame then
+				return nil
+			end
+			if not store.current or store.current.layer ~= layerFrame then
+				store.current = UI.canvasPool(layerFrame)
+			end
+			return store.current
+		end
+
+		local function localPoint(x: number, y: number): (number, number)
+			local host = hostRef.current
+			if not host then
+				return x, y
+			end
+			local origin = host.AbsolutePosition
+			return x - origin.X, y - origin.Y
+		end
+
+		local function nodeAt(x: number, y: number): Node?
+			local list = latest.nodes
+			for index = #list, 1, -1 do
+				local node = list[index]
+				if Geometry.inside(node.box, x, y) then
+					return node
+				end
+			end
+			return nil
+		end
+
+		local function portOf(node: Node): (number, number)
+			local box = node.box
+			return box.x + box.w, box.y + box.h / 2
+		end
+
+		local function portAt(x: number, y: number): Node?
+			local node = hover.current.node
+			if not node or node.kind == "entry" then
+				return nil
+			end
+			local px, py = portOf(node)
+			if (x - px) ^ 2 + (y - py) ^ 2 <= (PORT + 4) ^ 2 then
+				return node
+			end
+			return nil
+		end
+
+		local function edgeAt(x: number, y: number): Edge?
+			local best: Edge? = nil
+			local bestDistance = 6
+			for _, edge in latest.arrows do
+				if edge.entry then
+					continue
+				end
+				local distance = Geometry.polylineDistance(x, y, edge.points)
+				if distance < bestDistance then
+					best, bestDistance = edge, distance
+				end
+			end
+			return best
+		end
+
+		local function tip(current: Hover?)
+			local report = props.report
+			local anchor = tipRef.current
+			if not (report and anchor) then
+				return
+			end
+			local hint: UIRef.TooltipHint? = nil
+			local box: Box? = nil
+			local key = ""
+			if current and current.port and current.node then
+				local node: Node = current.node
+				key = `port:{node.key}`
+				hint = {
+					label = if node.kind == "any" then tr("animgraph.actions.add_transition_any_state") else tr("animgraph.actions.add_transition_key", { key = node.key }),
+					detail = tr("animgraph.messages.drag_onto_state_add_transition"),
+				}
+				local px, py = node.box.x + node.box.w, node.box.y + node.box.h / 2
+				box = { x = px - PORT, y = py - PORT, w = PORT * 2, h = PORT * 2 }
+			elseif current and current.node then
+				local node: Node = current.node
+				key = `node:{node.key}`
+				box = node.box
+				local machine = latest.layer.machine
+				if node.kind == "entry" then
+					local entryName = machine.entry or (machine.states and machine.states[1] and machine.states[1].name)
+					hint = {
+						label = tr("animgraph.labels.entry"),
+						detail = if entryName
+							then tr("animgraph.messages.layer_start_state_state", { state = entryName })
+							else tr("animgraph.messages.layer_starts_first_state"),
+					}
+				elseif node.kind == "any" then
+					hint = { label = tr("animgraph.labels.any_state"), detail = tr("animgraph.messages.transitions_take_priority_any_state_layer") }
+				else
+					local state = assert(node.state)
+					local outs, ins = 0, 0
+					for _, transition in machine.transitions or {} do
+						if transition.from == node.key then
+							outs += 1
+						end
+						if transition.to == node.key then
+							ins += 1
+						end
+					end
+					local motion = state.motion
+					local blend = motion.kind == "blend1d" or motion.kind == "blend2d" or motion.kind == "direct"
+					local facts = if blend
+						then tr("animgraph.messages.outs_out_ins_double_click_open_blend", { outs = outs, ins = ins })
+						elseif motion.kind == "clip" and Drawing.clipSequence(ag.model(), motion.clip)
+						then tr("animgraph.messages.outs_out_ins_double_click_edit_clip", { outs = outs, ins = ins })
+						else tr("animgraph.messages.outs_out_ins_double_click_rename", { outs = outs, ins = ins })
+					hint = {
+						label = node.key,
+						detail = if state.note and state.note ~= ""
+							then tr("animgraph.messages.note_facts", { note = state.note, facts = facts })
+							else tr("animgraph.messages.kind_summary_facts", {
+								kind = Looks.motion(motion).label,
+								summary = Looks.motionSummary(motion),
+								facts = facts,
+							}),
+					}
+				end
+			elseif current and current.edge and current.edge.transition then
+				local edge: Edge = current.edge
+				local transition = assert(edge.transition)
+				key = `edge:{edge.index}`
+				local chip = edge.chip
+				if chip then
+					box = chip.box
+				else
+					local x, y = Geometry.along(edge.points, 0.5)
+					box = { x = x - 4, y = y - 4, w = 8, h = 8 }
+				end
+				hint = {
+					label = tr("animgraph.messages.from_to", { from = transition.from or tr("animgraph.labels.any_state"), to = transition.to }),
+					detail = if transition.muted
+						then tr("animgraph.messages.rule_fades_duration_muted", {
+							rule = Looks.rule(transition),
+							duration = Looks.seconds(transition.duration or 0.2),
+						})
+						else tr("animgraph.messages.rule_fades_duration", {
+							rule = Looks.rule(transition),
+							duration = Looks.seconds(transition.duration or 0.2),
+						}),
+				}
+			end
+			if key == tipKey.current then
+				return
+			end
+			tipKey.current = key
+			if not (hint and box) then
+				report(nil, nil)
+				return
+			end
+			local frame = anchor
+			frame.Position = UDim2.fromOffset(math.floor(box.x), math.floor(box.y))
+			frame.Size = UDim2.fromOffset(math.max(math.floor(box.w), 1), math.max(math.floor(box.h), 1))
+			report(hint, anchor)
+		end
+
+		local function paintHover()
+			local pool = poolOf(hoverRef, hoverPool)
+			if not pool then
+				return
+			end
+			UI.paintCanvas(pool, function(brush)
+				local current = hover.current
+				local drag = press.current
+				if drag and drag.kind == "wire" then
+					local from: Node = drag.from
+					local px, py = portOf(from)
+					local target: Node? = current.node
+					local tx, ty = current.x or px, current.y or py
+					if target and target.kind == "state" and target.key ~= from.key then
+						local box = target.box
+						brush:ring(box.x - 3, box.y - 3, box.w + 6, box.h + 6, t.color.accent, 0.5, 1.5, math.max(t.radius.sheet * latest.camera.zoom, 5) + 3)
+						tx, ty = Geometry.edgePoint(box, px, py)
+					end
+					local points = Geometry.curve(px, py, px + math.max(math.abs(tx - px) * 0.5, 30), py, tx, ty)
+					local lit = target ~= nil and target.kind == "state" and target.key ~= from.key
+					local drawn = { points = points, x1 = px, y1 = py, x2 = tx, y2 = ty }
+					brush:z(2)
+					Drawing.arrow(brush, drawn, if lit then t.color.accent else Drawing.ink(t.color.accent, 0.75), 2, not lit, latest.camera.zoom)
+					brush:z(3)
+					GraphPaint.port(brush, px, py, PORT - 1, t.color.accent, true, true)
+					return
+				end
+				if drag and drag.kind == "marquee" and drag.moved then
+					local x1, y1 = math.min(drag.x, drag.lx), math.min(drag.y, drag.ly)
+					local x2, y2 = math.max(drag.x, drag.lx), math.max(drag.y, drag.ly)
+					brush:rect(x1, y1, x2 - x1, y2 - y1, t.color.accent, 0.9, 3)
+					brush:ring(x1, y1, x2 - x1, y2 - y1, t.color.accent, 0.3, 1, 3)
+					return
+				end
+				local node: Node? = current.node
+				if node and not drag then
+					brush:z(1)
+					for _, other in latest.arrows do
+						if other.entry then
+							continue
+						end
+						local leaving = other.from == node.key or (node.kind == "any" and other.from == nil)
+						if leaving or other.to == node.key then
+							local color = Drawing.ink(if leaving then t.color.accentText else t.color.textSoft, 0.9)
+							brush:z(1)
+							Drawing.arrow(brush, other, color, 2, false, latest.camera.zoom)
+							local chip = other.chip
+							if chip then
+								brush:z(2)
+								Drawing.drawChip(brush, chip, Drawing.ink(t.color.surfaceRaised, 1), color, t.color.text)
+							end
+						end
+					end
+					brush:z(4)
+					local box = node.box
+					local zoom = latest.camera.zoom
+					if not view.states[node.key] then
+						local radius = if node.kind == "state" then math.max(t.radius.sheet * zoom, 5) + 3 else box.h / 2 + 3
+						brush:ring(box.x - 3, box.y - 3, box.w + 6, box.h + 6, t.color.borderStrong, 0.2, 1.5, radius)
+					end
+					if node.kind ~= "entry" then
+						local px, py = portOf(node)
+						local lit = current.port == true
+						GraphPaint.port(brush, px, py, PORT - 1, t.color.accent, lit, lit)
+					end
+				end
+				local edge: Edge? = current.edge
+				if edge and not node and not drag then
+					brush:z(2)
+					Drawing.arrow(brush, edge, t.color.accentText, 2, false, latest.camera.zoom)
+					local chip = edge.chip
+					brush:z(3)
+					if chip then
+						Drawing.drawChip(brush, chip, Drawing.ink(t.color.accent, 0.25), t.color.accent, t.color.text)
+					end
+				end
+			end)
+		end
+
+		local function paintLive(debug: AnimGraphHost.Debug?)
+			local pool = poolOf(liveRef, livePool)
+			if not pool then
+				return
+			end
+			UI.paintCanvas(pool, function(brush)
+				if not debug then
+					return
+				end
+				local current = latest
+				local run = nil
+				for _, entry in debug.layers or {} do
+					if entry.name == view.layer then
+						run = entry
+					end
+				end
+				if not run then
+					return
+				end
+				local zoom = current.camera.zoom
+				local function progress(play: AnimGraphHost.PlayDebug?, strength: number)
+					if not play then
+						return
+					end
+					local node: Node? = current.byKey[play.state]
+					if not node then
+						return
+					end
+					local box = node.box
+					local alpha = 1 - strength
+					local radius = math.max(10 * zoom, 5) + 3
+					brush:ring(box.x - 3, box.y - 3, box.w + 6, box.h + 6, Looks.LIVE, math.clamp(alpha * 0.9 + 0.05, 0, 0.9), 2, radius)
+					local fraction = if play.looped then (play.progress % 1) else math.clamp(play.progress, 0, 1)
+					local barY = box.y + box.h - math.max(5 * zoom, 3)
+					local barW = box.w - 20 * zoom
+					local barH = math.max(2 * zoom, 2)
+					brush:rect(box.x + 10 * zoom, barY, barW, barH, t.color.well, 0.2, 2)
+					brush:rect(box.x + 10 * zoom, barY, barW * fraction, barH, Looks.LIVE, alpha * 0.8, 2)
+					local leaves = play.leaves or {}
+					if #leaves > 1 and zoom >= 0.6 then
+						local x = box.x + 10 * zoom
+						local y = box.y + box.h - math.max(9 * zoom, 6)
+						for index, leaf in leaves do
+							local w = barW * leaf.weight
+							brush:rect(x, y, math.max(w - 1, 0), math.max(2 * zoom, 2), Looks.child(index), alpha * 0.8, 1)
+							x += w
+						end
+					end
+				end
+				progress(run.source, 1 - run.blend)
+				progress(run.current, if run.source then run.blend else 1)
+				if run.transition ~= nil then
+					for _, edge in current.arrows do
+						if edge.index == run.transition + 1 then
+							brush:z(2)
+							Drawing.stroke(brush, Drawing.shortened(edge.points, 6), 3, Drawing.ink(Looks.LIVE, 0.8))
+							brush:z(3)
+							local x, y = Geometry.along(edge.points, math.clamp(run.blend, 0, 1))
+							brush:rect(x - 7, y - 7, 14, 14, Drawing.ink(Looks.LIVE, 0.35), 0, 7)
+							brush:rect(x - 4, y - 4, 8, 8, Looks.LIVE, 0, 4)
+						end
+					end
+				end
+			end)
+		end
+
+		repaintHover = paintHover
+		repaintPreview = paintLive
+
+		local function finishMove(drag: Drag)
+			local move = moving.current
+			moving.current = nil
+			if not move or not drag.moved then
+				return
+			end
+			local moves: { { name: string, at: { number } } } = {}
+			local entryAt, anyAt = nil, nil
+			for key in move.keys do
+				local node = latest.byKey[key]
+				if not node then
+					continue
+				end
+				if key == "@entry" then
+					entryAt = node.at
+				elseif key == "@any" then
+					anyAt = node.at
+				else
+					moves[#moves + 1] = { name = key, at = node.at }
+				end
+			end
+			ag.moveStates(moves, entryAt, anyAt)
+		end
+
+		local handlers: { [unknown]: unknown } = {
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				tip(nil)
+				local lx, ly = localPoint(x, y)
+				local port = portAt(lx, ly)
+				if port then
+					press.current = { kind = "wire", from = port, x = lx, y = ly }
+					paintHover()
+					return
+				end
+				local node = nodeAt(lx, ly)
+				if node then
+					local additive = ag.held and (ag.held().shift or ag.held().ctrl)
+					if node.kind == "state" then
+						if additive then
+							ag.select({ kind = "state", name = node.key }, true)
+						elseif not view.states[node.key] then
+							ag.select({ kind = "state", name = node.key })
+						else
+							ag.selectStates(ag.selectedStates(), true)
+						end
+					elseif node.kind == "entry" then
+						ag.select({ kind = "entry" })
+					else
+						ag.select({ kind = "any" })
+					end
+					local keys: { [string]: boolean } = { [node.key] = true }
+					if node.kind == "state" then
+						for name in view.states do
+							keys[name] = true
+						end
+					end
+					press.current = { kind = "move", node = node, keys = keys, x = lx, y = ly, moved = false }
+					return
+				end
+				local edge = edgeAt(lx, ly)
+				if edge and edge.index then
+					ag.select({ kind = "transition", index = edge.index })
+					press.current = nil
+					return
+				end
+				local shift = ag.held and ag.held().shift
+				local drag: PanDrag = {
+					kind = CanvasKit.ground("left", shift == true),
+					x = lx,
+					y = ly,
+					lx = lx,
+					ly = ly,
+					moved = false,
+				}
+				press.current = drag
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				ag.setHovered(true)
+				CanvasKit.hover(kit)
+				local lx, ly = localPoint(x, y)
+				local drag = press.current
+				if drag then
+					if not drag.moved and (math.abs(lx - drag.x) > CanvasKit.SLOP or math.abs(ly - drag.y) > CanvasKit.SLOP) then
+						drag.moved = true
+					end
+					if drag.kind == "move" and drag.moved then
+						local zoom = latest.camera.zoom
+						moving.current = { keys = drag.keys, dx = (lx - drag.x) / zoom, dy = (ly - drag.y) / zoom }
+						ag.rail.mark()
+					elseif drag.kind == "pan" and drag.moved then
+						ag.pan(lx - drag.lx, ly - drag.ly)
+						drag.lx, drag.ly = lx, ly
+					elseif drag.kind == "marquee" then
+						drag.lx, drag.ly = lx, ly
+						paintHover()
+					elseif drag.kind == "wire" then
+						hover.current = { node = nodeAt(lx, ly), x = lx, y = ly }
+						paintHover()
+					end
+					return
+				end
+				local node = nodeAt(lx, ly)
+				local edge = if node then nil else edgeAt(lx, ly)
+				local previous = hover.current
+				local port = previous.node and portAt(lx, ly) ~= nil or false
+				if not port then
+					if previous.node and portAt(lx, ly) then
+						node = previous.node
+						port = true
+					end
+				end
+				if node ~= previous.node or edge ~= previous.edge or port ~= previous.port then
+					hover.current = { node = node, edge = edge, port = port, x = lx, y = ly }
+					paintHover()
+					tip(hover.current)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				local drag = press.current
+				press.current = nil
+				if not drag then
+					return
+				end
+				if drag.kind == "wire" then
+					local target: Node? = hover.current.node
+					if target and target.kind == "state" and target.key ~= drag.from.key then
+						ag.wire(if drag.from.kind == "any" then nil else drag.from.key, target.key)
+					end
+					hover.current = {}
+					paintHover()
+					return
+				end
+				if drag.kind == "marquee" then
+					if drag.moved then
+						local x1, y1 = math.min(drag.x, drag.lx), math.min(drag.y, drag.ly)
+						local x2, y2 = math.max(drag.x, drag.lx), math.max(drag.y, drag.ly)
+						local names: { string } = {}
+						for _, node in latest.nodes do
+							local box = node.box
+							if node.kind == "state" and box.x < x2 and box.x + box.w > x1 and box.y < y2 and box.y + box.h > y1 then
+								names[#names + 1] = node.key
+							end
+						end
+						ag.selectStates(names, true)
+					end
+					paintHover()
+					return
+				end
+				if drag.kind == "pan" then
+					if not drag.moved then
+						ag.clearSelection()
+					end
+					return
+				end
+				if drag.kind == "move" then
+					if drag.moved then
+						finishMove(drag)
+						return
+					end
+					moving.current = nil
+					local now = os.clock()
+					local node: Node = drag.node
+					local double = now - lastClick.current.at < DOUBLE_CLICK and lastClick.current.key == node.key
+					lastClick.current = { at = now, key = node.key }
+					if double and node.kind == "state" then
+						local motion = if node.state then node.state.motion else Looks.EMPTY_MOTION
+						if motion.kind == "blend1d" or motion.kind == "blend2d" or motion.kind == "direct" then
+							ag.drill(view.layer, node.key, {})
+						elseif motion.kind == "clip" and Drawing.clipSequence(ag.model(), motion.clip) then
+							ag.editClip(motion.clip, node.key)
+						else
+							ag.rename({ kind = "state", name = node.key })
+						end
+					elseif not (ag.held and (ag.held().shift or ag.held().ctrl)) and node.kind == "state" then
+						ag.select({ kind = "state", name = node.key })
+					end
+				end
+			end,
+			[Astrux.Event.PointerExited] = function()
+				ag.setHovered(false)
+				CanvasKit.leave(kit)
+				tip(nil)
+				if press.current then
+					return
+				end
+				hover.current = {}
+				paintHover()
+			end,
+			[Astrux.Event.MouseWheelForward] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				ag.zoomBy(CanvasKit.WHEEL, lx, ly)
+			end,
+			[Astrux.Event.MouseWheelBackward] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				ag.zoomBy(1 / CanvasKit.WHEEL, lx, ly)
+			end,
+			[Astrux.Event.InputEnded] = function(input: InputObject)
+				local drag = press.current
+				if input.UserInputType == Enum.UserInputType.MouseButton3 and drag and drag.kind == "pan" then
+					press.current = nil
+				end
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType == Enum.UserInputType.MouseButton3 then
+					local mx, my = localPoint(input.Position.X, input.Position.Y)
+					local drag: PanDrag = { kind = CanvasKit.ground("middle", false), x = mx, y = my, lx = mx, ly = my, moved = false }
+					press.current = drag
+					return
+				end
+				if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+					return
+				end
+				local lx, ly = localPoint(input.Position.X, input.Position.Y)
+				local at = Vector2.new(input.Position.X, input.Position.Y)
+				local node = nodeAt(lx, ly)
+				if node and node.kind == "state" then
+					if not view.states[node.key] then
+						ag.select({ kind = "state", name = node.key })
+					end
+					local state = assert(node.state)
+					local machine = latest.layer.machine
+					local entryName = machine.entry or (machine.states and machine.states[1] and machine.states[1].name)
+					ag.openMenu({ kind = "state", name = node.key, color = state.color, motion = state.motion, entry = entryName == node.key }, nil, at)
+					return
+				end
+				local edge = edgeAt(lx, ly)
+				if edge and edge.index then
+					ag.select({ kind = "transition", index = edge.index })
+					ag.openMenu({ kind = "transition", index = edge.index }, nil, at)
+					return
+				end
+				local gx, gy = Geometry.toGraph(latest.camera, width, height, lx, ly)
+				ag.openMenu({ kind = "canvas", at = { Looks.snap(gx), Looks.snap(gy) } }, nil, at)
+			end,
+		}
+
+		local canvasProps: Canvas.Props = {
+			hostProps = handlers,
+			key = "paint",
+			Name = "GraphPaint",
+			Size = UDim2.fromScale(1, 1),
+			width = width,
+			height = height,
+			CatchesPointer = true,
+			[Astrux.Ref] = hostRef,
+			painter = paintRef,
+			paint = function(brush: Canvas.Brush)
+				Drawing.paintGrid(brush, shown.camera, width, height)
+				Drawing.paintEdges(brush, plan, shown.camera.zoom)
+			end,
+		}
+
+		local machine = layer.machine
+		local entryName = machine.entry or (machine.states and machine.states[1] and machine.states[1].name)
+		local clipsByName: { [string]: AnimGraphHost.Clip } = {}
+		for _, clip in model.clips or {} do
+			clipsByName[clip.name] = clip
+		end
+		local cards: { Element } = {}
+		for _, node in nodes do
+			if node.kind == "state" then
+				cards[#cards + 1] = Cards.StateCard({
+					key = `state:{node.key}`,
+					node = node,
+					zoom = camera.zoom,
+					selected = view.states[node.key] == true,
+					entry = node.key == entryName,
+					issues = issueCount[node.key],
+					clips = clipsByName,
+				})
+			else
+				cards[#cards + 1] = Cards.Pill({
+					key = node.key,
+					node = node,
+					zoom = camera.zoom,
+					selected = (node.kind == "entry" and view.selection.kind == "entry")
+						or (node.kind == "any" and view.selection.kind == "any"),
+				})
+			end
+		end
+
+		return UI.Frame({
+			Name = "GraphCanvas",
+			Position = props.Position,
+			Size = props.Size or UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			ClipsDescendants = true,
+			children = {
+				UI.Canvas(canvasProps),
+				UI.Frame({
+					key = "cards",
+					Name = "GraphCards",
+					Size = UDim2.fromScale(1, 1),
+					CatchesPointer = false,
+					ZIndex = 2,
+					[Astrux.Ref] = cardsRef,
+					children = { cards },
+				}),
+				UI.Frame({
+					key = "live",
+					Name = "GraphLive",
+					Size = UDim2.fromScale(1, 1),
+					CatchesPointer = false,
+					ZIndex = 3,
+					[Astrux.Ref] = liveRef,
+				}),
+				UI.Frame({
+					key = "tip",
+					Name = "GraphTipAnchor",
+					Size = UDim2.fromOffset(1, 1),
+					CatchesPointer = false,
+					[Astrux.Ref] = tipRef,
+				}),
+				UI.Frame({
+					key = "hover",
+					Name = "GraphHover",
+					Size = UDim2.fromScale(1, 1),
+					CatchesPointer = false,
+					ZIndex = 4,
+					[Astrux.Ref] = hoverRef,
+				}),
+				props.overlay,
+				if minimapState.get() and width > 0
+					then CanvasMinimap({
+						key = "minimap",
+						map = CanvasKit.minimap(graphBoxes(), camera, width, height),
+						onCentre = function(x: number, y: number)
+							ag.setCamera({ x = x, y = y, zoom = ag.camera().zoom }, true)
+						end,
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+return table.freeze(GraphCanvas)

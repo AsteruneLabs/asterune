@@ -1,0 +1,199 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local AsteruneUI = require("@asterune/ui")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local Table = require("./ProfilerTable")
+local FrameView = require("./ProfilerFrame")
+local Flame = require("./ProfilerFlame")
+local Counters = require("./ProfilerCounters")
+local tr = UI.tr
+
+local t = UI.tokens
+local Parts = require("./ProfilerDetailParts")
+type Element = Astrux.Element
+type Settings = ProfilerModel.Settings
+type Model = ProfilerModel.Model
+type Service = ProfilerModel.Service
+type Baseline = ProfilerHost.Baseline
+type Column = Table.Column
+type Report = AsteruneUI.Report
+type ViewProps<D> = Parts.ViewProps<D>
+type BarProps = Parts.BarProps
+type BreakdownRow = Parts.BreakdownRow
+
+local VIEWS = Parts.VIEWS
+
+local ProfilerDetailBar = {}
+
+local Bar = Astrux.view<<BarProps>>("ProfilerDetail.Bar", function(props: BarProps)
+	local profiler = props.profiler
+	local settings = props.settings
+	local model = props.model
+	local snapshot = model.snapshot
+	local summary = if snapshot then snapshot.summary else nil
+	local views: { UI.BarChoice } = {}
+	for _, view in VIEWS do
+		views[#views + 1] = {
+			id = view.id,
+			name = `ProfilerView_{view.id}`,
+			icon = view.icon,
+			label = view.label,
+			hint = view.label,
+			detail = view.detail,
+		}
+	end
+	local items: { UI.BarItem } = {
+		{
+			id = "views",
+			kind = "choice",
+			name = "ProfilerViews",
+			pinned = true,
+			priority = 35,
+			label = tr("profiler.labels.view"),
+			choices = views,
+			value = settings.detail,
+			onChoose = function(id: string)
+				for _, view in VIEWS do
+					if view.id == id then
+						profiler.setDetail(view.id)
+					end
+				end
+			end,
+		},
+	}
+	local kind = settings.detail
+	local function add(item: UI.BarItem)
+		local placed = table.clone(item)
+		placed.zone = "end"
+		items[#items + 1] = placed
+	end
+	local function search(placeholder: string)
+		add({
+			id = "search",
+			kind = "search",
+			name = "ProfilerSearch",
+			group = "find",
+			width = 210,
+			minWidth = 140,
+			search = {
+				value = model.query,
+				placeholder = placeholder,
+				boxName = "ProfilerSearchBox",
+				delay = 0.2,
+				onChange = profiler.setQuery,
+				onSubmit = profiler.setQuery,
+			},
+		})
+	end
+	local function collapse()
+		add({
+			id = "collapse",
+			name = "ProfilerCollapseAll",
+			group = "tree",
+			icon = "collapse",
+			hint = { label = tr("profiler.labels.fold_everything") },
+			onActivated = profiler.collapseAll,
+		})
+	end
+	if kind == "calltree" then
+		add({
+			id = "modes",
+			kind = "choice",
+			name = "ProfilerModes",
+			group = "order",
+			label = tr("profiler.labels.call_order"),
+			choices = {
+				{ id = "top-down", name = "ProfilerMode_top-down", label = tr("profiler.labels.top_down"), detail = tr("profiler.labels.functions_callees") },
+				{ id = "bottom-up", name = "ProfilerMode_bottom-up", label = tr("profiler.labels.bottom_up"), detail = tr("profiler.messages.execution_time_callee_caller") },
+			},
+			value = settings.mode,
+			onChoose = function(mode: string)
+				profiler.set({ kind = "mode", value = if mode == "bottom-up" then "bottom-up" else "top-down" })
+			end,
+		})
+		add({
+			id = "hot",
+			name = "ProfilerExpandHot",
+			group = "tree",
+			icon = "sparkle",
+			hint = { label = tr("profiler.actions.open_hot_path"), detail = tr("profiler.actions.expand_highest_cost_calls") },
+			onActivated = profiler.expandHot,
+		})
+		collapse()
+		search(tr("profiler.actions.find_function_script"))
+	elseif kind == "breakdown" then
+		add({
+			id = "sorts",
+			kind = "choice",
+			name = "ProfilerSorts",
+			group = "order",
+			label = tr("profiler.labels.sort_order"),
+			choices = {
+				{ id = "time", name = "ProfilerSort_time", label = tr("profiler.labels.time"), hint = tr("profiler.labels.highest_cost_first") },
+				{ id = "order", name = "ProfilerSort_order", label = tr("profiler.labels.frame_order"), hint = tr("profiler.labels.frame_execution_order") },
+			},
+			value = settings.sort,
+			onChoose = function(sort: string)
+				profiler.set({ kind = "sort", value = if sort == "order" then "order" else "time" })
+			end,
+		})
+		collapse()
+	elseif kind == "flame" then
+		search(tr("profiler.labels.highlight_function"))
+		local detail = if snapshot then snapshot.detail else nil
+		if detail and detail.kind == "flame" and detail.view.focus then
+			add({
+				id = "reset",
+				name = "ProfilerFlameReset",
+				group = "find",
+				look = "secondary",
+				icon = "fullscreen",
+				label = tr("profiler.labels.whole_tree"),
+				hint = { label = tr("common.labels.zoom_out"), detail = tr("profiler.labels.back_all_scripts") },
+				onActivated = function()
+					profiler.focus(nil)
+				end,
+			})
+		end
+	end
+	if summary then
+		local frame = model.frame
+		add({
+			id = "range",
+			kind = "readout",
+			name = "ProfilerRange",
+			group = "range",
+			priority = 30,
+			label = if frame and kind == "frame"
+				then tr("profiler.messages.frame_frame_with_frame", { frame = frame })
+				elseif model.selection then tr("profiler.counts.selected_frames", { count = summary.frames })
+				elseif model.follow then tr("profiler.messages.last_seconds_s_count", {
+					seconds = settings.windowSeconds,
+					count = summary.frames,
+				})
+				else tr("profiler.counts.visible_frames", { count = summary.frames }),
+			color = if model.selection then t.color.accentText else nil,
+		})
+		if model.selection then
+			add({
+				id = "unselect",
+				name = "ProfilerClearSelection",
+				group = "range",
+				icon = "close",
+				hint = { label = tr("common.actions.clear_selection"), detail = tr("profiler.labels.esc_while_graph_focused") },
+				onActivated = profiler.clearSelection,
+			})
+		end
+	end
+	return UI.PanelBar({ Name = "ProfilerDetailBar", items = items })
+end)
+
+
+ProfilerDetailBar.Bar = Bar
+
+return table.freeze(ProfilerDetailBar)

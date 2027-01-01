@@ -1,0 +1,326 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local Motion = require(script.Parent:WaitForChild("Motion"))
+local Pressable = require(script.Parent:WaitForChild("Pressable"))
+local Primitives = require(script.Parent:WaitForChild("Primitives"))
+local Props = require(script.Parent:WaitForChild("Props"))
+local Tokens = require(script.Parent:WaitForChild("Tokens"))
+
+local h = Astrux.h
+local t = Tokens.tokens
+
+local Popover = {}
+
+export type PopoverHostProps = {
+	read key: (string | number)?,
+	read name: string,
+	read hostProps: Astrux.Props?,
+}
+
+export type Placement = "below" | "above" | "left" | "right"
+
+export type Config = {
+	read anchor: Instance?,
+	read at: Vector2?,
+	read size: Vector2,
+	read placement: Placement?,
+	read instant: boolean?,
+	read passive: boolean?,
+	read gap: number?,
+	read alignEnd: boolean?,
+	read render: () -> Astrux.Element,
+	read onDismiss: (() -> ())?,
+}
+
+type Host = {
+	read instance: GuiBase2d,
+	read root: Astrux.Root,
+	config: Config?,
+}
+
+local hosts: { [string]: Host? } = {}
+
+local MARGIN = 8
+
+local function place(config: Config, host: GuiBase2d): (Vector2, boolean)
+	local anchor = config.anchor
+	local anchorPosition = config.at or Vector2.zero
+	local anchorSize = Vector2.zero
+	if anchor and anchor:IsA("GuiBase2d") then
+		anchorPosition = anchor.AbsolutePosition
+		anchorSize = anchor.AbsoluteSize
+	end
+	anchorPosition -= host.AbsolutePosition
+	local hostSize = host.AbsoluteSize
+	local size = config.size
+	local gap = config.gap or t.space.xs
+	local placement = config.placement or "below"
+
+	local x: number, y: number
+	local over = false
+	if placement == "left" or placement == "right" then
+		x = if placement == "right" then anchorPosition.X + anchorSize.X + gap else anchorPosition.X - size.X - gap
+		y = anchorPosition.Y
+	else
+		x = if config.alignEnd then anchorPosition.X + anchorSize.X - size.X else anchorPosition.X
+		local below = anchorPosition.Y + anchorSize.Y + gap
+		local above = anchorPosition.Y - size.Y - gap
+		if placement == "above" then
+			y = if above >= MARGIN or below + size.Y > hostSize.Y then above else below
+			if y < MARGIN then
+				y = below
+			end
+		else
+			y = if below + size.Y <= hostSize.Y - MARGIN or above < MARGIN then below else above
+		end
+		over = y == above
+	end
+
+	return Vector2.new(
+		math.clamp(x, MARGIN, math.max(MARGIN, hostSize.X - size.X - MARGIN)),
+		math.clamp(y, MARGIN, math.max(MARGIN, hostSize.Y - size.Y - MARGIN))
+	), over
+end
+
+local function paint(name: string, reveal: boolean)
+	local host = hosts[name]
+	if not host then
+		return
+	end
+	local config = host.config
+	if not config then
+		host.root:render(nil)
+		return
+	end
+
+	local at, over = place(config, host.instance)
+	local panelRef = Astrux.ref<<Frame>>()
+
+	local passive = config.passive == true
+	host.root:render(Primitives.Frame({
+		hostProps = {
+			Name = "PopoverLayer",
+			Size = UDim2.fromScale(1, 1),
+			CatchesPointer = if passive then false else nil,
+		},
+		children = {
+			if passive then nil else h("TextButton", {
+				key = "dismiss",
+				Name = "PopoverDismiss",
+				Active = true,
+				AutoButtonColor = false,
+				BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+				Size = UDim2.fromScale(1, 1),
+				Text = "",
+				Focusable = false,
+				[Astrux.Event.Activated] = function()
+					Popover.close(name)
+				end,
+			}),
+			Primitives.Frame({
+				key = "panel",
+				hostProps = {
+					Name = "Popover",
+					Position = UDim2.fromOffset(at.X, at.Y),
+					Size = UDim2.fromOffset(config.size.X, config.size.Y),
+					CatchesPointer = if passive then false else nil,
+					FocusScope = if passive then nil else Enum.FocusScope.Trap,
+					[Astrux.Event.KeyDown] = if passive then nil else function(key: Enum.KeyCode): boolean
+						if key == Enum.KeyCode.Escape then
+							Popover.close(name)
+							return true
+						end
+						return false
+					end,
+					[Astrux.Ref] = panelRef,
+				},
+				children = { config.render() },
+			}),
+		},
+	}))
+
+	if reveal and not config.instant and panelRef.current then
+		Motion.from(
+			panelRef.current,
+			{ Position = UDim2.fromOffset(at.X, at.Y + (if over then 6 else -6)), Opacity = 0 },
+			{ Position = UDim2.fromOffset(at.X, at.Y), Opacity = 1 },
+			Motion.preset.quick
+		)
+	end
+end
+
+function Popover.bounds(name: string): { x: number, y: number, width: number, height: number }?
+	local host = hosts[name]
+	if not host then
+		return nil
+	end
+	local position = host.instance.AbsolutePosition
+	local size = host.instance.AbsoluteSize
+	return { x = position.X, y = position.Y, width = size.X, height = size.Y }
+end
+
+function Popover.panel(name: string): { x: number, y: number, width: number, height: number }?
+	local host = hosts[name]
+	local config = if host then host.config else nil
+	if not host or not config then
+		return nil
+	end
+	local at = host.instance.AbsolutePosition + (place(config, host.instance))
+	return { x = at.X, y = at.Y, width = config.size.X, height = config.size.Y }
+end
+
+function Popover.room(name: string, anchor: GuiBase2d): Vector2
+	local host = hosts[name]
+	if not host then
+		return Vector2.new(math.huge, math.huge)
+	end
+	local size = host.instance.AbsoluteSize
+	local top = anchor.AbsolutePosition.Y - host.instance.AbsolutePosition.Y
+	local above = top - t.space.xs - MARGIN
+	local below = size.Y - top - anchor.AbsoluteSize.Y - t.space.xs - MARGIN
+	return Vector2.new(math.max(0, size.X - MARGIN * 2), math.max(0, math.floor(math.max(above, below))))
+end
+
+function Popover.pastMiddle(name: string, anchor: GuiBase2d): boolean
+	local host = hosts[name]
+	if not host then
+		return false
+	end
+	local middle = host.instance.AbsolutePosition.X + host.instance.AbsoluteSize.X / 2
+	return anchor.AbsolutePosition.X + anchor.AbsoluteSize.X / 2 > middle
+end
+
+function Popover.host(name: string, instance: Instance?): () -> ()
+	if not instance or not instance:IsA("GuiBase2d") then
+		return function() end
+	end
+	local existing = hosts[name]
+	if existing then
+		existing.root:unmount()
+	end
+	local root = Astrux.createRoot(instance, "Popover_" .. name)
+	local host: Host = { instance = instance, root = root, config = nil }
+	hosts[name] = host
+	root.scope:add(function()
+		if hosts[name] == host then
+			hosts[name] = nil
+		end
+	end)
+	return function()
+		root:unmount()
+	end
+end
+
+local hostRefs: { [string]: (Instance?) -> () } = {}
+
+function Popover.hostRef(name: string): (Instance?) -> ()
+	local existing = hostRefs[name]
+	if existing then
+		return existing
+	end
+	local callback = function(instance: Instance?)
+		if instance then
+			Popover.host(name, instance)
+		else
+			local host = hosts[name]
+			if host then
+				host.root:unmount()
+				hosts[name] = nil
+			end
+		end
+	end
+	hostRefs[name] = callback
+	return callback
+end
+
+Popover.Host = Astrux.component<<PopoverHostProps>>("PopoverHost", function(self)
+	local own = Astrux.ref<<Frame>>()
+	local watch: ((PopoverHostProps) -> string, (string, Runtime.Scope) -> ()) -> () = self.watch
+	watch(function(props) return props.name end, function(name, scope)
+		scope:add(Popover.host(name, own.current))
+	end)
+
+	return function(props: PopoverHostProps)
+		local native = Props.forward(props, { name = true })
+		native[Astrux.Ref] = Props.mergeRef(own, native[Astrux.Ref])
+		return Primitives.Frame({
+			key = props.key,
+			hostProps = Props.extend({
+				Name = "PopoverHost_" .. props.name,
+				Size = UDim2.fromScale(1, 1),
+				CatchesPointer = false,
+			}, native),
+		})
+	end
+end)
+
+function Popover.layerFor(name: string, anchor: Instance?): string
+	local host = hosts[name]
+	if not host or not host.config or not anchor or not anchor:IsDescendantOf(host.instance) then
+		return name
+	end
+	local nested = name .. "+"
+	local existing = hosts[nested]
+	if existing and existing.instance.Parent == host.instance then
+		return nested
+	end
+	local frame = Instance.new("Frame")
+	frame.Name = "PopoverHost_" .. nested
+	frame.Size = UDim2.fromScale(1, 1)
+	frame.BackgroundTransparency = 1
+	frame.BorderSizePixel = 0
+	frame.ZIndex = 10
+	frame.CatchesPointer = false
+	frame.Parent = host.instance
+	Popover.host(nested, frame)
+	return nested
+end
+
+function Popover.isOpen(name: string): boolean
+	local host = hosts[name]
+	return host ~= nil and host.config ~= nil
+end
+
+function Popover.open(name: string, config: Config)
+	local host = hosts[name]
+	if not host then
+		warn(`no popover host named '{name}'`)
+		return
+	end
+	local previous = host.config
+	host.config = config
+	if previous and previous.onDismiss and previous ~= config then
+		previous.onDismiss()
+	end
+	if previous ~= config then
+		Pressable.putHintsAway()
+	end
+	paint(name, previous ~= config)
+end
+
+function Popover.close(name: string)
+	local host = hosts[name]
+	if not host or not host.config then
+		return
+	end
+	local config = host.config
+	host.config = nil
+	if hosts[name .. "+"] then
+		Popover.close(name .. "+")
+	end
+	paint(name, false)
+	if config.onDismiss then
+		config.onDismiss()
+	end
+end
+
+function Popover.closeAll()
+	for name in hosts do
+		Popover.close(name)
+	end
+end
+
+return Popover

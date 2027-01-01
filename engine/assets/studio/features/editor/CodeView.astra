@@ -1,0 +1,373 @@
+--!strict
+
+local Island = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Canvas = require("@studio-internal/ui/Canvas")
+local EditorTheme = require("./EditorTheme")
+local EditorPopups = require("./EditorPopups")
+local FindBar = require("./FindBar")
+local EditorSurfaceTypes = require("./EditorSurfaceTypes")
+local EditorSurfacePaint = require("./EditorSurfacePaint")
+local EditorSurfaceHeader = require("./EditorSurfaceHeader")
+
+local CodeView = {}
+local h = Astrux.h
+local t = UI.tokens
+local colors = EditorTheme.colors
+type Element = Astrux.Element
+
+CodeView.HEADER = 30
+CodeView.severityColor = EditorSurfacePaint.severityColor
+
+export type Row = EditorSurfaceTypes.Row
+export type Controller = EditorSurfaceTypes.Controller
+export type GuiRef = EditorSurfaceTypes.GuiRef
+export type Bracket = EditorSurfaceTypes.Bracket
+export type Breakpoint = EditorSurfaceTypes.Breakpoint
+export type GeometryModel = EditorSurfaceTypes.GeometryModel
+export type Crumb = EditorSurfaceTypes.Crumb
+export type Guide = EditorSurfaceTypes.Guide
+export type Handlers = EditorSurfaceTypes.Handlers
+export type Model = EditorSurfaceTypes.Model
+export type Props = EditorSurfaceTypes.Props
+export type Geometry = EditorSurfaceTypes.Geometry
+
+type LinePool = EditorSurfacePaint.LinePool
+
+function CodeView.geometry(model: GeometryModel, width: number, height: number): Geometry
+	local grid = model.grid
+	local cell, pitch = grid.cell, grid.pitch
+	local digits = math.max(#tostring(#model.lines), 3)
+	local numbers = if model.lineNumbers then math.ceil(digits * cell) else 0
+	local gutter = EditorTheme.MARKER + numbers + EditorTheme.GUTTER_PAD + 14
+	local header = CodeView.HEADER
+	local ruler = EditorTheme.RULER
+	local textLeft = gutter + EditorTheme.TEXT_PAD
+	local contentWidth = (model.longest or 0) * cell + EditorTheme.TEXT_PAD * 2 + cell * 4
+	local textWidth = math.max(width - textLeft - ruler, 0)
+	local hbar = if contentWidth > textWidth then EditorTheme.SCROLLBAR else 0
+	local viewHeight = math.max(height - header - hbar, 0)
+	local first = math.max(math.floor(model.scrollY / pitch) + 1, 1)
+	local last = math.min(first + math.ceil(viewHeight / pitch) + 1, #model.rows)
+	return {
+		width = width,
+		height = height,
+		header = header,
+		gutter = gutter,
+		numbers = numbers,
+		textLeft = textLeft,
+		textWidth = textWidth,
+		viewHeight = viewHeight,
+		ruler = ruler,
+		hbar = hbar,
+		cell = cell,
+		pitch = pitch,
+		first = first,
+		last = last,
+		contentWidth = contentWidth,
+	}
+end
+
+local function FoldMarks(model: Model, geometry: Geometry): { Element }
+	local marks: { Element } = {}
+	if not model.foldable then
+		return marks
+	end
+	local bulb = model.bulbLine
+	if bulb and model.rowOfLine then
+		local row = model.rowOfLine(bulb)
+		if row and row >= geometry.first and row <= geometry.last then
+			marks[#marks + 1] = UI.Icon({
+				key = "bulb",
+				Name = "QuickFixBulb",
+				name = "class/lightbulb",
+				color = t.color.warning,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromOffset(geometry.gutter - 24, (row - 1) * geometry.pitch - model.scrollY + geometry.pitch / 2),
+				Size = UDim2.fromOffset(12, 12),
+			})
+		end
+	end
+	local tests = model.testLines
+	if tests and model.rowOfLine then
+		for line in tests do
+			local row = model.rowOfLine(line)
+			if row and row >= geometry.first and row <= geometry.last and line ~= bulb then
+				marks[#marks + 1] = UI.Icon({
+					key = `test{line}`,
+					Name = "RunTestMark",
+					name = "play",
+					color = t.color.success,
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromOffset(geometry.gutter - 24, (row - 1) * geometry.pitch - model.scrollY + geometry.pitch / 2),
+					Size = UDim2.fromOffset(11, 11),
+				})
+			end
+		end
+	end
+	for rowIndex = geometry.first, geometry.last do
+		local line = model.rows[rowIndex]
+		if not line then
+			break
+		end
+		local folded = model.folded and model.folded[line]
+		if model.foldable[line] and (folded or model.gutterHot) then
+			local top = (rowIndex - 1) * geometry.pitch - model.scrollY
+			marks[#marks + 1] = UI.Icon({
+				key = `fold{line}`,
+				Name = "FoldMark",
+				name = if folded then "chevron" else "chevron-down",
+				color = if folded then t.color.textSoft else t.color.textSubtle,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromOffset(geometry.gutter - 9, top + geometry.pitch / 2),
+				Size = UDim2.fromOffset(12, 12),
+			})
+		end
+	end
+	return marks
+end
+
+
+export type SurfaceProps = { key: string?, model: Model, size: Vector2 }
+
+local Surface = Astrux.component<<SurfaceProps>>("CodeView.Surface", function(self)
+	local surfaceRef = Astrux.ref<<GuiObject>>()
+	local linesRef = Astrux.ref<<GuiObject>>()
+	local pool: LinePool? = nil
+	local current: { model: Model, geometry: Geometry }? = nil
+
+	self.watch(function()
+		return surfaceRef.current
+	end, function(surface)
+		if surface then
+			surface:SetAttribute("Cursor", "Text")
+		end
+	end)
+
+	self.afterDraw(function()
+		local lines = linesRef.current
+		local frame = current
+		if not lines or not frame then
+			return
+		end
+		local active = pool
+		if not active or active.layer ~= lines then
+			active = EditorSurfacePaint.linePool(lines)
+			pool = active
+		end
+		EditorSurfacePaint.paintLines(active, frame.model, frame.geometry)
+	end)
+
+	return function(props)
+		local model = props.model
+		local geometry = CodeView.geometry(model, props.size.X, props.size.Y)
+		current = { model = model, geometry = geometry }
+
+		local codeHeight = geometry.viewHeight
+		local hot = model.handlers
+		local caret = model.primaryCaret
+		local fileCrumb = model.path[#model.path]
+		local spokenName = if fileCrumb then UI.tr("editor.labels.script", { name = fileCrumb.label }) else ""
+		local spokenLine = UI.tr("editor.labels.caret_at_line", {
+			line = caret.line,
+			column = caret.col,
+			text = model.lines[caret.line] or "",
+		})
+
+		local children: { Element } = {
+			UI.Canvas({
+				key = "gutter",
+				Name = "Gutter",
+				Position = UDim2.fromOffset(0, geometry.header),
+				Size = UDim2.new(0, geometry.gutter, 0, codeHeight),
+				BackgroundColor = colors.gutter,
+				BackgroundTransparency = 0,
+				ZIndex = 4,
+				paint = function(brush)
+					EditorSurfacePaint.paintGutter(brush, model, geometry)
+				end,
+				children = { FoldMarks(model, geometry) },
+			}),
+			h("TextButton", {
+				key = "surface",
+				Name = "CodeSurface",
+				AccessibleRole = Enum.AccessibleRole.TextInput,
+				AccessibleName = spokenName,
+				AccessibleDescription = spokenLine,
+				AccessibleText = model.spokenText or "",
+				AccessibleCaret = model.spokenCaret or 0,
+				[Astrux.Change.AccessibleCaret] = function(instance: GuiObject)
+					local follow = model.readerCaret
+					if follow and instance.AccessibleCaret ~= model.spokenCaret then
+						follow(instance.AccessibleCaret)
+					end
+				end,
+				Focusable = true,
+				ShowFocusRing = false,
+				[Astrux.Event.KeyDown] = model.surfaceKey,
+				Position = UDim2.fromOffset(geometry.gutter, geometry.header),
+				Size = UDim2.new(1, -(geometry.gutter + geometry.ruler), 0, codeHeight),
+				BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+				AutoButtonColor = false,
+				Text = "",
+				ClipsDescendants = true,
+				ZIndex = 2,
+				[Astrux.Ref] = surfaceRef,
+				[Astrux.Event.Pressed] = hot.pressed,
+				[Astrux.Event.Released] = hot.released,
+				[Astrux.Event.PointerMoved] = hot.moved,
+				[Astrux.Event.PointerExited] = hot.exited,
+				[Astrux.Event.InputBegan] = hot.inputBegan,
+				[Astrux.Event.InputChanged] = hot.inputChanged,
+			}, {
+				UI.Canvas({
+					key = "under",
+					Name = "EditorUnder",
+					Size = UDim2.fromScale(1, 1),
+					ZIndex = 1,
+					paint = function(brush)
+						EditorSurfacePaint.paintUnder(brush, model, geometry)
+					end,
+				}),
+				UI.Frame({
+					key = "lines",
+					Name = "EditorLines",
+					Size = UDim2.fromScale(1, 1),
+					ZIndex = 3,
+					[Astrux.Ref] = linesRef,
+				}),
+				UI.Canvas({
+					key = "over",
+					Name = "EditorOver",
+					Size = UDim2.fromScale(1, 1),
+					ZIndex = 5,
+					paint = function(brush)
+						EditorSurfacePaint.paintOver(brush, model, geometry)
+					end,
+				}),
+			}),
+			UI.Canvas({
+				key = "ruler",
+				Name = "EditorRuler",
+				AnchorPoint = Vector2.new(1, 0),
+				Position = UDim2.new(1, 0, 0, geometry.header),
+				Size = UDim2.new(0, geometry.ruler, 0, codeHeight),
+				BackgroundColor = colors.ruler,
+				BackgroundTransparency = 0,
+				CatchesPointer = true,
+				ZIndex = 6,
+				paint = function(brush)
+					EditorSurfacePaint.paintRuler(brush, model, geometry)
+				end,
+				[Astrux.Event.Pressed] = hot.rulerPressed,
+				[Astrux.Event.PointerMoved] = hot.rulerMoved,
+				[Astrux.Event.Released] = hot.rulerReleased,
+				[Astrux.Event.PointerEntered] = hot.rulerEntered,
+				[Astrux.Event.PointerExited] = hot.rulerExited,
+			}),
+			h("TextButton", {
+				key = "gutterHit",
+				Name = "GutterHit",
+				Position = UDim2.fromOffset(0, geometry.header),
+				Size = UDim2.new(0, geometry.gutter, 0, codeHeight),
+				BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+				AutoButtonColor = false,
+				Text = "",
+				ZIndex = 7,
+				[Astrux.Event.Pressed] = hot.gutterPressed,
+				[Astrux.Event.PointerMoved] = hot.gutterMoved,
+				[Astrux.Event.PointerExited] = hot.gutterExited,
+				[Astrux.Event.InputBegan] = hot.gutterInputBegan,
+				[Astrux.Event.InputChanged] = hot.inputChanged,
+			}),
+		}
+		if geometry.hbar > 0 then
+			local track = geometry.textWidth
+			local thumb = math.max(track * track / geometry.contentWidth, 24)
+			local x = (model.scrollX / math.max(geometry.contentWidth - track, 1)) * (track - thumb)
+			children[#children + 1] = UI.Frame({
+				key = "hbar",
+				Name = "EditorHorizontalBar",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.new(0, geometry.textLeft, 1, 0),
+				Size = UDim2.new(0, track, 0, geometry.hbar),
+				ZIndex = 6,
+				children = {
+					h("TextButton", {
+						key = "thumb",
+						Name = "EditorHorizontalThumb",
+						Position = UDim2.fromOffset(x, 2),
+						Size = UDim2.fromOffset(thumb, geometry.hbar - 4),
+						BackgroundColor = colors.thumb,
+						BackgroundTransparency = 0.45,
+						BorderSizePixel = 0,
+						AutoButtonColor = false,
+						Text = "",
+						CornerRadius = 3,
+						[Astrux.Event.Pressed] = hot.hbarPressed,
+						[Astrux.Event.PointerMoved] = hot.hbarMoved,
+						[Astrux.Event.Released] = hot.hbarReleased,
+					}),
+				},
+			})
+		end
+		return UI.Frame({
+			Name = "EditorBody",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = colors.canvas,
+			BackgroundTransparency = 0,
+			children = { children },
+		})
+	end
+end)
+
+local function draw(source: Props): Element
+	local model: Model? = source.editor.model(source.tab)
+	if not model then
+		return UI.Frame({ Name = "EditorBody", Size = UDim2.fromScale(1, 1) })
+	end
+	local modelValue = model
+	local size = modelValue.size or Vector2.new(800, 600)
+	local layer: { Element } = {
+		Surface({ key = "surface", model = modelValue, size = size }),
+		EditorSurfaceHeader.render(modelValue, CodeView.HEADER),
+	}
+	if modelValue.find then
+		layer[#layer + 1] = FindBar.FindBar({
+			key = "find",
+			find = modelValue.find,
+			ZIndex = 30,
+			Position = UDim2.new(1, -(EditorTheme.RULER + t.space.lg), 0, CodeView.HEADER + t.space.sm),
+		})
+	end
+	for _, element in EditorPopups.render(modelValue) do
+		layer[#layer + 1] = element
+	end
+	return UI.Frame({
+		Name = "ScriptEditor",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor = colors.canvas,
+		BackgroundTransparency = 0,
+		[Astrux.Ref] = modelValue.hostRef,
+		children = { layer },
+	})
+end
+
+local EditorIsland = Island.define<<Props, Model>>("CodeView.Island")
+
+CodeView.Island = Astrux.view<<Props>>("CodeView.Island", function(props)
+	return EditorIsland({
+		Name = "ScriptEditorHost",
+		rootName = "ScriptEditorRoot",
+		attach = props.view.attach,
+		source = props,
+		render = draw,
+		Position = props.Position,
+		Size = props.Size,
+	})
+end)
+
+return table.freeze(CodeView)

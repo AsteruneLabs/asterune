@@ -1,0 +1,449 @@
+--!strict
+
+local UI = require("@studio-internal/ui/StudioUI")
+local Canvas = require("@studio-internal/ui/Canvas")
+local EditorTheme = require("./EditorTheme")
+local EditorSurfaceTypes = require("./EditorSurfaceTypes")
+
+local COMMENT_DOT = Color.fromRGB(255, 196, 64)
+
+local EditorSurfacePaint = {}
+local t = UI.tokens
+local colors = EditorTheme.colors
+
+type Model = EditorSurfaceTypes.Model
+type Geometry = EditorSurfaceTypes.Geometry
+
+
+export type LinePool = {
+	layer: Instance,
+	labels: { TextLabel },
+	used: number,
+	texts: { string },
+	xs: { number },
+	ys: { number },
+	ws: { number },
+	hs: { number },
+}
+
+local function linePool(layer: Instance): LinePool
+	return { layer = layer, labels = {}, used = 0, texts = {}, xs = {}, ys = {}, ws = {}, hs = {} }
+end
+
+local function paintLines(pool: LinePool, model: Model, geometry: Geometry)
+	pool.used = 0
+	local size = model.grid.size
+	local left = EditorTheme.TEXT_PAD - model.scrollX
+	local width = math.max(geometry.contentWidth, geometry.textWidth + model.scrollX)
+	local pitch = geometry.pitch
+	for rowIndex = geometry.first, geometry.last do
+		local line = model.rows[rowIndex]
+		if not line then
+			break
+		end
+		pool.used += 1
+		local index = pool.used
+		local label = pool.labels[index]
+		if not label then
+			label = Instance.new("TextLabel")
+			label.Name = "CodeLine"
+			label.BackgroundTransparency = 1
+			label.BorderSizePixel = 0
+			label.CatchesPointer = false
+			label.RichText = true
+			label.FontMono = true
+			label.TextXAlignment = Enum.TextXAlignment.Left
+			label.TextYAlignment = Enum.TextYAlignment.Center
+			label.TextColor = EditorTheme.syntax.plain
+			label.ZIndex = 3
+			label.Text = ""
+			label.Parent = pool.layer
+			pool.labels[index] = label
+			pool.texts[index] = ""
+			pool.xs[index] = math.huge
+			pool.ys[index] = math.huge
+			pool.ws[index] = -1
+			pool.hs[index] = -1
+		end
+		local top = (rowIndex - 1) * pitch - model.scrollY
+		if pool.xs[index] ~= left or pool.ys[index] ~= top then
+			pool.xs[index] = left
+			pool.ys[index] = top
+			label.Position = UDim2.fromOffset(left, top)
+		end
+		if pool.ws[index] ~= width or pool.hs[index] ~= pitch then
+			pool.ws[index] = width
+			pool.hs[index] = pitch
+			label.Size = UDim2.fromOffset(width, pitch)
+		end
+		if label.TextSize ~= size then
+			label.TextSize = size
+		end
+		local rich = model.richLine(line)
+		if pool.texts[index] ~= rich then
+			pool.texts[index] = rich
+			label.Text = rich
+		end
+		if not label.Visible then
+			label.Visible = true
+		end
+	end
+	for index = pool.used + 1, #pool.labels do
+		local label = pool.labels[index]
+		if label.Visible then
+			label.Visible = false
+		end
+	end
+end
+
+
+local function xOf(model: Model, geometry: Geometry, line: number, col: number): number
+	return EditorTheme.TEXT_PAD + model.visual(line, col) * geometry.cell - model.scrollX
+end
+
+local function rowOf(model: Model, line: number): number?
+	return model.rowOfLine(line)
+end
+
+local function forVisible(model: Model, geometry: Geometry, fromLine: number, toLine: number, each: (line: number, top: number) -> ())
+	for rowIndex = geometry.first, geometry.last do
+		local line = model.rows[rowIndex]
+		if not line then
+			break
+		end
+		if line >= fromLine and line <= toLine then
+			each(line, (rowIndex - 1) * geometry.pitch - model.scrollY)
+		end
+	end
+end
+
+local function paintUnder(brush: Canvas.Brush, model: Model, geometry: Geometry)
+	local pitch = geometry.pitch
+	local cell = geometry.cell
+	local focused = model.focused
+	if model.pausedLine then
+		local band = if model.pausedTop == false then colors.frameLine else colors.pausedLine
+		forVisible(model, geometry, model.pausedLine, model.pausedLine, function(_, top)
+			brush:rect(0, top, brush.width, pitch, band, 0)
+		end)
+	end
+	if focused or model.alwaysCurrentLine then
+		for _, caret in model.carets do
+			if caret.line == caret.aline and caret.col == caret.acol then
+				forVisible(model, geometry, caret.line, caret.line, function(_, top)
+					brush:rect(0, top, brush.width, pitch, colors.currentLine, 0.35)
+				end)
+			end
+		end
+	end
+	if model.indentGuides then
+		local tabCells = model.tabSize
+		for rowIndex = geometry.first, geometry.last do
+			local line = model.rows[rowIndex]
+			if not line then
+				break
+			end
+			local levels = model.indentLevel(line)
+			local top = (rowIndex - 1) * pitch - model.scrollY
+			for level = 1, levels - 1 do
+				local x = EditorTheme.TEXT_PAD + level * tabCells * cell - model.scrollX
+				local active = model.activeGuide and model.activeGuide.level == level and line > model.activeGuide.from and line <= model.activeGuide.to
+				brush:rect(x, top, 1, pitch, if active then colors.indentGuideActive else colors.indentGuide, if active then 0.1 else 0.35)
+			end
+		end
+	end
+	for index, match in model.findMatches or {} do
+		forVisible(model, geometry, match.fromLine, match.fromLine, function(line, top)
+			local from = xOf(model, geometry, line, match.fromCol)
+			local to = xOf(model, geometry, line, match.toCol)
+			local current = index == model.findCurrent
+			brush:rect(from, top + 1, math.max(to - from, 2), pitch - 2, if current then colors.findCurrent else colors.findMatch, if current then 0.15 else 0.35, 3)
+		end)
+	end
+	for _, occurrence in model.occurrences or {} do
+		forVisible(model, geometry, occurrence.line, occurrence.endLine, function(line, top)
+			local from = xOf(model, geometry, line, occurrence.column)
+			local to = xOf(model, geometry, line, occurrence.endColumn)
+			brush:rect(from, top + 1, math.max(to - from, 2), pitch - 2, if occurrence.write then colors.occurrenceWrite else colors.occurrence, 0.25, 3)
+		end)
+	end
+	for _, other in model.others or {} do
+		if other.line == other.aline and other.col == other.acol then
+			continue
+		end
+		local fromLine, fromCol, toLine, toCol = other.aline, other.acol, other.line, other.col
+		if fromLine > toLine or (fromLine == toLine and fromCol > toCol) then
+			fromLine, fromCol, toLine, toCol = toLine, toCol, fromLine, fromCol
+		end
+		forVisible(model, geometry, fromLine, toLine, function(line, top)
+			local startCol = if line == fromLine then fromCol else 1
+			local endCol = if line == toLine then toCol else #model.lines[line] + 1
+			local from = xOf(model, geometry, line, startCol)
+			local to = xOf(model, geometry, line, endCol)
+			brush:rect(from, top, math.max(to - from, 2), pitch, other.colour, 0.75, 2)
+		end)
+	end
+	local selectionColor = if focused then colors.selection else colors.selectionInactive
+	for _, caret in model.carets do
+		if caret.line == caret.aline and caret.col == caret.acol then
+			continue
+		end
+		local fromLine, fromCol, toLine, toCol = caret.aline, caret.acol, caret.line, caret.col
+		if fromLine > toLine or (fromLine == toLine and fromCol > toCol) then
+			fromLine, fromCol, toLine, toCol = toLine, toCol, fromLine, fromCol
+		end
+		forVisible(model, geometry, fromLine, toLine, function(line, top)
+			local startCol = if line == fromLine then fromCol else 1
+			local endCol = if line == toLine then toCol else #model.lines[line] + 1
+			local from = xOf(model, geometry, line, startCol)
+			local to = xOf(model, geometry, line, endCol)
+			if line < toLine then
+				to += cell * 0.6
+			end
+			brush:rect(from, top, math.max(to - from, 2), pitch, selectionColor, 0.15, 2)
+		end)
+	end
+	if model.whitespace then
+		local tabCells = model.tabSize
+		for rowIndex = geometry.first, geometry.last do
+			local line = model.rows[rowIndex]
+			if not line then
+				break
+			end
+			local text = model.lines[line] or ""
+			if not string.find(text, "[ \t]") then
+				continue
+			end
+			local top = (rowIndex - 1) * pitch - model.scrollY
+			local cells = 0
+			for index = 1, #text do
+				local byte = string.byte(text, index)
+				if byte == 32 then
+					local x = EditorTheme.TEXT_PAD + (cells + 0.5) * cell - model.scrollX
+					brush:rect(x - 1, top + pitch / 2 - 1, 2, 2, colors.whitespace, 0.2, 1)
+					cells += 1
+				elseif byte == 9 then
+					local width = tabCells - cells % tabCells
+					local x = EditorTheme.TEXT_PAD + cells * cell - model.scrollX
+					brush:rect(x + 2, top + pitch / 2, width * cell - 5, 1, colors.whitespace, 0.35)
+					brush:rect(x + width * cell - 4, top + pitch / 2 - 2, 1, 5, colors.whitespace, 0.35)
+					cells += width
+				elseif byte < 0x80 or byte >= 0xC0 then
+					cells += 1
+				end
+			end
+		end
+	end
+	for _, bracket in model.brackets or {} do
+		forVisible(model, geometry, bracket.line, bracket.line, function(line, top)
+			local x = xOf(model, geometry, line, bracket.col)
+			brush:rect(x, top + 2, cell, pitch - 4, colors.bracket, 0.75, 3)
+			brush:rect(x, top + pitch - 3, cell, 1, colors.bracket, 0.2)
+		end)
+	end
+end
+
+local SQUIGGLE_STEP = 2
+
+local function severityColor(severity: string): Color
+	if severity == "error" then
+		return colors.error
+	elseif severity == "warning" then
+		return colors.warning
+	elseif severity == "info" then
+		return colors.info
+	end
+	return colors.hint
+end
+
+
+
+local function paintOver(brush: Canvas.Brush, model: Model, geometry: Geometry)
+	local pitch = geometry.pitch
+	local cell = geometry.cell
+	for _, diagnostic in model.diagnostics or {} do
+		if diagnostic.severity == "hint" then
+			continue
+		end
+		local color = severityColor(diagnostic.severity)
+		forVisible(model, geometry, diagnostic.line, diagnostic.endLine, function(line, top)
+			local startCol = if line == diagnostic.line then diagnostic.column else 1
+			local endCol = if line == diagnostic.endLine then diagnostic.endColumn else #model.lines[line] + 1
+			local from = xOf(model, geometry, line, startCol)
+			local to = xOf(model, geometry, line, endCol)
+			if to - from < cell then
+				to = from + cell
+			end
+			local baseline = top + pitch - 4
+			local x = from
+			local up = false
+			local count = 0
+			while x < to and count < 240 do
+				brush:rect(x, baseline + (if up then 0 else 1.5), SQUIGGLE_STEP, 1.5, color, 0.05)
+				x += SQUIGGLE_STEP
+				up = not up
+				count += 1
+			end
+		end)
+	end
+	for line, _ in model.folded or {} do
+		forVisible(model, geometry, line, line, function(_, top)
+			local x = xOf(model, geometry, line, #model.lines[line] + 1) + cell
+			brush:rect(x, top + 3, cell * 3, pitch - 6, colors.fold, 0, 4)
+			brush:text(x, top, cell * 3, pitch, "…", EditorTheme.syntax.comment, model.grid.size, "center", true)
+		end)
+	end
+	for _, other in model.others or {} do
+		forVisible(model, geometry, other.line, other.line, function(line, top)
+			local x = xOf(model, geometry, line, other.col)
+			brush:rect(x - 1, top, 2, pitch, other.colour, 0, 1)
+			brush:rect(x - 2, top, 4, 3, other.colour, 0, 1)
+			if other.flag then
+				local size = math.max(model.grid.size - 3, 10)
+				local height = size + 6
+				local width = (utf8.len(other.name) or #other.name) * size * 0.58 + 12
+				local over = top >= height
+				local at = if over then top - height else top + pitch
+				brush:rect(x - 1, at, width, height, other.colour, 0, 5)
+				brush:rect(x - 1, if over then at + height - 5 else at, 5, 5, other.colour, 0, 0)
+				brush:text(x + 5, at, width - 8, height, other.name, t.color.white, size, "left", false)
+			end
+		end)
+	end
+	if model.focused and model.caretOn then
+		for _, caret in model.carets do
+			forVisible(model, geometry, caret.line, caret.line, function(line, top)
+				local x = xOf(model, geometry, line, caret.col)
+				local shift = if caret == model.primaryCaret then model.caretGlide else nil
+				if shift then
+					x += shift.X
+					top += shift.Y
+				end
+				brush:rect(x - 1, top + 2, 2, pitch - 4, colors.caret, 0, 1)
+			end)
+		end
+	end
+end
+
+local function paintGutter(brush: Canvas.Brush, model: Model, geometry: Geometry)
+	local pitch = geometry.pitch
+	local size = model.grid.size
+	local caretLines: { [number]: boolean } = {}
+	for _, caret in model.carets do
+		caretLines[caret.line] = true
+	end
+	local worst: { [number]: string } = {}
+	local rank = { error = 3, warning = 2, info = 1 }
+	for _, diagnostic in model.diagnostics or {} do
+		local now = worst[diagnostic.line]
+		if rank[diagnostic.severity] and (not now or rank[diagnostic.severity] > rank[now]) then
+			worst[diagnostic.line] = diagnostic.severity
+		end
+	end
+	local otherLines: { [number]: Color } = {}
+	for _, other in model.others or {} do
+		otherLines[other.line] = other.colour
+	end
+	for rowIndex = geometry.first, geometry.last do
+		local line = model.rows[rowIndex]
+		if not line then
+			break
+		end
+		local top = (rowIndex - 1) * pitch - model.scrollY
+		local otherColour = otherLines[line]
+		if otherColour then
+			brush:rect(0, top, 3, pitch, otherColour, 0)
+		end
+		local blame = model.blameLines and model.blameLines[line]
+		if blame then
+			brush:rect(0, top + 1, 2, pitch - 2, blame.colour, 0)
+			brush:text(3, top, EditorTheme.MARKER - 3, pitch, blame.text, blame.colour, math.max(size - 4, 8), "left", true, t.font.semibold)
+		end
+		if model.commentLines and model.commentLines[line] then
+			brush:rect(EditorTheme.MARKER - 4, top + 2, 6, 6, COMMENT_DOT, 0, 3)
+		end
+		local breakpoint = model.breakpoints and model.breakpoints[line]
+		if breakpoint then
+			local color = if breakpoint.enabled == false then colors.breakpointDisabled else colors.breakpoint
+			local d = math.min(pitch - 6, 12)
+			local x = (EditorTheme.MARKER - d) / 2 + 2
+			brush:rect(x, top + (pitch - d) / 2, d, d, color, 0, d / 2)
+			if breakpoint.condition or breakpoint.log then
+				local inner = d - 6
+				brush:rect(x + 3, top + (pitch - inner) / 2, inner, inner, colors.canvas, 0, inner / 2)
+			end
+		elseif model.hoverBreakpointLine == line then
+			local d = math.min(pitch - 6, 12)
+			local x = (EditorTheme.MARKER - d) / 2 + 2
+			brush:rect(x, top + (pitch - d) / 2, d, d, colors.breakpoint, 0.6, d / 2)
+		end
+		if model.pausedLine == line then
+			local color = if model.pausedTop == false then colors.frame else colors.paused
+			local middle = top + pitch / 2
+			brush:rect(1, middle - 2, 9, 4, color, 0, 1)
+			for step = 0, 4 do
+				brush:rect(9 + step, middle - 5 + step, 1, 10 - step * 2, color, 0)
+			end
+		end
+		if model.lineNumbers then
+			local severity = worst[line]
+			local color = if severity then severityColor(severity) elseif caretLines[line] then colors.gutterActive else colors.gutterText
+			brush:text(
+				EditorTheme.MARKER,
+				top,
+				geometry.numbers,
+				pitch,
+				tostring(line),
+				color,
+				size,
+				"right",
+				true,
+				if caretLines[line] then t.font.semibold else t.font.regular
+			)
+		end
+	end
+end
+
+local function paintRuler(brush: Canvas.Brush, model: Model, geometry: Geometry)
+	local height = brush.height
+	local width = brush.width
+	local total = math.max(#model.rows, 1)
+	local visibleRows = geometry.viewHeight / geometry.pitch
+	local scale = height / math.max(total, visibleRows)
+	local function yOf(line: number): number
+		local row = rowOf(model, line) or line
+		return (row - 1) * scale
+	end
+	if total > visibleRows then
+		local top = (model.scrollY / geometry.pitch) * scale
+		local thumb = math.max(visibleRows * scale, 18)
+		brush:rect(1, top, width - 2, thumb, if model.rulerHot then colors.thumbHover else colors.thumb, 0.45, 3)
+	end
+	if model.overview == false then
+		return
+	end
+	for _, match in model.findMatches or {} do
+		brush:rect(width - 5, yOf(match.fromLine), 4, 2, colors.findCurrent, 0.1)
+	end
+	for line, _ in model.breakpoints or {} do
+		brush:rect(1, yOf(line), 4, 3, colors.breakpoint, 0)
+	end
+	for _, diagnostic in model.diagnostics or {} do
+		if diagnostic.severity == "error" or diagnostic.severity == "warning" then
+			brush:rect(width - 5, yOf(diagnostic.line), 4, 3, severityColor(diagnostic.severity), 0)
+		end
+	end
+	for _, caret in model.carets do
+		brush:rect(0, yOf(caret.line), width, 2, colors.caret, 0.2)
+	end
+end
+
+EditorSurfacePaint.linePool = linePool
+EditorSurfacePaint.paintLines = paintLines
+EditorSurfacePaint.paintUnder = paintUnder
+EditorSurfacePaint.paintOver = paintOver
+EditorSurfacePaint.paintGutter = paintGutter
+EditorSurfacePaint.paintRuler = paintRuler
+EditorSurfacePaint.severityColor = severityColor
+
+return table.freeze(EditorSurfacePaint)

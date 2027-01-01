@@ -1,0 +1,159 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local PluginExecution = require("./PluginExecution")
+local PluginTools = require("./PluginTools")
+local PluginToolCommands = require("./PluginToolCommands")
+local Api = require("@studio-internal/plugins/PluginApi")
+local Registrations = require("@studio-internal/plugins/PluginRegistrationTypes")
+local Commands = require("@studio-internal/shell/Commands")
+local PluginGizmoOverlay = require("./PluginGizmoOverlay")
+local Runtime = require("@asterune/runtime")
+
+local PluginInteraction = {}
+
+type Generation = PluginExecution.Generation
+
+export type Requires = {
+	read running: () -> { [string]: Generation? },
+	read ordered: () -> { Generation },
+	read commands: Commands.Registry,
+	read changed: () -> (),
+	read cancelSession: () -> boolean,
+	read shell: {
+		read screen: Instance,
+		read viewportRect: () -> DocumentView.Rect,
+		read held: { read ctrl: boolean, read shift: boolean, read alt: boolean },
+		read terrain: { read armed: () -> boolean, read putDown: () -> () },
+		read scriptEditorOpen: () -> boolean,
+	},
+}
+
+function PluginInteraction.create(deps: Requires, scope: Runtime.Scope)
+	local shell, running, ordered = deps.shell, deps.running, deps.ordered
+	local gizmos = PluginGizmoOverlay.create({ view = DocumentView, held = shell.held })
+	local tools = PluginTools.create({
+		screen = shell.screen,
+		rect = shell.viewportRect,
+		held = shell.held,
+		owns = function(owner: PluginTools.Owner, entry: PluginTools.Entry): boolean
+			local runtime = running()[owner.id]
+			return runtime ~= nil and runtime == owner and runtime.registry.tools[entry.id] == entry
+		end,
+		putDownTerrain = function()
+			shell.terrain.putDown()
+		end,
+		changed = deps.changed,
+		options = function(owner: PluginTools.Owner, entry: PluginTools.Entry): (() -> Astrux.Element)?
+			local runtime = running()[owner.id]
+			if not runtime or runtime ~= owner then
+				return nil
+			end
+			local tool = runtime.registry.tools[entry.id]
+			local kit = runtime.kit
+			if not tool or not tool.options or not kit then
+				return nil
+			end
+			return function(): Astrux.Element
+				return kit.Root({
+					Name = "PluginToolPanel",
+					auto = true,
+					render = kit.bind(tool.options, { key = "content", tool = tool.handle }),
+				})
+			end
+		end,
+	})
+	local function activateTool(owner: Api.Runtime, entry: Registrations.Tool)
+		local active = running()[owner.id]
+		if active and active == owner then
+			tools.activate(active, entry)
+		end
+	end
+	local function deactivateTool(owner: Api.Runtime, entry: Registrations.Tool)
+		local active = running()[owner.id]
+		if active and active == owner then
+			tools.deactivate(active, entry)
+		end
+	end
+	local function isToolActive(owner: Api.Runtime, entry: Registrations.Tool): boolean
+		local active = running()[owner.id]
+		return active ~= nil and active == owner and tools.isActive(active, entry)
+	end
+
+	local toolCommands = PluginToolCommands.create({
+		registry = deps.commands,
+		tools = tools,
+		find = function(id: string, owner: unknown, entry: unknown): PluginToolCommands.Pick?
+			local live = running()[id]
+			if not live or live ~= owner then
+				return nil
+			end
+			for _, registered in live.registry.tools do
+				if not registered then continue end
+				if registered == entry then
+					return { owner = live, entry = registered }
+				end
+			end
+			return nil
+		end,
+	}, scope)
+	local function drawGizmos()
+		if shell.terrain.armed() then
+			tools.putDown()
+		end
+		local entries: { PluginGizmoOverlay.Entry } = {}
+		if not shell.scriptEditorOpen() then
+			for _, owner in ordered() do
+				for _, gizmo in owner.registry.gizmos do
+					if not gizmo then continue end
+					entries[#entries + 1] = {
+						owner = owner, id = gizmo.id, visible = gizmo.visible, draw = gizmo.draw,
+					}
+				end
+			end
+			local tool = tools.gizmo()
+			if tool then
+				entries[#entries + 1] = tool
+			end
+		end
+		gizmos.draw(entries)
+	end
+
+	local function escape(): boolean
+		if tools.pressed() then
+			deps.cancelSession()
+			tools.cancelPress()
+			return true
+		end
+		if gizmos.cancel() then
+			deps.cancelSession()
+			return true
+		end
+		if deps.cancelSession() then
+			return true
+		end
+		return toolCommands.putDown("shortcut")
+	end
+
+	local function reset()
+		gizmos.cancel()
+		tools.putDown()
+		deps.cancelSession()
+	end
+
+	return table.freeze({
+		tools = tools,
+		toolCommands = toolCommands,
+		activateTool = activateTool,
+		deactivateTool = deactivateTool,
+		isToolActive = isToolActive,
+		gizmos = gizmos,
+		draw = drawGizmos,
+		escape = escape,
+		reset = reset,
+		putDownTool = function() toolCommands.putDown("view") end,
+	})
+end
+
+return table.freeze(PluginInteraction)

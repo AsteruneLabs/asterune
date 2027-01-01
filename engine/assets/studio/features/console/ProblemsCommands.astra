@@ -1,0 +1,136 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local ProblemsState = require("./ProblemsState")
+local ProblemsError = require("./ProblemsError")
+
+local ProblemsCommands = {}
+local Result = Runtime.Result
+local mark = I18n.mark
+
+type Effect = Runtime.Result<Runtime.Unit, ProblemsError.Error>
+export type Fix = { read key: string, read id: string }
+export type Fold = { read fold: boolean, read keys: { string } }
+export type Actions = {
+	read open: () -> (),
+	read refresh: () -> (),
+	read choose: (string) -> (),
+	read copy: (string) -> (),
+	read fix: (Fix) -> (),
+	read query: (string) -> (),
+	read scope: (string) -> (),
+	read group: (string) -> (),
+	read severity: (string) -> (),
+	read fold: (string) -> (),
+	read foldAll: (Fold) -> (),
+}
+export type Requires = {
+	read state: ProblemsState.Slice,
+	read refresh: () -> Effect,
+	read reveal: () -> (),
+	read navigate: (ProblemsState.Entry) -> (),
+	read copy: (string) -> Effect,
+	read fix: (Fix) -> Effect,
+	read remember: () -> Effect,
+	read notify: (Notice.Notice) -> (),
+}
+
+local function text(target: unknown): Runtime.Result<string, Runtime.Unit>
+	return if type(target) == "string" then Result.ok(target) else Result.err(Result.unit)
+end
+
+local function fixTarget(target: unknown): Runtime.Result<Fix, Runtime.Unit>
+	if type(target) == "table" then
+		local key, id = target.key, target.id
+		if type(key) == "string" and type(id) == "string" then
+			return Result.ok(table.freeze({ key = key, id = id }))
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+local function foldTarget(target: unknown): Runtime.Result<Fold, Runtime.Unit>
+	if type(target) == "table" then
+		local fold, keys = target.fold, target.keys
+		if type(fold) == "boolean" and type(keys) == "table" then
+			local names: { string } = {}
+			for _, value in keys do
+				if type(value) ~= "string" then
+					return Result.err(Result.unit)
+				end
+				table.insert(names, value)
+			end
+			return Result.ok(table.freeze({ fold = fold, keys = names }))
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+function ProblemsCommands.register(registry: Commands.Registry, scope: Runtime.Scope, deps: Requires): Actions
+	local function report(answer: Effect)
+		if not answer.ok then
+			deps.notify(Notice.make(ProblemsError.message(answer.error), "error"))
+		end
+	end
+
+	local function register<T>(
+		id: string, title: string, icon: string, accepts: Commands.Accepts<T>, run: (T) -> ()
+	): (T) -> ()
+		return Commands.bind(registry, scope, { id = "problems." .. id, title = title, icon = icon }, accepts, run)
+	end
+
+	local open = register("open", mark("common.labels.problems"), "warning", Commands.nothing, function()
+		report(deps.refresh())
+		deps.reveal()
+	end)
+	local refresh = register("refresh", mark("common.actions.refresh"), "class/arrows-clockwise", Commands.nothing, function()
+		report(deps.refresh())
+	end)
+
+	return table.freeze({
+		open = function() open(nil) end,
+		refresh = function() refresh(nil) end,
+		choose = register("choose", mark("common.actions.open"), "code", text, function(key: string)
+			local entry = deps.state.reader.find(key)
+			if entry then
+				deps.state.select(key)
+				deps.navigate(entry)
+			else
+				report(Result.err(table.freeze({ kind = "MissingProblem" })))
+			end
+		end),
+		copy = register("copy", mark("common.actions.copy"), "copy", text, function(value: string)
+			report(deps.copy(value))
+		end),
+		fix = register("fix", mark("editor.actions.quick_fix"), "sparkle", fixTarget, function(target: Fix)
+			report(deps.fix(target))
+		end),
+		query = register("query", mark("common.actions.search"), "search", text, deps.state.setQuery),
+		scope = register("scope", mark("common.labels.scripts"), "code", text, function(value: string)
+			if value == "script" or value == "place" then
+				deps.state.setScope(value)
+			end
+		end),
+		group = register("group", mark("diagnostics.labels.rule"), "class/list-bullets", text, function(value: string)
+			if value == "script" or value == "rule" then
+				deps.state.setGroup(value)
+				report(deps.remember())
+			end
+		end),
+		severity = register("severity", mark("common.labels.warnings"), "warning", text, function(value: string)
+			if value == "error" or value == "warning" or value == "info" or value == "hint" then
+				deps.state.toggleSeverity(value)
+				report(deps.remember())
+			end
+		end),
+		fold = register("fold", mark("diagnostics.labels.fold_every_group"), "collapse", text, deps.state.toggleFold),
+		foldAll = register("foldAll", mark("diagnostics.labels.fold_every_group"), "collapse", foldTarget, function(target: Fold)
+			deps.state.foldAll(target.fold, target.keys)
+		end),
+	})
+end
+
+return table.freeze(ProblemsCommands)

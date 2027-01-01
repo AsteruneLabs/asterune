@@ -1,0 +1,401 @@
+--!strict
+
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local ModellingCommands = require("./ModellingCommands")
+local ModellingSelection = require("./ModellingSelection")
+local Commands = require("@studio-internal/shell/Commands")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local ModellingState = require("./ModellingState")
+local GeometryHost = require("@studio-internal/host/generated/GeometryHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Tools = require("./ModelingTools")
+
+local Layer = Runtime.Layer
+
+local Modelling = {}
+
+export type Selection = {
+	read part: number?,
+	read mode: DocumentView.MeshMode,
+	read faces: { number },
+	read edges: { { number } },
+	read vertices: { number },
+	read revision: number,
+}
+
+export type Reader = ModellingState.Reader
+
+export type MeshAt = {
+	read id: number?,
+	read faces: { number },
+	read edges: { { number } },
+	read vertices: { number },
+}
+export type Service = {
+	read state: Reader,
+	read reset: () -> (),
+	read setParameter: (Tools.ValueKey, number) -> (),
+	read setOffset: (number, number) -> (),
+	read refreshGeometry: () -> (),
+	read refreshMeshElements: () -> (),
+	read pushMeshSelection: () -> (),
+	read geometryCommand: (DocumentHost.Command) -> (),
+	read clearMeshSelection: () -> (),
+	read meshCommand: ((MeshAt) -> DocumentHost.Command, boolean?) -> (),
+	read combineSelection: (DocumentHost.BooleanName) -> (),
+	read separateSelection: () -> (),
+	read makeEditable: () -> (),
+	read editMesh: () -> (),
+	read meshPickedCount: () -> number,
+	read setMeshMode: (string) -> (),
+	read selectAllElements: () -> (),
+	read selectSharpEdges: () -> (),
+	read selectInverse: () -> (),
+	read selectOpenEdges: () -> (),
+	read editing: () -> boolean,
+	read begin: () -> boolean,
+	read finish: () -> (),
+	read entered: () -> boolean,
+	read armTool: (string, string) -> (),
+	read applyTool: (string) -> (),
+	read pickMeshElement: (number, number, boolean) -> boolean,
+	read selectElement: (mode: string, element: { number }, additive: boolean) -> (),
+}
+
+local EMPTY_ELEMENTS = ModellingSelection.EMPTY_ELEMENTS
+
+export type Shell = {
+	read edit: (DocumentHost.Command) -> (),
+	read selected: () -> { number },
+	read documentRevision: () -> number,
+	read enterMode: () -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read geometry: GeometryHost.Client,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+}
+
+local function create(deps: Requires): Service
+	local shell = deps.shell
+	local state = ModellingState.create(deps.region)
+	local read = state.reader.get
+
+	local entered = false
+
+	local function refreshGeometry()
+		if not entered then
+			if read().part then
+				state.reset()
+				DocumentView.setMeshSelection(nil)
+			end
+			return
+		end
+		local stamp = `{shell.documentRevision()}:{shell.selected()[1] or 0}`
+		if state.geometryStamp() == stamp then
+			return
+		end
+		local described = deps.geometry.describe()
+		local description: GeometryHost.Description = if described.ok
+			then described.value
+			else { state = "none", objects = 0 }
+		local part = if description.state == "mesh" then InstanceId.encode(description.id) else nil
+		state.describe(description, part, stamp)
+	end
+
+	local function refreshMeshElements()
+		local mesh = read().part
+		if not mesh then
+			return
+		end
+		local stamp = `{shell.documentRevision()}:{mesh}`
+		if state.elementStamp() == stamp then
+			return
+		end
+		local part = InstanceId.decode(mesh, "meshPart")
+		local answer = deps.geometry.elements(if part.ok then part.value else nil)
+		state.setElements(if answer.ok then answer.value else EMPTY_ELEMENTS, stamp)
+	end
+
+	local pushed: Selection? = nil
+
+	local function pushMeshSelection()
+		local current = read()
+		local key: Selection = {
+			part = current.part,
+			mode = current.mode,
+			faces = current.faces,
+			edges = current.edges,
+			vertices = current.vertices,
+			revision = shell.documentRevision(),
+		}
+		local last = pushed
+		if last and last.part == key.part and (key.part == nil or (
+			last.mode == key.mode
+			and last.faces == key.faces
+			and last.edges == key.edges
+			and last.vertices == key.vertices
+			and last.revision == key.revision
+		)) then
+			return
+		end
+		pushed = key
+		if not current.part then
+			DocumentView.setMeshSelection(nil)
+			return
+		end
+		DocumentView.setMeshSelection({
+			id = current.part,
+			mode = current.mode,
+			faces = current.faces,
+			edges = current.edges,
+			vertices = current.vertices,
+		})
+	end
+
+	local function meshAt(): MeshAt
+		local current = read()
+		return { id = current.part, faces = current.faces, edges = current.edges, vertices = current.vertices }
+	end
+
+	local function geometryCommand(command: DocumentHost.Command)
+		shell.edit(command)
+		state.expire()
+		refreshGeometry()
+		refreshMeshElements()
+		pushMeshSelection()
+	end
+
+	local function clearMeshSelection()
+		state.select(read().mode, {}, {}, {})
+	end
+
+	local function meshCommand(make: (MeshAt) -> DocumentHost.Command, keepSelection: boolean?)
+		geometryCommand(make(meshAt()))
+		if not keepSelection then
+			clearMeshSelection()
+			pushMeshSelection()
+		end
+	end
+
+	local function combineSelection(operation: DocumentHost.BooleanName)
+		geometryCommand({ command = "geometry.combine", operation = operation, background = true })
+	end
+
+	local function separateSelection()
+		geometryCommand({ command = "geometry.separate" })
+	end
+
+	local function makeEditable()
+		geometryCommand({ command = "geometry.makeEditable" })
+		shell.enterMode()
+	end
+
+	local function begin(): boolean
+		if not shell.selected()[1] then
+			return false
+		end
+		entered = true
+		state.expire()
+		refreshGeometry()
+		local geometry = read().geometry
+		if not geometry or geometry.state == "convertible" then
+			geometryCommand({ command = "geometry.makeEditable" })
+		end
+		state.expire()
+		refreshGeometry()
+		refreshMeshElements()
+		pushMeshSelection()
+		return true
+	end
+
+	local function finish()
+		entered = false
+		state.reset()
+		pushMeshSelection()
+	end
+
+	local function editMesh()
+		if shell.selected()[1] then
+			shell.enterMode()
+		end
+	end
+
+	local function meshPickedCount(): number
+		local current = read()
+		if current.mode == "Edge" then
+			return #(current.edges or {})
+		elseif current.mode == "Vertex" then
+			return #(current.vertices or {})
+		end
+		return #(current.faces or {})
+	end
+
+	local function setMeshMode(mode: string)
+		if mode == "Face" or mode == "Edge" or mode == "Vertex" then
+			state.select(mode, {}, {}, {})
+			pushMeshSelection()
+		end
+	end
+
+	local function choose(pick: (ModellingState.Snapshot) -> ModellingSelection.Chosen)
+		local next = pick(read())
+		state.select(next.mode, next.faces, next.edges, next.vertices)
+		pushMeshSelection()
+	end
+
+	local function editing(): boolean
+		return read().part ~= nil
+	end
+
+	local function armTool(mode: string, id: string)
+		state.arm(mode, id)
+	end
+
+	local function applyTool(id: string)
+		local tools = read().tools
+		if id == "Extrude" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.extrude", id = at.id, faces = at.faces, distance = tools.distance }
+			end)
+		elseif id == "Inset" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.inset", id = at.id, faces = at.faces, amount = tools.inset }
+			end)
+		elseif id == "Move" then
+			local move = tools.move or { 0, 0, 0 }
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return {
+					command = "geometry.move", id = at.id, faces = at.faces, edges = at.edges, vertices = at.vertices,
+					x = move[1], y = move[2], z = move[3],
+				}
+			end, true)
+		elseif id == "Scale" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return {
+					command = "geometry.scale", id = at.id, faces = at.faces, edges = at.edges, vertices = at.vertices,
+					factor = tools.scale,
+				}
+			end, true)
+		elseif id == "Flip" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.flipFaces", id = at.id, faces = at.faces }
+			end, true)
+		elseif id == "Delete" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.deleteFaces", id = at.id, faces = at.faces }
+			end)
+		elseif id == "Bevel" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.bevel", id = at.id, edges = at.edges, width = tools.bevel, segments = tools.segments }
+			end)
+		elseif id == "Split" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.cut", id = at.id, edges = at.edges, vertices = at.vertices, along = tools.along }
+			end)
+		elseif id == "Merge" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.merge", id = at.id, vertices = at.vertices }
+			end)
+		elseif id == "Connect" then
+			meshCommand(function(at: MeshAt): DocumentHost.Command
+				return { command = "geometry.cut", id = at.id, edges = at.edges, vertices = at.vertices }
+			end)
+		end
+	end
+
+	local function pickMeshElement(x: number, y: number, additive: boolean): boolean
+		local current = read()
+		if not current.part then
+			return false
+		end
+		local hit = DocumentView.pickElement(current.part, x, y)
+		if hit then
+			choose(function(now: ModellingState.Snapshot) return ModellingSelection.picked(now, hit, additive) end)
+		elseif not additive then
+			clearMeshSelection()
+			pushMeshSelection()
+		end
+		return true
+	end
+
+	return table.freeze({
+		state = state.reader,
+		reset = state.reset,
+		setParameter = state.setParameter,
+		setOffset = state.setOffset,
+		refreshGeometry = refreshGeometry,
+		refreshMeshElements = refreshMeshElements,
+		pushMeshSelection = pushMeshSelection,
+		geometryCommand = geometryCommand,
+		clearMeshSelection = clearMeshSelection,
+		meshCommand = meshCommand,
+		combineSelection = combineSelection,
+		separateSelection = separateSelection,
+		makeEditable = makeEditable,
+		editMesh = editMesh,
+		meshPickedCount = meshPickedCount,
+		setMeshMode = setMeshMode,
+		selectAllElements = function() choose(ModellingSelection.all) end,
+		selectSharpEdges = function() choose(ModellingSelection.sharpEdges) end,
+		selectInverse = function() choose(ModellingSelection.inverse) end,
+		selectOpenEdges = function() choose(ModellingSelection.openEdges) end,
+		editing = editing,
+		begin = begin,
+		finish = finish,
+		entered = function(): boolean
+			return entered
+		end,
+		armTool = armTool,
+		applyTool = applyTool,
+		pickMeshElement = pickMeshElement,
+		selectElement = function(mode: string, element: { number }, additive: boolean)
+			choose(function(snapshot: ModellingState.Snapshot): ModellingSelection.Chosen
+				local keep = additive and snapshot.mode == mode
+				if mode == "Edge" then
+					local edges = if keep then table.clone(snapshot.edges) else {}
+					local a, b = element[1], element[2]
+					for index, edge in edges do
+						if (edge[1] == a and edge[2] == b) or (edge[1] == b and edge[2] == a) then
+							table.remove(edges, index)
+							return { mode = "Edge", faces = {}, edges = edges, vertices = {} }
+						end
+					end
+					table.insert(edges, { a, b })
+					return { mode = "Edge", faces = {}, edges = edges, vertices = {} }
+				end
+				local list = if not keep then {} elseif mode == "Vertex" then table.clone(snapshot.vertices) else table.clone(snapshot.faces)
+				local at = table.find(list, element[1])
+				if at then
+					table.remove(list, at)
+				else
+					table.insert(list, element[1])
+				end
+				if mode == "Vertex" then
+					return { mode = "Vertex", faces = {}, edges = {}, vertices = list }
+				end
+				return { mode = "Face", faces = list, edges = {}, vertices = {} }
+			end)
+		end,
+	})
+end
+
+
+Modelling.layer = Layer.make("modelling", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local service = create(deps)
+	ModellingCommands.register(deps.commands, scope, {
+		hasSelection = function(): boolean return #deps.shell.selected() > 0 end,
+		combineSelection = service.combineSelection,
+		separateSelection = service.separateSelection,
+		editMesh = service.editMesh,
+		makeEditable = service.makeEditable,
+	})
+	return { service = service }
+end)
+
+return table.freeze(Modelling)

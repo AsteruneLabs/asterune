@@ -1,0 +1,144 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local NativeMenu = require("@studio-internal/features/nativeMenu/NativeMenu")
+local Runtime = require("@asterune/runtime")
+local StudioRibbon = require("@studio-internal/catalogs/ribbon/StudioRibbon")
+local WindowHost = require("@studio-internal/host/generated/WindowHost")
+
+local Result = Runtime.Result
+
+type Answer = "shown" | "refused" | "none"
+
+type Launched = {
+	scope: Runtime.Scope,
+	commands: Commands.Registry,
+	service: NativeMenu.Service,
+	answer: Answer,
+	menus: number,
+	settings: { string },
+}
+
+local function launch(platform: string): Launched
+	local scope = Runtime.Scope.new("native menu feature")
+	local commands = Commands.registry()
+	local s: Launched
+	local host: NativeMenu.Host = {
+		chrome = function(): Runtime.Result<WindowHost.Chrome, WindowHost.Failure>
+			return Result.ok({
+				platform = platform,
+				nativeButtons = false,
+				style = "circle",
+				title = "center",
+				inset = { left = 0, right = 0 },
+				resize = true,
+				menu = platform == "macos",
+				titlebar = { left = {}, right = { "minimize", "maximize", "close" }, doubleClick = "toggleMaximize", rightClick = "menu" },
+			})
+		end,
+		setMenu = function(): Runtime.Result<boolean, WindowHost.Failure>
+			s.menus += 1
+			if s.answer == "refused" then
+				return Result.err({ kind = "Rejected", code = "failed", message = "the menu bar is busy", details = nil })
+			end
+			return Result.ok(s.answer == "shown")
+		end,
+	}
+	local service = NativeMenu.layer.build({
+		host = host,
+		commands = commands,
+		region = table.freeze({ name = "nativeMenu", mark = function() end, subscribe = function() end }),
+		shell = {
+			screen = Instance.new("Folder"),
+			selected = function(): boolean return false end,
+			openInsertHere = function() end,
+			ribbonContext = function(): StudioRibbon.Context return { selection = 0, running = false } end,
+			hasDocument = function(): boolean return true end,
+			fullscreen = function() end,
+			openProjectSettings = function() end,
+			openSettings = function(page: string?) table.insert(s.settings, page or "general") end,
+		},
+	}, scope).service
+	s = { scope = scope, commands = commands, service = service, answer = "shown", menus = 0, settings = {} }
+	return s
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["off macOS there is no menu bar to fill"] = function()
+	local s = launch("windows")
+	s.service.tick(1)
+	s.service.choose("app:settings")
+	assert(s.menus == 0, "no menu was handed over")
+	assert(#s.settings == 0 and not s.commands.has("native.settings"), "and the menu bar's own commands do not exist")
+	s.scope:close()
+end
+
+cases["an installed menu's items run their commands"] = function()
+	local s = launch("macos")
+	s.service.tick(0)
+	assert(s.menus == 1, "the first tick installs the menu")
+	s.service.choose("app:settings")
+	assert(s.settings[1] == "general", "Settings… opens Settings")
+	s.service.choose("app:nothing")
+	assert(#s.settings == 1, "an item the menu does not have does nothing")
+	s.scope:close()
+end
+
+cases["a menu is built again only after a change, and not too often"] = function()
+	local s = launch("macos")
+	s.service.tick(0)
+	s.service.tick(1)
+	assert(s.menus == 1, "unchanged, it is not rebuilt")
+	s.service.changed()
+	s.service.tick(0.01)
+	assert(s.menus == 2, "a change rebuilds it once its wait is over")
+	s.service.changed()
+	s.service.tick(0.01)
+	assert(s.menus == 2, "but not again within a quarter second")
+	s.service.tick(0.3)
+	assert(s.menus == 3, "after that, yes")
+	s.scope:close()
+end
+
+cases["a refused replacement keeps the installed menu working and tries again"] = function()
+	local s = launch("macos")
+	s.service.tick(0)
+	s.service.changed()
+	s.answer = "refused"
+	s.service.tick(1)
+	assert(s.menus == 2, "it tried")
+	s.service.choose("app:settings")
+	assert(s.settings[1] == "general", "the menu already shown still works")
+	s.answer = "shown"
+	s.service.tick(0.3)
+	assert(s.menus == 3, "and it tries again")
+	s.scope:close()
+end
+
+cases["a host with no menu bar after all turns the feature off"] = function()
+	local s = launch("macos")
+	s.answer = "none"
+	s.service.tick(0)
+	s.service.changed()
+	s.service.tick(1)
+	assert(s.menus == 1, "it does not keep handing menus over")
+	s.service.choose("app:settings")
+	assert(#s.settings == 0, "nothing is installed to choose from")
+	s.scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`native menu feature: {#names} cases passed`)

@@ -1,0 +1,171 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+
+local Files = {}
+local Result = Runtime.Result
+
+local BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local DECODE: { [number]: number } = {}
+for index = 1, #BASE64 do
+	DECODE[string.byte(BASE64, index)] = index - 1
+end
+
+local function fromBase64(text: string): string
+	local out = buffer.create(#text * 3 // 4 + 3)
+	local length = 0
+	local bits, count = 0, 0
+	for index = 1, #text do
+		local value = DECODE[string.byte(text, index)]
+		if value ~= nil then
+			bits = bit32.bor(bit32.lshift(bits, 6), value)
+			count += 6
+			if count >= 8 then
+				count -= 8
+				buffer.writeu8(out, length, bit32.band(bit32.rshift(bits, count), 0xFF))
+				length += 1
+			end
+		end
+	end
+	return buffer.readstring(out, 0, length)
+end
+
+local function toBase64(text: string): string
+	local out = table.create(math.ceil(#text / 3))
+	for index = 1, #text, 3 do
+		local a, b, c = string.byte(text, index, index + 2)
+		local triple = bit32.lshift(a, 16) + bit32.lshift(b or 0, 8) + (c or 0)
+		local function at(shift: number): string
+			local value = bit32.band(bit32.rshift(triple, shift), 63) + 1
+			return string.sub(BASE64, value, value)
+		end
+		out[#out + 1] = at(18) .. at(12) .. (if b then at(6) else "=") .. (if c then at(0) else "=")
+	end
+	return table.concat(out)
+end
+
+function Files.contents(bytes: string): { [string]: string }
+	if utf8.len(bytes) ~= nil then
+		return { text = bytes }
+	end
+	return { base64 = toBase64(bytes) }
+end
+
+export type File = { read name: string, read extension: string, read size: number, read contents: string }
+
+function Files.file(payload: unknown): File
+	if type(payload) ~= "table" then
+		error("the host did not return a plugin file", 2)
+	end
+	local text, base64 = payload.text, payload.base64
+	local contents = if type(text) == "string" then text elseif type(base64) == "string" then fromBase64(base64) else ""
+	local name, extension, size = payload.name, payload.extension, payload.size
+	return table.freeze({
+		name = if type(name) == "string" then name else "",
+		extension = if type(extension) == "string" then extension else "",
+		size = if type(size) == "number" then size else #contents,
+		contents = contents,
+	})
+end
+
+export type Choice =
+	{ read kind: "cancelled" }
+	| { read kind: "saved", read name: string }
+	| { read kind: "file", read file: File }
+	| { read kind: "files", read files: { File } }
+
+type Polled = Choice | { read kind: "pending" }
+type BadReply = { read kind: "invalidFileReply", read field: "token" | "status" }
+
+local function decode(raw: unknown): Runtime.Result<Polled, BadReply>
+	if type(raw) ~= "table" then
+		return Result.err({ kind = "invalidFileReply", field = "status" })
+	elseif raw.cancelled == true then
+		return Result.ok({ kind = "cancelled" })
+	elseif raw.pending == true then
+		return Result.ok({ kind = "pending" })
+	elseif type(raw.saved) == "string" then
+		return Result.ok({ kind = "saved", name = raw.saved })
+	elseif type(raw.files) == "table" then
+		local list: { File } = {}
+		for _, file in raw.files do
+			table.insert(list, Files.file(file))
+		end
+		return Result.ok({ kind = "files", files = table.freeze(list) })
+	elseif type(raw.name) == "string" then
+		return Result.ok({ kind = "file", file = Files.file(raw) })
+	end
+	return Result.err({ kind = "invalidFileReply", field = "status" })
+end
+
+function Files.create(invoke: (string, unknown?) -> unknown)
+	local function waitFor(reply: unknown): Runtime.Result<Choice, BadReply>
+		local token = if type(reply) == "table" then reply.token else nil
+		if type(token) ~= "number" then
+			return Result.err({ kind = "invalidFileReply", field = "token" })
+		end
+		while true do
+			task.wait(0.05)
+			local state = try decode(invoke("files.poll", { token = token }))
+			if state.kind ~= "pending" then
+				return Result.ok(state)
+			end
+		end
+		error("file polling ended without a reply")
+	end
+
+	local function choose(method: string, payload: unknown): Choice
+		local result = waitFor(invoke(method, payload))
+		if not result.ok then
+			error(`Studio's file dialog returned an invalid {result.error.field}`, 3)
+		end
+		return result.value
+	end
+
+	return table.freeze({
+		pick = function(_: unknown, options: unknown): (File | { File })?
+			if not coroutine.isyieldable() then
+				error("files:pick cannot wait for user input during rendering. Call it from a command, button handler, or task.spawn", 2)
+			end
+			local given = if type(options) == "table" then options else {}
+			local choice = choose("files.pick", {
+				title = rawget(given, "title"),
+				extensions = rawget(given, "extensions"),
+				multiple = rawget(given, "multiple") == true,
+			})
+			if choice.kind == "file" then
+				return choice.file
+			elseif choice.kind == "files" then
+				return choice.files
+			elseif choice.kind == "cancelled" then
+				return nil
+			end
+			error("the open-file dialog returned a save reply")
+		end,
+		save = function(_: unknown, options: unknown): string?
+			if type(options) ~= "table" or type(options.contents) ~= "string" then
+				error("files:save takes { name = \"level.json\", contents = text, extensions = { \"json\" } }", 2)
+			end
+			if not coroutine.isyieldable() then
+				error("files:save cannot wait for user input during rendering. Call it from a command, button handler, or task.spawn", 2)
+			end
+			local request: { [string]: unknown } = {
+				title = options.title,
+				name = if type(options.name) == "string" then options.name else "untitled",
+				extensions = options.extensions,
+			}
+			for key, value in Files.contents(options.contents) do
+				request[key] = value
+			end
+			local choice = choose("files.save", request)
+			if choice.kind == "saved" then
+				return choice.name
+			elseif choice.kind == "cancelled" then
+				return nil
+			end
+			error("the save dialog returned an open-file reply")
+		end,
+	})
+end
+
+return table.freeze(Files)

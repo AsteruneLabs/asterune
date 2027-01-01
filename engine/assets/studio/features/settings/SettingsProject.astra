@@ -1,0 +1,188 @@
+--!strict
+
+local AssetCatalog = require("@studio-internal/features/assets/AssetCatalog")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local ReferencePicker = require("@studio-internal/features/pickers/ReferencePicker")
+local Runtime = require("@asterune/runtime")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local Specs = require("./SettingsSpecs")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Transport = require("@studio-internal/host/Transport")
+
+local tr = I18n.tr
+
+local SettingsProject = {}
+
+export type Project = {
+	read setProject: (fields: { name: string? }) -> (),
+	read setApplication: (fields: Specs.ApplicationEdit) -> (),
+	read setCapabilities: (fields: Specs.CapabilitiesEdit) -> (),
+	read setTrusted: (trusted: boolean) -> (),
+	read setRuntime: (change: { preset: string?, module: string?, on: boolean? }) -> (),
+	read setSetting: (id: string, value: unknown) -> (),
+	read shader: (action: SettingsHost.ShaderAction, id: string) -> (),
+	read setServerProfiles: (profiles: { [string]: Specs.ProfileEdit }) -> (),
+	read setVr: (mode: SettingsHost.VrMode) -> (),
+	read pickIcon: () -> (),
+	read pickLibraryIcon: () -> (),
+	read setDeviceNetwork: (on: boolean) -> (),
+	read tick: () -> (),
+}
+
+export type Ports = {
+	read host: SettingsHost.Client,
+	read pickers: Pickers.Service,
+	read layer: string,
+	read screen: GuiBase2d,
+	read listAssets: () -> AssetsHost.Listing?,
+	read preferences: { read state: PreferencesState.Reader, read adopt: (SettingsHost.State) -> () },
+	read devices: { read setNetwork: (boolean) -> () },
+	read publishProjectTitle: (string, string) -> (),
+	read adopt: (answer: Runtime.Result<SettingsHost.State, SettingsHost.Failure>) -> (),
+	read notify: (text: string, tone: string?) -> (),
+}
+
+function SettingsProject.create(ports: Ports): Project
+	local host, notify, adopt = ports.host, ports.notify, ports.adopt
+	local choosingIcon = false
+
+	local function settle(answer: Runtime.Result<SettingsHost.State, SettingsHost.Failure>)
+		adopt(answer)
+		if not answer.ok then
+			notify(Transport.message(answer.error), "danger")
+		end
+	end
+
+	local function pickLibraryIcon()
+		local anchor = ports.screen:FindFirstChild("Action_app.pickIcon_1", true)
+		if not anchor then
+			return
+		end
+		local assets = {}
+		for _, item in AssetCatalog.everything(ports.listAssets(), "", "image") do
+			local extension = string.lower(string.match(item.name, "%.([^%.]+)$") or "")
+			if item.problem or not item.contentId or extension ~= "png" then
+				continue
+			end
+			assets[#assets + 1] = { contentId = item.contentId, name = item.name, kind = "image", folder = item.folder or "" }
+		end
+		local icon = ((ports.preferences.state.get().settings or {}).application or {}).icon
+		local current = if type(icon) == "string" then string.match(icon, "^assets/(.+)$") else nil
+		local candidates = { assets = assets }
+		local session = ports.pickers.reference(function(choice: ReferencePicker.Choice): Runtime.Result<Runtime.Unit, Pickers.Error>
+			local path = if choice.kind == "content" then string.match(choice.contentId, "^asset://(.+)$") else nil
+			if not path then
+				return Runtime.Result.err({ kind = "TargetChanged" })
+			end
+			local answer = host.setApplication(nil, nil, nil, nil, nil, `assets/{path}`, nil, nil, nil)
+			adopt(answer)
+			if not answer.ok then
+				return Runtime.Result.err({ kind = "Host", failure = answer.error })
+			end
+			StudioUI.closePopover(ports.layer)
+			return Runtime.Result.ok(Runtime.Result.unit)
+		end)
+		StudioUI.openPopover(ports.layer, {
+			anchor = anchor,
+			size = ReferencePicker.size({ candidates = candidates }),
+			placement = "below",
+			alignEnd = true,
+			onDismiss = session.close,
+			render = function()
+				return ReferencePicker.ReferencePicker({
+					kind = "content",
+					title = tr("common.labels.icon"),
+					takes = tr("project.labels.png_image"),
+					value = if current then `asset://{current}` else nil,
+					candidates = candidates,
+					onPick = session.choose,
+					onDismiss = function()
+						StudioUI.closePopover(ports.layer)
+					end,
+				})
+			end,
+		})
+	end
+
+	return table.freeze({
+		setProject = function(fields: { name: string? })
+			local answer = host.setProject(fields.name)
+			adopt(answer)
+			if answer.ok then
+				local name = answer.value.project.name
+				ports.publishProjectTitle(tr("shell.messages.project_asterune_studio", { project = name }), name)
+			end
+		end,
+		setApplication = function(fields: Specs.ApplicationEdit)
+			settle(host.setApplication(fields.console, fields.id, fields.displayName, fields.version, fields.vendor,
+				fields.icon, fields.localProfile, fields.localStorage, fields.verboseLog, fields.rememberWindow))
+		end,
+		setCapabilities = function(fields: Specs.CapabilitiesEdit)
+			settle(host.setCapabilities(fields.capability, fields.on, fields.allowedHosts, fields.fileQuota))
+		end,
+		setTrusted = function(trusted: boolean)
+			settle(host.setTrusted(trusted))
+		end,
+		setRuntime = function(change: { preset: string?, module: string?, on: boolean? })
+			settle(host.setRuntime(change.preset, change.module, change.on))
+		end,
+		setSetting = function(id: string, value: unknown)
+			settle(host.setSetting(id, value))
+		end,
+		shader = function(action: SettingsHost.ShaderAction, id: string)
+			local answer = host.shader(action, id)
+			if not answer.ok then
+				notify(Transport.message(answer.error), "danger")
+			elseif answer.value.kind == "compared" then
+				notify(tr("settings.rendering.compared", { id = id }), "info")
+			else
+				ports.preferences.adopt(answer.value.settings)
+				if action == "override" and answer.value.file then
+					notify(tr("settings.rendering.overridden", { id = id, file = answer.value.file }), "success")
+				end
+			end
+		end,
+		setServerProfiles = function(profiles: { [string]: Specs.ProfileEdit })
+			adopt(host.setServerProfiles(profiles))
+		end,
+		setVr = function(mode: SettingsHost.VrMode)
+			adopt(host.setVr(mode))
+		end,
+		pickIcon = function()
+			local answer = host.chooseIcon()
+			choosingIcon = answer.ok and answer.value
+		end,
+		pickLibraryIcon = pickLibraryIcon,
+		setDeviceNetwork = function(on: boolean)
+			ports.devices.setNetwork(on)
+			adopt(host.state())
+		end,
+		tick = function()
+			if not choosingIcon then
+				return
+			end
+			local answer = host.iconChosen()
+			if not answer.ok then
+				choosingIcon = false
+				return
+			end
+			local choice = answer.value
+			if choice.kind == "pending" then
+				return
+			elseif choice.kind == "chosen" then
+				choosingIcon = false
+				ports.preferences.adopt(choice.settings)
+				notify(tr("settings.general.icon_icon", { icon = choice.icon }), "success")
+			elseif choice.kind == "dismissed" then
+				choosingIcon = false
+			else
+				Runtime.absurd(choice)
+			end
+		end,
+	})
+end
+
+return table.freeze(SettingsProject)

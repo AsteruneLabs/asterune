@@ -1,0 +1,107 @@
+--!strict
+
+local ActivityLine = require("@studio-internal/ui/ActivityLine")
+local StudioTokens = require("@studio-internal/ui/StudioTokens")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local AgentSession = require("./AgentSession")
+
+local Runtime = require("@asterune/runtime")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+
+local Layer = Runtime.Layer
+
+local Activity = {}
+
+export type Shell = {
+	read agents: AgentsHost.Client,
+	read loading: () -> boolean,
+	read tasksBusy: () -> boolean,
+	read importReading: () -> boolean,
+	read pluginsWorking: () -> boolean,
+	read showSubjects: (subjects: { string }) -> (),
+	read followAgents: () -> boolean,
+}
+
+export type InboxPort = {
+	read feed: (scope: Runtime.Scope, feed: Inbox.Feed) -> (),
+	read now: () -> number,
+	read progress: (agents: boolean) -> number?,
+}
+
+export type Requires = { read shell: Shell, read inbox: InboxPort }
+
+export type Service = {
+	read line: ActivityLine.Handle,
+	read tick: (number?) -> (),
+}
+
+local AGENT_LINGER = 15000
+local IDLE_AGENT_POLL = 30
+local MAX_FAILURES = 30
+local MAX_STEP = 0.1
+
+local IDLE: AgentsHost.AgentActivity = table.freeze({
+	enabled = false,
+	inFlight = 0,
+	sinceMillis = nil,
+	served = 0,
+	agents = table.freeze({}),
+})
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell = deps.shell
+	local line = ActivityLine.create()
+	local session = AgentSession.create({
+		steps = shell.agents.steps,
+		show = shell.showSubjects,
+		follow = shell.followAgents,
+		now = deps.inbox.now,
+		linger = AGENT_LINGER,
+	}, scope)
+	deps.inbox.feed(scope, session.feed)
+
+	local kinds: { [StudioTokens.ActivityKind]: boolean } = {}
+	local agents = IDLE
+	local pollAge = IDLE_AGENT_POLL
+
+	local failures = 0
+
+	local function pollAgents()
+		pollAge += 1
+		if not (agents.enabled or pollAge >= IDLE_AGENT_POLL) then
+			return
+		end
+		pollAge = 0
+		local answer = shell.agents.activity()
+		if answer.ok then
+			failures = 0
+			agents = answer.value
+		else
+			failures += 1
+			if failures < MAX_FAILURES then
+				return
+			end
+			agents = IDLE
+		end
+		session.update(agents)
+	end
+
+	local function tick(delta: number?)
+		pollAgents()
+		kinds.ai = agents.enabled and (agents.inFlight > 0 or session.working())
+		kinds.load = shell.loading()
+		kinds.import = shell.tasksBusy() or shell.importReading() or shell.pluginsWorking()
+		local picked = ActivityLine.pick(kinds)
+		local step = math.clamp(delta or 1 / 60, 0, MAX_STEP)
+		local progress = if picked ~= nil then deps.inbox.progress(picked == "ai") else nil
+		ActivityLine.draw(line, picked, progress, step)
+	end
+
+	return table.freeze({ line = line, tick = tick })
+end
+
+Activity.layer = Layer.make("activity", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Activity)

@@ -1,0 +1,269 @@
+--!strict
+
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local Notice = require("./TerrainNotice")
+local Preferences = require("./TerrainPreferences")
+local Stamps = require("./TerrainStamps")
+local State = require("./TerrainState")
+local Types = require("./TerrainTypes")
+local tr = StudioUI.tr
+
+local TerrainWater = {}
+
+local COLOR = { 0.1, 0.5, 1.0 }
+local TWICE = 0.35
+local NEAR = 6
+local RING = 48
+local LOOK_EVERY = 0.1
+
+export type Water = {
+	read arm: (tool: Types.WaterTool) -> (),
+	read stamp: (shape: Stamps.Shape) -> (),
+	read setWidth: (width: number) -> (),
+	read widen: (wider: boolean) -> (),
+	read hover: (point: { number }?) -> (),
+	read click: (point: { number }, x: number, y: number) -> (),
+	read finish: () -> (),
+	read back: () -> boolean,
+	read cancel: () -> boolean,
+	read sea: () -> (),
+	read lay: (generated: TerrainHost.Box?) -> (),
+	read tick: (clock: number) -> (),
+}
+
+function TerrainWater.create(
+	state: State.Slice,
+	context: Types.Context,
+	engage: (mode: Types.Mode) -> (),
+	putDown: () -> ()
+): Water
+	local model = state.draft
+	local water = model.water
+	local over: { number }? = nil
+	local last: { x: number, y: number, at: number }? = nil
+	local looked: { number }? = nil
+	local lookAt = 0
+	local shore: { { number } }? = nil
+
+	local function deep(): number
+		local stamp = Stamps.find(water.shape)
+		return if stamp then stamp.deep else 1
+	end
+
+	local function draw()
+		if water.tool == "Lake" then
+			DocumentView.course(shore, 0, COLOR)
+			return
+		elseif water.tool == "Stamp" then
+			local at = over
+			if not at then
+				DocumentView.course(nil)
+				return
+			end
+			local ring: { { number } } = {}
+			for step = 0, RING - 1 do
+				local turn = step / RING * math.pi * 2
+				ring[#ring + 1] = {
+					at[1] + math.cos(turn) * water.span * 0.5, at[2], at[3] + math.sin(turn) * water.span * 0.5 * deep(),
+				}
+			end
+			ring[#ring + 1] = ring[1]
+			DocumentView.course(ring, 0, COLOR)
+			return
+		end
+		if #water.course == 0 then
+			DocumentView.course(nil)
+			return
+		end
+		local points = table.clone(water.course)
+		if over then
+			points[#points + 1] = over
+		end
+		DocumentView.course(points, water.width, COLOR)
+	end
+
+	local function cancel(): boolean
+		local drawing = #water.course > 0
+		local shown = drawing or over ~= nil or shore ~= nil
+		water.course = {}
+		water.hollow = nil
+		over, last, looked, shore = nil, nil, nil, nil
+		if shown then
+			draw()
+			context.redraw()
+		end
+		return drawing
+	end
+
+	local function look(at: { number })
+		looked = at
+		local reply = context.host.hollow(at)
+		local found = if reply.ok then reply.value else nil
+		shore = if found then found.shore else nil
+		water.hollow = if found
+			then {
+				state = if found.shore then "holds" elseif found.open then "open" else "none",
+				depth = found.depth,
+				across = found.across,
+			}
+			else nil
+		draw()
+		context.redraw()
+	end
+
+	local function make(command: DocumentHost.Command)
+		local made = context.document.command(command)
+		if not made.ok then
+			context.shell.say(Notice.show(Notice.failure(made.error)))
+			return
+		end
+		cancel()
+		putDown()
+		context.notice(nil)
+		context.refreshInfo()
+		context.redraw()
+	end
+
+	local function finish()
+		if water.tool ~= "River" then
+			return
+		elseif #water.course < 2 then
+			context.shell.say(tr("terrain.messages.river_needs_two_points"))
+			return
+		end
+		make({ command = "water.river", points = water.course, width = water.width })
+	end
+
+	local function setWidth(width: number)
+		if Preferences.writeWater(water, if water.tool == "Stamp" then "span" else "width", width) then
+			context.persist()
+			draw()
+			context.redraw()
+		end
+	end
+
+	local function arm(tool: Types.WaterTool)
+		cancel()
+		water.tool = tool
+		engage("Water")
+	end
+
+	local function tell(notice: Types.Notice)
+		context.notice(notice)
+		if not context.shell.panelShowing() then
+			context.shell.say(Notice.show(notice))
+		end
+	end
+
+	return table.freeze({
+		arm = arm,
+		stamp = function(shape: Stamps.Shape)
+			local stamp = Stamps.find(shape)
+			if stamp then
+				water.shape = shape
+				water.span = stamp.span
+				arm("Stamp")
+			end
+		end,
+		widen = function(wider: boolean)
+			if water.tool == "Stamp" then
+				setWidth(water.span * if wider then 1.25 else 0.8)
+			else
+				local width = water.width
+				local step = if width < 4 then 0.5 elseif width < 16 then 1 else 4
+				setWidth(width + if wider then step else -step)
+			end
+		end,
+		setWidth = setWidth,
+		hover = function(point: { number }?)
+			over = point
+			if water.tool == "Lake" then
+				if not point and water.hollow then
+					looked, shore, water.hollow = nil, nil, nil
+					draw()
+					context.redraw()
+				end
+			elseif #water.course > 0 or water.tool == "Stamp" then
+				draw()
+			end
+		end,
+		tick = function(clock: number)
+			local at = over
+			if water.tool == "Lake" and at and at ~= looked and clock >= lookAt then
+				lookAt = clock + LOOK_EVERY
+				look(at)
+			end
+		end,
+		click = function(point: { number }, x: number, y: number)
+			if water.tool == "Lake" then
+				make({ command = "water.lake", point = point })
+				return
+			elseif water.tool == "Stamp" then
+				local stamp = Stamps.find(water.shape)
+				if stamp then
+					make({
+						command = "terrain.stamp", shape = stamp.shape, point = point, seed = math.random(1, 9999),
+						size = { water.span, water.span * stamp.tall, water.span * stamp.deep },
+					})
+				end
+				return
+			end
+			local now = os.clock()
+			local before = last
+			last = { x = x, y = y, at = now }
+			if
+				before
+				and now - before.at < TWICE
+				and math.abs(x - before.x) < NEAR
+				and math.abs(y - before.y) < NEAR
+			then
+				finish()
+				return
+			end
+			water.course[#water.course + 1] = point
+			over = nil
+			draw()
+			context.redraw()
+		end,
+		finish = finish,
+		back = function(): boolean
+			if #water.course == 0 then
+				return false
+			end
+			water.course[#water.course] = nil
+			last = nil
+			draw()
+			context.redraw()
+			return true
+		end,
+		cancel = cancel,
+		sea = function()
+			make({ command = "water.sea", level = 0 })
+		end,
+		lay = function(generated: TerrainHost.Box?)
+			local laid = context.document.command({
+				command = "water.lay",
+				min = if generated then generated.min else nil,
+				max = if generated then generated.max else nil,
+				seaLevel = if generated then 0 else nil,
+				join = generated ~= nil,
+			})
+			if not laid.ok then
+				tell(Notice.failure(laid.error))
+				return
+			end
+			local count = if laid.value.kind == "count" then laid.value.count else 0
+			tell(Notice.text(function()
+				return if count == 0 then tr("terrain.messages.land_drains_nowhere")
+					else tr("terrain.counts.water_laid", { count = count })
+			end))
+			context.refreshInfo()
+			context.redraw()
+		end,
+	})
+end
+
+return table.freeze(TerrainWater)

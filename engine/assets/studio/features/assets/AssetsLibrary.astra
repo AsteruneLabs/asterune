@@ -1,0 +1,150 @@
+--!strict
+
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+local AssetCatalog = require("./AssetCatalog")
+local AssetItem = require("./AssetItem")
+local AssetsError = require("./AssetsError")
+local AssetsState = require("./AssetsState")
+
+local Result = Runtime.Result
+local AssetsLibrary = {}
+
+export type Outcome = Runtime.Result<Runtime.Unit, AssetsError.Error>
+
+export type Scenes = {
+	read listing: () -> AssetsHost.Listing?,
+	read rename: ({ ProjectHost.Rename }, boolean?) -> string?,
+	read whenSaved: (() -> ()) -> (),
+	read failed: (AssetsError.Error) -> (),
+}
+export type Service = {
+	read move: (string, string, boolean) -> Outcome,
+	read rename: (AssetItem.Library, string) -> Outcome,
+	read delete: (string) -> Outcome,
+	read use: (string, { number }?) -> Outcome,
+	read tryOn: (string) -> Runtime.Result<boolean, AssetsError.Error>,
+	read tryOff: (boolean) -> Outcome,
+	read reveal: (string?) -> Outcome,
+	read play: (AssetItem.File) -> Outcome,
+}
+
+function AssetsLibrary.create(host: AssetsHost.Client, document: DocumentHost.Client,
+	state: AssetsState.Slice, reveal: ({ number }) -> (), now: () -> number, scenes: Scenes): Service
+	local function scenesIn(path: string): { AssetItem.Scene }
+		local held = scenes.listing()
+		local index = AssetCatalog.scenes(held)
+		local inside: { AssetItem.Scene } = {}
+		for _, item in (if index then index.scenes else {}) do
+			if string.sub(item.path, 1, #path + 1) == path .. "/" then
+				table.insert(inside, item)
+			end
+		end
+		return inside
+	end
+
+	local function moveWith(from: string, to: string, follow: boolean, carried: { AssetItem.Scene }): Outcome
+		local moves: { ProjectHost.Rename } = {}
+		for _, item in carried do
+			table.insert(moves, { from = item.scene.key, to = to .. string.sub(item.scene.key, #from + 1) })
+		end
+		if #moves > 0 then
+			local problem = scenes.rename(moves, true)
+			if problem then
+				return Result.err({ kind = "Scenes", text = problem })
+			end
+		end
+		local landed = to
+		if #carried == 0 or AssetCatalog.inLibrary(scenes.listing(), from) then
+			local moved = host.move(from, to)
+			if not moved.ok then
+				local back: { ProjectHost.Rename } = {}
+				for _, step in moves do
+					table.insert(back, { from = step.to, to = step.from })
+				end
+				if #back > 0 then
+					scenes.rename(back, true)
+				end
+				return Result.err(AssetsError.host(moved.error))
+			end
+			landed = moved.value.to
+		end
+		if follow then
+			state.navigate(AssetCatalog.parent(landed), landed)
+		else
+			state.select(landed)
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function move(from: string, to: string, follow: boolean): Outcome
+		if from == to then return Result.ok(Result.unit) end
+		local carried = scenesIn(from)
+		if #carried == 0 then
+			return moveWith(from, to, follow, carried)
+		end
+		scenes.whenSaved(function()
+			local moved = moveWith(from, to, follow, carried)
+			if not moved.ok then scenes.failed(moved.error) end
+		end)
+		return Result.ok(Result.unit)
+	end
+
+	return table.freeze({
+		move = move,
+		rename = function(item: AssetItem.Library, requested: string): Outcome
+			local name = string.match(requested, "^%s*(.-)%s*$") or ""
+			local extension = if item.kind == "Folder" or item.asset.kind == "material"
+				then "" else string.match(item.name, "(%.[^%.]+)$") or ""
+			if extension ~= "" and string.lower(string.sub(name, -#extension)) == string.lower(extension) then
+				name = string.sub(name, 1, #name - #extension)
+			end
+			if name == "" then return Result.err({ kind = "InvalidName" }) end
+			local parent = AssetCatalog.parent(item.path)
+			local to = if parent == "" then name .. extension else `{parent}/{name}{extension}`
+			return move(item.path, to, false)
+		end,
+		delete = function(path: string): Outcome
+			if #scenesIn(path) > 0 then
+				return Result.err({ kind = "HoldsScenes", folder = AssetCatalog.label(path) })
+			end
+			try host.delete(path) |> Result.mapError(AssetsError.host)
+			state.select(nil)
+			return Result.ok(Result.unit)
+		end,
+		use = function(path: string, targets: { number }?): Outcome
+			local answer = try document.command({ command = "useAsset", path = path, ids = targets }) |> Result.mapError(AssetsError.document)
+			if targets == nil and answer.kind == "created" and #answer.created > 0 then
+				reveal(answer.created)
+			end
+			return Result.ok(Result.unit)
+		end,
+		tryOn = function(path: string): Runtime.Result<boolean, AssetsError.Error>
+			local answer = try document.command({ command = "tryOn", path = path }) |> Result.mapError(AssetsError.document)
+			return Result.ok(not (answer.kind == "changed" and not answer.changed))
+		end,
+		tryOff = function(keep: boolean): Outcome
+			local _ = try document.command({ command = "tryOff", keep = keep }) |> Result.mapError(AssetsError.document)
+			return Result.ok(Result.unit)
+		end,
+		reveal = function(path: string?): Outcome
+			return host.reveal(path) |> Result.mapError(AssetsError.host)
+		end,
+		play = function(item: AssetItem.File): Outcome
+			local current = state.reader.get().preview
+			local path = if current.kind == "Playing" and current.path == item.path then nil else item.path
+			local answer = try host.audition(path) |> Result.mapError(AssetsError.host)
+			if answer.playing then
+				state.preview(table.freeze({ kind = "Playing", path = item.path, started = now(), seconds = answer.seconds or item.asset.seconds or 0 }))
+				state.select(item.path)
+			else
+				state.preview(table.freeze({ kind = "Silent" }))
+			end
+			return Result.ok(Result.unit)
+		end,
+	})
+end
+
+return table.freeze(AssetsLibrary)

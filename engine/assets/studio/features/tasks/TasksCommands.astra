@@ -1,0 +1,131 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local TasksHost = require("@studio-internal/host/generated/TasksHost")
+local TaskIds = require("@studio-internal/host/ids/TaskId")
+local TasksNotice = require("./TasksNotice")
+
+local Result = Runtime.Result
+
+local TasksCommands = {}
+
+type TaskId = TaskIds.TaskId
+type Failure = TasksHost.Failure
+
+export type Actions = {
+	read state: { read isCancellable: (id: TaskId) -> boolean, read find: (id: TaskId) -> TasksHost.TaskRow? },
+	read cancel: (id: TaskId) -> Runtime.Result<TasksHost.CancelOutcome, Failure>,
+	read cancelAll: () -> Runtime.Result<number, Failure>,
+	read retry: (id: TaskId) -> Runtime.Result<unknown, Failure>,
+	read dismiss: (id: TaskId) -> Runtime.Result<Runtime.Unit, Failure>,
+	read clear: (keepFailed: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	read reveal: (id: TaskId) -> Runtime.Result<Runtime.Unit, Failure>,
+}
+
+local function task(target: unknown): Runtime.Result<TaskId, Runtime.Unit>
+	local decoded = TaskIds.decode(target, "target")
+	if decoded.ok then
+		return Result.ok(decoded.value)
+	end
+	return Result.err(Result.unit)
+end
+
+local function flag(target: unknown): Runtime.Result<boolean, Runtime.Unit>
+	if target == nil then
+		return Result.ok(false)
+	elseif type(target) == "boolean" then
+		return Result.ok(target)
+	end
+	return Result.err(Result.unit)
+end
+
+local function say(notice: TasksNotice.Notice?, notify: (TasksNotice.Notice) -> ())
+	if notice then
+		notify(notice)
+	end
+end
+
+function TasksCommands.register(
+	scope: Runtime.Scope,
+	registry: Commands.Registry,
+	tasks: Actions,
+	notify: (TasksNotice.Notice) -> ()
+)
+	local function define<T>(command: Commands.Command<T>, accepts: Commands.Accepts<T>)
+		registry.register(scope, command, accepts)
+	end
+	local function report<T>(result: Runtime.Result<T, Failure>)
+		if not result.ok then
+			say(TasksNotice.failure(result.error), notify)
+		end
+	end
+
+	define({
+		id = "tasks.cancel",
+		title = I18n.mark("tasks.actions.cancel"),
+		available = function(ctx: Commands.Context<TaskId>): Commands.Availability
+			return if tasks.state.isCancellable(ctx.target)
+				then Commands.ready
+				else Commands.blocked(I18n.mark("tasks.reasons.not_cancellable"))
+		end,
+		run = function(ctx: Commands.Context<TaskId>)
+			tasks.cancel(ctx.target) |> Result.match(TasksNotice.cancelled, TasksNotice.failure) |> say(notify)
+		end,
+	}, task)
+
+	define({
+		id = "tasks.cancelAll",
+		title = I18n.mark("tasks.actions.cancel_all_tasks"),
+		run = function(_: Commands.Context<nil>)
+			tasks.cancelAll() |> Result.match(TasksNotice.cancelledAll, TasksNotice.failure) |> say(notify)
+		end,
+	}, Commands.nothing)
+
+	define({
+		id = "tasks.retry",
+		title = I18n.mark("tasks.actions.retry"),
+		available = function(ctx: Commands.Context<TaskId>): Commands.Availability
+			local row = tasks.state.find(ctx.target)
+			return if row and row.retry then Commands.ready else Commands.blocked(I18n.mark("tasks.reasons.cannot_retry"))
+		end,
+		run = function(ctx: Commands.Context<TaskId>)
+			report(tasks.retry(ctx.target))
+		end,
+	}, task)
+
+	define({
+		id = "tasks.dismiss",
+		title = I18n.mark("tasks.actions.dismiss"),
+		run = function(ctx: Commands.Context<TaskId>)
+			report(tasks.dismiss(ctx.target))
+		end,
+	}, task)
+
+	define({
+		id = "tasks.clear",
+		title = I18n.mark("tasks.actions.clear"),
+		run = function(ctx: Commands.Context<boolean>)
+			report(tasks.clear(ctx.target))
+		end,
+	}, flag)
+
+	define({
+		id = "tasks.inspect",
+		title = I18n.mark("tasks.actions.inspect"),
+		run = function(ctx: Commands.Context<TaskId>)
+			registry.run("inspector.follow", "view", `task:{TaskIds.encode(ctx.target)}`)
+		end,
+	}, task)
+
+	define({
+		id = "tasks.reveal",
+		title = I18n.mark("tasks.actions.show"),
+		run = function(ctx: Commands.Context<TaskId>)
+			report(tasks.reveal(ctx.target))
+		end,
+	}, task)
+end
+
+return table.freeze(TasksCommands)

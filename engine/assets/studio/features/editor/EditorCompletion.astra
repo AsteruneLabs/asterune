@@ -1,0 +1,462 @@
+--!strict
+
+local EditorCommands = require("./EditorCommands")
+local Language = require("@studio-internal/shell/Language")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorBuffer = require("./EditorBuffer")
+local EditorPopups = require("./EditorPopups")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorInput = require("./EditorInput")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorNotice = require("./EditorNotice")
+local EditorSignature = require("./EditorSignature")
+local EditorRequest = require("./EditorRequest")
+local tr = I18n.tr
+
+type Session = EditorSessions.Session
+
+local EditorCompletion = {}
+
+export type Service = {
+	read open: (boolean) -> (),
+	read filter: () -> (),
+	read card: () -> EditorPopups.Completion?,
+	read clear: () -> (),
+	read key: (EditorInput.KeyEvent) -> boolean,
+}
+
+function EditorCompletion.create(
+	viewport: EditorViewport.Service,
+	guard: EditorRequest.Service,
+	focus: EditorFocus.Service,
+	language: Language.Service,
+	analysis: EditorLanguage.Service,
+	signature: EditorSignature.Service,
+	notices: EditorNotice.Service,
+	commands: EditorCommands.Registry
+): Service
+	local current = viewport.current
+	local pixel = viewport.pixel
+	local grid = viewport.grid
+	local redraw = viewport.redraw
+	local sizeOf = viewport.sizeOf
+	local stillAt = guard.stillAt
+	local edited = focus.edited
+	local completion: EditorPopups.Completion? = nil
+
+	local function fuzzy(label: string, query: string): (number?, { number }?)
+		if query == "" then
+			return 0, nil
+		end
+		local lowerLabel = string.lower(label)
+		local lowerQuery = string.lower(query)
+		if string.sub(lowerLabel, 1, #lowerQuery) == lowerQuery then
+			local matched = {}
+			for index = 1, #query do
+				matched[index] = index
+			end
+			local exact = string.sub(label, 1, #query) == query
+			return (if exact then 0 else 1) + #label * 0.001, matched
+		end
+		local matched: { number } = {}
+		local at = 1
+		local gaps = 0
+		for index = 1, #lowerQuery do
+			local char = string.sub(lowerQuery, index, index)
+			local found = string.find(lowerLabel, char, at, true)
+			if not found then
+				return nil, nil
+			end
+			gaps += found - at
+			matched[#matched + 1] = found
+			at = found + 1
+		end
+		return 10 + gaps + #label * 0.001, matched
+	end
+
+	local function filterCompletion()
+		if not completion then
+			return
+		end
+		local session = current()
+		if not session then
+			completion = nil
+			return
+		end
+		local caret = EditorBuffer.primary(session.buffer)
+		local c = completion
+		if caret.line ~= c.line or caret.col < c.startCol then
+			completion = nil
+			return
+		end
+		local query = string.sub(session.buffer.lines[caret.line], c.startCol, caret.col - 1)
+		if string.find(query, "[^%w_]") then
+			completion = nil
+			return
+		end
+		local scored: { { score: number, item: EditorPopups.CompletionItem, matched: { number }? } } = {}
+		for _, item in c.all do
+			local against: string = item.filter or item.label
+			local score, matched = fuzzy(against, query)
+			if score then
+				if matched and item.filter and item.filter ~= item.label then
+					local shift = if string.sub(item.label, 1, #item.filter) == item.filter then 0
+						elseif string.sub(item.label, -#item.filter) == item.filter then #item.label - #item.filter
+						else nil
+					if shift then
+						for position, at in matched do
+							matched[position] = at + shift
+						end
+					else
+						matched = nil
+					end
+				end
+				scored[#scored + 1] = { score = score, item = item, matched = matched }
+			end
+		end
+		table.sort(scored, function(a, b)
+			if a.score ~= b.score then
+				if math.floor(a.score) == math.floor(b.score) then
+					return a.item.sort < b.item.sort
+				end
+				return a.score < b.score
+			end
+			return a.item.sort < b.item.sort
+		end)
+		local items = {}
+		for _, entry in scored do
+			local item = table.clone(entry.item)
+			item.matched = entry.matched
+			items[#items + 1] = item
+		end
+		if #items == 0 then
+			completion = nil
+			return
+		end
+		if #items == 1 and items[1].label == query and query ~= "" then
+			completion = nil
+			return
+		end
+		c.items = items
+		c.hovered = nil
+		c.query = query
+		c.selected = math.clamp(c.selected or 1, 1, #items)
+		if c.keepLabel then
+			for index, item in items do
+				if item.label == c.keepLabel then
+					c.selected = index
+				end
+			end
+		end
+	end
+
+	local function shortDetail(item: Language.CompletionItem): string
+		local detail = item.detail
+		if not detail then
+			return ""
+		end
+		if item.kind == "method" or item.kind == "function" then
+			local _, returns = EditorCompletion.callShape(detail)
+			return if returns then `→ {EditorCompletion.clip(returns, 32)}` else ""
+		end
+		if item.kind == "service" then
+			return "service"
+		end
+		return EditorCompletion.clip(detail, 40)
+	end
+
+	local function suffixOf(item: Language.CompletionItem): string?
+		if (item.kind ~= "method" and item.kind ~= "function") or string.find(item.label, "(", 1, true) then
+			return nil
+		end
+		local params, returns = if item.detail then EditorCompletion.callShape(item.detail) else nil
+		if not params then
+			return nil
+		end
+		local joined = `({table.concat(params, ", ")})`
+		local room = 50 - (if returns then math.min(#returns, 32) + 3 else 0)
+		return if #item.label + #joined > room then "(…)" else joined
+	end
+
+	local function complete(auto: boolean)
+		local session = current()
+		if not session or session.readOnly or not EditorLanguage.isScript(session) then
+			return
+		end
+		analysis.sync(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local still = stillAt(session, caret.line, caret.col)
+		task.spawn(function()
+			local result = language.complete(session.id, caret.line, caret.col, still)
+			local answer = if result.kind == "done" then result.value else nil
+			if not still() then
+				return
+			end
+			if type(answer) ~= "table" or #(answer.items or {}) == 0 then
+				completion = nil
+				if not auto then
+					local x, y = pixel(session, caret.line, caret.col)
+					notices.show({ text = tr("editor.labels.no_suggestions"), x = x, y = y + grid().pitch, until_ = os.clock() + 1.5 })
+				end
+				redraw()
+				return
+			end
+			local all: { EditorPopups.CompletionItem } = {}
+			for _, item in answer.items do
+				all[#all + 1] = {
+					label = item.label,
+					kind = item.kind,
+					detail = item.detail,
+					documentation = item.documentation,
+					insert = item.insert,
+					sort = item.sort,
+					deprecated = item.deprecated,
+					class = item.class,
+					edits = item.edits,
+					filter = item.filter,
+					origin = item.origin,
+					short = shortDetail(item),
+					suffix = suffixOf(item),
+					icon = if item.class then InsertCatalog.glyph(item.class, "box") else nil,
+					tint = if item.class then InsertCatalog.tint(item.class) else nil,
+				}
+			end
+			completion = {
+				all = all,
+				items = all,
+				selected = 1,
+				first = 1,
+				line = caret.line,
+				startCol = answer.column or caret.col,
+				endCol = answer.endColumn or caret.col,
+				context = answer.context,
+				x = 0,
+				y = 0,
+				pitch = grid().pitch,
+				above = false,
+				auto = auto,
+				language = answer.language,
+				onChoose = function(index: number)
+					commands.runAt(session, "completionAccept", index)
+				end,
+				onScroll = function(rows: number)
+					local open = completion
+					if not open then
+						return
+					end
+					local first = math.clamp(open.first + rows, 1, math.max(#open.items - EditorPopups.VISIBLE + 1, 1))
+					if first ~= open.first then
+						open.first = first
+						open.hovered = nil
+						redraw()
+					end
+				end,
+				onHover = function(index: number?)
+					local open = completion
+					if open and open.hovered ~= index then
+						open.hovered = index
+						redraw()
+					end
+				end,
+			}
+			filterCompletion()
+			redraw()
+		end)
+	end
+
+	local function insertSnippet(session: Session, text: string, fromCol: number, toCol: number)
+		local buffer = session.buffer
+		local caret = EditorBuffer.primary(buffer)
+		local line = caret.line
+		local indent = EditorBuffer.indentOf(buffer.lines[line])
+		local body = string.gsub(text, "\n", "\n" .. indent)
+		local marker = string.find(body, "$0", 1, true)
+		local plain = string.gsub(body, "%$0", "")
+		local lineOffset, caretCol = nil, nil
+		if marker then
+			local before = string.sub(body, 1, marker - 1)
+			local pieces = string.split(before, "\n")
+			lineOffset = #pieces - 1
+			caretCol = if lineOffset == 0 then fromCol + #pieces[1] else #pieces[#pieces] + 1
+		end
+		EditorBuffer.plan(buffer, "other", {
+			{
+				range = { fromLine = line, fromCol = fromCol, toLine = line, toCol = toCol },
+				text = plain,
+				caretLine = lineOffset,
+				caretCol = caretCol,
+			},
+		})
+	end
+
+	local function acceptCompletion(_session: Session, index: number)
+		local session = current()
+		local c = completion
+		if not session or not c then
+			return
+		end
+		local item = c.items[index]
+		completion = nil
+		if not item then
+			return
+		end
+		local caret = EditorBuffer.primary(session.buffer)
+		local line = session.buffer.lines[caret.line]
+		local toCol = caret.col
+		while toCol <= #line and EditorBuffer.isWordByte(string.byte(line, toCol)) do
+			toCol += 1
+		end
+		local insert: string = item.insert or item.label
+		if string.sub(line, toCol, toCol) == "(" then
+			insert = string.gsub(insert, "%(.*$", "")
+		end
+		EditorBuffer.seal(session.buffer)
+		insertSnippet(session, insert, c.startCol, toCol)
+		for _, edit in item.edits or {} do
+			EditorBuffer.applyEdits(session.buffer, {
+				{ fromLine = edit.line, fromCol = edit.column, toLine = edit.endLine, toCol = edit.endColumn, text = edit.text },
+			})
+		end
+		EditorBuffer.seal(session.buffer)
+		edited(session)
+		if string.find(insert, "%(%$0%)") then
+			signature.show(true)
+		end
+	end
+
+	local function key(event: EditorInput.KeyEvent): boolean
+		if completion then
+			local c = completion
+			local navigated = true
+			local key = event.key
+			local plain = not event.ctrl and not event.alt
+			if plain and key == "ArrowDown" then
+				c.selected = (c.selected % #c.items) + 1
+			elseif plain and key == "ArrowUp" then
+				c.selected = ((c.selected - 2) % #c.items) + 1
+			elseif plain and key == "PageDown" then
+				c.selected = math.min(c.selected + EditorPopups.VISIBLE, #c.items)
+			elseif plain and key == "PageUp" then
+				c.selected = math.max(c.selected - EditorPopups.VISIBLE, 1)
+			elseif plain and (key == "Enter" or key == "NumpadEnter" or key == "Tab") and not event.shift then
+				local session = current()
+				return session ~= nil and commands.runAt(session, "completionAccept", c.selected, "shortcut")
+			else
+				navigated = false
+			end
+			if navigated then
+				if c.selected < c.first then
+					c.first = c.selected
+				elseif c.selected >= c.first + EditorPopups.VISIBLE then
+					c.first = c.selected - EditorPopups.VISIBLE + 1
+				end
+				c.keepLabel = c.items[c.selected] and c.items[c.selected].label
+				redraw()
+				return true
+			end
+		end
+		return false
+	end
+
+	local function card(): EditorPopups.Completion?
+		local c = completion
+		local session = current()
+		if not c or not session then
+			return c
+		end
+		local x, y = pixel(session, c.line, c.startCol)
+		local pitch = grid().pitch
+		local view = viewport.geometry(session)
+		local tall = sizeOf(session.tab).Y
+		if tall > 0 and (y < view.header - pitch / 2 or y > tall - pitch / 2) then
+			completion = nil
+			return nil
+		end
+		local below = y + pitch + EditorPopups.ROW * EditorPopups.VISIBLE + 40 < tall
+		c.x = math.max(x - 26, 4)
+		c.y = if below then y + pitch else y
+		c.pitch = pitch
+		c.above = not below
+		return c
+	end
+
+	local function clear()
+		completion = nil
+	end
+
+	commands.registerAt({
+		id = "completionAccept", title = I18n.mark("editor.labels.insert"), icon = "code", language = true,
+		run = acceptCompletion,
+	})
+
+	return table.freeze({
+		open = complete,
+		filter = filterCompletion,
+		card = card,
+		clear = clear,
+		key = key,
+	})
+end
+
+function EditorCompletion.callShape(detail: string): ({ string }?, string?)
+	local open = string.find(detail, "(", 1, true)
+	if not open then
+		return nil, nil
+	end
+	local depth, close = 0, nil
+	local pieces: { string } = {}
+	local from = open + 1
+	local index = open
+	while index <= #detail do
+		local char = string.sub(detail, index, index)
+		if char == "(" or char == "{" or char == "[" or char == "<" then
+			depth += 1
+		elseif char == ")" or char == "}" or char == "]" or (char == ">" and string.sub(detail, index - 1, index - 1) ~= "-") then
+			depth -= 1
+			if depth == 0 then
+				close = index
+				break
+			end
+		elseif char == "," and depth == 1 then
+			pieces[#pieces + 1] = string.sub(detail, from, index - 1)
+			from = index + 1
+		end
+		index += 1
+	end
+	if not close then
+		return nil, nil
+	end
+	pieces[#pieces + 1] = string.sub(detail, from, close - 1)
+	local params: { string } = {}
+	for _, piece in pieces do
+		local trimmed = string.match(piece, "^%s*(.-)%s*$") or ""
+		if trimmed == "" or string.match(trimmed, "^&?%s*m?u?t?%s*self$") then
+			continue
+		end
+		local name, type_ = string.match(trimmed, "^([%w_%.]+)%s*:%s*(.*)$")
+		if name then
+			params[#params + 1] = if string.sub(type_ or "", -1) == "?" then name .. "?" else name
+		else
+			params[#params + 1] = trimmed
+		end
+	end
+	local rest = string.sub(detail, close + 1)
+	local returns = string.match(rest, "^%s*:%s*(.-)%s*$") or string.match(rest, "^%s*%->%s*(.-)%s*$")
+	if returns == "" or returns == "()" then
+		returns = nil
+	end
+	return params, returns
+end
+
+function EditorCompletion.clip(text: string, most: number): string
+	if (utf8.len(text) or #text) <= most then
+		return text
+	end
+	local cut = utf8.offset(text, most) or most
+	return string.sub(text, 1, cut - 1) .. "…"
+end
+
+return table.freeze(EditorCompletion)

@@ -1,0 +1,306 @@
+--!strict
+
+local EditorCommands = require("./EditorCommands")
+local Runtime = require("@asterune/runtime")
+local EditorError = require("./EditorError")
+local MenuList = require("@studio-internal/ui/MenuList")
+local Language = require("@studio-internal/shell/Language")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorBuffer = require("./EditorBuffer")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorNotice = require("./EditorNotice")
+local EditorRequest = require("./EditorRequest")
+local tr = I18n.tr
+
+type Session = EditorSessions.Session
+
+local EditorEdits = {}
+
+type Fixes = {
+	read session: Session,
+	read still: () -> boolean,
+	read actions: { Language.Action },
+}
+
+export type Service = {
+	read format: () -> (),
+	read formatNow: (string) -> Runtime.Result<Runtime.Unit, EditorError.Error>,
+	read organizeImports: () -> (),
+	read quickFix: () -> (),
+	read bulbLine: (Session) -> number?,
+	read testLines: (Session) -> { [number]: string }?,
+}
+
+function EditorEdits.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	guard: EditorRequest.Service,
+	language: Language.Service,
+	analysis: EditorLanguage.Service,
+	notice: EditorNotice.Service,
+	commands: EditorCommands.Registry
+): Service
+	local current = viewport.current
+	local options = viewport.options
+	local pixel = viewport.pixel
+	local hostFrame = viewport.hostFrame
+	local grid = viewport.grid
+	local edited = focus.edited
+	local stillAt = guard.stillAt
+	local say = notice.say
+
+	local function testLines(session: Session): { [number]: string }?
+		if session.language ~= "rust" or not EditorLanguage.isScript(session) then
+			return nil
+		end
+		local cached = session.testLines
+		if cached and cached.version == session.buffer.version then
+			return cached.lines
+		end
+		local found: { [number]: string } = {}
+		local lines = session.buffer.lines
+		for index, text in lines do
+			if string.match(text, "^%s*#%[asterune::test") or string.match(text, "^%s*#%[test%]") then
+				for ahead = index + 1, math.min(index + 4, #lines) do
+					local name = string.match(lines[ahead], "fn%s+([%w_]+)")
+					if name then
+						found[index] = name
+						break
+					end
+				end
+			end
+		end
+		session.testLines = { version = session.buffer.version, lines = found }
+		return found
+	end
+
+	local function bulbLine(session: Session): number?
+		if session.readOnly or not EditorLanguage.isScript(session) then
+			return nil
+		end
+		local line = EditorBuffer.primary(session.buffer).line
+		for _, diagnostic in session.analysis.diagnostics do
+			if diagnostic.severity ~= "hint" and diagnostic.line <= line and diagnostic.endLine >= line then
+				return line
+			end
+		end
+		return nil
+	end
+
+
+	local function replaceAll(session: Session, text: string)
+		local lines = session.buffer.lines
+		local current = table.concat(lines, "\n")
+		if text == current or text == current .. "\n" then
+			return
+		end
+		local caret = EditorBuffer.primary(session.buffer)
+		local line, col = caret.line, caret.col
+		EditorBuffer.applyEdits(session.buffer, {
+			{ fromLine = 1, fromCol = 1, toLine = #lines, toCol = #lines[#lines] + 1, text = (string.gsub(text, "\n$", "")) },
+		})
+		local count = #session.buffer.lines
+		EditorBuffer.placeCaret(session.buffer, math.clamp(line, 1, count), math.max(1, math.min(col, #session.buffer.lines[math.clamp(line, 1, count)] + 1)))
+		edited(session)
+	end
+
+	local function applyEditList(session: Session, edits: { Language.Edit })
+		local list = {}
+		for _, edit in edits do
+			list[#list + 1] = {
+				fromLine = edit.line,
+				fromCol = edit.column,
+				toLine = edit.endLine,
+				toCol = edit.endColumn,
+				text = edit.text,
+			}
+		end
+		if #list > 0 then
+			EditorBuffer.applyEdits(session.buffer, list)
+			edited(session)
+		end
+	end
+
+	local function indentUnit(): string
+		local settings = options()
+		return if settings.insertSpaces then string.rep(" ", settings.tabSize) else "\t"
+	end
+
+	local function formatted(session: Session): Runtime.Result<Language.Formatted, EditorError.Error>
+		return language.format(session.id, indentUnit()) |> Runtime.Result.mapError(EditorError.language)
+	end
+
+	local function formatDocument()
+		local session = current()
+		if not session or session.readOnly or not EditorLanguage.isScript(session) then
+			return
+		end
+		analysis.sync(session)
+		local still = stillAt(session)
+		task.spawn(function()
+			local result = formatted(session)
+			if not still() then
+				return
+			end
+			if not result.ok then
+				say(session, EditorError.message(result.error))
+				return
+			end
+			local answer = result.value
+			if answer.kind == "text" then
+				replaceAll(session, answer.text)
+			elseif answer.kind == "error" then
+				say(session, EditorError.message({ kind = "EditRefused", message = answer.error }))
+			end
+		end)
+	end
+
+	local function formatNow(tab: string): Runtime.Result<Runtime.Unit, EditorError.Error>
+		local session = sessions.find(tab)
+		if not session or session.readOnly or not EditorLanguage.isScript(session) then
+			return Runtime.Result.ok(Runtime.Result.unit)
+		end
+		analysis.sync(session)
+		local answer = try formatted(session)
+		if answer.kind == "text" then
+			replaceAll(session, answer.text)
+			analysis.sync(session)
+		elseif answer.kind == "error" then
+			return Runtime.Result.err({ kind = "EditRefused", message = answer.error })
+		end
+		return Runtime.Result.ok(Runtime.Result.unit)
+	end
+
+	local function organizeImports()
+		local session = current()
+		if not session or session.readOnly or not EditorLanguage.isScript(session) then
+			return
+		end
+		analysis.sync(session)
+		local still = stillAt(session)
+		task.spawn(function()
+			local result = language.organizeImports(session.id, still)
+			if not still() then
+				return
+			elseif result.kind == "failed" then
+				say(session, EditorError.message({ kind = "QueryFailed", cause = result.error }))
+				return
+			elseif result.kind == "pending" then
+				return
+			end
+			local answer = result.value
+			if answer.kind == "text" then
+				replaceAll(session, answer.text)
+			elseif answer.kind == "edits" and #answer.edits > 0 then
+				applyEditList(session, answer.edits)
+			elseif answer.kind == "error" then
+				say(session, answer.error)
+			elseif answer.kind == "unchanged" or answer.kind == "edits" then
+				say(session, tr("editor.messages.imports_in_order"))
+			end
+		end)
+	end
+
+	local offered: Fixes? = nil
+
+	local function applyQuickFix(session: Session, index: number)
+		local fixes = offered
+		if not fixes or fixes.session ~= session or not fixes.still() or session.readOnly then
+			return
+		end
+		local action = fixes.actions[index]
+		if not action then
+			return
+		end
+		offered = nil
+		if action.kind == "edits" then
+			applyEditList(session, action.edits)
+			return
+		end
+		task.spawn(function()
+			local result = language.applyAction(session.id, action.index, fixes.still)
+			if not fixes.still() then
+				return
+			end
+			if result.kind == "done" then
+				local answer = result.value
+				if answer.kind == "edits" then
+					applyEditList(session, answer.edits)
+				elseif answer.kind == "error" then
+					say(session, EditorError.message({ kind = "EditRefused", message = answer.error }))
+				end
+			elseif result.kind == "failed" then
+				say(session, EditorError.message({ kind = "QueryFailed", cause = result.error }))
+			end
+		end)
+	end
+
+	local function quickFix()
+		local session = current()
+		if not session or session.readOnly or not EditorLanguage.isScript(session) then
+			return
+		end
+		analysis.sync(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local range = EditorBuffer.range(caret)
+		local still = stillAt(session, caret.line, caret.col)
+		task.spawn(function()
+			local result = language.actions(session.id, range.fromLine, range.fromCol, range.toLine, range.toCol, still)
+			if not still() then
+				return
+			elseif result.kind == "failed" then
+				say(session, EditorError.message({ kind = "QueryFailed", cause = result.error }))
+				return
+			elseif result.kind == "pending" then
+				return
+			end
+			local actions = result.value
+			if #actions == 0 then
+				say(session, tr("editor.messages.no_quick_fixes"))
+				return
+			end
+			local fixes: Fixes = table.freeze({ session = session, still = still, actions = actions })
+			offered = fixes
+			local entries: { MenuList.Entry } = {}
+			for index, action in actions do
+				entries[#entries + 1] = {
+					id = `fix-{index}`,
+					label = action.title,
+					icon = if action.category == "quickfix" then "sparkle" else "code",
+					run = function()
+						if offered == fixes then
+							commands.runAt(session, "applyQuickFix", index, "menu")
+						end
+					end,
+				}
+			end
+			local x, y = pixel(session, caret.line, caret.col)
+			local host = hostFrame()
+			local origin = if host then host.AbsolutePosition else Vector2.zero
+			shell.showMenu(entries, nil, Vector2.new(origin.X + x, origin.Y + y + grid().pitch))
+		end)
+	end
+
+	commands.registerAt({
+		id = "applyQuickFix", title = I18n.mark("editor.actions.quick_fix"), icon = "sparkle",
+		language = true, run = applyQuickFix,
+	})
+
+	return table.freeze({
+		format = formatDocument,
+		formatNow = formatNow,
+		organizeImports = organizeImports,
+		quickFix = quickFix,
+		bulbLine = bulbLine,
+		testLines = testLines,
+	})
+end
+
+return table.freeze(EditorEdits)

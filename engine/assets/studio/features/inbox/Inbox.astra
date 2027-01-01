@@ -1,0 +1,849 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Markdown = require("@studio-internal/ui/markdown/Markdown")
+local InboxCommands = require("./InboxCommands")
+local InboxState = require("./InboxState")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Inbox = {}
+
+local UIService = game:GetService("UI")
+
+local function spokenOf(title: string?, text: string?): string?
+	local said = if title and text then `{title}. {text}` else title or text
+	if said == nil or said == "" then
+		return nil
+	end
+	return (string.gsub(said, "<[^>]+>", ""))
+end
+
+export type Tone = InboxState.Tone
+export type Source = InboxState.Source
+export type Action = InboxState.Action
+export type Live = InboxState.Live
+export type LiveStep = InboxState.LiveStep
+export type Entry = InboxState.Entry
+export type Spec = InboxState.Spec
+export type Toast = InboxState.Toast
+export type Filter = InboxState.Filter
+
+export type Feed = {
+	read entries: () -> { Entry },
+	read listen: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read clear: () -> (),
+	read cancelAll: () -> (),
+}
+
+export type Popover = {
+	read show: (anchor: Instance?, dismissed: () -> ()) -> boolean,
+	read hide: () -> (),
+	read resize: () -> (),
+}
+
+export type Requires = {
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+	read popover: Popover,
+	read preferences: { read quiet: () -> boolean, read setQuiet: (quiet: boolean) -> () },
+}
+
+export type Summary = {
+	read running: number,
+	read cancellable: number,
+	read progress: number?,
+	read first: Entry?,
+	read unread: number,
+	read alarm: boolean,
+	read outcome: Tone?,
+}
+
+export type View = {
+	read entries: () -> { Entry },
+	read find: (key: string) -> Entry?,
+	read deck: () -> { Toast },
+	read summary: () -> Summary,
+	read isNew: (key: string) -> boolean,
+	read ago: (entry: Entry) -> number,
+	read clock: () -> number,
+	read quiet: () -> boolean,
+	read filter: () -> Filter,
+	read setFilter: (filter: Filter) -> (),
+	read isOpen: () -> boolean,
+	read details: (key: string) -> { string }?,
+	read showingAll: () -> boolean,
+	read toggleAll: () -> (),
+	read run: (command: Command) -> (),
+	read act: (key: string, index: number) -> (),
+	read dismissToast: (key: string) -> (),
+	read holdAll: (held: boolean) -> (),
+	read toggle: (anchor: Instance?) -> (),
+	read close: () -> (),
+	read listen: (scope: Runtime.Scope, listener: () -> ()) -> (),
+}
+
+export type Command =
+	{ read kind: "open", read key: string? }
+	| { read kind: "details", read key: string }
+	| { read kind: "notes", read key: string }
+	| { read kind: "remove", read key: string }
+	| { read kind: "clear" }
+	| { read kind: "cancelAll" }
+	| { read kind: "markRead" }
+	| { read kind: "quiet" }
+
+export type Service = {
+	read view: View,
+	read post: (spec: Spec) -> string,
+	read say: (text: string, tone: string?, extra: Spec?) -> string,
+	read feed: (scope: Runtime.Scope, feed: Feed) -> (),
+	read announce: (key: string, quiet: boolean?) -> (),
+	read withdraw: (key: string) -> (),
+	read now: () -> number,
+	read open: (key: string?) -> (),
+	read close: () -> (),
+	read reading: () -> Entry?,
+	read tick: (seconds: number?) -> (),
+}
+
+local MOST = 3
+local LEAVING = 0.32
+local OUTCOME_LINGER = 3
+local KEEP = 100
+local AGO_EVERY = 15
+
+local TONES: { [string]: Tone } = table.freeze({
+	danger = "error",
+	failed = "error",
+	error = "error",
+	warning = "warning",
+	success = "success",
+	done = "success",
+	info = "info",
+	neutral = "neutral",
+})
+local LINGER: { [Tone]: number? } = table.freeze({
+	neutral = 4.5,
+	info = 4.5,
+	success = 4,
+	warning = 7,
+})
+
+function Inbox.admitted(entry: Entry, filter: Filter): boolean
+	if filter == "tasks" then
+		return entry.kind == "task"
+	elseif filter == "notices" then
+		return entry.kind == "notice"
+	end
+	return true
+end
+
+local function toneOf(name: string?): Tone
+	return TONES[name or "neutral"] or "neutral"
+end
+
+local function lasting(linger: (number | boolean)?, tone: Tone): number?
+	if linger == false then
+		return nil
+	elseif type(linger) == "number" then
+		return linger
+	end
+	return LINGER[tone]
+end
+
+local NOTES: Markdown.Options = table.freeze({ gfm = true })
+
+local function detailOf(detail: string?): (() -> { string }?)?
+	if detail == nil then
+		return nil
+	end
+	local lines: { string } = {}
+	for line in string.gmatch(detail, "[^\n]+") do
+		table.insert(lines, line)
+	end
+	local frozen = table.freeze(lines)
+	return function(): { string }?
+		return frozen
+	end
+end
+
+local function frozenActions(actions: { Action }?): { Action }
+	local copied: { Action } = {}
+	for index, action in actions or {} do
+		copied[index] = table.freeze(table.clone(action))
+	end
+	return table.freeze(copied)
+end
+
+local GATHERED_STEPS = 3
+
+type Running = { read entry: Entry, read live: Live }
+
+local function gather(entry: Entry, own: Live, taken: { Running }): Entry
+	local first = taken[1]
+	local sum, measured = 0, 0
+	local waiting, warn = true, false
+	for _, child in taken do
+		local progress = child.live.progress
+		if progress then
+			sum += progress
+			measured += 1
+		end
+		waiting = waiting and child.live.waiting
+		warn = warn or child.live.warn
+	end
+	local steps: { LiveStep } = { table.freeze({ text = own.stage, failed = own.warn }) }
+	for _, step in own.steps or {} do
+		if #steps >= GATHERED_STEPS then
+			break
+		end
+		steps[#steps + 1] = step
+	end
+	return table.freeze({
+		key = entry.key,
+		kind = entry.kind,
+		source = entry.source,
+		tone = entry.tone,
+		title = entry.title,
+		text = entry.text,
+		icon = entry.icon,
+		at = entry.at,
+		actions = entry.actions,
+		detail = entry.detail,
+		notes = entry.notes,
+		fold = entry.fold,
+		remove = entry.remove,
+		name = entry.name,
+		live = table.freeze({
+			progress = if measured > 0 then sum / measured else nil,
+			waiting = waiting,
+			warn = warn,
+			stage = first.entry.title or first.live.stage,
+			meter = if #taken == 1 then first.live.meter else I18n.tr("tasks.counts.running", { count = #taken }),
+			cancel = if #taken == 1 then first.live.cancel else nil,
+			steps = table.freeze(steps),
+			gathers = own.gathers,
+		}),
+	})
+end
+
+local function gatherAll(running: { Entry }, keys: { [string]: Entry }): { Entry }
+	local gathering: { [string]: true } = {}
+	for _, entry in running do
+		local live = entry.live
+		local name = if live then live.gathers else nil
+		if name then
+			gathering[name] = true
+		end
+	end
+	if next(gathering) == nil then
+		return running
+	end
+	local kept: { Entry } = {}
+	local taken: { [string]: { Running } } = {}
+	for _, entry in running do
+		local live = entry.live
+		local owner = if live and live.gathers == nil and entry.source.kind == "agent" then entry.source.label else nil
+		if live and owner and gathering[owner] then
+			local list = taken[owner] or {}
+			taken[owner] = list
+			list[#list + 1] = { entry = entry, live = live }
+		else
+			kept[#kept + 1] = entry
+		end
+	end
+	for index, entry in kept do
+		local live = entry.live
+		local name = if live then live.gathers else nil
+		local list = if name then taken[name] else nil
+		if live and list then
+			kept[index] = gather(entry, live, list)
+			keys[entry.key] = kept[index]
+		end
+	end
+	return kept
+end
+
+Inbox.layer = Runtime.Layer.make("inbox", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = InboxState.create(deps.region)
+	local reader = state.reader
+	local feeds: { Feed } = {}
+	local serial = 0
+	local paused = false
+	local restartedAt = 0
+	local expanded: { [string]: { string } } = {}
+	local everything = false
+	local lastLive = 0
+	local outcome: Tone? = nil
+	local settledAt: number? = nil
+	local agoAt = 0
+	local wasQuiet: boolean? = nil
+
+	local merged: { Entry } = table.freeze({})
+	local byKey: { [string]: Entry } = {}
+	local from: { { Entry } } = {}
+
+	local function entries(): { Entry }
+		local lists: { { Entry } } = { reader.notices() }
+		for _, feed in feeds do
+			lists[#lists + 1] = feed.entries()
+		end
+		local same = #lists == #from
+		if same then
+			for index, list in lists do
+				if from[index] ~= list then
+					same = false
+					break
+				end
+			end
+		end
+		if same then
+			return merged
+		end
+		local live: { Entry } = {}
+		local past: { Entry } = {}
+		local order: { [Entry]: number } = {}
+		local keys: { [string]: Entry } = {}
+		for _, list in lists do
+			for _, entry in list do
+				keys[entry.key] = entry
+				if entry.live then
+					live[#live + 1] = entry
+				else
+					past[#past + 1] = entry
+					order[entry] = #past
+				end
+			end
+		end
+		table.sort(past, function(a: Entry, b: Entry): boolean
+			if a.at ~= b.at then
+				return a.at > b.at
+			end
+			return order[a] > order[b]
+		end)
+		live = gatherAll(live, keys)
+		table.move(past, 1, #past, #live + 1, live)
+		merged = table.freeze(live)
+		byKey = keys
+		from = lists
+		return merged
+	end
+
+	local function find(key: string): Entry?
+		entries()
+		return byKey[key]
+	end
+
+	local function popover(): Popover
+		return deps.popover
+	end
+
+	local function leaving(toast: Toast): Toast
+		return table.freeze({ key = toast.key, at = toast.at, lasts = toast.lasts, leaving = reader.clock() })
+	end
+
+	local function retire(key: string)
+		local deck = reader.deck()
+		for index, toast in deck do
+			if toast.key == key and toast.leaving == nil then
+				local next = table.clone(deck)
+				next[index] = leaving(toast)
+				state.setDeck(next)
+				return
+			end
+		end
+	end
+
+	local function seen(key: string)
+		state.setUnread(key, false)
+	end
+
+	local function deliver(key: string, tone: Tone, linger: (number | boolean)?, quiet: boolean?)
+		if reader.viewing() then
+			local entry = find(key)
+			if entry and not Inbox.admitted(entry, reader.filter()) then
+				state.setUnread(key, true)
+			end
+			return
+		end
+		state.setUnread(key, true)
+		if quiet or deps.preferences.quiet() then
+			return
+		end
+		local kept: { Toast } = {}
+		local showing = 0
+		for _, toast in reader.deck() do
+			if toast.key ~= key then
+				kept[#kept + 1] = toast
+				if toast.leaving == nil then
+					showing += 1
+				end
+			end
+		end
+		for index, toast in kept do
+			if showing < MOST then
+				break
+			end
+			if toast.leaving == nil then
+				kept[index] = leaving(toast)
+				showing -= 1
+			end
+		end
+		kept[#kept + 1] = table.freeze({ key = key, at = reader.clock(), lasts = lasting(linger, tone), leaving = nil })
+		state.setDeck(kept)
+	end
+
+	local function removeNotice(key: string)
+		local notices = reader.notices()
+		for index, entry in notices do
+			if entry.key == key then
+				local next = table.clone(notices)
+				table.remove(next, index)
+				state.setNotices(next)
+				seen(key)
+				expanded[key] = nil
+				return
+			end
+		end
+	end
+
+	local function speak(entry: Entry, before: string?, quiet: boolean?)
+		local words = spokenOf(entry.title, entry.text)
+		if words and words ~= before and not quiet and not deps.preferences.quiet() then
+			UIService:Announce(words, if entry.tone == "error" then "assertive" else "polite")
+		end
+	end
+
+	local function post(spec: Spec, tone: Tone, spoken: string?): string
+		local said = spoken or spec.text
+		serial += 1
+		local key = if spec.key then `notice:{spec.key}` else `notice#{serial}`
+		local source: Source = if spec.source then table.freeze(table.clone(spec.source)) else table.freeze({ kind = "studio" })
+		local entry: Entry = table.freeze({
+			key = key,
+			kind = "notice",
+			source = source,
+			tone = tone,
+			title = spec.title,
+			text = said,
+			icon = spec.icon,
+			at = reader.clock(),
+			live = nil,
+			actions = frozenActions(spec.actions),
+			detail = detailOf(spec.detail),
+			notes = if spec.notes and spec.notes ~= "" then Markdown.parse(spec.notes, NOTES) else nil,
+			fold = `{source.kind}\0{source.label or ""}\0{spec.title or ""}\0{said or ""}\0{tone}`,
+			remove = function()
+				removeNotice(key)
+			end,
+			name = spec.name,
+		})
+		local notices: { Entry } = {}
+		local previous: Entry? = nil
+		for _, before in reader.notices() do
+			if before.key ~= key then
+				notices[#notices + 1] = before
+			else
+				previous = before
+			end
+		end
+		notices[#notices + 1] = entry
+		speak(entry, if previous then spokenOf(previous.title, previous.text) else nil, spec.quiet)
+		while #notices > KEEP do
+			local gone = table.remove(notices, 1)
+			if gone then
+				seen(gone.key)
+				expanded[gone.key] = nil
+			end
+		end
+		state.setNotices(notices)
+		deliver(key, tone, spec.linger, spec.quiet)
+		return key
+	end
+
+	local function summary(): Summary
+		local running, cancellable = 0, 0
+		local sum, measured = 0, 0
+		local first: Entry? = nil
+		local unread, alarm = 0, false
+		local marks = reader.unread()
+		for _, entry in entries() do
+			local live = entry.live
+			if live then
+				running += 1
+				first = first or entry
+				if live.cancel then
+					cancellable += 1
+				end
+				local progress = live.progress
+				if progress then
+					sum += progress
+					measured += 1
+				end
+			end
+			if marks[entry.key] then
+				unread += 1
+				if entry.tone == "error" then
+					alarm = true
+				end
+			end
+		end
+		return {
+			running = running,
+			cancellable = cancellable,
+			progress = if measured > 0 then sum / measured else nil,
+			first = first,
+			unread = unread,
+			alarm = alarm,
+			outcome = if running == 0 then outcome else nil,
+		}
+	end
+
+	local function toggleDetails(key: string)
+		if expanded[key] then
+			expanded[key] = nil
+		else
+			local entry = find(key)
+			if entry == nil then
+				return
+			end
+			local detail = entry.detail
+			local lines = if detail then detail() else {}
+			if not lines then
+				return
+			end
+			expanded[key] = lines
+		end
+		state.mark()
+		popover().resize()
+	end
+
+	local reading: string? = nil
+
+	local function close()
+		if reader.viewing() then
+			popover().hide()
+		end
+	end
+
+	local function open(anchor: Instance?, key: string?)
+		if not reader.viewing() then
+			if not popover().show(anchor, function()
+				state.setViewing(false)
+				expanded = {}
+				everything = false
+			end) then
+				return
+			end
+			state.setViewing(true)
+			for _, toast in reader.deck() do
+				retire(toast.key)
+			end
+		end
+		if key then
+			state.setFilter("all")
+			retire(key)
+			if not expanded[key] then
+				toggleDetails(key)
+			end
+		end
+		popover().resize()
+	end
+
+	local function clear(filter: Filter)
+		if filter ~= "tasks" and #reader.notices() > 0 then
+			state.setNotices({})
+		end
+		if filter ~= "notices" then
+			for _, feed in feeds do
+				feed.clear()
+			end
+		end
+		state.pruneUnread(function(key: string): boolean
+			return find(key) ~= nil
+		end)
+		for key in expanded do
+			local entry = find(key)
+			if entry == nil or Inbox.admitted(entry, filter) then
+				expanded[key] = nil
+			end
+		end
+		state.mark()
+	end
+
+	local function settleQuiet()
+		local quiet = deps.preferences.quiet()
+		local was = wasQuiet
+		wasQuiet = quiet
+		if was == nil or was == quiet then
+			return
+		end
+		if quiet then
+			for _, toast in reader.deck() do
+				retire(toast.key)
+			end
+		end
+		state.mark()
+	end
+
+	local function tick(delta: number?)
+		state.advance(delta or 0)
+		settleQuiet()
+		local clock = reader.clock()
+		local list = entries()
+
+		local live = 0
+		for _, entry in list do
+			if entry.live then
+				live += 1
+			else
+				break
+			end
+		end
+		if lastLive > 0 and live == 0 then
+			outcome = nil
+			for _, entry in list do
+				if entry.kind == "task" then
+					outcome = entry.tone
+					break
+				end
+			end
+			settledAt = clock
+			state.mark()
+		end
+		lastLive = live
+		local since = settledAt
+		if since and clock - since >= OUTCOME_LINGER then
+			settledAt = nil
+			outcome = nil
+			state.mark()
+		end
+
+		local deck = reader.deck()
+		local next: { Toast } = {}
+		local changed = false
+		for _, toast in deck do
+			local left = toast.leaving
+			local entry = byKey[toast.key]
+			if entry == nil or (left and clock - left >= LEAVING) then
+				changed = true
+			elseif left == nil and not paused and toast.lasts and clock - math.max(toast.at, restartedAt) >= toast.lasts then
+				changed = true
+				next[#next + 1] = leaving(toast)
+				if entry.tone ~= "error" then
+					seen(toast.key)
+				end
+			else
+				next[#next + 1] = toast
+			end
+		end
+		if changed then
+			state.setDeck(next)
+		end
+
+		state.pruneUnread(function(key: string): boolean
+			return byKey[key] ~= nil
+		end)
+		if reader.viewing() and clock - agoAt >= AGO_EVERY then
+			agoAt = clock
+			state.mark()
+		end
+	end
+
+	local function runCommand(command: Command)
+		if command.kind == "open" then
+			deps.commands.run("inbox.open", "view", command.key)
+		elseif command.kind == "details" then
+			deps.commands.run("inbox.details", "view", command.key)
+		elseif command.kind == "notes" then
+			deps.commands.run("inbox.notes", "view", command.key)
+		elseif command.kind == "remove" then
+			deps.commands.run("inbox.remove", "view", command.key)
+		elseif command.kind == "clear" then
+			deps.commands.run("inbox.clear", "view", reader.filter())
+		elseif command.kind == "cancelAll" then
+			for _, feed in feeds do
+				feed.cancelAll()
+			end
+		elseif command.kind == "markRead" then
+			deps.commands.run("inbox.markRead", "view", nil)
+		elseif command.kind == "quiet" then
+			deps.commands.run("inbox.doNotDisturb", "view", nil)
+		else
+			Runtime.absurd(command)
+		end
+	end
+
+	local function listen(own: Runtime.Scope, listener: () -> ())
+		deps.region.subscribe(own, listener)
+		for _, feed in feeds do
+			feed.listen(own, listener)
+		end
+	end
+
+	local view: View = table.freeze({
+		entries = entries,
+		find = find,
+		deck = reader.deck,
+		summary = summary,
+		isNew = function(key: string): boolean
+			return reader.unread()[key] == true or reader.fresh()[key] == true
+		end,
+		ago = function(entry: Entry): number
+			return math.max(0, reader.clock() - entry.at)
+		end,
+		clock = reader.clock,
+		quiet = deps.preferences.quiet,
+		filter = reader.filter,
+		setFilter = function(filter: Filter)
+			state.setFilter(filter)
+			if reader.viewing() then
+				local waiting: { string } = {}
+				for key in reader.unread() do
+					local entry = find(key)
+					if entry and Inbox.admitted(entry, filter) then
+						waiting[#waiting + 1] = key
+					end
+				end
+				for _, key in waiting do
+					state.see(key)
+				end
+			end
+			popover().resize()
+		end,
+		isOpen = reader.viewing,
+		details = function(key: string): { string }?
+			return expanded[key]
+		end,
+		showingAll = function(): boolean
+			return everything
+		end,
+		toggleAll = function()
+			everything = not everything
+			state.mark()
+			popover().resize()
+		end,
+		run = runCommand,
+		act = function(key: string, index: number)
+			local entry = find(key)
+			local action = if entry then entry.actions[index] else nil
+			if action then
+				if action.dismiss ~= false then
+					retire(key)
+					seen(key)
+				end
+				action.run()
+			end
+		end,
+		dismissToast = function(key: string)
+			retire(key)
+			seen(key)
+		end,
+		holdAll = function(held: boolean)
+			if paused and not held then
+				restartedAt = reader.clock()
+			end
+			paused = held
+		end,
+		toggle = function(anchor: Instance?)
+			if reader.viewing() then
+				close()
+			else
+				open(anchor, nil)
+			end
+		end,
+		close = close,
+		listen = listen,
+	})
+
+	local service: Service = table.freeze({
+		view = view,
+		post = function(spec: Spec): string
+			return post(spec, toneOf(spec.tone), nil)
+		end,
+		say = function(text: string, tone: string?, extra: Spec?): string
+			return post(extra or {}, toneOf(tone), text)
+		end,
+		feed = function(own: Runtime.Scope, feed: Feed)
+			table.insert(feeds, feed)
+			own:add(function()
+				local index = table.find(feeds, feed)
+				if index then
+					table.remove(feeds, index)
+				end
+				state.mark()
+			end)
+			state.mark()
+		end,
+		announce = function(key: string, quiet: boolean?)
+			local entry = find(key)
+			if entry then
+				deliver(key, entry.tone, nil, quiet)
+				speak(entry, nil, quiet)
+			end
+		end,
+		withdraw = function(key: string)
+			retire(key)
+			seen(key)
+		end,
+		now = reader.clock,
+		open = function(key: string?)
+			open(nil, key)
+		end,
+		close = close,
+		reading = function(): Entry?
+			return if reading then find(reading) else nil
+		end,
+		tick = tick,
+	})
+
+	InboxCommands.register(scope, deps.commands, {
+		open = function(key: string?)
+			open(nil, key)
+		end,
+		details = toggleDetails,
+		notes = function(key: string)
+			local entry = find(key)
+			if entry and entry.notes then
+				reading = key
+				close()
+				deps.commands.run("dialogs.open", "view", "notes")
+			end
+		end,
+		remove = function(key: string)
+			local entry = find(key)
+			local remove = if entry then entry.remove else nil
+			if remove then
+				expanded[key] = nil
+				remove()
+				popover().resize()
+			end
+		end,
+		removable = function(key: string): boolean
+			local entry = find(key)
+			return entry ~= nil and entry.remove ~= nil
+		end,
+		clear = function(filter: Filter)
+			clear(filter)
+			popover().resize()
+		end,
+		markRead = function()
+			state.pruneUnread(function(): boolean
+				return false
+			end)
+		end,
+		quiet = deps.preferences.quiet,
+		setQuiet = function(quiet: boolean)
+			if wasQuiet == nil then
+				wasQuiet = deps.preferences.quiet()
+			end
+			deps.preferences.setQuiet(quiet)
+			settleQuiet()
+		end,
+	})
+	return { service = service }
+end)
+
+return table.freeze(Inbox)

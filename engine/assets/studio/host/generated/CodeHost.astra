@@ -1,0 +1,770 @@
+--!strict
+
+-- Generated from crates/studio/src/host/code_contract.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Manages Rust source files, project trust, toolchains, rust-analyzer and tests.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "unreadable" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", unreadable = "unreadable", failed = "failed" })
+
+-- Project language and toolchain status. Astra projects return only `rust = false`.
+export type State = {
+	read rust: boolean,
+	read revision: number?,
+	read trusted: boolean?,
+	-- Others can edit the project, so trusting it trusts them.
+	read shared: boolean?,
+	read toolchain: Toolchain?,
+	read analyzer: Analyzer?,
+	read analyzerProblem: string?,
+	read analyzerOff: boolean?,
+	-- The background build (the check) is running.
+	read checking: boolean?,
+	read installing: string?,
+	read installProblem: string?,
+	-- The role rust-analyzer analyses the game as.
+	read analysisRole: string?,
+	read checkingRoles: boolean?,
+}
+
+-- The tools that build and analyse the game, as found.
+export type Toolchain = {
+	read cargo: string?,
+	read rustup: boolean?,
+	read analyzer: string?,
+}
+
+-- Current rust-analyzer activity.
+export type Analyzer = {
+	read ready: boolean,
+	read doing: string?,
+	read problem: string?,
+	read running: boolean,
+}
+
+export type Tree = {
+	read rows: { Row },
+	read revision: number,
+}
+
+-- A row of the Explorer's Code tree.
+export type Row = {
+	read id: number,
+	read name: string,
+	-- Relative to the project, with `/`.
+	read path: string,
+	read depth: number,
+	-- `package`, `module`, `folder` or `file`.
+	read kind: string,
+	-- `shared`, `client` or `server`: where a module runs.
+	read side: string?,
+	read editable: boolean,
+	read parent: boolean,
+	read expanded: boolean,
+	-- A module that only holds others: drawn as a Folder.
+	read folder: boolean?,
+}
+
+-- A file made: its id.
+export type Made = {
+	read id: number,
+}
+
+-- A rename: done, to be confirmed, or still being worked out by
+-- rust-analyzer (ask again).
+export type Renamed =
+	{ read kind: "done", read id: number, read notFixed: { string }, read withoutAnalyzer: boolean }
+	| { read kind: "preview", read preview: Preview }
+	| { read kind: "pending" }
+
+-- Preview of rename edits outside the module and its parent.
+export type Preview = {
+	read from: string,
+	read to: string,
+	read files: { string },
+}
+
+-- A module moved or renamed: its id now, and what its paths' rewrite could
+-- not be sure of.
+export type Moved = {
+	read id: number,
+	read notFixed: { string },
+}
+
+export type Deleted = {
+	-- Backup location.
+	read movedTo: string,
+}
+
+export type Installing = {
+	read installing: string?,
+}
+
+-- A Rust game's tests: the run under way, and what each test came to.
+export type Tests = {
+	read running: boolean,
+	read filter: string?,
+	read problem: string?,
+	read cases: { TestCase },
+}
+
+export type TestCase = {
+	read name: string,
+	read role: string,
+	read outcome: TestOutcome,
+	read message: string?,
+	read file: string?,
+	read line: number,
+	read column: number,
+}
+
+export type TestOutcome = "passed" | "failed" | "ignored"
+
+export type Client = {
+	-- Returns the project language and available toolchain.
+	read state: () -> Runtime.Result<State, Failure>,
+	-- The code file the Explorer has chosen.
+	read select: (id: number?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The rows to draw: packages and `src/` open unless closed, the rest when open.
+	read tree: (open: { number }, closed: { number }) -> Runtime.Result<Tree, Failure>,
+	-- A new module under `parent`, declared and installed there.
+	read create: (parent: number, name: string) -> Runtime.Result<Made, Failure>,
+	-- A new folder under `parent`.
+	read folder: (parent: number, name: string) -> Runtime.Result<Made, Failure>,
+	-- Renames a file; a module everywhere its paths name it.
+	read rename: (id: number, name: string, confirm: boolean?) -> Runtime.Result<Renamed, Failure>,
+	-- Moves a module to the server, the client or shared.
+	read move: (id: number, side: string) -> Runtime.Result<Moved, Failure>,
+	-- Moves a module into another, a folder of modules, src or a package.
+	read moveInto: (id: number, parent: number) -> Runtime.Result<Moved, Failure>,
+	-- Puts a file aside into `.asterune/deleted/`.
+	read delete: (id: number) -> Runtime.Result<Deleted, Failure>,
+	-- Writes a file's text.
+	read save: (id: number, text: string) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The code file a path names (as rustc and a panic name it).
+	read find: (path: string) -> Runtime.Result<Made, Failure>,
+	-- Shows a file in the file manager.
+	read reveal: (id: number) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Trusts the project: its Rust code runs, and its scripts may reach this computer.
+	read trust: () -> Runtime.Result<State, Failure>,
+	-- Stops trusting the project's code.
+	read distrust: () -> Runtime.Result<State, Failure>,
+	-- Installs what is missing: Rust itself, else rust-analyzer.
+	read install: () -> Runtime.Result<Installing, Failure>,
+	-- Runs rust-analyzer, or stops it.
+	read setAnalyzer: (on: boolean) -> Runtime.Result<State, Failure>,
+	-- Checks the game (the background build).
+	read check: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Analyses the game as a role.
+	read setRole: (role: string) -> Runtime.Result<State, Failure>,
+	-- Checks every role with Cargo in the background.
+	read checkRoles: () -> Runtime.Result<State, Failure>,
+	-- The Tests panel's state.
+	read tests: () -> Runtime.Result<Tests, Failure>,
+	-- Runs the game's tests.
+	read runTests: (filter: string?, roles: { string }?) -> Runtime.Result<Tests, Failure>,
+}
+
+local CodeHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeState: (value: unknown) -> Decoded<State>
+local decodeToolchain: (value: unknown) -> Decoded<Toolchain>
+local decodeAnalyzer: (value: unknown) -> Decoded<Analyzer>
+local decodeTree: (value: unknown) -> Decoded<Tree>
+local decodeRow: (value: unknown) -> Decoded<Row>
+local decodeMade: (value: unknown) -> Decoded<Made>
+local decodeRenamed: (value: unknown) -> Decoded<Renamed>
+local decodePreview: (value: unknown) -> Decoded<Preview>
+local decodeMoved: (value: unknown) -> Decoded<Moved>
+local decodeDeleted: (value: unknown) -> Decoded<Deleted>
+local decodeInstalling: (value: unknown) -> Decoded<Installing>
+local decodeTests: (value: unknown) -> Decoded<Tests>
+local decodeTestCase: (value: unknown) -> Decoded<TestCase>
+local decodeTestOutcome: (value: unknown) -> Decoded<TestOutcome>
+
+decodeState = function(value: unknown): Decoded<State>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_rust = value.rust
+	if type(f_rust) ~= "boolean" then
+		return invalid(".rust", "expected a boolean")
+	end
+	local f_revision = value.revision
+	if f_revision ~= nil and type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	local f_trusted = value.trusted
+	if f_trusted ~= nil and type(f_trusted) ~= "boolean" then
+		return invalid(".trusted", "expected a boolean")
+	end
+	local f_shared = value.shared
+	if f_shared ~= nil and type(f_shared) ~= "boolean" then
+		return invalid(".shared", "expected a boolean")
+	end
+	local f_toolchain = if value.toolchain == nil then nil else try within(decodeToolchain(value.toolchain), ".toolchain")
+	local f_analyzer = if value.analyzer == nil then nil else try within(decodeAnalyzer(value.analyzer), ".analyzer")
+	local f_analyzerProblem = value.analyzerProblem
+	if f_analyzerProblem ~= nil and type(f_analyzerProblem) ~= "string" then
+		return invalid(".analyzerProblem", "expected a string")
+	end
+	local f_analyzerOff = value.analyzerOff
+	if f_analyzerOff ~= nil and type(f_analyzerOff) ~= "boolean" then
+		return invalid(".analyzerOff", "expected a boolean")
+	end
+	local f_checking = value.checking
+	if f_checking ~= nil and type(f_checking) ~= "boolean" then
+		return invalid(".checking", "expected a boolean")
+	end
+	local f_installing = value.installing
+	if f_installing ~= nil and type(f_installing) ~= "string" then
+		return invalid(".installing", "expected a string")
+	end
+	local f_installProblem = value.installProblem
+	if f_installProblem ~= nil and type(f_installProblem) ~= "string" then
+		return invalid(".installProblem", "expected a string")
+	end
+	local f_analysisRole = value.analysisRole
+	if f_analysisRole ~= nil and type(f_analysisRole) ~= "string" then
+		return invalid(".analysisRole", "expected a string")
+	end
+	local f_checkingRoles = value.checkingRoles
+	if f_checkingRoles ~= nil and type(f_checkingRoles) ~= "boolean" then
+		return invalid(".checkingRoles", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ rust = f_rust, revision = f_revision, trusted = f_trusted, shared = f_shared, toolchain = f_toolchain, analyzer = f_analyzer, analyzerProblem = f_analyzerProblem, analyzerOff = f_analyzerOff, checking = f_checking, installing = f_installing, installProblem = f_installProblem, analysisRole = f_analysisRole, checkingRoles = f_checkingRoles }))
+end
+
+decodeToolchain = function(value: unknown): Decoded<Toolchain>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_cargo = value.cargo
+	if f_cargo ~= nil and type(f_cargo) ~= "string" then
+		return invalid(".cargo", "expected a string")
+	end
+	local f_rustup = value.rustup
+	if f_rustup ~= nil and type(f_rustup) ~= "boolean" then
+		return invalid(".rustup", "expected a boolean")
+	end
+	local f_analyzer = value.analyzer
+	if f_analyzer ~= nil and type(f_analyzer) ~= "string" then
+		return invalid(".analyzer", "expected a string")
+	end
+	return Result.ok(table.freeze({ cargo = f_cargo, rustup = f_rustup, analyzer = f_analyzer }))
+end
+
+decodeAnalyzer = function(value: unknown): Decoded<Analyzer>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_ready = value.ready
+	if type(f_ready) ~= "boolean" then
+		return invalid(".ready", "expected a boolean")
+	end
+	local f_doing = value.doing
+	if f_doing ~= nil and type(f_doing) ~= "string" then
+		return invalid(".doing", "expected a string")
+	end
+	local f_problem = value.problem
+	if f_problem ~= nil and type(f_problem) ~= "string" then
+		return invalid(".problem", "expected a string")
+	end
+	local f_running = value.running
+	if type(f_running) ~= "boolean" then
+		return invalid(".running", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ ready = f_ready, doing = f_doing, problem = f_problem, running = f_running }))
+end
+
+decodeTree = function(value: unknown): Decoded<Tree>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_rows = try within(list(value.rows, decodeRow), ".rows")
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	return Result.ok(table.freeze({ rows = f_rows, revision = f_revision }))
+end
+
+decodeRow = function(value: unknown): Decoded<Row>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_side = value.side
+	if f_side ~= nil and type(f_side) ~= "string" then
+		return invalid(".side", "expected a string")
+	end
+	local f_editable = value.editable
+	if type(f_editable) ~= "boolean" then
+		return invalid(".editable", "expected a boolean")
+	end
+	local f_parent = value.parent
+	if type(f_parent) ~= "boolean" then
+		return invalid(".parent", "expected a boolean")
+	end
+	local f_expanded = value.expanded
+	if type(f_expanded) ~= "boolean" then
+		return invalid(".expanded", "expected a boolean")
+	end
+	local f_folder = value.folder
+	if f_folder ~= nil and type(f_folder) ~= "boolean" then
+		return invalid(".folder", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name, path = f_path, depth = f_depth, kind = f_kind, side = f_side, editable = f_editable, parent = f_parent, expanded = f_expanded, folder = f_folder }))
+end
+
+decodeMade = function(value: unknown): Decoded<Made>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id }))
+end
+
+decodeRenamed = function(value: unknown): Decoded<Renamed>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "done" then
+		local f_id = value.id
+		if type(f_id) ~= "number" then
+			return invalid(".id", "expected a number")
+		end
+		local f_notFixed = try within(texts(value.notFixed), ".notFixed")
+		local f_withoutAnalyzer = value.withoutAnalyzer
+		if type(f_withoutAnalyzer) ~= "boolean" then
+			return invalid(".withoutAnalyzer", "expected a boolean")
+		end
+		return Result.ok(table.freeze({ kind = "done", id = f_id, notFixed = f_notFixed, withoutAnalyzer = f_withoutAnalyzer }))
+	elseif value.kind == "preview" then
+		local f_preview = try within(decodePreview(value.preview), ".preview")
+		return Result.ok(table.freeze({ kind = "preview", preview = f_preview }))
+	elseif value.kind == "pending" then
+		return Result.ok(table.freeze({ kind = "pending" }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodePreview = function(value: unknown): Decoded<Preview>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if type(f_from) ~= "string" then
+		return invalid(".from", "expected a string")
+	end
+	local f_to = value.to
+	if type(f_to) ~= "string" then
+		return invalid(".to", "expected a string")
+	end
+	local f_files = try within(texts(value.files), ".files")
+	return Result.ok(table.freeze({ from = f_from, to = f_to, files = f_files }))
+end
+
+decodeMoved = function(value: unknown): Decoded<Moved>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_notFixed = try within(texts(value.notFixed), ".notFixed")
+	return Result.ok(table.freeze({ id = f_id, notFixed = f_notFixed }))
+end
+
+decodeDeleted = function(value: unknown): Decoded<Deleted>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_movedTo = value.movedTo
+	if type(f_movedTo) ~= "string" then
+		return invalid(".movedTo", "expected a string")
+	end
+	return Result.ok(table.freeze({ movedTo = f_movedTo }))
+end
+
+decodeInstalling = function(value: unknown): Decoded<Installing>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_installing = value.installing
+	if f_installing ~= nil and type(f_installing) ~= "string" then
+		return invalid(".installing", "expected a string")
+	end
+	return Result.ok(table.freeze({ installing = f_installing }))
+end
+
+decodeTests = function(value: unknown): Decoded<Tests>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_running = value.running
+	if type(f_running) ~= "boolean" then
+		return invalid(".running", "expected a boolean")
+	end
+	local f_filter = value.filter
+	if f_filter ~= nil and type(f_filter) ~= "string" then
+		return invalid(".filter", "expected a string")
+	end
+	local f_problem = value.problem
+	if f_problem ~= nil and type(f_problem) ~= "string" then
+		return invalid(".problem", "expected a string")
+	end
+	local f_cases = try within(list(value.cases, decodeTestCase), ".cases")
+	return Result.ok(table.freeze({ running = f_running, filter = f_filter, problem = f_problem, cases = f_cases }))
+end
+
+decodeTestCase = function(value: unknown): Decoded<TestCase>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_role = value.role
+	if type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	local f_outcome = try within(decodeTestOutcome(value.outcome), ".outcome")
+	local f_message = value.message
+	if f_message ~= nil and type(f_message) ~= "string" then
+		return invalid(".message", "expected a string")
+	end
+	local f_file = value.file
+	if f_file ~= nil and type(f_file) ~= "string" then
+		return invalid(".file", "expected a string")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_column = value.column
+	if type(f_column) ~= "number" then
+		return invalid(".column", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, role = f_role, outcome = f_outcome, message = f_message, file = f_file, line = f_line, column = f_column }))
+end
+
+local TestOutcomeValues: { [string]: TestOutcome } = table.freeze({ ["passed"] = "passed", ["failed"] = "failed", ["ignored"] = "ignored" })
+decodeTestOutcome = function(value: unknown): Decoded<TestOutcome>
+	local found = if type(value) == "string" then TestOutcomeValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+-- Use these schemas to validate command targets and stored values.
+CodeHost.schema = table.freeze({
+	State = Runtime.Schema.make(function(value: unknown, at: string): Decoded<State>
+		return within(decodeState(value), at)
+	end),
+	Toolchain = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Toolchain>
+		return within(decodeToolchain(value), at)
+	end),
+	Analyzer = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Analyzer>
+		return within(decodeAnalyzer(value), at)
+	end),
+	Tree = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Tree>
+		return within(decodeTree(value), at)
+	end),
+	Row = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Row>
+		return within(decodeRow(value), at)
+	end),
+	Made = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Made>
+		return within(decodeMade(value), at)
+	end),
+	Renamed = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Renamed>
+		return within(decodeRenamed(value), at)
+	end),
+	Preview = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Preview>
+		return within(decodePreview(value), at)
+	end),
+	Moved = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Moved>
+		return within(decodeMoved(value), at)
+	end),
+	Deleted = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Deleted>
+		return within(decodeDeleted(value), at)
+	end),
+	Installing = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Installing>
+		return within(decodeInstalling(value), at)
+	end),
+	Tests = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Tests>
+		return within(decodeTests(value), at)
+	end),
+	TestCase = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TestCase>
+		return within(decodeTestCase(value), at)
+	end),
+	TestOutcome = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TestOutcome>
+		return within(decodeTestOutcome(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CodeHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("code.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "code.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		select = function(id: number?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("code.select", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "code.select")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		tree = function(open: { number }, closed: { number }): Runtime.Result<Tree, Failure>
+			local answer = transport.call("code.tree", { open = open, closed = closed })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Tree> = within(decodeTree(answer.value), "code.tree")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		create = function(parent: number, name: string): Runtime.Result<Made, Failure>
+			local answer = transport.call("code.create", { parent = parent, name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Made> = within(decodeMade(answer.value), "code.create")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		folder = function(parent: number, name: string): Runtime.Result<Made, Failure>
+			local answer = transport.call("code.folder", { parent = parent, name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Made> = within(decodeMade(answer.value), "code.folder")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		rename = function(id: number, name: string, confirm: boolean?): Runtime.Result<Renamed, Failure>
+			local answer = transport.call("code.rename", { id = id, name = name, confirm = confirm })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Renamed> = within(decodeRenamed(answer.value), "code.rename")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		move = function(id: number, side: string): Runtime.Result<Moved, Failure>
+			local answer = transport.call("code.move", { id = id, side = side })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Moved> = within(decodeMoved(answer.value), "code.move")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		moveInto = function(id: number, parent: number): Runtime.Result<Moved, Failure>
+			local answer = transport.call("code.moveInto", { id = id, parent = parent })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Moved> = within(decodeMoved(answer.value), "code.moveInto")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		delete = function(id: number): Runtime.Result<Deleted, Failure>
+			local answer = transport.call("code.delete", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Deleted> = within(decodeDeleted(answer.value), "code.delete")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		save = function(id: number, text: string): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("code.save", { id = id, text = text })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "code.save")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		find = function(path: string): Runtime.Result<Made, Failure>
+			local answer = transport.call("code.find", { path = path })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Made> = within(decodeMade(answer.value), "code.find")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		reveal = function(id: number): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("code.reveal", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "code.reveal")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		trust = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("code.trust", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "code.trust")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		distrust = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("code.distrust", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "code.distrust")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		install = function(): Runtime.Result<Installing, Failure>
+			local answer = transport.call("code.install", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Installing> = within(decodeInstalling(answer.value), "code.install")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setAnalyzer = function(on: boolean): Runtime.Result<State, Failure>
+			local answer = transport.call("code.analyzer", { on = on })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "code.analyzer")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		check = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("code.check", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "code.check")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setRole = function(role: string): Runtime.Result<State, Failure>
+			local answer = transport.call("code.role", { role = role })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "code.role")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		checkRoles = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("code.checkRoles", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "code.checkRoles")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		tests = function(): Runtime.Result<Tests, Failure>
+			local answer = transport.call("tests.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Tests> = within(decodeTests(answer.value), "tests.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		runTests = function(filter: string?, roles: { string }?): Runtime.Result<Tests, Failure>
+			local answer = transport.call("tests.run", { filter = filter, roles = roles })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Tests> = within(decodeTests(answer.value), "tests.run")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(CodeHost)

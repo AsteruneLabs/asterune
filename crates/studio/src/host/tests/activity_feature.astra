@@ -1,0 +1,371 @@
+--!strict
+
+local Activity = require("@studio-internal/features/activity/Activity")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local I18n = require("@studio-internal/i18n/I18n")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local tr = I18n.tr
+
+type Step = { agent: string, tool: string, subject: string?, failed: boolean, subjects: { string } }
+type Presence = { sinceMillis: number?, tasks: number }
+
+type Doing = {
+	loading: boolean,
+	tasks: boolean,
+	bridge: { enabled: boolean, inFlight: number }?,
+	agents: { [string]: Presence },
+	steps: { Step },
+	polls: number,
+	stepReads: number,
+	clock: number,
+	feed: Inbox.Feed?,
+	agentProgress: { value: boolean? },
+	follow: boolean,
+	shown: { { string } },
+}
+
+local function launch(): (Doing, Activity.Service, Runtime.Scope)
+	local doing: Doing = {
+		loading = false,
+		tasks = false,
+		bridge = nil,
+		agents = {},
+		steps = {},
+		polls = 0,
+		stepReads = 0,
+		clock = 0,
+		agentProgress = { value = nil },
+		follow = false,
+		shown = {},
+	}
+	local bridge = {
+		call = function(method: string): (boolean, unknown)
+			if method == "agents.steps" then
+				doing.stepReads += 1
+				local listed = {}
+				for index, step in doing.steps do
+					listed[index] = {
+						index = index,
+						agent = step.agent,
+						tool = step.tool,
+						subject = step.subject,
+						failed = step.failed,
+						subjects = step.subjects,
+						agoMillis = 0,
+					}
+				end
+				return true, listed
+			end
+			assert(method == "agents.activity", `the activity only asks for an agent's activity and steps, not {method}`)
+			doing.polls += 1
+			local open = doing.bridge
+			if open == nil then
+				return false, { code = "failed", message = "no agent bridge" }
+			end
+			local agents = {}
+			for name, presence in doing.agents do
+				table.insert(agents, { name = name, sinceMillis = presence.sinceMillis, tasks = presence.tasks })
+			end
+			table.sort(agents, function(a, b)
+				return a.name < b.name
+			end)
+			return true, {
+				enabled = open.enabled,
+				inFlight = open.inFlight,
+				served = #doing.steps,
+				agents = agents,
+			}
+		end,
+		poll = function(): { unknown } return {} end,
+	}
+	local scope = Runtime.Scope.new("activity test")
+	local service = Activity.layer.build({
+		shell = {
+			agents = AgentsHost.client(Transport.over(bridge)),
+			loading = function(): boolean return doing.loading end,
+			tasksBusy = function(): boolean return doing.tasks end,
+			importReading = function(): boolean return false end,
+			pluginsWorking = function(): boolean return false end,
+			showSubjects = function(subjects: { string })
+				table.insert(doing.shown, subjects)
+			end,
+			followAgents = function(): boolean return doing.follow end,
+		},
+		inbox = {
+			feed = function(_: Runtime.Scope, feed: Inbox.Feed)
+				doing.feed = feed
+			end,
+			now = function(): number return doing.clock end,
+			progress = function(agents: boolean): number?
+				doing.agentProgress.value = agents
+				return nil
+			end,
+		},
+	}, scope).service
+	return doing, service, scope
+end
+
+local function call(doing: Doing, tool: string, subject: string?, failed: boolean?, agent: string?, subjects: { string }?)
+	local name = agent or "Claude Code"
+	table.insert(doing.steps, { agent = name, tool = tool, subject = subject, failed = failed == true, subjects = subjects or {} })
+	doing.bridge = { enabled = true, inFlight = 0 }
+	local presence = doing.agents[name]
+	doing.agents[name] = { sinceMillis = 0, tasks = if presence then presence.tasks else 0 }
+end
+
+local function quiet(doing: Doing, agent: string, millis: number)
+	local presence = doing.agents[agent]
+	doing.agents[agent] = { sinceMillis = millis, tasks = if presence then presence.tasks else 0 }
+end
+
+local function entries(doing: Doing): { Inbox.Entry }
+	local feed = doing.feed
+	assert(feed, "the activity lends the inbox a feed")
+	return feed.entries()
+end
+
+local function running(doing: Doing): { [string]: Inbox.Entry }
+	local found: { [string]: Inbox.Entry } = {}
+	for _, entry in entries(doing) do
+		if entry.live then
+			found[entry.title or "?"] = entry
+		end
+	end
+	return found
+end
+
+local function run(activity: Activity.Service, seconds: number)
+	for _ = 1, math.ceil(seconds * 60) do
+		activity.tick(1 / 60)
+	end
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["hairline_shows_most_pressing_work"] = function()
+	local doing, activity, scope = launch()
+	run(activity, 1)
+	assert(activity.line.kind == nil, "idle, the hairline has no colour")
+	doing.loading = true
+	run(activity, 1)
+	assert(activity.line.kind == "load", "a place loading")
+	assert(doing.agentProgress.value == false, "loading shows the progress of work that is not an agent's")
+	doing.tasks = true
+	run(activity, 1)
+	assert(activity.line.kind == "import", "background work leads loading")
+	call(doing, "get_scene")
+	run(activity, 1)
+	assert(activity.line.kind == "ai", "an agent at work leads everything")
+	assert(doing.agentProgress.value == true, "and shows the progress of the agent's own work")
+	doing.bridge, doing.tasks, doing.loading = nil, false, false
+	run(activity, 5)
+	assert(activity.line.kind == nil, "and once all is done the hairline fades out")
+	scope:close()
+end
+
+cases["agent_connecting_without_calls_shows_nothing"] = function()
+	local doing, activity, scope = launch()
+	doing.bridge = { enabled = true, inFlight = 0 }
+	run(activity, 1)
+	assert(activity.line.kind == nil and #entries(doing) == 0, "a bridge with no calls")
+	scope:close()
+end
+
+cases["agent_run_lingers_between_calls"] = function()
+	local doing, activity, scope = launch()
+	call(doing, "get_scene")
+	run(activity, 0.2)
+	quiet(doing, "Claude Code", 8000)
+	run(activity, 1)
+	assert(activity.line.kind == "ai", "it thinks a while between two calls")
+	quiet(doing, "Claude Code", 20000)
+	doing.loading = true
+	run(activity, 1)
+	assert(activity.line.kind == "load", "long after, it gives way")
+	scope:close()
+end
+
+cases["agent_run_lasts_while_its_tasks_run"] = function()
+	local doing, activity, scope = launch()
+	call(doing, "terrain")
+	doing.agents["Claude Code"] = { sinceMillis = 60000, tasks = 1 }
+	run(activity, 0.5)
+	local live = running(doing)["Claude Code"]
+	assert(live and activity.line.kind == "ai", "long after its call, a task of its still runs")
+	doing.clock = 50
+	run(activity, 0.1)
+	doing.clock = 51
+	doing.agents["Claude Code"] = { sinceMillis = 60000, tasks = 0 }
+	run(activity, 0.2)
+	local listed = entries(doing)
+	assert(#listed == 1 and listed[1].live == nil and listed[1].at == 50, "it ends with its last task")
+	scope:close()
+end
+
+cases["bridge_is_polled_rarely_when_idle"] = function()
+	local doing, activity, scope = launch()
+	run(activity, 1)
+	local idle = doing.polls
+	assert(idle >= 1 and idle <= 3, `asked {idle} times in 60 idle frames`)
+	doing.bridge = { enabled = true, inFlight = 1 }
+	run(activity, 1)
+	local polls = doing.polls
+	run(activity, 10 / 60)
+	assert(doing.polls - polls == 10, "an enabled bridge is asked each frame")
+	scope:close()
+end
+
+cases["agent_run_lists_steps_newest_first"] = function()
+	local doing, activity, scope = launch()
+	call(doing, "get_scene")
+	run(activity, 0.2)
+	call(doing, "edit_scene", "Place the pins")
+	run(activity, 0.2)
+	call(doing, "read_code", "main.rs", true)
+	run(activity, 0.2)
+	doing.clock = 10
+	call(doing, "edit_scene", "Roll the ball")
+	run(activity, 0.2)
+
+	local listed = entries(doing)
+	local live = listed[1] and listed[1].live
+	assert(#listed == 1 and live, "one running entry while the agent works")
+	assert(listed[1].title == "Claude Code", `whose: {listed[1].title}`)
+	assert(live.gathers == "Claude Code", "it gathers the tasks its agent starts")
+	assert(live.stage == "Roll the ball", `an edit is said in the agent's own words: {live.stage}`)
+	local said: { string } = {}
+	for index, step in live.steps or {} do
+		said[index] = step.text .. (if step.failed then " (x)" else "")
+	end
+	local expected = { tr("inbox.agent_steps.read_named", { subject = "main.rs" }) .. " (x)", "Place the pins", tr("inbox.agent_steps.look") }
+	assert(table.concat(said, " | ") == table.concat(expected, " | "), `the steps before it, newest first: {table.concat(said, " | ")}`)
+	assert(doing.stepReads == 4, `the steps are read once a call, not each frame: {doing.stepReads}`)
+
+	doing.clock = 100
+	quiet(doing, "Claude Code", 20000)
+	run(activity, 0.2)
+	listed = entries(doing)
+	assert(#listed == 1 and listed[1].live == nil, "once it has stopped, the run has ended")
+	assert(listed[1].text == tr("inbox.counts.steps", { count = 4 }), "it says how many steps it took")
+	assert(listed[1].at == 10, `stamped with its last call, not when it was seen to stop: {listed[1].at}`)
+	local detail = listed[1].detail
+	local lines = if detail then detail() else nil
+	assert(lines and #lines == 4 and lines[2] == "Place the pins", "each step is a click away, oldest first")
+
+	local feed = doing.feed
+	assert(feed)
+	feed.clear()
+	assert(#entries(doing) == 0, "clearing the inbox forgets ended runs")
+	scope:close()
+end
+
+cases["agent_run_shows_what_it_changed"] = function()
+	local doing, activity, scope = launch()
+	call(doing, "get_scene")
+	run(activity, 0.2)
+	local live = entries(doing)[1]
+	assert(live and #live.actions == 0, "a run that changed nothing links nothing")
+	call(doing, "edit_scene", "Place the pins", false, nil, { "instance:4", "instance:5" })
+	run(activity, 0.2)
+	call(doing, "edit_scene", "Nudge a pin", false, nil, { "instance:5" })
+	run(activity, 0.2)
+	call(doing, "act", nil, false, nil, { "asset://textures/wood.texgraph" })
+	run(activity, 0.2)
+	assert(#doing.shown == 0, "Studio follows no agent unless asked to")
+
+	live = entries(doing)[1]
+	local show = live.actions[1]
+	assert(show and show.name == "AgentShow", "the running entry links what the agent changed")
+	assert(show.label == tr("inbox.actions.show_changed", { count = 3 }), `once each: {show.label}`)
+	show.run()
+	assert(
+		table.concat(doing.shown[1], " ") == "instance:4 instance:5 asset://textures/wood.texgraph",
+		`focused in the order changed: {table.concat(doing.shown[1] or {}, " ")}`
+	)
+
+	doing.follow = true
+	call(doing, "read_code", "main.rs")
+	run(activity, 0.2)
+	assert(#doing.shown == 1, "following, a read moves nothing")
+	call(doing, "edit_scene", "Roll the ball", false, nil, { "instance:9" })
+	run(activity, 0.2)
+	assert(#doing.shown == 2 and doing.shown[2][1] == "instance:9", "following, each change is focused as it lands")
+
+	quiet(doing, "Claude Code", 60000)
+	run(activity, 0.2)
+	local ended = entries(doing)[1]
+	assert(ended.live == nil and ended.actions[1] and ended.actions[1].name == "AgentShow", "the ended run keeps the link")
+	scope:close()
+end
+
+cases["calls_before_run_are_not_its_steps"] = function()
+	local doing, activity, scope = launch()
+	call(doing, "get_scene", nil, false, "Codex")
+	quiet(doing, "Codex", 60000)
+	run(activity, 0.5)
+	assert(#entries(doing) == 0, "a call long gone begins nothing")
+	call(doing, "save_project", nil, false, "Codex")
+	run(activity, 0.2)
+	local live = running(doing).Codex
+	local now = live and live.live
+	assert(now and now.stage == tr("inbox.agent_steps.save") and #(now.steps or {}) == 0, "only the call that began it")
+	scope:close()
+end
+
+cases["two_agents_get_separate_runs"] = function()
+	local doing, activity, scope = launch()
+	call(doing, "get_scene", nil, false, "Claude Code")
+	call(doing, "import_assets", nil, false, "Codex")
+	run(activity, 0.2)
+	call(doing, "edit_scene", "Place the pins", false, "Claude Code")
+	run(activity, 0.2)
+	local live = running(doing)
+	local claude, codex = live["Claude Code"], live.Codex
+	assert(claude and codex, "one run each")
+	assert(claude.live and claude.live.stage == "Place the pins", "Claude Code's latest call is its own")
+	assert(codex.live and codex.live.stage == tr("inbox.agent_steps.import"), "and Codex keeps its own")
+	quiet(doing, "Codex", 20000)
+	run(activity, 0.2)
+	live = running(doing)
+	assert(live["Claude Code"] and live.Codex == nil, "one agent stopping ends only its run")
+	scope:close()
+end
+
+cases["missed_poll_keeps_the_run"] = function()
+	local doing, activity, scope = launch()
+	call(doing, "get_scene")
+	run(activity, 0.2)
+	local open = doing.bridge
+	doing.bridge = nil
+	run(activity, 5 / 60)
+	doing.bridge = open
+	call(doing, "save_project")
+	run(activity, 0.2)
+	local listed = entries(doing)
+	local live = listed[1] and listed[1].live
+	assert(#listed == 1 and live, `one run, not split: {#listed} entries`)
+	assert(#(live.steps or {}) == 1, "and no step twice")
+	doing.bridge = nil
+	run(activity, 1)
+	listed = entries(doing)
+	assert(#listed == 1 and listed[1].live == nil and listed[1].text == tr("inbox.counts.steps", { count = 2 }), "a bridge gone for good ends it")
+	scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`activity feature: {#names} cases passed`)

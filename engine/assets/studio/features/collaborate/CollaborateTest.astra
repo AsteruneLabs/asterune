@@ -1,0 +1,294 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateTestHost = require("@studio-internal/host/generated/CollaborateTestHost")
+local Transport = require("@studio-internal/host/Transport")
+local Collaborate = require("./Collaborate")
+
+local Layer = Runtime.Layer
+local mark, tr = I18n.mark, I18n.tr
+
+local CollaborateTest = {}
+
+export type TestView = CollaborateTestHost.TestView
+export type Offer = CollaborateTestHost.TestOffer
+
+export type CollaboratePort = {
+	read state: () -> Collaborate.State?,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+}
+
+export type PlaytestPort = {
+	read start: (options: { server: boolean?, clients: number?, connect: number? }) -> (),
+	read stop: () -> (),
+	read running: () -> boolean,
+}
+
+export type Toast = {
+	read key: string,
+	read title: string,
+	read text: string?,
+	read icon: string?,
+	read actions: { { read label: string, read run: () -> (), read primary: boolean? } }?,
+	read linger: (number | boolean)?,
+}
+
+export type Shell = {
+	read say: (Notice.Notice) -> (),
+	read toast: (Toast) -> (),
+}
+
+export type Requires = {
+	read host: CollaborateTestHost.Client,
+	read collaborate: CollaboratePort,
+	read playtest: PlaytestPort,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read clock: (() -> number)?,
+}
+
+export type Service = {
+	read tick: (delta: number?) -> (),
+	read state: () -> TestView,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read start: () -> (),
+	read restart: () -> (),
+	read finish: () -> (),
+	read join: (test: number) -> (),
+	read leave: () -> (),
+	read describe: (offer: Offer) -> string,
+}
+
+local ASK_EVERY = 0.1
+
+local EMPTY: TestView = table.freeze({ offers = {}, ended = {}, canHost = false })
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local host, shell, playtest = deps.host, deps.shell, deps.playtest
+	local clock: () -> number = deps.clock or os.clock
+	local view: TestView = EMPTY
+	local dirty, askedAt = true, -math.huge
+	local listeners: { () -> () } = {}
+	local offered: { [number]: boolean } = {}
+	local said = 0
+	local clientFor: number? = nil
+	local wasLive = false
+
+	local function changed()
+		deps.region.mark()
+		for _, listener in listeners do
+			listener()
+		end
+	end
+
+	local function live(): boolean
+		local state = deps.collaborate.state()
+		return state ~= nil and state.live ~= nil
+	end
+
+	local function failed<T>(result: Runtime.Result<T, CollaborateTestHost.Failure>): boolean
+		if result.ok then
+			return false
+		end
+		shell.say(Notice.make(Transport.message(result.error), "warning"))
+		return true
+	end
+
+	host.onChanged(scope, function()
+		dirty = true
+	end)
+	deps.collaborate.subscribe(scope, function()
+		dirty = true
+	end)
+
+	local service: Service
+
+	local function announce()
+		for _, offer in view.offers do
+			if not offered[offer.test] then
+				offered[offer.test] = true
+				if not offer.mine and not offer.playing then
+					shell.toast({
+						key = `collaborate-test-{offer.test}`,
+						title = tr("collaborate.test.started", { name = offer.host, title = offer.title }),
+						icon = "play",
+						actions = {
+							{
+								label = tr("collaborate.test.join"),
+								primary = true,
+								run = function()
+									service.join(offer.test)
+								end,
+							},
+						},
+						linger = 20,
+					})
+				end
+			end
+		end
+		for _, ending in view.ended do
+			if ending.id > said then
+				said = ending.id
+				shell.say(Notice.make(tr("collaborate.test.ended", { reason = ending.reason }), "info"))
+			end
+		end
+	end
+
+	local function play()
+		local playing = view.playing
+		if playing == nil then
+			clientFor = nil
+			return
+		end
+		if playing.port ~= nil and clientFor ~= playing.test and not playtest.running() then
+			clientFor = playing.test
+			playtest.start({ connect = playing.port })
+		end
+	end
+
+	local function ask(now: number)
+		local isLive = live()
+		if isLive ~= wasLive then
+			wasLive, dirty = isLive, true
+		end
+		if not dirty or now - askedAt < ASK_EVERY then
+			return
+		end
+		dirty, askedAt = false, now
+		if not isLive then
+			if view ~= EMPTY then
+				view = EMPTY
+				changed()
+			end
+			return
+		end
+		local answer = host.state()
+		if answer.ok then
+			view = answer.value
+		end
+		announce()
+		play()
+		changed()
+	end
+
+	service = table.freeze({
+		tick = function(_: number?)
+			ask(clock())
+		end,
+		state = function(): TestView
+			return view
+		end,
+		subscribe = function(listenScope: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			listenScope:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		start = function()
+			if view.playing then
+				local _ = failed(host.leave())
+			end
+			playtest.start({ server = true, clients = 1 })
+			local _ = failed(host.host())
+			dirty = true
+		end,
+		restart = function()
+			if failed(host.host()) then
+				return
+			end
+			playtest.start({ server = true, clients = 1 })
+			dirty = true
+		end,
+		finish = function()
+			local _ = failed(host.finish())
+			dirty = true
+		end,
+		join = function(test: number)
+			if view.hosting then
+				shell.say(Notice.make(tr("collaborate.test.hosting_already"), "info"))
+				return
+			end
+			if playtest.running() then
+				playtest.stop()
+			end
+			if failed(host.join(test)) then
+				return
+			end
+			clientFor = nil
+			dirty = true
+		end,
+		leave = function()
+			local _ = failed(host.leave())
+			dirty = true
+		end,
+		describe = function(offer: Offer): string
+			local parts = { offer.host, offer.title }
+			if offer.mine and view.hosting then
+				table.insert(parts, tr("collaborate.test.players", { count = #view.hosting.players }))
+			end
+			return table.concat(parts, " · ")
+		end,
+	})
+
+	local function hosting(): boolean
+		return view.hosting ~= nil
+	end
+
+	deps.commands.register(scope, {
+		id = "collaborate.test",
+		title = mark("collaborate.test.start_command"),
+		icon = "play",
+		available = function(): Commands.Availability
+			if not live() then
+				return Commands.blocked(mark("collaborate.errors.not_shared"))
+			end
+			if not view.canHost then
+				return Commands.blocked(mark("collaborate.test.cannot_host"))
+			end
+			if hosting() then
+				return Commands.blocked(mark("collaborate.test.hosting_already"))
+			end
+			return Commands.ready
+		end,
+		run = function()
+			service.start()
+		end,
+	}, Commands.nothing)
+	deps.commands.register(scope, {
+		id = "collaborate.test.restart",
+		title = mark("collaborate.test.restart_command"),
+		icon = "sync",
+		available = function(): Commands.Availability
+			return if hosting() then Commands.ready else Commands.blocked(mark("collaborate.test.not_hosting"))
+		end,
+		run = function()
+			service.restart()
+		end,
+	}, Commands.nothing)
+	deps.commands.register(scope, {
+		id = "collaborate.test.end",
+		title = mark("collaborate.test.end_command"),
+		icon = "stop",
+		available = function(): Commands.Availability
+			return if hosting() then Commands.ready else Commands.blocked(mark("collaborate.test.not_hosting"))
+		end,
+		run = function()
+			service.finish()
+		end,
+	}, Commands.nothing)
+	return service
+end
+
+CollaborateTest.layer = Layer.make("collaborateTest", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(CollaborateTest)

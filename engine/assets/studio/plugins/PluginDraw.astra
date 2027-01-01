@@ -1,0 +1,283 @@
+--!strict
+
+local Draw = {}
+
+local SEGMENTS = 48
+
+export type HandleEvent = {
+	read position: Vector3,
+	read start: Vector3,
+	read delta: Vector3,
+	read shift: boolean,
+	read ctrl: boolean,
+}
+
+type Callback = (HandleEvent) -> ()
+
+export type Handle = {
+	read axis: Vector3?,
+	read plane: Vector3?,
+	read hint: string?,
+	read onPress: Callback?,
+	read onDrag: Callback?,
+	read onRelease: Callback?,
+}
+
+export type Appearance = {
+	read points: { number },
+	read color: Color,
+	read thickness: number,
+	read transparency: number,
+	read size: number,
+}
+
+export type Shape =
+	{ read kind: "line", read appearance: Appearance }
+	| { read kind: "point", read appearance: Appearance }
+	| { read kind: "label", read appearance: Appearance, read text: string }
+	| { read kind: "handle", read appearance: Appearance, read id: string, read handle: Handle }
+
+export type Recording = {
+	read shapes: { Shape },
+	read points: { { number } },
+}
+
+export type Recorder = {
+	read line: (Recorder, Vector3, Vector3, unknown) -> (),
+	read polyline: (Recorder, { Vector3 }, unknown) -> (),
+	read arrow: (Recorder, Vector3, Vector3, unknown) -> (),
+	read box: (Recorder, Transform | Vector3, Vector3, unknown) -> (),
+	read circle: (Recorder, Vector3, Vector3, number, unknown) -> (),
+	read point: (Recorder, Vector3, unknown) -> (),
+	read label: (Recorder, Vector3, unknown, unknown) -> (),
+	read handle: (Recorder, string, unknown) -> (),
+}
+
+local DEFAULT = Color.fromRGB(120, 200, 255)
+
+local function vector(value: unknown, name: string, level: number): Vector3
+	if typeof(value) ~= "Vector3" then
+		error(`{name} must be a Vector3, got {typeof(value)}`, level + 1)
+	end
+	return value
+end
+
+local function checkedStyle(given: unknown): (Color, number, number, number)
+	if type(given) ~= "table" then
+		return DEFAULT, 2, 0, 8
+	end
+	local color = given.color
+	local thickness = given.thickness
+	local transparency = given.transparency
+	local size = given.size
+	return if typeof(color) == "Color" then color else DEFAULT,
+		if type(thickness) == "number" then math.clamp(thickness, 0.5, 12) else 2,
+		if type(transparency) == "number" then math.clamp(transparency, 0, 1) else 0,
+		if type(size) == "number" then math.clamp(size, 2, 40) else 8
+end
+
+local function callback(value: unknown): Callback?
+	return if type(value) == "function" then value else nil
+end
+
+function Draw.recorder(): (Recorder, Recording)
+	local recording: Recording = { shapes = {}, points = {} }
+	local function point(at: Vector3): number
+		local list = recording.points
+		if #list >= 20000 then
+			error("Gizmo limit exceeded (20,000 points per frame)", 3)
+		end
+		list[#list + 1] = { at.X, at.Y, at.Z }
+		return #list
+	end
+	local function line(points: { number }, given: unknown)
+		local color, thickness, transparency = checkedStyle(given)
+		local shape: Shape = {
+			kind = "line",
+			appearance = {
+				points = points, color = color, thickness = thickness, transparency = transparency, size = 0,
+			},
+		}
+		table.insert(recording.shapes, shape)
+	end
+	local draw = {}
+	function draw.line(_: Recorder, from: Vector3, to: Vector3, given: unknown)
+		vector(from, "line's from", 2)
+		vector(to, "line's to", 2)
+		line({ point(from), point(to) }, given)
+	end
+	function draw.polyline(_: Recorder, points: { Vector3 }, given: unknown)
+		if type(points) ~= "table" then
+			error("polyline takes a list of Vector3s", 2)
+		end
+		local indices = {}
+		for index, at in points do
+			vector(at, `polyline point {index}`, 2)
+			indices[#indices + 1] = point(at)
+		end
+		if type(given) == "table" and given.closed and #indices > 2 then
+			indices[#indices + 1] = indices[1]
+		end
+		if #indices >= 2 then
+			line(indices, given)
+		end
+	end
+	function draw.arrow(_: Recorder, from: Vector3, to: Vector3, given: unknown)
+		vector(from, "arrow's from", 2)
+		vector(to, "arrow's to", 2)
+		local direction = to - from
+		local length = direction.Magnitude
+		if length < 1e-6 then
+			return
+		end
+		local unit = direction / length
+		local side = unit:Cross(Vector3.new(0, 1, 0))
+		if side.Magnitude < 1e-3 then
+			side = unit:Cross(Vector3.new(1, 0, 0))
+		end
+		side = side.Unit
+		local head = math.min(length * 0.25, 1.5)
+		local back = to - unit * head
+		line({ point(from), point(to) }, given)
+		line({ point(back + side * head * 0.5), point(to), point(back - side * head * 0.5) }, given)
+	end
+	function draw.box(_: Recorder, at: Transform | Vector3, size: Vector3, given: unknown)
+		vector(size, "box's size", 2)
+		local frame: Transform
+		if typeof(at) == "Transform" then
+			frame = at
+		elseif typeof(at) == "Vector3" then
+			frame = Transform.new(at)
+		else
+			error(`box takes a Transform or a Vector3 and a size, got {typeof(at)}`, 2)
+		end
+		local half = size / 2
+		local corners = {}
+		for index, sign in {
+			Vector3.new(-1, -1, -1),
+			Vector3.new(1, -1, -1),
+			Vector3.new(1, -1, 1),
+			Vector3.new(-1, -1, 1),
+			Vector3.new(-1, 1, -1),
+			Vector3.new(1, 1, -1),
+			Vector3.new(1, 1, 1),
+			Vector3.new(-1, 1, 1),
+		} do
+			corners[index] = point(frame:PointToWorldSpace(sign * half))
+		end
+		line({ corners[1], corners[2], corners[3], corners[4], corners[1] }, given)
+		line({ corners[5], corners[6], corners[7], corners[8], corners[5] }, given)
+		for index = 1, 4 do
+			line({ corners[index], corners[index + 4] }, given)
+		end
+	end
+	function draw.circle(_: Recorder, center: Vector3, normal: Vector3, radius: number, given: unknown)
+		vector(center, "circle's center", 2)
+		vector(normal, "circle's normal", 2)
+		if type(radius) ~= "number" or radius <= 0 then
+			error("circle's radius must be a positive number", 2)
+		end
+		local axis = if normal.Magnitude > 1e-6 then normal.Unit else Vector3.new(0, 1, 0)
+		local first = axis:Cross(Vector3.new(0, 1, 0))
+		if first.Magnitude < 1e-3 then
+			first = axis:Cross(Vector3.new(1, 0, 0))
+		end
+		first = first.Unit
+		local second = axis:Cross(first).Unit
+		local indices = {}
+		for step = 0, SEGMENTS do
+			local angle = step / SEGMENTS * math.pi * 2
+			indices[#indices + 1] = point(center + (first * math.cos(angle) + second * math.sin(angle)) * radius)
+		end
+		line(indices, given)
+	end
+	function draw.point(_: Recorder, at: Vector3, given: unknown)
+		vector(at, "point", 2)
+		local color, _, transparency, size = checkedStyle(given)
+		local shape: Shape = {
+			kind = "point",
+			appearance = {
+				points = { point(at) }, color = color, thickness = 0, transparency = transparency, size = size,
+			},
+		}
+		table.insert(recording.shapes, shape)
+	end
+	function draw.label(_: Recorder, at: Vector3, text: unknown, given: unknown)
+		vector(at, "label's position", 2)
+		local color, _, transparency = checkedStyle(given)
+		local labelColor = if type(given) == "table" and typeof(given.color) == "Color" then color else Color.new(1, 1, 1)
+		local shape: Shape = {
+			kind = "label",
+			appearance = {
+				points = { point(at) }, color = labelColor, thickness = 0, transparency = transparency, size = 0,
+			},
+			text = tostring(text),
+		}
+		table.insert(recording.shapes, shape)
+	end
+	function draw.handle(_: Recorder, id: string, spec: unknown)
+		if type(id) ~= "string" then
+			error("handle takes an id (string) and a spec table", 2)
+		end
+		if type(spec) ~= "table" then
+			error("handle takes an id and a spec: { position = Vector3, onDrag = function(event) … end }", 2)
+		end
+		local position = vector(spec.position, "handle's position", 2)
+		local axis = if spec.axis ~= nil then vector(spec.axis, "handle's axis", 2) else nil
+		local plane = if spec.plane ~= nil then vector(spec.plane, "handle's plane", 2) else nil
+		local color, _, transparency, size = checkedStyle({ color = spec.color, size = spec.size or 12 })
+		local handle: Handle = table.freeze({
+			axis = axis,
+			plane = plane,
+			hint = if type(spec.hint) == "string" then spec.hint else nil,
+			onPress = callback(spec.onPress),
+			onDrag = callback(spec.onDrag),
+			onRelease = callback(spec.onRelease),
+		})
+		local shape: Shape = {
+			kind = "handle",
+			id = id,
+			appearance = {
+				points = { point(position) }, color = color, thickness = 0, transparency = transparency, size = size,
+			},
+			handle = handle,
+		}
+		table.insert(recording.shapes, shape)
+	end
+	return table.freeze(draw), recording
+end
+
+function Draw.constrain(
+	start: Vector3,
+	axis: Vector3?,
+	plane: Vector3?,
+	cameraForward: Vector3,
+	origin: Vector3,
+	direction: Vector3
+): Vector3?
+	if axis and axis.Magnitude > 1e-6 then
+		local a = axis.Unit
+		local w = start - origin
+		local b = a:Dot(direction)
+		local d = a:Dot(w)
+		local e = direction:Dot(w)
+		local denominator = 1 - b * b
+		if math.abs(denominator) < 1e-6 then
+			return nil
+		end
+		local along = (b * e - d) / denominator
+		return start + a * along
+	end
+	local normal = if plane and plane.Magnitude > 1e-6 then plane.Unit else cameraForward
+	local facing = direction:Dot(normal)
+	if math.abs(facing) < 1e-6 then
+		return nil
+	end
+	local distance = (start - origin):Dot(normal) / facing
+	if distance < 0 then
+		return nil
+	end
+	return origin + direction * distance
+end
+
+return table.freeze(Draw)

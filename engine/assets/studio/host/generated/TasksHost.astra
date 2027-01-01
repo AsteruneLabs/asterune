@@ -1,0 +1,645 @@
+--!strict
+
+-- Generated from crates/studio/src/host/tasks.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Tracks background tasks and plugin jobs. Supports cancellation, retries and removal.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local TaskId = require("../ids/TaskId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type TaskId = TaskId.TaskId
+export type Code = "noSuchTask" | "cannotRetry" | "nothingToShow" | "sceneChanged" | "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ noSuchTask = "noSuchTask", cannotRetry = "cannotRetry", nothingToShow = "nothingToShow", sceneChanged = "sceneChanged", malformed = "malformed", failed = "failed" })
+
+-- Final status of a UI job.
+export type Ending = "done" | "failed" | "cancelled"
+
+-- Every task the interface shows: live ones oldest first, then the
+-- finished, newest first.
+export type Snapshot = {
+	read live: { TaskRow },
+	read finished: { TaskRow },
+	read taskbar: Taskbar,
+}
+
+-- One task, as the interface lists it.
+export type TaskRow = {
+	read id: TaskId,
+	-- Task type, such as `place.open` or `plugin.job`.
+	read kind: string,
+	read title: string,
+	read detail: string?,
+	read icon: string,
+	read owner: TaskOwner,
+	read state: TaskState,
+	-- Progress from 0 to 1, when available.
+	read progress: number?,
+	-- Current task activity.
+	read stage: string?,
+	-- Completion message.
+	read message: string?,
+	read error: string?,
+	read errorDetail: string?,
+	read hasLog: boolean,
+	-- Seconds since it started (or was queued).
+	read elapsed: number,
+	-- Seconds left, estimated, while it runs.
+	read eta: number?,
+	-- Seconds since it ended.
+	read ago: number?,
+	read cancellable: boolean,
+	read retry: boolean,
+	-- The title of the task it waits for.
+	read waitingFor: string?,
+	-- Running, but silent for a while.
+	read stalled: boolean,
+	-- A save: quitting waits for it.
+	read precious: boolean,
+	-- A path the task made, which Show reveals.
+	read reveal: string?,
+	read place: string?,
+}
+
+-- Task requester.
+export type TaskOwner =
+	{ read kind: "studio" }
+	| { read kind: "plugin", read name: string }
+	| { read kind: "agent", read name: string }
+
+-- Task location.
+export type TaskState = "queued" | "running" | "cancelling" | "committing" | "done" | "failed" | "cancelled"
+
+export type Taskbar = {
+	read state: TaskbarState,
+	-- The mean progress of what runs, when it can be told.
+	read progress: number?,
+}
+
+-- Studio taskbar progress.
+export type TaskbarState = "none" | "normal" | "indeterminate" | "error"
+
+-- A finished task's error in full, and its log, for Details.
+export type TaskDetail = {
+	read title: string,
+	read error: string?,
+	read errorDetail: string?,
+	read log: { string },
+}
+
+-- Result of requesting cancellation.
+export type CancelOutcome = "requested" | "alreadyCancelling" | "absent" | "notCancellable"
+
+-- Work quitting now would interrupt.
+export type Unfinished = {
+	read id: TaskId,
+	read title: string,
+	read precious: boolean,
+	-- A save, or work that has begun writing files.
+	read mustFinish: boolean,
+	read progress: number?,
+}
+
+-- A host call that held the interface's thread long enough to drop frames.
+export type Stall = {
+	read method: string,
+	-- Time spent on the thread in milliseconds.
+	read ms: number,
+	-- Seconds since completion.
+	read ago: number,
+}
+
+-- The person cancelled a job the interface runs (a plugin's).
+export type CancelRequest = {
+	read id: TaskId,
+}
+
+export type Client = {
+	-- Every task, and what the taskbar shows.
+	read list: () -> Runtime.Result<Snapshot, Failure>,
+	-- A task's error in full and its log, for Details.
+	read detail: (id: TaskId) -> Runtime.Result<TaskDetail, Failure>,
+	-- Requests cancellation of the task.
+	read cancel: (id: TaskId) -> Runtime.Result<CancelOutcome, Failure>,
+	-- Requests cancellation of all tasks except saves and returns the number of requests.
+	read cancelAll: () -> Runtime.Result<number, Failure>,
+	-- Runs a failed or cancelled task again: what its call answers.
+	read retry: (id: TaskId) -> Runtime.Result<unknown, Failure>,
+	-- Forgets a finished task.
+	read dismiss: (id: TaskId) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Forgets finished tasks.
+	read clear: (keepFailed: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Shows what a task made, in the file manager.
+	read reveal: (id: TaskId) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Lists operations that quitting would interrupt.
+	read unfinished: () -> Runtime.Result<{ Unfinished }, Failure>,
+	-- Host calls that held the interface long enough to drop frames, newest first.
+	read stalls: () -> Runtime.Result<{ Stall }, Failure>,
+	-- A job the interface runs, shown as a task: its id.
+	read track: (title: string, detail: string?, plugin: string?, cancellable: boolean?) -> Runtime.Result<TaskId, Failure>,
+	-- Reports progress for a UI job.
+	read report: (id: TaskId, progress: number?, stage: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Reports completion of a UI job.
+	read finish: (id: TaskId, state: Ending, message: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The list changed (at most every so often for progress alone).
+	read onSnapshot: (scope: Runtime.Scope, handler: (Snapshot) -> ()) -> (),
+	-- The person cancelled a job the interface runs.
+	read onCancelRequested: (scope: Runtime.Scope, handler: (CancelRequest) -> ()) -> (),
+}
+
+local TasksHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function number(value: unknown): Decoded<number>
+	if type(value) == "number" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a number")
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeEnding: (value: unknown) -> Decoded<Ending>
+local decodeSnapshot: (value: unknown) -> Decoded<Snapshot>
+local decodeTaskRow: (value: unknown) -> Decoded<TaskRow>
+local decodeTaskOwner: (value: unknown) -> Decoded<TaskOwner>
+local decodeTaskState: (value: unknown) -> Decoded<TaskState>
+local decodeTaskbar: (value: unknown) -> Decoded<Taskbar>
+local decodeTaskbarState: (value: unknown) -> Decoded<TaskbarState>
+local decodeTaskDetail: (value: unknown) -> Decoded<TaskDetail>
+local decodeCancelOutcome: (value: unknown) -> Decoded<CancelOutcome>
+local decodeUnfinished: (value: unknown) -> Decoded<Unfinished>
+local decodeStall: (value: unknown) -> Decoded<Stall>
+local decodeCancelRequest: (value: unknown) -> Decoded<CancelRequest>
+
+local EndingValues: { [string]: Ending } = table.freeze({ ["done"] = "done", ["failed"] = "failed", ["cancelled"] = "cancelled" })
+decodeEnding = function(value: unknown): Decoded<Ending>
+	local found = if type(value) == "string" then EndingValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeSnapshot = function(value: unknown): Decoded<Snapshot>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_live = try within(list(value.live, decodeTaskRow), ".live")
+	local f_finished = try within(list(value.finished, decodeTaskRow), ".finished")
+	local f_taskbar = try within(decodeTaskbar(value.taskbar), ".taskbar")
+	return Result.ok(table.freeze({ live = f_live, finished = f_finished, taskbar = f_taskbar }))
+end
+
+decodeTaskRow = function(value: unknown): Decoded<TaskRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(TaskId.decode(value.id, ""), ".id")
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_title = value.title
+	if type(f_title) ~= "string" then
+		return invalid(".title", "expected a string")
+	end
+	local f_detail = value.detail
+	if f_detail ~= nil and type(f_detail) ~= "string" then
+		return invalid(".detail", "expected a string")
+	end
+	local f_icon = value.icon
+	if type(f_icon) ~= "string" then
+		return invalid(".icon", "expected a string")
+	end
+	local f_owner = try within(decodeTaskOwner(value.owner), ".owner")
+	local f_state = try within(decodeTaskState(value.state), ".state")
+	local f_progress = value.progress
+	if f_progress ~= nil and type(f_progress) ~= "number" then
+		return invalid(".progress", "expected a number")
+	end
+	local f_stage = value.stage
+	if f_stage ~= nil and type(f_stage) ~= "string" then
+		return invalid(".stage", "expected a string")
+	end
+	local f_message = value.message
+	if f_message ~= nil and type(f_message) ~= "string" then
+		return invalid(".message", "expected a string")
+	end
+	local f_error = value.error
+	if f_error ~= nil and type(f_error) ~= "string" then
+		return invalid(".error", "expected a string")
+	end
+	local f_errorDetail = value.errorDetail
+	if f_errorDetail ~= nil and type(f_errorDetail) ~= "string" then
+		return invalid(".errorDetail", "expected a string")
+	end
+	local f_hasLog = value.hasLog
+	if type(f_hasLog) ~= "boolean" then
+		return invalid(".hasLog", "expected a boolean")
+	end
+	local f_elapsed = value.elapsed
+	if type(f_elapsed) ~= "number" then
+		return invalid(".elapsed", "expected a number")
+	end
+	local f_eta = value.eta
+	if f_eta ~= nil and type(f_eta) ~= "number" then
+		return invalid(".eta", "expected a number")
+	end
+	local f_ago = value.ago
+	if f_ago ~= nil and type(f_ago) ~= "number" then
+		return invalid(".ago", "expected a number")
+	end
+	local f_cancellable = value.cancellable
+	if type(f_cancellable) ~= "boolean" then
+		return invalid(".cancellable", "expected a boolean")
+	end
+	local f_retry = value.retry
+	if type(f_retry) ~= "boolean" then
+		return invalid(".retry", "expected a boolean")
+	end
+	local f_waitingFor = value.waitingFor
+	if f_waitingFor ~= nil and type(f_waitingFor) ~= "string" then
+		return invalid(".waitingFor", "expected a string")
+	end
+	local f_stalled = value.stalled
+	if type(f_stalled) ~= "boolean" then
+		return invalid(".stalled", "expected a boolean")
+	end
+	local f_precious = value.precious
+	if type(f_precious) ~= "boolean" then
+		return invalid(".precious", "expected a boolean")
+	end
+	local f_reveal = value.reveal
+	if f_reveal ~= nil and type(f_reveal) ~= "string" then
+		return invalid(".reveal", "expected a string")
+	end
+	local f_place = value.place
+	if f_place ~= nil and type(f_place) ~= "string" then
+		return invalid(".place", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, kind = f_kind, title = f_title, detail = f_detail, icon = f_icon, owner = f_owner, state = f_state, progress = f_progress, stage = f_stage, message = f_message, error = f_error, errorDetail = f_errorDetail, hasLog = f_hasLog, elapsed = f_elapsed, eta = f_eta, ago = f_ago, cancellable = f_cancellable, retry = f_retry, waitingFor = f_waitingFor, stalled = f_stalled, precious = f_precious, reveal = f_reveal, place = f_place }))
+end
+
+decodeTaskOwner = function(value: unknown): Decoded<TaskOwner>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "studio" then
+		return Result.ok(table.freeze({ kind = "studio" }))
+	elseif value.kind == "plugin" then
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		return Result.ok(table.freeze({ kind = "plugin", name = f_name }))
+	elseif value.kind == "agent" then
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		return Result.ok(table.freeze({ kind = "agent", name = f_name }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+local TaskStateValues: { [string]: TaskState } = table.freeze({ ["queued"] = "queued", ["running"] = "running", ["cancelling"] = "cancelling", ["committing"] = "committing", ["done"] = "done", ["failed"] = "failed", ["cancelled"] = "cancelled" })
+decodeTaskState = function(value: unknown): Decoded<TaskState>
+	local found = if type(value) == "string" then TaskStateValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeTaskbar = function(value: unknown): Decoded<Taskbar>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_state = try within(decodeTaskbarState(value.state), ".state")
+	local f_progress = value.progress
+	if f_progress ~= nil and type(f_progress) ~= "number" then
+		return invalid(".progress", "expected a number")
+	end
+	return Result.ok(table.freeze({ state = f_state, progress = f_progress }))
+end
+
+local TaskbarStateValues: { [string]: TaskbarState } = table.freeze({ ["none"] = "none", ["normal"] = "normal", ["indeterminate"] = "indeterminate", ["error"] = "error" })
+decodeTaskbarState = function(value: unknown): Decoded<TaskbarState>
+	local found = if type(value) == "string" then TaskbarStateValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeTaskDetail = function(value: unknown): Decoded<TaskDetail>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_title = value.title
+	if type(f_title) ~= "string" then
+		return invalid(".title", "expected a string")
+	end
+	local f_error = value.error
+	if f_error ~= nil and type(f_error) ~= "string" then
+		return invalid(".error", "expected a string")
+	end
+	local f_errorDetail = value.errorDetail
+	if f_errorDetail ~= nil and type(f_errorDetail) ~= "string" then
+		return invalid(".errorDetail", "expected a string")
+	end
+	local f_log = try within(texts(value.log), ".log")
+	return Result.ok(table.freeze({ title = f_title, error = f_error, errorDetail = f_errorDetail, log = f_log }))
+end
+
+local CancelOutcomeValues: { [string]: CancelOutcome } = table.freeze({ ["requested"] = "requested", ["alreadyCancelling"] = "alreadyCancelling", ["absent"] = "absent", ["notCancellable"] = "notCancellable" })
+decodeCancelOutcome = function(value: unknown): Decoded<CancelOutcome>
+	local found = if type(value) == "string" then CancelOutcomeValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeUnfinished = function(value: unknown): Decoded<Unfinished>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(TaskId.decode(value.id, ""), ".id")
+	local f_title = value.title
+	if type(f_title) ~= "string" then
+		return invalid(".title", "expected a string")
+	end
+	local f_precious = value.precious
+	if type(f_precious) ~= "boolean" then
+		return invalid(".precious", "expected a boolean")
+	end
+	local f_mustFinish = value.mustFinish
+	if type(f_mustFinish) ~= "boolean" then
+		return invalid(".mustFinish", "expected a boolean")
+	end
+	local f_progress = value.progress
+	if f_progress ~= nil and type(f_progress) ~= "number" then
+		return invalid(".progress", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id, title = f_title, precious = f_precious, mustFinish = f_mustFinish, progress = f_progress }))
+end
+
+decodeStall = function(value: unknown): Decoded<Stall>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_method = value.method
+	if type(f_method) ~= "string" then
+		return invalid(".method", "expected a string")
+	end
+	local f_ms = value.ms
+	if type(f_ms) ~= "number" then
+		return invalid(".ms", "expected a number")
+	end
+	local f_ago = value.ago
+	if type(f_ago) ~= "number" then
+		return invalid(".ago", "expected a number")
+	end
+	return Result.ok(table.freeze({ method = f_method, ms = f_ms, ago = f_ago }))
+end
+
+decodeCancelRequest = function(value: unknown): Decoded<CancelRequest>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(TaskId.decode(value.id, ""), ".id")
+	return Result.ok(table.freeze({ id = f_id }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+TasksHost.schema = table.freeze({
+	Ending = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Ending>
+		return within(decodeEnding(value), at)
+	end),
+	Snapshot = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Snapshot>
+		return within(decodeSnapshot(value), at)
+	end),
+	TaskRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TaskRow>
+		return within(decodeTaskRow(value), at)
+	end),
+	TaskOwner = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TaskOwner>
+		return within(decodeTaskOwner(value), at)
+	end),
+	TaskState = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TaskState>
+		return within(decodeTaskState(value), at)
+	end),
+	Taskbar = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Taskbar>
+		return within(decodeTaskbar(value), at)
+	end),
+	TaskbarState = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TaskbarState>
+		return within(decodeTaskbarState(value), at)
+	end),
+	TaskDetail = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TaskDetail>
+		return within(decodeTaskDetail(value), at)
+	end),
+	CancelOutcome = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CancelOutcome>
+		return within(decodeCancelOutcome(value), at)
+	end),
+	Unfinished = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Unfinished>
+		return within(decodeUnfinished(value), at)
+	end),
+	Stall = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Stall>
+		return within(decodeStall(value), at)
+	end),
+	CancelRequest = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CancelRequest>
+		return within(decodeCancelRequest(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function TasksHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		list = function(): Runtime.Result<Snapshot, Failure>
+			local answer = transport.call("tasks.list", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Snapshot> = within(decodeSnapshot(answer.value), "tasks.list")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		detail = function(id: TaskId): Runtime.Result<TaskDetail, Failure>
+			local answer = transport.call("tasks.detail", { id = TaskId.encode(id) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<TaskDetail> = within(decodeTaskDetail(answer.value), "tasks.detail")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		cancel = function(id: TaskId): Runtime.Result<CancelOutcome, Failure>
+			local answer = transport.call("tasks.cancel", { id = TaskId.encode(id) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<CancelOutcome> = within(decodeCancelOutcome(answer.value), "tasks.cancel")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		cancelAll = function(): Runtime.Result<number, Failure>
+			local answer = transport.call("tasks.cancelAll", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<number> = within(number(answer.value), "tasks.cancelAll")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		retry = function(id: TaskId): Runtime.Result<unknown, Failure>
+			local answer = transport.call("tasks.retry", { id = TaskId.encode(id) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<unknown> = within(Result.ok(answer.value), "tasks.retry")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		dismiss = function(id: TaskId): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("tasks.dismiss", { id = TaskId.encode(id) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "tasks.dismiss")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		clear = function(keepFailed: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("tasks.clear", { keepFailed = keepFailed })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "tasks.clear")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		reveal = function(id: TaskId): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("tasks.reveal", { id = TaskId.encode(id) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "tasks.reveal")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		unfinished = function(): Runtime.Result<{ Unfinished }, Failure>
+			local answer = transport.call("tasks.unfinished", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ Unfinished }> = within(list(answer.value, decodeUnfinished), "tasks.unfinished")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		stalls = function(): Runtime.Result<{ Stall }, Failure>
+			local answer = transport.call("tasks.stalls", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ Stall }> = within(list(answer.value, decodeStall), "tasks.stalls")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		track = function(title: string, detail: string?, plugin: string?, cancellable: boolean?): Runtime.Result<TaskId, Failure>
+			local answer = transport.call("tasks.track", { title = title, detail = detail, plugin = plugin, cancellable = cancellable })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<TaskId> = within(TaskId.decode(answer.value, ""), "tasks.track")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		report = function(id: TaskId, progress: number?, stage: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("tasks.report", { id = TaskId.encode(id), progress = progress, stage = stage })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "tasks.report")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		finish = function(id: TaskId, state: Ending, message: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("tasks.end", { id = TaskId.encode(id), state = state, message = message })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "tasks.end")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onSnapshot = function(scope: Runtime.Scope, handler: (Snapshot) -> ())
+			transport.subscribe("tasks", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Snapshot> = within(decodeSnapshot(event), "tasks")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+		onCancelRequested = function(scope: Runtime.Scope, handler: (CancelRequest) -> ())
+			transport.subscribe("taskCancel", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<CancelRequest> = within(decodeCancelRequest(event), "taskCancel")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(TasksHost)

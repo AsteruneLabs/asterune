@@ -1,0 +1,437 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+
+type Harness = {
+	scope: Runtime.Scope,
+	commands: Commands.Registry,
+	invalidate: Invalidate.Coordinator,
+	inbox: Inbox.Service,
+	view: Inbox.View,
+	quiet: { value: boolean },
+	shown: { value: boolean },
+}
+
+local function harness(): Harness
+	local scope = Runtime.Scope.new("inbox test")
+	local commands = Commands.registry()
+	local invalidate = Invalidate.coordinator()
+	local quiet = { value = false }
+	local shown = { value = false }
+	local dismissed: (() -> ())? = nil
+	local built = Inbox.layer.build({
+		region = invalidate.region("inbox"),
+		commands = commands,
+		popover = {
+			show = function(_anchor: Instance?, gone: () -> ()): boolean
+				shown.value = true
+				dismissed = gone
+				return true
+			end,
+			hide = function()
+				shown.value = false
+				local gone = dismissed
+				dismissed = nil
+				if gone then
+					gone()
+				end
+			end,
+			resize = function() end,
+		},
+		preferences = {
+			quiet = function(): boolean
+				return quiet.value
+			end,
+			setQuiet = function(value: boolean)
+				quiet.value = value
+			end,
+		},
+	}, scope)
+	return {
+		scope = scope,
+		commands = commands,
+		invalidate = invalidate,
+		inbox = built.service,
+		view = built.service.view,
+		quiet = quiet,
+		shown = shown,
+	}
+end
+
+local function showing(view: Inbox.View): { string }
+	local keys: { string } = {}
+	for _, toast in view.deck() do
+		if toast.leaving == nil then
+			table.insert(keys, toast.key)
+		end
+	end
+	return keys
+end
+
+type Fake = { feed: Inbox.Feed, set: (entries: { Inbox.Entry }) -> (), cleared: { value: number }, cancelled: { value: number } }
+
+local function fake(): Fake
+	local entries: { Inbox.Entry } = table.freeze({})
+	local cleared = { value = 0 }
+	local cancelled = { value = 0 }
+	return {
+		feed = {
+			entries = function(): { Inbox.Entry }
+				return entries
+			end,
+			listen = function(_scope: Runtime.Scope, _listener: () -> ()) end,
+			clear = function()
+				cleared.value += 1
+			end,
+			cancelAll = function()
+				cancelled.value += 1
+			end,
+		},
+		set = function(next: { Inbox.Entry })
+			entries = table.freeze(next)
+		end,
+		cleared = cleared,
+		cancelled = cancelled,
+	}
+end
+
+local function work(key: string, at: number, fields: { live: Inbox.Live?, tone: Inbox.Tone? }?): Inbox.Entry
+	local extra = fields or {}
+	return table.freeze({
+		key = key,
+		kind = "task",
+		source = { kind = "task" },
+		tone = extra.tone or "success",
+		title = key,
+		at = at,
+		live = extra.live,
+		actions = {},
+	})
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["a keyed notice takes its place in the inbox and on the deck"] = function()
+	local h = harness()
+	local first = h.inbox.post({ key = "copy", text = "Copying" })
+	local again = h.inbox.post({ key = "copy", text = "Copied" })
+	assert(first == again, "the same key names the same entry")
+	local entries = h.view.entries()
+	assert(#entries == 1 and entries[1].text == "Copied", "one entry, the newest words")
+	assert(#showing(h.view) == 1, "and one toast")
+	h.scope:close()
+end
+
+cases["a toast runs its time, goes back in, and is seen"] = function()
+	local h = harness()
+	local key = h.inbox.post({ text = "Saved", linger = 1 })
+	assert(h.view.summary().unread == 1, "new until it has been seen")
+	h.view.holdAll(true)
+	h.inbox.tick(10)
+	assert(#showing(h.view) == 1, "the pointer on the deck stops its clock")
+	h.view.holdAll(false)
+	h.inbox.tick(0.5)
+	assert(#showing(h.view) == 1, "its clock starts again when the pointer leaves")
+	h.inbox.tick(0.6)
+	assert(#showing(h.view) == 0 and #h.view.deck() == 1, "then it goes back into the inbox")
+	h.inbox.tick(1)
+	assert(#h.view.deck() == 0, "and is gone from the deck")
+	assert(h.view.find(key) ~= nil, "but stays in the inbox")
+	assert(h.view.summary().unread == 0, "a toast shown its whole time was seen")
+	h.scope:close()
+end
+
+cases["a failure stays until closed, and is unread until then"] = function()
+	local h = harness()
+	local key = h.inbox.say("The disk is full.", "danger")
+	h.inbox.tick(100)
+	assert(showing(h.view)[1] == key, "an error toast stays")
+	local summary = h.view.summary()
+	assert(summary.unread == 1 and summary.alarm, "and the button says something failed")
+	h.view.dismissToast(key)
+	assert(#showing(h.view) == 0 and h.view.summary().unread == 0, "closing it is seeing it")
+	h.scope:close()
+end
+
+cases["the deck shows three; the oldest goes in first"] = function()
+	local h = harness()
+	local keys: { string } = {}
+	for index = 1, 4 do
+		keys[index] = h.inbox.say(`Notice {index}`)
+	end
+	local now = showing(h.view)
+	assert(#now == 3, `three toasts, not {#now}`)
+	assert(table.find(now, keys[1]) == nil, "the oldest went back in")
+	assert(#h.view.entries() == 4, "every notice is in the inbox")
+	h.scope:close()
+end
+
+cases["Do Not Disturb sends notices straight to the inbox"] = function()
+	local h = harness()
+	h.quiet.value = true
+	local key = h.inbox.say("Pixel 8 paired", "success")
+	assert(#h.view.deck() == 0, "no toast")
+	assert(h.view.isNew(key) and h.view.summary().unread == 1, "it waits, unread")
+	h.quiet.value = false
+	h.inbox.say("One", "info")
+	assert(h.commands.run("inbox.doNotDisturb", "view", nil), "the command switches it")
+	assert(h.quiet.value, "on")
+	assert(#showing(h.view) == 0, "what was on show went in")
+	h.scope:close()
+end
+
+cases["a feed's entries merge in: what runs first, then newest first"] = function()
+	local h = harness()
+	local feed = fake()
+	h.inbox.feed(h.scope, feed.feed)
+	h.inbox.tick(5)
+	local notice = h.inbox.say("Copied")
+	feed.set({
+		work("task:1", 1, { live = { progress = 0.5, waiting = false, warn = false, stage = "", meter = "" } }),
+		work("task:2", 3),
+		work("task:3", 9),
+	})
+	local keys: { string } = {}
+	for _, entry in h.view.entries() do
+		table.insert(keys, entry.key)
+	end
+	assert(table.concat(keys, ",") == `task:1,task:3,{notice},task:2`, table.concat(keys, ","))
+	local summary = h.view.summary()
+	assert(summary.running == 1 and summary.progress == 0.5, "the button sees the work")
+	h.inbox.announce("task:2")
+	assert(showing(h.view)[2] == "task:2", "an announced entry comes out as a toast")
+	h.inbox.withdraw("task:2")
+	assert(#showing(h.view) == 1 and not h.view.isNew("task:2"), "and a withdrawn one goes in, seen")
+	h.inbox.announce("task:9")
+	assert(#showing(h.view) == 1, "an entry the feed does not hold is not announced")
+	h.inbox.tick(0)
+	feed.set({ work("task:1", 10), work("task:2", 3), work("task:3", 9) })
+	h.inbox.tick(0)
+	assert(h.view.summary().outcome == "success", "the outcome shows")
+	h.inbox.tick(4)
+	assert(h.view.summary().outcome == nil, "then goes")
+	h.scope:close()
+end
+
+local function agentWork(key: string, agent: string, live: Inbox.Live, title: string?): Inbox.Entry
+	return table.freeze({
+		key = key,
+		kind = "task",
+		source = { kind = "agent", label = agent },
+		tone = "neutral",
+		title = title or agent,
+		at = 1,
+		live = table.freeze(live),
+		actions = {},
+	})
+end
+
+cases["an agent's run gathers its own running tasks"] = function()
+	local h = harness()
+	local runs, tasks = fake(), fake()
+	h.inbox.feed(h.scope, runs.feed)
+	h.inbox.feed(h.scope, tasks.feed)
+	local cancelled = 0
+	runs.set({
+		agentWork("agent-1", "Claude Code", {
+			waiting = false,
+			warn = false,
+			stage = "Place the pins",
+			meter = "2 steps",
+			steps = { { text = "Looking at the scene", failed = false } },
+			gathers = "Claude Code",
+		}),
+	})
+	local terrain = agentWork("task:7", "Claude Code", {
+		progress = 0.4,
+		waiting = false,
+		warn = false,
+		stage = "Eroding",
+		meter = "40%",
+		cancel = function()
+			cancelled += 1
+		end,
+	}, "Generating terrain")
+	local codex = agentWork("task:8", "Codex", { progress = 0.8, waiting = false, warn = false, stage = "", meter = "" }, "Importing")
+	local mine = work("task:9", 2, { live = { progress = 0.2, waiting = false, warn = false, stage = "", meter = "" } })
+	tasks.set({ terrain, codex, mine, work("task:6", 5) })
+
+	local keys: { string } = {}
+	for _, entry in h.view.entries() do
+		table.insert(keys, entry.key)
+	end
+	assert(table.concat(keys, ",") == "agent-1,task:8,task:9,task:6", table.concat(keys, ","))
+	local run = h.view.entries()[1]
+	local live = run.live
+	assert(live and live.stage == "Generating terrain" and live.progress == 0.4 and live.meter == "40%", "the task shows as what the run does now")
+	local steps = live.steps or {}
+	assert(#steps == 2 and steps[1].text == "Place the pins" and steps[2].text == "Looking at the scene", "the call that started it is its latest step")
+	local cancel = live.cancel
+	assert(cancel, "the task can be stopped from the run")
+	cancel()
+	assert(cancelled == 1)
+	assert(run.title == "Claude Code" and h.view.find("task:7") == terrain, "the task is still found by its own key")
+	local summary = h.view.summary()
+	assert(summary.running == 3, `three things run: {summary.running}`)
+
+	tasks.set({ codex, mine, work("task:7", 6), work("task:6", 5) })
+	live = h.view.entries()[1].live
+	assert(live and live.stage == "Place the pins" and live.progress == nil, "once the task ends the run is its own again")
+	h.scope:close()
+end
+
+cases["a run gathering several tasks counts them and averages their progress"] = function()
+	local h = harness()
+	local runs, tasks = fake(), fake()
+	h.inbox.feed(h.scope, runs.feed)
+	h.inbox.feed(h.scope, tasks.feed)
+	runs.set({
+		agentWork("agent-1", "Codex", { waiting = false, warn = false, stage = "Saving", meter = "", gathers = "Codex" }),
+	})
+	local cancel = function() end
+	tasks.set({
+		agentWork("task:1", "Codex", { progress = 0.2, waiting = false, warn = false, stage = "", meter = "", cancel = cancel }, "A"),
+		agentWork("task:2", "Codex", { progress = 0.6, waiting = false, warn = true, stage = "", meter = "", cancel = cancel }, "B"),
+	})
+	local entries = h.view.entries()
+	local live = entries[1].live
+	assert(#entries == 1 and live, "both tasks are part of the run")
+	assert(math.abs((live.progress or 0) - 0.4) < 1e-9, `mean progress: {live.progress}`)
+	assert(live.warn and live.cancel == nil and live.stage == "A", "a stalled task warns; several cannot be stopped as one")
+	h.scope:close()
+end
+
+cases["opening the inbox sees everything, and the marks stay while it is open"] = function()
+	local h = harness()
+	h.quiet.value = true
+	local key = h.inbox.say("Waiting quietly")
+	assert(h.commands.run("inbox.open", "view", nil), "it opens")
+	assert(h.shown.value and h.view.isOpen(), "the popover shows")
+	assert(h.view.summary().unread == 0, "nothing is unread any more")
+	assert(h.view.isNew(key), "but what was new keeps its mark")
+	h.view.close()
+	assert(not h.view.isNew(key), "until it closes")
+	h.scope:close()
+end
+
+cases["a notice opens in place to what more it says"] = function()
+	local h = harness()
+	local key = h.inbox.post({ text = "The export failed.", detail = "keystore: wrong password\nsigning stopped", tone = "error" })
+	assert(h.commands.run("inbox.open", "view", key), "the toast's Details opens the inbox at it")
+	local lines = h.view.details(key)
+	assert(lines and #lines == 2 and lines[1] == "keystore: wrong password", "with what more it says, a line each")
+	assert(#showing(h.view) == 0, "and its toast went in")
+	assert(h.commands.run("inbox.details", "view", key), "Details again")
+	assert(h.view.details(key) == nil, "closes it")
+	local plain = h.inbox.say(string.rep("word ", 30))
+	assert(h.commands.run("inbox.details", "view", plain), "one with nothing more")
+	local none = h.view.details(plain)
+	assert(none and #none == 0, "opens to its words alone")
+	h.scope:close()
+end
+
+cases["an action runs and takes its toast down"] = function()
+	local h = harness()
+	local acted = 0
+	local key = h.inbox.post({
+		text = "Removed 3 trees",
+		actions = {
+			{
+				label = "Undo",
+				run = function()
+					acted += 1
+					assert(#showing(h.view) == 0, "the action sees the toast gone")
+				end,
+			},
+		},
+	})
+	h.view.act(key, 1)
+	assert(acted == 1, "Undo ran")
+	assert(h.view.find(key) ~= nil, "the notice stays in the inbox")
+	h.scope:close()
+end
+
+cases["clearing empties the inbox and asks each feed"] = function()
+	local h = harness()
+	local feed = fake()
+	h.inbox.feed(h.scope, feed.feed)
+	h.inbox.say("One")
+	local key = h.inbox.say("Two")
+	assert(h.commands.run("inbox.remove", "view", key), "a notice can be removed")
+	assert(#h.view.entries() == 1, "one left")
+	assert(h.commands.run("inbox.clear", "view", nil), "clear runs")
+	assert(#h.view.entries() == 0 and feed.cleared.value == 1, "the notices are gone and the feed was asked")
+	h.scope:close()
+	assert(not h.commands.has("inbox.open"), "closing takes its commands away")
+end
+
+cases["clearing under a filter keeps what it hides"] = function()
+	local h = harness()
+	local feed = fake()
+	h.inbox.feed(h.scope, feed.feed)
+	feed.set({ work("task:1", 0) })
+	h.inbox.say("Copied")
+	assert(h.commands.run("inbox.open", "view", nil), "it opens")
+	h.view.setFilter("tasks")
+	h.view.run({ kind = "clear" })
+	assert(feed.cleared.value == 1, "the tasks were cleared")
+	assert(#h.view.entries() == 2, "the notice is still there (and the task until its feed lets go)")
+	h.view.setFilter("notices")
+	h.view.run({ kind = "clear" })
+	assert(feed.cleared.value == 1, "the feed is not asked again")
+	assert(#h.view.entries() == 1 and h.view.entries()[1].kind == "task", "the notice is gone")
+	h.scope:close()
+end
+
+cases["Cancel All asks every feed, not only what shows"] = function()
+	local h = harness()
+	local feed = fake()
+	h.inbox.feed(h.scope, feed.feed)
+	h.view.run({ kind = "cancelAll" })
+	assert(feed.cancelled.value == 1, "the feed stops all its work")
+	h.scope:close()
+end
+
+cases["Do Not Disturb set elsewhere takes the toasts in"] = function()
+	local h = harness()
+	h.inbox.tick(0)
+	h.inbox.say("One", "info")
+	assert(#showing(h.view) == 1, "a toast shows")
+	h.quiet.value = true
+	h.inbox.tick(0)
+	assert(#showing(h.view) == 0, "Settings turned it on: the toast went in")
+	h.scope:close()
+end
+
+cases["what the filter hides while the inbox is open waits, unread"] = function()
+	local h = harness()
+	assert(h.commands.run("inbox.open", "view", nil), "it opens")
+	h.view.setFilter("tasks")
+	local key = h.inbox.say("Plugin failed", "error")
+	assert(#h.view.deck() == 0, "no toast over the open inbox")
+	assert(h.view.summary().unread == 1, "but it is unread")
+	h.view.setFilter("all")
+	assert(h.view.summary().unread == 0 and h.view.isNew(key), "showing it sees it, and it keeps its mark")
+	h.view.setFilter("notices")
+	h.inbox.say("Copied")
+	assert(h.view.summary().unread == 0, "what shows is seen where it lands")
+	h.scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`inbox feature: {#names} cases passed`)

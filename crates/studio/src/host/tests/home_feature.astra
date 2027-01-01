@@ -1,0 +1,282 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local HomeFeature = require("@studio-internal/home/HomeFeature")
+
+local Result = Runtime.Result
+local PROJECT = "/Projects/Kart"
+local COPY = "/Projects/Kart Copy"
+local project: HomeHost.RecentProject = {
+	path = PROJECT, name = "Kart", opened = 5, available = true, pinned = false, kind = "game",
+}
+
+local function setupState(needed: boolean, theme: string?): HomeHost.Setup
+	return {
+		needed = needed, language = "system", startup = "home", autosave = true, agents = true,
+		telemetry = if theme == "crashes" then 2 else 0, telemetryDisabled = false, updates = true, updatesFixed = false,
+	}
+end
+
+local function snapshot(recent: { HomeHost.RecentProject }, notice: string?, needsSetup: boolean?): HomeHost.State
+	return {
+		version = "test", build = { engine = "test", os = "test", arch = "", profile = "test" },
+		now = 10, directory = "/Projects", recent = recent,
+		view = { layout = "grid", sort = "recent" }, templates = {}, samples = {},
+		look = {
+			theme = "ink", accent = "violet", density = "default", corners = "default",
+			panels = "ruled", labels = "mono", bars = "glass", scale = 1,
+		},
+		reduceMotion = false, experiments = {}, newProject = false, notice = notice,
+		setup = setupState(needsSetup == true),
+	}
+end
+
+local function unexpected(...: unknown): never
+	error("unexpected HomeHost operation")
+end
+
+local function fixture(firstNotice: string?, needsSetup: boolean?)
+	local seed = snapshot({ project }, firstNotice, needsSetup)
+	local opens, creates, renames, duplicates = 0, 0, 0, 0
+	local choices: { string } = {}
+	local finished, relocalized = 0, 0
+	local jobs: Runtime.Signal<HomeHost.Job> = Runtime.Signal.new("Home jobs")
+	local keys: Runtime.Signal<HomeHost.Key> = Runtime.Signal.new("Home keys")
+	local host: HomeHost.Client = table.freeze({
+		state = function()
+			local next = seed
+			seed = snapshot(seed.recent, nil)
+			return Result.ok(next)
+		end,
+		destination = function(name: string, location: string?)
+			local path = `{location}/{name}`
+			if name == "Taken" then
+				return Result.ok({ kind = "taken", path = path })
+			end
+			return Result.ok({ kind = "free", path = path })
+		end,
+		create = function(name: string, _location: string?, _template: string, _language: string?)
+			creates += 1
+			assert(name == "Fresh")
+			return Result.err({ kind = "Rejected", code = "failed", message = "disk full", details = nil })
+		end,
+		open = function(path: string)
+			opens += 1
+			return Result.ok({ path = path })
+		end,
+		sdk = function(_: string): Runtime.Result<HomeHost.SdkCheck, HomeHost.Failure>
+			return Result.ok({ kind = "current" })
+		end,
+		upgrade = unexpected,
+		details = function(path: string): Runtime.Result<HomeHost.Details, HomeHost.Failure>
+			return Result.ok({
+				path = path, available = true, renamable = true, places = { "main" }, versions = 0,
+			})
+		end,
+		rename = function(path: string, name: string)
+			renames += 1
+			assert(path == PROJECT and name == "Grand Prix")
+			return Result.ok(snapshot({ { path = path, name = name, opened = 5, available = true, pinned = false, kind = "game" } }, nil))
+		end,
+		duplicateDestination = function(_: string, name: string)
+			return Result.ok({ kind = "free", path = `/Projects/{name}` })
+		end,
+		duplicate = function(path: string, name: string)
+			duplicates += 1
+			assert(path == PROJECT and name == "Kart Copy")
+			return Result.ok(Runtime.unit)
+		end,
+		setPreference = function(edit: HomeHost.SetupEdit)
+			choices[#choices + 1] = `{edit.key}={tostring(edit.value)}`
+			return Result.ok(snapshot(seed.recent, nil, true))
+		end,
+		finishSetup = function()
+			finished += 1
+			return Result.ok(snapshot(seed.recent, nil, false))
+		end,
+		onFolder = function(_scope: Runtime.Scope, _handler: (HomeHost.Folder) -> ()) end,
+		onSize = function(_scope: Runtime.Scope, _handler: (HomeHost.Size) -> ()) end,
+		onUpgrade = function(_scope: Runtime.Scope, _handler: (HomeHost.Upgraded) -> ()) end,
+		onJob = function(scope: Runtime.Scope, handler: (HomeHost.Job) -> ())
+			scope:connect(jobs, handler)
+		end,
+		onKey = function(scope: Runtime.Scope, handler: (HomeHost.Key) -> ())
+			scope:connect(keys, handler)
+		end,
+		openSample = unexpected, chooseFolder = unexpected, forget = unexpected, pin = unexpected,
+		reveal = unexpected, setView = unexpected, scan = unexpected, setDirectory = unexpected,
+	})
+	local scope = Runtime.Scope.new("Home spec")
+	local commands = Commands.registry()
+	local invalidation = Invalidate.coordinator()
+	local built = Runtime.Layer.launch(HomeFeature.layer, {
+		host = host, commands = commands, region = invalidation.region("home"),
+		dismissPopover = function() return false end, copy = unexpected,
+		relocalize = function() relocalized += 1 end,
+	}, scope)
+	assert(built.ok)
+
+	return {
+		state = built.value.state,
+		refresh = built.value.refresh,
+		run = function(id: string, target: unknown?): boolean
+			return commands.run(id, "test", target)
+		end,
+		openCount = function() return opens end,
+		createCount = function() return creates end,
+		renameCount = function() return renames end,
+		duplicateCount = function() return duplicates end,
+		choices = function() return choices end,
+		finishedCount = function() return finished end,
+		relocalizedCount = function() return relocalized end,
+		finishDuplicate = function()
+			seed = snapshot({ { path = COPY, name = "Kart Copy", opened = 0, available = true, pinned = false, kind = "game" }, project }, nil)
+			jobs:Fire({ outcome = "duplicated", name = "Kart Copy", path = COPY })
+		end,
+		failDuplicate = function()
+			jobs:Fire({ outcome = "duplicateFailed", name = "Kart Copy", error = "event rejected" })
+		end,
+		key = function(key: string, ctrl: boolean)
+			keys:Fire({ key = key, pressed = true, ctrl = ctrl, alt = false, shift = false, meta = false, consumed = false, repeated = false })
+		end,
+		flush = invalidation.flush,
+		close = function() scope:close() end,
+	}
+end
+
+do
+	local home = fixture(nil)
+	local changes = 0
+	local observer = Runtime.Scope.new("Home observer")
+	home.state.subscribe(observer, function() changes += 1 end)
+	assert(home.run("home.openRecent", PROJECT))
+	local leaving = home.state.get().leaving
+	assert(leaving.kind == "opening" and leaving.path == PROJECT and leaving.name == "Kart")
+	assert(not home.run("home.openRecent", PROJECT) and home.openCount() == 1)
+	assert(changes == 0, "changes wait for the frame")
+	home.flush()
+	assert(changes == 1, "selection and leaving are observed together")
+	observer:close()
+	home.close()
+end
+
+do
+	local home = fixture(nil)
+	home.key("KeyN", true)
+	assert(home.run("home.create.name", "Taken"))
+	local flow = home.state.get().create
+	assert(flow.kind == "editing" and flow.destination.kind == "taken")
+	assert(not home.run("home.create") and home.createCount() == 0)
+	assert(home.run("home.create.name", "Fresh"))
+	assert(home.run("home.create") and home.createCount() == 1)
+	local failed = home.state.get().create
+	assert(failed.kind == "failed" and failed.draft.name == "Fresh")
+	local notice = home.state.get().notice
+	assert(notice and notice.message.kind == "failure" and notice.message.error == failed.error)
+	home.key("Escape", false)
+	assert(home.state.get().create.kind == "closed")
+	home.key("KeyN", true)
+	local reopened = home.state.get().create
+	assert(reopened.kind == "editing" and reopened.draft.name == "Fresh")
+	home.close()
+end
+
+do
+	local home = fixture(nil)
+	assert(home.run("home.duplicate", PROJECT))
+	assert(home.run("home.name.edit", "Kart Copy"))
+	assert(home.run("home.name.confirm") and home.duplicateCount() == 1)
+	assert(home.state.get().job and home.state.get().selected == PROJECT)
+	home.finishDuplicate()
+	local copied = home.state.get()
+	assert(copied.job == nil and copied.selected == COPY)
+	assert(copied.notice and copied.notice.kind == "toast")
+	assert(home.run("home.duplicate", PROJECT))
+	assert(home.run("home.name.edit", "Kart Copy"))
+	assert(home.run("home.name.confirm"))
+	home.failDuplicate()
+	local failure = home.state.get().notice
+	assert(home.state.get().job == nil and failure and failure.message.kind == "failure")
+	home.close()
+	local closed = home.state.get()
+	home.finishDuplicate()
+	home.key("KeyN", true)
+	assert(home.state.get() == closed and not home.run("home.new"))
+end
+
+do
+	local home = fixture(nil)
+	assert(home.run("home.rename", PROJECT))
+	assert(home.run("home.name.edit", "    "))
+	assert(home.run("home.name.confirm") and home.renameCount() == 0)
+	local invalid = home.state.get().dialog
+	assert(invalid and invalid.issue and invalid.issue.kind == "nameNeeded")
+	assert(home.run("home.name.edit", "  Grand Prix "))
+	assert(home.run("home.name.confirm") and home.renameCount() == 1)
+	local selected = home.state.selected()
+	assert(selected and selected.name == "Grand Prix" and home.state.get().dialog == nil)
+	home.close()
+end
+
+do
+	local home = fixture("The last project failed to open")
+	local notice = home.state.get().notice
+	assert(notice and notice.kind == "banner" and notice.message.kind == "literal")
+	assert(notice.message.text == "The last project failed to open")
+	home.key("Escape", false)
+	home.refresh()
+	assert(not home.state.get().notice)
+	home.close()
+end
+
+do
+	local home = fixture(nil, true)
+	local setup = home.state.get().setup
+	assert(setup.kind == "open" and setup.step == "welcome")
+	assert(home.run("home.setup.choose", { key = "theme", value = "paper" }))
+	assert(home.run("home.setup.choose", { key = "language", value = "de" }))
+	assert(home.relocalizedCount() == 1, "a new language is drawn at once")
+	assert(not home.run("home.setup.choose", { key = "theme" }), "a choice without its value is refused")
+	assert(not home.run("home.setup.choose", { key = "colour", value = "red" }), "and one Setup does not have")
+	assert(home.run("home.setup.back"))
+	assert(home.state.get().setup.kind == "open", "Back on the first step stays")
+	assert(home.run("home.setup.next") and home.run("home.setup.next"))
+	local last = home.state.get().setup
+	assert(last.kind == "open" and last.step == "privacy")
+	assert(home.run("home.setup.next"))
+	local still = home.state.get().setup
+	assert(still.kind == "open" and still.step == "privacy", "Next past the last step stays")
+	assert(home.run("home.setup.go", "workflow"))
+	local went = home.state.get().setup
+	assert(went.kind == "open" and went.step == "workflow", "any step can be gone to directly")
+	assert(not home.run("home.setup.go", "elsewhere"), "a step Setup does not have is refused")
+	assert(home.run("home.setup.go", "privacy"))
+	assert(home.run("home.setup.choose", { key = "telemetry", value = 2 }))
+	home.key("KeyN", true)
+	assert(home.state.get().create.kind == "closed", "shortcuts wait while the setup is open")
+	home.key("Escape", false)
+	assert(home.state.get().setup.kind == "open", "Escape does not skip it by accident")
+	assert(home.run("home.setup.finish") and home.finishedCount() == 1)
+	local finale = home.state.get().setup
+	assert(finale.kind == "celebrating" and finale.step == "privacy", "Finish plays the finale over the last step")
+	assert(not home.state.get().data.setup.needed, "and is remembered at once")
+	assert(home.run("home.setup.finish") and home.finishedCount() == 1, "a second Finish during the finale does nothing")
+	local choices = home.choices()
+	assert(#choices == 3 and choices[1] == "theme=paper" and choices[2] == "language=de" and choices[3] == "telemetry=2")
+	home.close()
+end
+
+do
+	local home = fixture(nil, false)
+	assert(home.state.get().setup.kind == "closed", "a setup already gone through stays shut")
+	assert(home.run("home.setup.go", "privacy"))
+	assert(home.state.get().setup.kind == "closed", "going to a step does not open a closed setup")
+	assert(home.run("home.setup.open"))
+	assert(home.run("home.setup.skip") and home.finishedCount() == 1)
+	home.close()
+end
+
+print("home feature: 7 cases passed")

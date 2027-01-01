@@ -1,0 +1,442 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local ImportHost = require("@studio-internal/host/generated/ImportHost")
+local UI = require("@studio-internal/ui/StudioUI")
+local ImportParts = require("./ImportParts")
+local NumberExpression = require("@studio-internal/ui/NumberExpression")
+local StudioWindow = require("@studio-internal/shell/Window")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local ModelImportPanel = {}
+
+export type Props = {
+	read key: string?, read order: number?, read state: ImportHost.Job,
+	read options: ImportHost.Options, read capabilities: ImportHost.Capabilities?,
+	read layer: string, read name: string?, read action: ImportParts.Action?,
+	read fitText: string?, read weldText: string?, read onOption: ((string, unknown) -> ())?,
+}
+
+type Option = { id: string, label: string }
+
+ModelImportPanel.groupings = {
+	{ id = "faithful", label = UI.mark("assets.labels.preserve_file_structure") },
+	{ id = "material", label = UI.mark("assets.labels.one_object_per_material") },
+	{ id = "single", label = UI.mark("common.labels.one_object") },
+}
+
+ModelImportPanel.upAxes = {
+	{ id = "file", label = UI.mark("assets.labels.file") },
+	{ id = "y", label = UI.mark("assets.labels.y_up") },
+	{ id = "z", label = UI.mark("assets.labels.z_up") },
+}
+UI.I18n.lazy(ModelImportPanel.groupings, { "label" })
+UI.I18n.lazy(ModelImportPanel.upAxes, { "label" })
+
+function ModelImportPanel.sizeText(bytes: number?): string
+	return UI.I18n.bytes(bytes or 0)
+end
+
+function ModelImportPanel.countText(value: number?): string
+	return UI.I18n.number(math.floor(value or 0), 0)
+end
+
+function ModelImportPanel.placeText(path: string?): string
+	if not path or path == "" then
+		return ""
+	end
+	local parts: { string } = {}
+	for segment in string.gmatch(path, "[^/\\]+") do
+		parts[#parts + 1] = segment
+	end
+	if #parts <= 1 then
+		return path
+	end
+	return `{parts[#parts - 1]}/{parts[#parts]}`
+end
+
+function ModelImportPanel.fileNote(state: ImportHost.Job): string
+	if state.stage == "idle" then return "" end
+	local parts: { string } = {}
+	if state.stage == "ready" or state.stage == "reading" then
+		local format = state.format
+		if format then table.insert(parts, format) end
+	end
+	if (state.bytes or 0) > 0 then
+		parts[#parts + 1] = ModelImportPanel.sizeText(state.bytes)
+	end
+	if #parts == 0 then
+		return ModelImportPanel.placeText(state.path)
+	end
+	return table.concat(parts, " · ")
+end
+
+function ModelImportPanel.formatsText(capabilities: ImportHost.Capabilities?): string
+	local formats = if capabilities then capabilities.formats else nil
+	if not formats then
+		return ".gltf  .glb  .obj  .stl  .ply"
+	end
+	local parts: { string } = {}
+	for _, format in formats do
+		local extensions = format.extensions or {}
+		if format.available and extensions[1] then
+			parts[#parts + 1] = `.{extensions[1]}`
+		end
+	end
+	if #parts == 0 then
+		return tr("assets.messages.model_import_unavailable_build")
+	end
+	return table.concat(parts, "  ")
+end
+
+function ModelImportPanel.blenderHint(capabilities: ImportHost.Capabilities?): string?
+	local blender = if capabilities then capabilities.blender else nil
+	if not blender or blender.found or StudioWindow.inPage() then
+		return nil
+	end
+	return blender.hint
+end
+
+function ModelImportPanel.reasonText(reason: string?): string
+	return UI.I18n.capitalize(reason or tr("assets.errors.unable_read_file"))
+end
+
+function ModelImportPanel.warningText(warnings: { string }): string
+	if #warnings <= 3 then
+		return table.concat(warnings, "\n")
+	end
+	local shown = { warnings[1], warnings[2], warnings[3] }
+	shown[4] = tr("assets.messages.count_more", { count = #warnings - 3 })
+	return table.concat(shown, "\n")
+end
+
+
+local function report(state: ImportHost.Job, order: number): Astrux.Element?
+	if state.stage == "idle" then
+		return nil
+	end
+	if state.stage == "reading" then
+		return ImportParts.status(
+			order,
+			if state.name then tr("assets.messages.reading_name", { name = state.name }) else tr("assets.labels.reading_model")
+		)
+	end
+	if state.stage == "failed" then
+		return ImportParts.status(order, ModelImportPanel.reasonText(state.error), true)
+	end
+	local size = state.size or { 0, 0, 0 }
+	local bones = state.bones or 0
+	local Stat = ImportParts.Stat
+	return ImportParts.strip("ready", order, {
+		-- i18n: the count is drawn bigger just above these words
+		Stat({
+			key = "objects",
+			label = tr("assets.nouns.objects", { count = state.objects or 0 }),
+			value = ModelImportPanel.countText(state.objects),
+		-- i18n: the count is drawn bigger just above these words
+			order = 1,
+		}),
+		if bones > 0
+			then Stat({
+				key = "bones",
+				label = tr("assets.nouns.bones", { count = bones }),
+				value = ModelImportPanel.countText(bones),
+				order = 2,
+			})
+			else Stat({
+				key = "faces",
+				label = tr("assets.nouns.faces", { count = state.faces or 0 }),
+				value = ModelImportPanel.countText(state.faces),
+				order = 2,
+			}),
+		if (state.clips or 0) > 0
+			then Stat({
+				key = "clips",
+				label = tr("assets.nouns.animations", { count = state.clips }),
+				value = ModelImportPanel.countText(state.clips),
+				order = 3,
+			})
+			else Stat({
+				key = "triangles",
+				label = tr("assets.nouns.triangles", { count = state.triangles or 0 }),
+				value = ModelImportPanel.countText(state.triangles),
+				order = 3,
+			}),
+		Stat({
+			key = "size",
+			label = tr("common.labels.metres"),
+			value = tr("assets.messages.x_y_z", {
+				x = UI.I18n.plain(size[1] or 0, 1),
+				y = UI.I18n.plain(size[2] or 0, 1),
+				z = UI.I18n.plain(size[3] or 0, 1),
+			}),
+			order = 4,
+		}),
+	})
+end
+
+ModelImportPanel.Panel = Astrux.view<<Props>>("ModelImportPanel.Panel", function(props)
+	local state = props.state
+	local options = props.options
+	local ready = if state.stage == "ready" then state else nil
+	local blenderHint = ModelImportPanel.blenderHint(props.capabilities)
+
+	local function setOption(name: string, value: unknown)
+		local onOption = props.onOption
+		if onOption then onOption(name, value) end
+	end
+
+	local function dropdown(name: string, items: { Option }, value: string): Astrux.Element
+		return UI.Select({
+			Name = `Select_{name}`,
+			Size = UDim2.new(1, 0, 0, t.size.md),
+			items = items,
+			value = value,
+			layer = props.layer,
+			onChange = function(next: string)
+				setOption(name, next)
+			end,
+		})
+	end
+
+	local function switch(name: string, on: boolean): Astrux.Element
+		return UI.Switch({
+			Name = `Switch_{name}`,
+			on = on,
+			onChange = function(next: boolean)
+				setOption(name, next)
+			end,
+		})
+	end
+
+	local warnings: { string } = if ready then ready.warnings else {}
+	local name = if state.stage == "idle" then props.name or "" else state.name
+
+	return UI.Frame({
+		key = props.key or "model",
+		Name = "ModelImportPanel",
+		LayoutOrder = props.order or 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		children = {
+			UI.stack({ flow = "column", gap = t.space.sm, align = "stretch" }),
+
+			ImportParts.Well({
+				key = "file",
+				order = 1,
+				icon = "class/cube",
+				tint = UI.classTint.world,
+				title = if name ~= "" then name else tr("assets.labels.no_file_chosen"),
+				note = if name ~= "" then ModelImportPanel.fileNote(state) else ModelImportPanel.formatsText(props.capabilities),
+				chosen = name ~= "",
+				action = props.action,
+				strip = report(state, 2),
+			}),
+
+			if blenderHint
+				then UI.Text({
+					key = "blender",
+					Name = "ImportBlenderHint",
+					Text = blenderHint,
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					TextWrapped = true,
+					LayoutOrder = 2,
+					Size = UDim2.new(1, 0, 0, 28),
+					TextYAlignment = Enum.TextYAlignment.Top,
+				})
+				else nil,
+
+			if #warnings > 0
+				then UI.InfoBar({
+					key = "warnings",
+					Name = "ImportWarnings",
+					severity = "warning",
+					title = tr("assets.import.warnings", { count = #warnings }),
+					message = ModelImportPanel.warningText(warnings),
+					LayoutOrder = 3,
+					Size = UDim2.new(1, 0, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+				})
+				else nil,
+
+			UI.settingsCaption("how", tr("assets.actions.import_settings"), 4),
+
+			UI.SettingsCard({
+				key = "options",
+				Name = "ImportOptions",
+				LayoutOrder = 5,
+				children = {
+					UI.SettingRow({
+						key = "grouping",
+						Name = "Setting_grouping",
+						title = tr("common.labels.objects"),
+						order = 1,
+						control = dropdown("grouping", ModelImportPanel.groupings, options.grouping or "faithful"),
+					}),
+					UI.SettingRow({
+						key = "up",
+						Name = "Setting_up",
+						title = tr("assets.labels.up_axis"),
+						hint = tr("assets.messages.obj_stl_ply_not_specify_up_axis"),
+						order = 2,
+						control = dropdown("up", ModelImportPanel.upAxes, options.up or "file"),
+					}),
+					UI.SettingRow({
+						key = "fit",
+						Name = "Setting_fit",
+						title = tr("assets.actions.fit"),
+						hint = tr("assets.messages.longest_axis_metres_leave_empty_preserve_source"),
+						order = 3,
+						controlWidth = 96,
+						control = UI.Field({
+							Name = "Field_fit",
+							boxProps = { Name = "ImportFitBox" },
+							value = props.fitText or (if options.fit then tostring(options.fit) else ""),
+							placeholder = "—",
+							Size = UDim2.new(1, 0, 0, t.size.md),
+							onSubmit = function(text: string)
+								setOption("fit", NumberExpression.evaluate(text, options.fit))
+							end,
+						}),
+					}),
+					UI.SettingRow({
+						key = "weld",
+						Name = "Setting_weld",
+						title = tr("assets.labels.merge_points_within"),
+						hint = tr("assets.messages.merge_points_within_hint"),
+						order = 4,
+						controlWidth = 96,
+						control = UI.Field({
+							Name = "Field_weld",
+							boxProps = { Name = "ImportWeldBox" },
+							value = props.weldText or (if options.weld then tostring(options.weld) else ""),
+							placeholder = "—",
+							Size = UDim2.new(1, 0, 0, t.size.md),
+							onSubmit = function(text: string)
+								setOption("weld", NumberExpression.evaluate(text, options.weld))
+							end,
+						}),
+					}),
+					UI.SettingRow({
+						key = "rebuild",
+						Name = "Setting_rebuild",
+						title = tr("assets.labels.rebuild_polygons"),
+						hint = tr("assets.messages.reconstructs_original_mesh_faces_exported_triangles"),
+						order = 5,
+						controlWidth = 40,
+						control = switch("rebuild", options.rebuild ~= false),
+					}),
+					UI.SettingRow({
+						key = "materials",
+						Name = "Setting_materials",
+						title = tr("assets.labels.keep_colours"),
+						hint = tr("assets.messages.source_materials_imported_part_colours"),
+						order = 6,
+						controlWidth = 40,
+						control = switch("materials", options.materials ~= false),
+					}),
+					UI.SettingRow({
+						key = "anchored",
+						Name = "Setting_anchored",
+						title = tr("assets.labels.import_static"),
+						hint = tr("assets.messages.dynamic_imports_fall_when_place_starts"),
+						order = 7,
+						controlWidth = 40,
+						control = switch("anchored", options.anchored ~= false),
+					}),
+					UI.SettingRow({
+						key = "colliders",
+						Name = "Setting_colliders",
+						title = tr("assets.labels.import_colliders"),
+						hint = tr("assets.messages.import_colliders_hint"),
+						order = 8,
+						controlWidth = 40,
+						control = switch("colliders", options.colliders ~= false),
+					}),
+					if not ready or (ready.bones == 0 and not ready.rigged)
+						then nil
+						else UI.SettingRow({
+							key = "skeleton",
+							Name = "Setting_skeleton",
+							title = tr("assets.actions.import_skeleton"),
+							hint = tr("assets.messages.imports_one_object_per_bone_motor6_d"),
+							order = 9,
+							controlWidth = 40,
+							control = switch("skeleton", options.skeleton ~= false),
+						}),
+					if not ready or ready.clipsInFile == 0
+						then nil
+						else UI.SettingRow({
+							key = "animations",
+							Name = "Setting_animations",
+							title = tr("assets.actions.import_animations"),
+							hint = tr("assets.messages.clips_file_imported_rig_s_animations_folder", { clipsInFile = ready.clipsInFile }),
+							order = 10,
+							controlWidth = 40,
+							control = switch("animations", options.animations ~= false and options.skeleton ~= false),
+						}),
+					if not ready or ready.lightsInFile == 0
+						then nil
+						else UI.SettingRow({
+							key = "lights",
+							Name = "Setting_lights",
+							title = tr("assets.labels.import_lights"),
+							hint = tr("assets.messages.import_lights_on_objects_hint", { count = ready.lightsInFile }),
+							order = 11,
+							controlWidth = 40,
+							control = switch("lights", options.lights ~= false),
+						}),
+					if not ready or ready.emissiveMaterials == 0
+						then nil
+						else UI.SettingRow({
+							key = "emissiveLights",
+							Name = "Setting_emissiveLights",
+							title = tr("assets.labels.emissive_lights"),
+							hint = tr("assets.messages.emissive_lights_hint"),
+							order = 12,
+							controlWidth = 40,
+							control = switch(
+								"emissiveLights",
+								if options.emissiveLights == nil
+									then ready.surfaceLights > 0
+									else options.emissiveLights
+							),
+						}),
+					if not ready or ready.camerasInFile == 0
+						then nil
+						else UI.SettingRow({
+							key = "cameras",
+							Name = "Setting_cameras",
+							title = tr("assets.labels.import_cameras"),
+							order = 13,
+							controlWidth = 40,
+							control = switch("cameras", options.cameras ~= false),
+						}),
+					if not ready or (not ready.sunInFile and ready.environmentInFile == nil)
+						then nil
+						else UI.SettingRow({
+							key = "environment",
+							Name = "Setting_environment",
+							title = tr("assets.labels.scene_lighting"),
+							hint = if ready.environmentInFile
+								then tr("assets.messages.scene_lighting_hint_map", { map = ready.environmentInFile })
+								else tr("assets.messages.scene_lighting_hint"),
+							order = 14,
+							controlWidth = 40,
+							control = switch(
+								"environment",
+								if options.environment == nil
+									then ready.sun or ready.environmentMap ~= nil
+									else options.environment
+							),
+						}),
+				},
+			}),
+		},
+	})
+end)
+
+return table.freeze(ModelImportPanel)

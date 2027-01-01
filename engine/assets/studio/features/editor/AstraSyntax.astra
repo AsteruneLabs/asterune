@@ -1,0 +1,289 @@
+--!strict
+
+local AstraSyntax = {}
+
+export type Run = {
+	column: number,
+	text: string,
+	kind: string,
+}
+
+export type State = {
+	kind: string,
+	level: number,
+}?
+
+local KEYWORDS: { [string]: boolean } = {
+	["and"] = true,
+	["break"] = true,
+	["do"] = true,
+	["else"] = true,
+	["elseif"] = true,
+	["end"] = true,
+	["false"] = true,
+	["for"] = true,
+	["function"] = true,
+	["if"] = true,
+	["in"] = true,
+	["local"] = true,
+	["nil"] = true,
+	["not"] = true,
+	["or"] = true,
+	["repeat"] = true,
+	["return"] = true,
+	["then"] = true,
+	["true"] = true,
+	["until"] = true,
+	["while"] = true,
+	["continue"] = true,
+	["export"] = true,
+	["type"] = true,
+	["try"] = true,
+	["opaque"] = true,
+}
+
+local GLOBALS: { [string]: boolean } = {
+	game = true,
+	world = true,
+	script = true,
+	shared = true,
+	require = true,
+	print = true,
+	warn = true,
+	error = true,
+	assert = true,
+	pcall = true,
+	xpcall = true,
+	select = true,
+	type = true,
+	typeof = true,
+	tostring = true,
+	tonumber = true,
+	ipairs = true,
+	pairs = true,
+	next = true,
+	setmetatable = true,
+	getmetatable = true,
+	rawget = true,
+	rawset = true,
+	rawequal = true,
+	rawlen = true,
+	unpack = true,
+	table = true,
+	string = true,
+	math = true,
+	os = true,
+	task = true,
+	coroutine = true,
+	debug = true,
+	utf8 = true,
+	buffer = true,
+	bit32 = true,
+	vector = true,
+	Instance = true,
+	Vector3 = true,
+	Vector2 = true,
+	Transform = true,
+	Color = true,
+	UDim = true,
+	UDim2 = true,
+	Enum = true,
+	Ray = true,
+	Region3 = true,
+	NumberRange = true,
+	NumberSequence = true,
+	ColorSequence = true,
+	TweenInfo = true,
+	Random = true,
+	Rect = true,
+	Font = true,
+}
+
+local function isDigit(character: string): boolean
+	return character >= "0" and character <= "9"
+end
+
+local function isNameStart(character: string): boolean
+	return (character >= "a" and character <= "z")
+		or (character >= "A" and character <= "Z")
+		or character == "_"
+end
+
+local function isName(character: string): boolean
+	return isNameStart(character) or isDigit(character)
+end
+
+local function longBracket(line: string, at: number): number?
+	if string.sub(line, at, at) ~= "[" then
+		return nil
+	end
+	local level = 0
+	local index = at + 1
+	while string.sub(line, index, index) == "=" do
+		level += 1
+		index += 1
+	end
+	if string.sub(line, index, index) == "[" then
+		return level
+	end
+	return nil
+end
+
+local function longClose(line: string, from: number, level: number): number?
+	local closer = `]{string.rep("=", level)}]`
+	local at = string.find(line, closer, from, true)
+	return at
+end
+
+function AstraSyntax.scan(line: string, state: State): ({ Run }, State)
+	local runs: { Run } = {}
+	local length = #line
+	local index = 1
+
+	local function push(from: number, to: number, kind: string)
+		if to < from then
+			return
+		end
+		runs[#runs + 1] = {
+			column = from - 1,
+			text = string.sub(line, from, to),
+			kind = kind,
+		}
+	end
+
+	if state then
+		local closing = longClose(line, 1, state.level)
+		if closing then
+			push(1, closing + state.level + 1, state.kind)
+			index = closing + state.level + 2
+			state = nil
+		else
+			push(1, length, state.kind)
+			return runs, state
+		end
+	end
+
+	while index <= length do
+		local character = string.sub(line, index, index)
+		local pair = string.sub(line, index, index + 1)
+
+		if pair == "--" then
+			local level = longBracket(line, index + 2)
+			if level then
+				local closing = longClose(line, index + 3 + level, level)
+				if closing then
+					push(index, closing + level + 1, "comment")
+					index = closing + level + 2
+					continue
+				end
+				push(index, length, "comment")
+				return runs, { kind = "comment", level = level }
+			end
+			push(index, length, "comment")
+			return runs, nil
+		end
+
+		if character == '"' or character == "'" then
+			local from = index
+			index += 1
+			while index <= length do
+				local at = string.sub(line, index, index)
+				if at == "\\" then
+					index += 2
+					continue
+				end
+				index += 1
+				if at == character then
+					break
+				end
+			end
+			push(from, math.min(index - 1, length), "string")
+			continue
+		end
+
+		local level = longBracket(line, index)
+		if level then
+			local closing = longClose(line, index + 1 + level, level)
+			if closing then
+				push(index, closing + level + 1, "string")
+				index = closing + level + 2
+				continue
+			end
+			push(index, length, "string")
+			return runs, { kind = "string", level = level }
+		end
+
+		if isDigit(character) then
+			local from = index
+			while index <= length do
+				local at = string.sub(line, index, index)
+				if isName(at) or at == "." then
+					index += 1
+				else
+					break
+				end
+			end
+			push(from, index - 1, "number")
+			continue
+		end
+
+		if isNameStart(character) then
+			local from = index
+			while index <= length and isName(string.sub(line, index, index)) do
+				index += 1
+			end
+			local word = string.sub(line, from, index - 1)
+			local before = string.sub(line, from - 1, from - 1)
+			local member = before == "." or before == ":"
+			if KEYWORDS[word] and not member then
+				push(from, index - 1, "keyword")
+			elseif GLOBALS[word] and not member then
+				push(from, index - 1, "global")
+			elseif member then
+				push(from, index - 1, "member")
+			end
+			continue
+		end
+
+		index += 1
+	end
+	return runs, nil
+end
+
+local function tile(line: string, runs: { Run }): { Run }
+	if #runs == 0 then
+		return if line == ""
+			then {}
+			else { { column = 0, text = line, kind = "plain" } }
+	end
+	local tiled: { Run } = {}
+	local at = 0
+	for _, run in runs do
+		if run.column > at then
+			tiled[#tiled + 1] = {
+				column = at,
+				text = string.sub(line, at + 1, run.column),
+				kind = "plain",
+			}
+		end
+		tiled[#tiled + 1] = run
+		at = run.column + #run.text
+	end
+	if at < #line then
+		tiled[#tiled + 1] = { column = at, text = string.sub(line, at + 1), kind = "plain" }
+	end
+	return tiled
+end
+
+function AstraSyntax.scanAll(lines: { string }): { { Run } }
+	local coloured: { { Run } } = table.create(#lines)
+	local state: State = nil
+	for index, line in lines do
+		local runs, next = AstraSyntax.scan(line, state)
+		coloured[index] = tile(line, runs)
+		state = next
+	end
+	return coloured
+end
+
+return table.freeze(AstraSyntax)

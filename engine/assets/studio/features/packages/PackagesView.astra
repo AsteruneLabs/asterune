@@ -1,0 +1,596 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local UI = require("@studio-internal/ui/StudioUI")
+local PackagesHost = require("@studio-internal/host/generated/PackagesHost")
+local PackagesState = require("./PackagesState")
+
+local PackagesView = {}
+local tr = I18n.tr
+
+local ICON = table.freeze({
+	root = InsertCatalog.glyph("Packages"),
+	package = InsertCatalog.glyph("Package"),
+	scenes = InsertCatalog.glyph("PackageScenes"),
+	scene = InsertCatalog.glyph("PackageScene"),
+	features = InsertCatalog.glyph("PackageFeatures"),
+	feature = InsertCatalog.glyph("PackageFeature"),
+	plugin = InsertCatalog.glyph("PackagePlugin"),
+	status = InsertCatalog.glyph("PackagesStatus"),
+	note = InsertCatalog.glyph("PackagesNote"),
+})
+
+export type Row = {
+	id: number,
+	name: string,
+	class: string,
+	depth: number,
+	icon: string?,
+	tint: Color?,
+	expanded: boolean?,
+	dimmed: boolean?,
+	detail: string?,
+	aside: string?,
+	badge: string?,
+	rowName: string?,
+	package: boolean?,
+	copy: boolean?,
+}
+
+export type Tree = { read root: Row?, read rows: { Row } }
+
+export type Item =
+	{ read kind: "root" }
+	| { read kind: "package", read package: PackagesHost.Package }
+	| { read kind: "group", read package: PackagesHost.Package, read group: "scenes" | "features" | "plugin" }
+	| { read kind: "scene", read package: PackagesHost.Package, read scene: PackagesHost.Scene }
+	| { read kind: "feature", read package: PackagesHost.Package, read feature: PackagesHost.Feature }
+	| { read kind: "file", read package: PackagesHost.Package, read file: PackagesHost.File }
+	| { read kind: "status", read status: PackagesHost.Status }
+	| { read kind: "note", read note: PackagesHost.Note }
+
+export type Property = {
+	read name: string,
+	read value: string | boolean,
+	read kind: string?,
+	read readOnly: boolean,
+	read label: string?,
+	read doc: string?,
+	read action: { read id: string, read label: string }?,
+}
+export type Group = { read name: string, read properties: { Property } }
+export type Subject = { read groups: { Group }, read icon: string?, read tint: Color? }
+
+
+local function sourceLabel(package: PackagesHost.Package): string
+	return if package.source == "engine" then tr("packages.sources.engine")
+		elseif package.source == "git" then tr("packages.sources.git")
+		else tr("packages.sources.folder")
+end
+
+function PackagesView.fileRow(file: PackagesHost.File): number
+	return file.copy or file.id
+end
+
+local function isEditor(package: PackagesHost.Package): boolean
+	return table.find(package.roles, "editor") ~= nil
+end
+
+function PackagesView.fixLabel(status: PackagesHost.Status): string?
+	return if status.fix == "fetch" then tr("packages.actions.fetch")
+		elseif status.fix == "update" then tr("packages.actions.update_lock")
+		else nil
+end
+
+local function packageRow(package: PackagesHost.Package, open: boolean, noted: boolean): Row
+	return {
+		id = package.id,
+		name = package.name,
+		class = "Package",
+		depth = 1,
+		icon = ICON.package,
+		tint = UI.classTint.storage,
+		expanded = open,
+		detail = if package.update then `{package.version} → {package.update.version}` else nil,
+		aside = `{package.version} · {sourceLabel(package)}`,
+		badge = if noted then "problem" elseif package.update then "update" elseif package.editable then "editable" else nil,
+		rowName = `Package_{package.name}`,
+		package = true,
+	}
+end
+
+local function fileRow(package: PackagesHost.Package, file: PackagesHost.File, open: PackagesState.Open): Row
+	local id = PackagesView.fileRow(file)
+	local class = if file.depth == 0 and file.class == "Folder" then file.name else file.class
+	local aside = if file.off then tr("packages.labels.off")
+		elseif file.copy then tr("packages.labels.changed")
+		else nil
+	return {
+		id = id,
+		name = file.name,
+		class = class,
+		depth = 2 + file.depth,
+		icon = InsertCatalog.glyph(class, "class/folder"),
+		tint = InsertCatalog.tint(class),
+		expanded = if file.children then open[id] == true else nil,
+		dimmed = if file.off then true else nil,
+		detail = if file.native and not file.off and not file.copy then tr("packages.labels.native") else nil,
+		aside = aside,
+		badge = if file.off then "off" elseif file.copy then "changed" else nil,
+		rowName = `PackageFile_{package.name}/{file.path}`,
+		package = true,
+		copy = if file.copy then true else nil,
+	}
+end
+
+local function groupRow(package: PackagesHost.Package, id: number, name: string, icon: string, aside: string?, open: boolean?): Row
+	return {
+		id = id,
+		name = name,
+		class = "Group",
+		depth = 2,
+		icon = icon,
+		tint = UI.classTint.storage,
+		expanded = open,
+		aside = aside,
+		rowName = `PackageGroup_{package.name}_{name}`,
+		package = true,
+	}
+end
+
+local function packageRows(rows: { Row }, package: PackagesHost.Package, open: PackagesState.Open)
+	local groups = package.groups
+	if #package.scenes > 0 then
+		local names: { string } = {}
+		for _, scene in package.scenes do
+			table.insert(names, scene.name)
+		end
+		local opened = open[groups.scenes] == true
+		table.insert(rows, groupRow(package, groups.scenes, tr("packages.labels.scenes"), ICON.scenes, table.concat(names, " · "), opened))
+		if opened then
+			for _, scene in package.scenes do
+				table.insert(rows, {
+					id = scene.id,
+					name = scene.key,
+					class = "Scene",
+					depth = 3,
+					icon = ICON.scene,
+					tint = UI.classTint.world,
+					rowName = `PackageScene_{package.name}:{scene.key}`,
+					package = true,
+				})
+			end
+		end
+	end
+	local hiddenBelow: number? = nil
+	for _, file in package.files do
+		if hiddenBelow and file.depth > hiddenBelow then
+			continue
+		end
+		hiddenBelow = nil
+		local row = fileRow(package, file, open)
+		table.insert(rows, row)
+		if row.expanded == false then
+			hiddenBelow = file.depth
+		end
+	end
+	if #package.features > 0 then
+		local opened = open[groups.features] == true
+		table.insert(rows, groupRow(package, groups.features, tr("packages.labels.features"), ICON.features,
+			tostring(#package.features), opened))
+		if opened then
+			for _, feature in package.features do
+				table.insert(rows, {
+					id = feature.id,
+					name = feature.name,
+					class = "Feature",
+					depth = 3,
+					icon = ICON.feature,
+					tint = UI.classTint.value,
+					aside = if feature.on then tr("packages.labels.on") else tr("packages.labels.off"),
+					dimmed = not feature.on,
+					badge = if feature.on then nil else "off",
+					rowName = `PackageFeature_{feature.key}`,
+					package = true,
+				})
+			end
+		end
+	end
+	if isEditor(package) then
+		table.insert(rows, groupRow(package, groups.plugin, tr("packages.labels.studio_plugin"), ICON.plugin, nil, nil))
+	end
+end
+
+function PackagesView.tree(snapshot: PackagesState.Snapshot): Tree
+	local tree = snapshot.tree
+	local status = if tree then tree.status else nil
+	if not tree or (#tree.packages == 0 and not status and #tree.notes == 0) then
+		return { root = nil, rows = {} }
+	end
+	local open = snapshot.open
+	local rootOpen = open[tree.root] == true
+	local troubled = status ~= nil or #tree.notes > 0
+	local root: Row = {
+		id = tree.root,
+		name = tr("packages.labels.packages"),
+		class = "Packages",
+		depth = 0,
+		icon = ICON.root,
+		tint = UI.classTint.storage,
+		expanded = rootOpen,
+		detail = if status then tr("packages.labels.problem")
+			elseif #tree.notes > 0 then tr("packages.labels.notes", { count = #tree.notes })
+			else nil,
+		aside = if status or #tree.notes > 0 then nil else tostring(#tree.packages),
+		badge = if troubled then "problem" else nil,
+		rowName = "PackagesRoot",
+		package = true,
+	}
+	local rows: { Row } = {}
+	if rootOpen then
+		if status then
+			table.insert(rows, {
+				id = status.id,
+				name = status.title,
+				class = "PackagesStatus",
+				depth = 1,
+				icon = ICON.status,
+				tint = UI.tokens.color.danger,
+				detail = PackagesView.fixLabel(status) or "",
+				badge = "problem",
+				rowName = "PackagesStatus",
+				package = true,
+			})
+		end
+		local noted: { [number]: boolean } = {}
+		for _, note in tree.notes do
+			table.insert(rows, {
+				id = note.id,
+				name = note.title,
+				class = "PackagesNote",
+				depth = 1,
+				icon = ICON.note,
+				tint = UI.tokens.color.warning,
+				rowName = `PackagesNote_{note.kind}`,
+				package = true,
+			})
+			if note.package then
+				noted[note.package] = true
+			end
+		end
+		for _, package in tree.packages do
+			local opened = open[package.id] == true
+			table.insert(rows, packageRow(package, opened, noted[package.id] == true))
+			if opened then
+				packageRows(rows, package, open)
+			end
+		end
+	end
+	return { root = root, rows = rows }
+end
+
+function PackagesView.matches(snapshot: PackagesState.Snapshot, text: string): { Row }
+	local tree = snapshot.tree
+	if not tree or text == "" or string.find(text, "%a+:") then
+		return {}
+	end
+	local needle = string.lower(text)
+	local function holds(name: string): boolean
+		return string.find(string.lower(name), needle, 1, true) ~= nil
+	end
+	local found: { Row } = {}
+	for _, package in tree.packages do
+		if holds(package.name) then
+			local row = packageRow(package, false, false)
+			row.depth = 0
+			row.expanded = nil
+			table.insert(found, row)
+		end
+		for _, file in package.files do
+			if file.depth > 0 and holds(file.name) then
+				local row = fileRow(package, file, {})
+				row.depth = 0
+				row.expanded = nil
+				row.detail = package.name
+				table.insert(found, row)
+			end
+		end
+		for _, scene in package.scenes do
+			if holds(scene.key) then
+				table.insert(found, {
+					id = scene.id, name = scene.key, class = "Scene", depth = 0, icon = ICON.scene,
+					tint = UI.classTint.world, detail = package.name,
+					rowName = `PackageScene_{package.name}:{scene.key}`, package = true,
+				})
+			end
+		end
+	end
+	return found
+end
+
+function PackagesView.find(tree: PackagesHost.Tree?, id: number): Item?
+	if not tree then
+		return nil
+	end
+	if id == tree.root then
+		return { kind = "root" }
+	end
+	local status = tree.status
+	if status and status.id == id then
+		return { kind = "status", status = status }
+	end
+	for _, note in tree.notes do
+		if note.id == id then
+			return { kind = "note", note = note }
+		end
+	end
+	for _, package in tree.packages do
+		if package.id == id then
+			return { kind = "package", package = package }
+		end
+		local groups = package.groups
+		if id == groups.scenes then
+			return { kind = "group", package = package, group = "scenes" }
+		elseif id == groups.features then
+			return { kind = "group", package = package, group = "features" }
+		elseif id == groups.plugin then
+			return { kind = "group", package = package, group = "plugin" }
+		end
+		for _, scene in package.scenes do
+			if scene.id == id then
+				return { kind = "scene", package = package, scene = scene }
+			end
+		end
+		for _, feature in package.features do
+			if feature.id == id then
+				return { kind = "feature", package = package, feature = feature }
+			end
+		end
+		for _, file in package.files do
+			if PackagesView.fileRow(file) == id or file.id == id then
+				return { kind = "file", package = package, file = file }
+			end
+		end
+	end
+	return nil
+end
+
+function PackagesView.crumbs(tree: PackagesHost.Tree?, id: number): { { label: string, icon: string?, tint: Color? } }?
+	local item = PackagesView.find(tree, id)
+	if not item or item.kind ~= "file" then
+		return nil
+	end
+	local crumbs: { { label: string, icon: string?, tint: Color? } } = {
+		{ label = item.package.name, icon = ICON.package, tint = UI.classTint.storage },
+	}
+	local parts = string.split(item.file.path, "/")
+	for index, part in parts do
+		if index < #parts then
+			table.insert(crumbs, { label = part })
+		end
+	end
+	local class = item.file.class
+	table.insert(crumbs, { label = item.file.name, icon = InsertCatalog.glyph(class, "code"), tint = InsertCatalog.tint(class) })
+	return crumbs
+end
+
+local function switch(feature: PackagesHost.Feature, scope: "project" | "scene", label: string, on: boolean, doc: string?): Property
+	return { name = `Feature:{feature.key}:{scope}`, label = label, value = on, kind = "bool", readOnly = false, doc = doc }
+end
+
+local function switches(feature: PackagesHost.Feature, label: string?): { Property }
+	local rows: { Property } = {
+		switch(feature, "project", label or tr("packages.labels.on_for_project"), feature.project,
+			if feature.description ~= "" then feature.description else nil),
+	}
+	local scene = feature.scene
+	if scene ~= nil then
+		table.insert(rows, switch(feature, "scene", tr("packages.labels.on_in_scene"), scene))
+	end
+	return rows
+end
+
+function PackagesView.featureSwitch(name: string): (string?, ("project" | "scene")?)
+	local key, scope = string.match(name, "^Feature:(.+):(%a+)$")
+	if key and (scope == "project" or scope == "scene") then
+		return key, scope
+	end
+	return nil, nil
+end
+
+local function fact(name: string, label: string, value: string, doc: string?): Property
+	return { name = name, label = label, value = value, readOnly = true, doc = doc }
+end
+
+local function listed(items: { string }, none: string): string
+	return if #items == 0 then none else table.concat(items, ", ")
+end
+
+local function packageGroups(package: PackagesHost.Package): { Group }
+	local about: { Property } = {
+		fact("Name", tr("packages.labels.name"), package.name),
+		fact("Version", tr("packages.labels.version"), package.version),
+		fact("Source", tr("packages.labels.source"), package.origin),
+		fact("Languages", tr("packages.labels.languages"), listed(package.languages, "astra")),
+	}
+	if package.description ~= "" then
+		table.insert(about, fact("Description", tr("packages.labels.description"), package.description))
+	end
+	local groups: { Group } = {
+		{ name = tr("packages.labels.package"), properties = about },
+		{
+			name = tr("packages.labels.may"),
+			properties = {
+				fact("Permissions", tr("packages.labels.permissions"),
+					listed(package.permissions, tr("packages.labels.nothing_more"))),
+			},
+		},
+	}
+	if #package.features > 0 then
+		local features: { Property } = {}
+		for _, feature in package.features do
+			table.insert(features, switches(feature, feature.name)[1])
+		end
+		table.insert(groups, { name = tr("packages.labels.features"), properties = features })
+	end
+	local changed: { Property } = {}
+	for _, file in package.files do
+		if file.off then
+			table.insert(changed, fact(`Off_{file.path}`, file.path, tr("packages.labels.off")))
+		elseif file.copy and file.file then
+			table.insert(changed, fact(`Changed_{file.path}`, file.path, tr("packages.labels.changed")))
+		end
+	end
+	table.insert(groups, {
+		name = tr("packages.labels.this_project"),
+		properties = if #changed > 0 then changed else {
+			fact("Unchanged", tr("packages.labels.changes"), tr("packages.labels.unchanged")),
+		},
+	})
+	table.insert(groups, {
+		name = tr("packages.labels.dependencies"),
+		properties = {
+			fact("Needs", tr("packages.labels.needs"), listed(package.dependencies, tr("packages.labels.none"))),
+			fact("NeededBy", tr("packages.labels.needed_by"),
+				listed(package.neededBy, if package.direct then tr("packages.labels.this_project_only") else tr("packages.labels.none"))),
+		},
+	})
+	return groups
+end
+
+local function runsOn(side: string?): string
+	return if side == "server" then tr("editor.labels.runs_on_server")
+		elseif side == "client" then tr("editor.labels.runs_on_client")
+		else tr("editor.labels.runs_on_every_side")
+end
+
+local function fileGroups(package: PackagesHost.Package, file: PackagesHost.File): { Group }
+	local properties: { Property } = {
+		fact("Name", tr("packages.labels.name"), file.name),
+		fact("Package", tr("packages.labels.package"), `{package.name} {package.version}`),
+		fact("Path", tr("packages.labels.path"), file.file or file.path),
+	}
+	if file.class ~= "Folder" then
+		table.insert(properties, fact("RunsOn", tr("packages.labels.runs_on"), runsOn(file.side)))
+	end
+	local state = if file.off then tr("packages.labels.off_state")
+		elseif file.copy then tr("packages.labels.changed_state")
+		elseif file.native then tr("packages.labels.native_state", { native = file.native })
+		else tr("packages.labels.package_state")
+	local action = if file.copy then { id = "packages.compare", label = tr("packages.actions.compare") }
+		elseif not package.editable and file.file then { id = "packages.editCopy", label = tr("packages.actions.edit_copy") }
+		else nil
+	table.insert(properties, { name = "State", label = tr("packages.labels.state"), value = state, readOnly = true, action = action })
+	table.insert(properties, {
+		name = "Runs", label = tr("packages.labels.runs"),
+		value = if file.off then tr("packages.labels.off") else tr("packages.labels.on"), readOnly = true,
+		action = if file.off then { id = "packages.turnOn", label = tr("packages.actions.turn_on") }
+			else { id = "packages.turnOff", label = tr("packages.actions.turn_off") },
+	})
+	return { { name = tr("packages.labels.script"), properties = properties } }
+end
+
+local function statusFact(status: PackagesHost.Status): Property
+	local label = PackagesView.fixLabel(status)
+	return {
+		name = "Status",
+		label = tr("packages.labels.problem"),
+		value = status.text,
+		readOnly = true,
+		action = if label then { id = "packages.fix", label = label } else nil,
+	}
+end
+
+function PackagesView.properties(tree: PackagesHost.Tree?, id: number): Subject?
+	local item = PackagesView.find(tree, id)
+	if not item then
+		return nil
+	end
+	local tint = UI.classTint.storage
+	if item.kind == "root" then
+		local names: { string } = {}
+		for _, package in (if tree then tree.packages else {}) do
+			table.insert(names, `{package.name} {package.version}`)
+		end
+		local properties: { Property } = {
+			fact("Packages", tr("packages.labels.packages"), listed(names, tr("packages.labels.none"))),
+		}
+		local status = if tree then tree.status else nil
+		if status then
+			table.insert(properties, statusFact(status))
+		end
+		for index, note in (if tree then tree.notes else {}) do
+			table.insert(properties, fact(`Note{index}`, tr("packages.labels.note"), note.text))
+		end
+		return { icon = ICON.root, tint = tint, groups = { { name = tr("packages.labels.project"), properties = properties } } }
+	elseif item.kind == "status" then
+		return {
+			icon = ICON.status,
+			tint = UI.tokens.color.danger,
+			groups = { { name = tr("packages.labels.problem"), properties = { statusFact(item.status) } } },
+		}
+	elseif item.kind == "note" then
+		return {
+			icon = ICON.note,
+			tint = UI.tokens.color.warning,
+			groups = { { name = tr("packages.labels.note"), properties = { fact("Note", tr("packages.labels.note"), item.note.text) } } },
+		}
+	elseif item.kind == "package" or item.kind == "group" then
+		return { icon = ICON.package, tint = tint, groups = packageGroups(item.package) }
+	elseif item.kind == "scene" then
+		return {
+			icon = ICON.scene,
+			tint = UI.classTint.world,
+			groups = {
+				{
+					name = tr("packages.labels.scene"),
+					properties = {
+						{
+							name = "Name", label = tr("packages.labels.name"), value = item.scene.key, readOnly = true,
+							action = { id = "packages.openScene", label = tr("common.actions.open") },
+						},
+						{
+							name = "Package", label = tr("packages.labels.package"),
+							value = `{item.package.name} {item.package.version}`, readOnly = true,
+							action = if item.package.editable then nil
+								else { id = "packages.copyScene", label = tr("packages.actions.copy_scene") },
+						},
+						fact("Source", tr("packages.labels.instances_name"), `{item.package.name}:{item.scene.key}`),
+					},
+				},
+			},
+		}
+	elseif item.kind == "feature" then
+		local feature = item.feature
+		return {
+			icon = ICON.feature,
+			tint = UI.classTint.value,
+			groups = {
+				{
+					name = tr("packages.labels.feature"),
+					properties = {
+						fact("Name", tr("packages.labels.name"), feature.key),
+						fact("Description", tr("packages.labels.description"), feature.description),
+						fact("Slots", tr("packages.labels.slots"), listed(feature.slots, tr("packages.labels.none"))),
+					},
+				},
+				{
+					name = tr("packages.labels.switches"),
+					properties = (function(): { Property }
+						local rows = switches(feature)
+						table.insert(rows, fact("State", tr("packages.labels.state"),
+							if feature.on then tr("packages.labels.on_here") else feature.reason or tr("packages.labels.off")))
+						return rows
+					end)(),
+				},
+			},
+		}
+	elseif item.kind == "file" then
+		local class = if item.file.class == "Folder" and item.file.depth == 0 then item.file.name else item.file.class
+		return { icon = InsertCatalog.glyph(class, "class/folder"), tint = InsertCatalog.tint(class), groups = fileGroups(item.package, item.file) }
+	end
+	return nil
+end
+
+return table.freeze(PackagesView)

@@ -1,0 +1,171 @@
+--!strict
+
+local CoreScripts = game:GetService("EngineUI"):WaitForChild("CoreScripts")
+local UI = game:GetService("UI")
+local Time = game:GetService("Time")
+local VR = game:GetService("VR")
+
+local Runtime = require("@asterune/runtime")
+
+local Preferences = require(CoreScripts:WaitForChild("Preferences"))
+local VRPointer = require(script:WaitForChild("VRPointer"))
+
+local VRController = {}
+
+-- Controllers without a menu button use a long press on left B.
+local MENU_HOLD = 0.45
+
+local APPLY: { [string]: (value: Preferences.Value?) -> () } = {
+	vrLocomotion = function(value: Preferences.Value?)
+		VR.LocomotionMode = if value == "teleport" then Enum.VRLocomotion.Teleport else Enum.VRLocomotion.Smooth
+	end,
+	vrDirection = function(value: Preferences.Value?)
+		VR.MovementDirection = if value == "hand"
+			then Enum.VRMovementDirection.Hand
+			else Enum.VRMovementDirection.Head
+	end,
+	vrTurn = function(value: Preferences.Value?)
+		VR.TurnMode = if value == "smooth"
+			then Enum.VRTurnMode.Smooth
+			elseif value == "off" then Enum.VRTurnMode.Off
+			else Enum.VRTurnMode.Snap
+	end,
+	vrSnapAngle = function(value: Preferences.Value?)
+		VR.SnapTurnAngle = tonumber(value) or 30
+	end,
+	vrTurnSpeed = function(value: Preferences.Value?)
+		VR.SmoothTurnSpeed = tonumber(value) or 120
+	end,
+	vrVignette = function(value: Preferences.Value?)
+		VR.ComfortVignette = tonumber(value) or 0.5
+	end,
+	vrSeated = function(value: Preferences.Value?)
+		VR.Seated = value == true
+	end,
+	vrHand = function(value: Preferences.Value?)
+		VR.DominantHand = if value == "left" then Enum.UserTransform.LeftHand else Enum.UserTransform.RightHand
+	end,
+	vrLaser = function(value: Preferences.Value?)
+		VR.LaserPointer = if value == "dual"
+			then Enum.VRLaserPointerMode.DualPointer
+			elseif value == "off" then Enum.VRLaserPointerMode.Disabled
+			else Enum.VRLaserPointerMode.Pointer
+	end,
+	vrModels = function(value: Preferences.Value?)
+		VR.ControllerModelsVisible = value ~= false
+	end,
+}
+
+local function applyPreferences(scope: Runtime.Scope)
+	for key, apply in APPLY do
+		apply(Preferences.get(key))
+		Preferences.onChanged(scope, key, apply)
+	end
+end
+
+local DESKTOP_HUD = { "Topbar", "Chat", "PlayerList", "Version", "VersionTag" }
+
+local function hideDesktopHud(scope: Runtime.Scope, screen: Instance)
+	local function hide(item: Instance)
+		if not table.find(DESKTOP_HUD, item.Name) or not item:IsA("GuiObject") then
+			return
+		end
+		local gui = item
+		local wasVisible = gui.Visible
+		gui.Visible = false
+		scope:connect(gui:GetPropertyChangedSignal("Visible"), function()
+			if gui.Visible then
+				gui.Visible = false
+			end
+		end)
+		scope:add(function()
+			gui.Visible = wasVisible
+		end)
+	end
+	for _, item in screen:GetChildren() do
+		hide(item)
+	end
+	scope:connect(screen.ChildAdded, hide)
+end
+
+local function start(scope: Runtime.Scope, screen: Instance)
+	applyPreferences(scope)
+	hideDesktopHud(scope, screen)
+	local folder = Instance.new("Folder")
+	folder.Name = "VRChrome"
+	folder.Parent = world.CurrentCamera or world
+	scope:add(folder)
+
+	local pointers = {
+		VRPointer.new(VR.LeftHand, folder),
+		VRPointer.new(VR.RightHand, folder),
+	}
+	for _, item in pointers do
+		scope:add(item.destroy)
+	end
+
+	scope:connect(UI.MenuOpened, function()
+		VR:RecenterGuiPanel()
+	end)
+
+	local broken: { [string]: boolean } = {}
+	local function guarded(name: string, update: () -> ())
+		if broken[name] then
+			return
+		end
+		local ok, problem = pcall(update)
+		if not ok then
+			broken[name] = true
+			warn(`VR {name} stopped: {problem}`)
+		end
+	end
+
+	local menuHeldFor = 0
+	scope:connect(Time.Render, function(deltaTime: number)
+		if not VR.VREnabled then
+			return
+		end
+		local laser = VR.LaserPointer
+		for index, pointer in pointers do
+			local enabled = laser == Enum.VRLaserPointerMode.DualPointer
+				or (laser == Enum.VRLaserPointerMode.Pointer and (index == 2) == (VR.DominantHand == Enum.UserTransform.RightHand))
+			guarded(`pointer {index}`, function()
+				pointer.update(enabled)
+			end)
+		end
+
+		local left = VR.LeftHand
+		if left.Profile == "ValveIndex" and left:IsDown(Enum.VRButton.Secondary) then
+			menuHeldFor += deltaTime
+			if menuHeldFor >= MENU_HOLD and menuHeldFor - deltaTime < MENU_HOLD then
+				UI:SetMenuIsOpen(not UI.MenuIsOpen)
+				left:Vibrate(0.3, 0.04)
+			end
+		else
+			menuHeldFor = 0
+		end
+	end)
+end
+
+function VRController.start(parent: Instance)
+	local lifetime = Runtime.Scope.new("VR availability")
+	local session: Runtime.Scope? = nil
+	local function refresh()
+		local active = session
+		if VR.VREnabled and not active then
+			local scope = lifetime:child("VR controls")
+			session = scope
+			start(scope, parent)
+		elseif not VR.VREnabled and active then
+			active:close()
+			session = nil
+		end
+	end
+	lifetime:connect(parent.Destroying, function()
+		lifetime:close()
+	end)
+	lifetime:connect(VR:GetPropertyChangedSignal("VREnabled"), refresh)
+	refresh()
+end
+
+return table.freeze(VRController)

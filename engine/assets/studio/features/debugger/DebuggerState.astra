@@ -1,0 +1,290 @@
+--!strict
+
+local DebuggerHost = require("@studio-internal/host/generated/DebuggerHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Runtime = require("@asterune/runtime")
+
+local DebuggerState = {}
+
+export type Paused = DebuggerHost.Paused
+export type Value = DebuggerHost.Shown
+
+export type Tab = "variables" | "watch" | "console" | "stack" | "breakpoints"
+
+export type Evaluated = { read result: Value?, read error: string? }
+
+export type ConsoleEntry = {
+	read key: number,
+	read expression: string,
+	read result: Value?,
+	read error: string?,
+	read frame: string?,
+}
+
+export type Mark = {
+	read enabled: boolean,
+	read condition: string?,
+	read hitCount: number?,
+	read log: string?,
+	read landed: number?,
+}
+
+export type Editing = { read id: number, read line: number }
+
+export type FrameValues = {
+	read scopes: { DebuggerHost.Scope },
+	read children: { [number]: { DebuggerHost.Variable } },
+	read problems: { [number]: string },
+	read watches: { [number]: Evaluated },
+}
+
+export type State = {
+	read host: DebuggerHost.DebugState,
+	read revision: number,
+	read process: string?,
+	read frame: number,
+	read values: FrameValues,
+	read expanded: { [string]: boolean },
+	read console: { ConsoleEntry },
+	read consoleKey: number,
+	read history: { string },
+	read tab: Tab,
+	read editing: Editing?,
+}
+
+type Draft = {
+	host: DebuggerHost.DebugState,
+	revision: number,
+	process: string?,
+	frame: number,
+	values: FrameValues,
+	expanded: { [string]: boolean },
+	console: { ConsoleEntry },
+	consoleKey: number,
+	history: { string },
+	tab: Tab,
+	editing: Editing?,
+}
+
+export type Reader = {
+	read get: () -> State,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+	read current: () -> Paused?,
+	read pausedFor: (label: string?) -> Paused?,
+	read marks: (id: number) -> { [number]: Mark },
+}
+
+export type Slice = {
+	read reader: Reader,
+	read read: (host: DebuggerHost.DebugState) -> (),
+	read look: (process: string?, frame: number) -> (),
+	read setValues: (values: FrameValues) -> (),
+	read forget: () -> (),
+	read setTab: (tab: Tab) -> (),
+	read toggle: (key: string) -> boolean,
+	read loaded: (reference: number, rows: { DebuggerHost.Variable }, problem: string?) -> (),
+	read evaluated: (watches: { [number]: Evaluated }) -> (),
+	read logged: (entry: ConsoleEntry) -> (),
+	read clearConsole: () -> (),
+	read setEditing: (editing: Editing?) -> (),
+}
+
+local CONSOLE_LIMIT = 200
+
+local EMPTY_HOST: DebuggerHost.DebugState = table.freeze({
+	revision = 0,
+	enabled = true,
+	canPause = true,
+	exceptions = "uncaught",
+	watches = table.freeze({}),
+	breakpoints = table.freeze({}),
+	running = false,
+	debugging = false,
+	processes = table.freeze({}),
+	paused = table.freeze({}),
+	pausing = table.freeze({}),
+	native = nil,
+})
+DebuggerState.EMPTY_HOST = EMPTY_HOST
+
+local NO_VALUES: FrameValues = table.freeze({
+	scopes = table.freeze({}),
+	children = table.freeze({}),
+	problems = table.freeze({}),
+	watches = table.freeze({}),
+})
+
+local function marksOf(host: DebuggerHost.DebugState): { [number]: { [number]: Mark } }
+	local marks: { [number]: { [number]: Mark } } = {}
+	for _, breakpoint in host.breakpoints do
+		local id = breakpoint.id
+		if id then
+			local byLine = marks[id] or {}
+			marks[id] = byLine
+			byLine[breakpoint.line] = table.freeze({
+				enabled = breakpoint.enabled,
+				condition = breakpoint.condition,
+				hitCount = breakpoint.hitCount,
+				log = breakpoint.log,
+				landed = breakpoint.landed,
+			})
+		end
+	end
+	return marks
+end
+
+function DebuggerState.create(region: Invalidate.Region): Slice
+	local state: State = table.freeze({
+		host = EMPTY_HOST,
+		revision = -1,
+		process = nil,
+		frame = 0,
+		values = NO_VALUES,
+		expanded = table.freeze({ ["scope:Locals"] = true }),
+		console = table.freeze({}),
+		consoleKey = 0,
+		history = table.freeze({}),
+		tab = "variables",
+		editing = nil,
+	})
+	local marksFor = state.host
+	local marks = marksOf(state.host)
+
+	local function write(edit: (Draft) -> ())
+		local draft: Draft = {
+			host = state.host,
+			revision = state.revision,
+			process = state.process,
+			frame = state.frame,
+			values = state.values,
+			expanded = state.expanded,
+			console = state.console,
+			consoleKey = state.consoleKey,
+			history = state.history,
+			tab = state.tab,
+			editing = state.editing,
+		}
+		edit(draft)
+		state = table.freeze(draft)
+		region.mark()
+	end
+
+	local function pausedFor(label: string?): Paused?
+		for _, paused in state.host.paused do
+			if label == nil or paused.process == label then
+				return paused
+			end
+		end
+		return nil
+	end
+
+	local reader: Reader = table.freeze({
+		get = function(): State return state end,
+		subscribe = region.subscribe,
+		current = function(): Paused?
+			return pausedFor(state.process) or pausedFor(nil)
+		end,
+		pausedFor = pausedFor,
+		marks = function(id: number): { [number]: Mark }
+			if marksFor ~= state.host then
+				marksFor, marks = state.host, marksOf(state.host)
+			end
+			return marks[id] or {}
+		end,
+	})
+
+	return table.freeze({
+		reader = reader,
+		read = function(host: DebuggerHost.DebugState)
+			write(function(draft: Draft)
+				draft.host = host
+				draft.revision = host.revision
+			end)
+		end,
+		look = function(process: string?, frame: number)
+			write(function(draft: Draft)
+				draft.process = process
+				draft.frame = frame
+			end)
+		end,
+		setValues = function(values: FrameValues)
+			write(function(draft: Draft)
+				draft.values = table.freeze(values)
+			end)
+		end,
+		forget = function()
+			write(function(draft: Draft)
+				draft.values = NO_VALUES
+				draft.frame = 0
+			end)
+		end,
+		setTab = function(tab: Tab)
+			if state.tab ~= tab then
+				write(function(draft: Draft)
+					draft.tab = tab
+				end)
+			end
+		end,
+		toggle = function(key: string): boolean
+			local open = not state.expanded[key]
+			write(function(draft: Draft)
+				local expanded = table.clone(draft.expanded)
+				expanded[key] = if open then true else nil
+				draft.expanded = table.freeze(expanded)
+			end)
+			return open
+		end,
+		loaded = function(reference: number, rows: { DebuggerHost.Variable }, problem: string?)
+			write(function(draft: Draft)
+				local children = table.clone(draft.values.children)
+				local problems = table.clone(draft.values.problems)
+				children[reference] = rows
+				problems[reference] = problem
+				draft.values = table.freeze({
+					scopes = draft.values.scopes,
+					children = table.freeze(children),
+					problems = table.freeze(problems),
+					watches = draft.values.watches,
+				})
+			end)
+		end,
+		evaluated = function(watches: { [number]: Evaluated })
+			write(function(draft: Draft)
+				draft.values = table.freeze({
+					scopes = draft.values.scopes,
+					children = draft.values.children,
+					problems = draft.values.problems,
+					watches = table.freeze(watches),
+				})
+			end)
+		end,
+		logged = function(entry: ConsoleEntry)
+			write(function(draft: Draft)
+				local console = table.clone(draft.console)
+				table.insert(console, entry)
+				if #console > CONSOLE_LIMIT then
+					table.remove(console, 1)
+				end
+				draft.console = table.freeze(console)
+				draft.consoleKey = entry.key
+				if draft.history[#draft.history] ~= entry.expression then
+					local history = table.clone(draft.history)
+					table.insert(history, entry.expression)
+					draft.history = table.freeze(history)
+				end
+			end)
+		end,
+		clearConsole = function()
+			write(function(draft: Draft)
+				draft.console = table.freeze({})
+			end)
+		end,
+		setEditing = function(editing: Editing?)
+			write(function(draft: Draft)
+				draft.editing = editing
+			end)
+		end,
+	})
+end
+
+return table.freeze(DebuggerState)

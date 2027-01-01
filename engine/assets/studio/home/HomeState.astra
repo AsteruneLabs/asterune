@@ -1,0 +1,305 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local CoreUI = require("@asterune/ui")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local HomeDestination = require("./HomeDestination")
+local HomeError = require("./HomeError")
+
+export type Hint = CoreUI.TooltipHint
+export type ReportHint = (Hint?, Instance?) -> ()
+export type Page = "projects" | "learn" | "collaborate"
+export type Filter = "all" | "pinned" | "missing"
+
+export type Draft = {
+	read template: string,
+	read language: string,
+	read location: string,
+	read name: string,
+	read suggested: string,
+}
+
+export type ActiveCreate =
+	{ read kind: "editing", read draft: Draft, read destination: HomeDestination.Destination }
+	| { read kind: "creating", read draft: Draft, read destination: HomeDestination.Destination }
+	| { read kind: "failed", read draft: Draft, read destination: HomeDestination.Destination, read error: HomeError.HomeError }
+
+export type Create = { read kind: "closed" } | ActiveCreate
+
+export type Dialog =
+	{ read kind: "rename", read path: string, read project: string, read name: string, read issue: HomeError.HomeError? }
+	| { read kind: "duplicate", read path: string, read project: string, read name: string, read issue: HomeError.HomeError?, read destination: HomeDestination.Destination }
+
+export type SetupStep = "welcome" | "workflow" | "privacy"
+export type Setup =
+	{ read kind: "closed" }
+	| { read kind: "open", read step: SetupStep }
+	| { read kind: "celebrating", read step: SetupStep }
+
+export type Job = { read kind: "duplicating", read name: string, read from: string }
+
+export type Upgrade = {
+	read path: string,
+	read name: string,
+	read from: string,
+	read to: string,
+	read steps: { string },
+	read rust: boolean,
+	read committed: boolean,
+	read backupPath: string,
+	read backup: boolean,
+	read busy: boolean,
+	read problem: string?,
+}
+export type News = {
+	read version: string,
+	read notes: string?,
+	read notesUrl: string?,
+}
+export type Leaving = { read kind: "staying" } | { read kind: "opening", read path: string, read name: string }
+
+export type Message =
+	{ read kind: "localized", read id: string, read args: { [string]: string | number }? }
+	| { read kind: "literal", read text: string }
+	| { read kind: "failure", read error: HomeError.HomeError }
+
+export type Notice =
+	{ read kind: "banner", read tone: "danger" | "warning", read message: Message, read title: string? }
+	| { read kind: "toast", read tone: "success" | "info", read message: Message }
+
+export type Snapshot = {
+	read data: HomeHost.State,
+	read page: Page,
+	read query: string,
+	read filter: Filter,
+	read selected: string?,
+	read details: { read [string]: HomeHost.Details? },
+	read sizes: { read [string]: number? },
+	read notice: Notice?,
+	read create: Create,
+	read dialog: Dialog?,
+	read job: Job?,
+	read leaving: Leaving,
+	read searchFocus: number,
+	read setup: Setup,
+	read upgrade: Upgrade?,
+	read news: News?,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+	read find: (string?) -> HomeHost.RecentProject?,
+	read selected: () -> HomeHost.RecentProject?,
+	read isOpening: () -> boolean,
+}
+
+export type Slice = {
+	read reader: Reader,
+	read replace: (HomeHost.State) -> (),
+	read setPage: (Page) -> (),
+	read setQuery: (string) -> (),
+	read setFilter: (Filter) -> (),
+	read select: (string?) -> (),
+	read setDetails: (string, HomeHost.Details?) -> (),
+	read clearDetails: () -> (),
+	read setSize: (string, number) -> (),
+	read setNotice: (Notice?) -> (),
+	read setCreate: (Create) -> (),
+	read setDialog: (Dialog?) -> (),
+	read setJob: (Job?) -> (),
+	read setLeaving: (Leaving) -> (),
+	read focusSearch: () -> (),
+	read setSetup: (Setup) -> (),
+	read setUpgrade: (Upgrade?) -> (),
+	read setNews: (News?) -> (),
+}
+
+local HomeState = {}
+
+local FALLBACK: HomeHost.State = table.freeze({
+	version = "?",
+	build = table.freeze({ engine = "?", os = "?", arch = "", profile = "?" }),
+	now = 0,
+	directory = "",
+	recent = table.freeze({}),
+	view = table.freeze({ layout = "grid", sort = "recent" }),
+	templates = table.freeze({}),
+	look = table.freeze({
+		theme = "ink", accent = "violet", density = "default", corners = "default",
+		panels = "ruled", labels = "mono", bars = "glass", scale = 1,
+	}),
+	reduceMotion = false,
+	experiments = table.freeze({}),
+	newProject = false,
+	setup = table.freeze({
+		needed = false, language = "system", startup = "home", autosave = true, agents = true,
+		telemetry = 0, telemetryDisabled = false, updates = true, updatesFixed = false,
+	}),
+})
+
+function HomeState.create(region: Invalidate.Region): Slice
+	local data = FALLBACK
+	local page: Page = "projects"
+	local query = ""
+	local filter: Filter = "all"
+	local selected: string? = nil
+	local details: { [string]: HomeHost.Details? } = table.freeze({})
+	local sizes: { [string]: number? } = table.freeze({})
+	local notice: Notice? = nil
+	local create: Create = table.freeze({ kind = "closed" })
+	local dialog: Dialog? = nil
+	local job: Job? = nil
+	local leaving: Leaving = table.freeze({ kind = "staying" })
+	local searchFocus = 0
+	local setup: Setup = table.freeze({ kind = "closed" })
+	local upgrade: Upgrade? = nil
+	local news: News? = nil
+	local cached: Snapshot? = nil
+
+	local function get(): Snapshot
+		local previous = cached
+		if previous then
+			return previous
+		end
+		local snapshot: Snapshot = table.freeze({
+			data = data, page = page, query = query, filter = filter, selected = selected,
+			details = details, sizes = sizes, notice = notice, create = create,
+			dialog = dialog, job = job, leaving = leaving, searchFocus = searchFocus, setup = setup,
+			upgrade = upgrade, news = news,
+		})
+		cached = snapshot
+		return snapshot
+	end
+
+	local function changed()
+		cached = nil
+		region.mark()
+	end
+
+	local function find(path: string?): HomeHost.RecentProject?
+		for _, project in data.recent do
+			if project.path == path then
+				return project
+			end
+		end
+		return nil
+	end
+
+	return table.freeze({
+		reader = table.freeze({
+			get = get,
+			subscribe = region.subscribe,
+			find = find,
+			selected = function() return find(selected) end,
+			isOpening = function() return leaving.kind == "opening" end,
+		}),
+		replace = function(next: HomeHost.State)
+			if data ~= next then
+				data = next
+				changed()
+			end
+		end,
+		setPage = function(next: Page)
+			if page ~= next then
+				page = next
+				changed()
+			end
+		end,
+		setQuery = function(next: string)
+			if query ~= next then
+				query = next
+				changed()
+			end
+		end,
+		setFilter = function(next: Filter)
+			if filter ~= next then
+				filter = next
+				changed()
+			end
+		end,
+		select = function(next: string?)
+			if selected ~= next then
+				selected = next
+				changed()
+			end
+		end,
+		setNotice = function(next: Notice?)
+			if notice ~= next then
+				notice = next
+				changed()
+			end
+		end,
+		setCreate = function(next: Create)
+			if create ~= next then
+				create = next
+				changed()
+			end
+		end,
+		setDialog = function(next: Dialog?)
+			if dialog ~= next then
+				dialog = next
+				changed()
+			end
+		end,
+		setUpgrade = function(next: Upgrade?)
+			if upgrade ~= next then
+				upgrade = next
+				changed()
+			end
+		end,
+		setNews = function(next: News?)
+			if news ~= next then
+				news = next
+				changed()
+			end
+		end,
+		setJob = function(next: Job?)
+			if job ~= next then
+				job = next
+				changed()
+			end
+		end,
+		setLeaving = function(next: Leaving)
+			if leaving ~= next then
+				leaving = next
+				changed()
+			end
+		end,
+		setDetails = function(path: string, next: HomeHost.Details?)
+			if details[path] ~= next then
+				local copy = table.clone(details)
+				copy[path] = next
+				details = table.freeze(copy)
+				changed()
+			end
+		end,
+		clearDetails = function()
+			if next(details) ~= nil then
+				details = table.freeze({})
+				changed()
+			end
+		end,
+		setSize = function(path: string, bytes: number)
+			if sizes[path] ~= bytes then
+				local copy = table.clone(sizes)
+				copy[path] = bytes
+				sizes = table.freeze(copy)
+				changed()
+			end
+		end,
+		focusSearch = function()
+			searchFocus += 1
+			changed()
+		end,
+		setSetup = function(next: Setup)
+			if setup ~= next then
+				setup = next
+				changed()
+			end
+		end,
+	})
+end
+
+return table.freeze(HomeState)

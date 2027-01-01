@@ -1,0 +1,238 @@
+--!strict
+
+local ExplorerChoosing = require("./ExplorerChoosing")
+local ExplorerDrops = require("./ExplorerDrops")
+local ExplorerFilterMenu = require("./ExplorerFilterMenu")
+local ExplorerTypes = require("./ExplorerTypes")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local SceneSearch = require("./SceneSearch")
+local Runtime = require("@asterune/runtime")
+local Search = require("@studio-internal/ui/Search")
+local Selection = require("@studio-internal/features/selection/Selection")
+
+local Layer = Runtime.Layer
+
+
+local REVEAL_AT_MOST = 64
+local Explorer = {}
+
+type Row = ExplorerTypes.Row
+export type Open = ExplorerTypes.Open
+export type View = ExplorerTypes.View
+export type Parked = ExplorerTypes.Parked
+export type Payload = ExplorerTypes.Payload
+export type MenuEntry = ExplorerTypes.MenuEntry
+export type Shell = ExplorerTypes.Shell
+
+export type Requires = {
+	read selection: Selection.Service,
+	read region: Invalidate.Region,
+	read shell: Shell,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read view: () -> View,
+	read set: (ids: { Row }) -> (),
+	read first: () -> Row?,
+	read count: () -> number,
+	read selectRow: (id: Row, order: { Row }) -> (),
+	read selectComponent: (owner: Row, name: string) -> (),
+	read setComponentEnabled: (owner: Row, name: string, on: boolean) -> (),
+	read dropComponent: (id: Row, payload: Payload) -> (),
+	read dropAccepts: (id: Row, payload: Payload) -> boolean,
+	read drop: (id: Row, payload: Payload) -> (),
+	read reveal: (ids: { Row }, quiet: boolean?) -> (),
+	read toggleNode: (id: Row) -> (),
+	read activate: (id: Row) -> (),
+	read openSelected: () -> (),
+	read collapseAll: () -> (),
+	read search: (query: string) -> (),
+	read filter: (query: string) -> (),
+	read selectMatches: (query: string?) -> (),
+	read selectLike: (key: string, value: string) -> (),
+	read searchMenu: (anchor: Instance?) -> (),
+	read selectAll: () -> (),
+	read selectChildren: () -> (),
+	read park: () -> Parked,
+	read restore: (parked: Parked?) -> (),
+	read clearReveal: () -> (),
+	read revealRow: (id: Row) -> (),
+}
+
+local EMPTY_VIEW: View = table.freeze({
+	open = table.freeze({}),
+	query = "",
+	reveal = nil,
+})
+
+Explorer.layer = Layer.make("explorer", function(deps: Requires, _scope: Runtime.Scope): Runtime.Built<Service>
+	local shell = deps.shell
+	local view: View = EMPTY_VIEW
+
+	local function change(next: {
+		open: Open?,
+		query: string?,
+		reveal: Row | false | nil,
+	})
+		local wantedReveal = next.reveal
+		local reveal: Row? = if type(wantedReveal) == "number"
+			then wantedReveal
+			elseif wantedReveal == false then nil
+			else view.reveal
+		local made: View = table.freeze({
+			open = next.open or view.open,
+			query = next.query or view.query,
+			reveal = reveal,
+		})
+		if
+			made.open ~= view.open
+			or made.query ~= view.query
+			or made.reveal ~= view.reveal
+		then
+			view = made
+			deps.region.mark()
+		end
+	end
+
+	local choosing = ExplorerChoosing.create(shell, deps.selection, deps.notify, function()
+		change({ reveal = false })
+	end)
+	local drops = ExplorerDrops.create(shell)
+	local chosen, set = choosing.chosen, choosing.set
+
+	local function search(query: string)
+		change({ query = query })
+	end
+	local searchMenu = ExplorerFilterMenu.create(shell, function(): string return view.query end,
+		function(): number? return chosen()[1] end, search)
+
+	local function reveal(ids: { Row }, quiet: boolean?)
+		if #ids == 0 or (quiet and view.query ~= "") then
+			return
+		end
+		local open = view.open
+		local opened = false
+		local shown = if #ids > REVEAL_AT_MOST then table.move(ids, 1, REVEAL_AT_MOST, 1, {}) else ids
+		for _, id in shell.document.ancestors(shown) do
+			if not open[id] then
+				if not opened then
+					open = table.clone(open)
+					opened = true
+				end
+				open[id] = true
+			end
+		end
+		if not quiet then
+			set(ids)
+		end
+		change({ open = open, reveal = ids[1], query = "" })
+		if not quiet then
+			shell.revealPanel("Explorer")
+		end
+	end
+
+	local function toggleNode(id: Row)
+		local open = table.clone(view.open)
+		open[id] = not open[id]
+		change({ open = open })
+	end
+
+	local function openRow(id: Row): boolean
+		return shell.opens.sequence(id) or shell.opens.script(id)
+	end
+
+	local function chooseMatching(query: string)
+		local ids = SceneSearch.ids(Search.parse(query, SceneSearch.KEYS))
+		if #ids > 0 then
+			set(ids)
+		end
+	end
+
+	local service: Service = table.freeze({
+		view = function(): View
+			return view
+		end,
+		set = set,
+		first = function(): Row?
+			return chosen()[1]
+		end,
+		count = function(): number
+			return deps.selection.state.count()
+		end,
+		selectRow = choosing.selectRow,
+		selectComponent = choosing.selectComponent,
+		setComponentEnabled = function(owner: Row, name: string, on: boolean)
+			shell.document.command({ command = "setComponentEnabled", id = owner, name = name, on = on })
+		end,
+		dropComponent = drops.component,
+		dropAccepts = drops.accepts,
+		drop = drops.drop,
+		reveal = reveal,
+		toggleNode = toggleNode,
+		activate = function(id: Row)
+			if openRow(id) then
+				return
+			end
+			if #shell.document.children(id) > 0 then
+				toggleNode(id)
+			end
+		end,
+		openSelected = function()
+			local id = chosen()[1]
+			if id then
+				openRow(id)
+			end
+		end,
+		collapseAll = function()
+			change({ open = {} })
+		end,
+		search = search,
+		filter = function(query: string)
+			search(query)
+			shell.revealPanel("Explorer")
+		end,
+		selectMatches = function(query: string?)
+			chooseMatching(query or view.query)
+		end,
+		selectLike = function(key: string, value: string)
+			chooseMatching(Search.token(key, value))
+		end,
+		searchMenu = searchMenu,
+		selectAll = function()
+			set(shell.document.selectable())
+		end,
+		selectChildren = function()
+			local children: { Row } = {}
+			for _, id in chosen() do
+				for _, node in shell.document.children(id) do
+					table.insert(children, node.id)
+				end
+			end
+			if #children > 0 then
+				set(children)
+			end
+		end,
+		park = function(): Parked
+			return table.freeze({ open = view.open, query = view.query })
+		end,
+		restore = function(parked: Parked?)
+			change({
+				open = if parked then parked.open else {},
+				query = if parked then parked.query else "",
+				reveal = false,
+			})
+		end,
+		clearReveal = function()
+			change({ reveal = false })
+		end,
+		revealRow = function(id: Row)
+			change({ query = "", reveal = id })
+		end,
+	})
+
+	return { service = service }
+end)
+
+return table.freeze(Explorer)

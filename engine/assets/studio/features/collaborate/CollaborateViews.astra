@@ -1,0 +1,1251 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Collaborate = require("./Collaborate")
+local CollaborateLook = require("./CollaborateLook")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local SettingsKit = require("@studio-internal/features/settings/SettingsKit")
+local CollaboratePresence = require("./CollaboratePresence")
+local CollaborateTest = require("./CollaborateTest")
+
+local tr = UI.tr
+local t = UI.tokens
+
+local CollaborateViews = {}
+
+export type Props = {
+	read key: string?,
+	read collaborate: Collaborate.Service,
+	read state: Collaborate.State?,
+	read home: boolean?,
+	read presence: CollaboratePresence.Service?,
+	read test: CollaborateTest.Service?,
+}
+
+type Element = Astrux.Element
+type CollaborateMember = { read account: number, read name: string, read initials: string, read colour: string, read email: string?, read role: string, read lastSeenMs: number?, read me: boolean }
+
+local adminPart: (props: Props, state: Collaborate.State, server: Collaborate.Server, order: number) -> Element
+
+local ROLES = { "member", "admin" }
+
+function CollaborateViews.role(role: string): string
+	if role == "admin" then
+		return tr("collaborate.roles.admin")
+	end
+	return tr("collaborate.roles.member")
+end
+
+function CollaborateViews.roleBadge(key: string, order: number, role: string): Element
+	return CollaborateLook.badge(key, order, CollaborateViews.role(role), CollaborateLook.roleTone(role))
+end
+
+local function button(key: string, order: number, label: string, run: () -> (), kind: ("primary" | "secondary" | "ghost")?, disabled: boolean?, icon: string?): Element
+	return CollaborateLook.button(`Collaborate_{key}`, order, label, run, { kind = kind or "secondary", disabled = disabled, icon = icon })
+end
+
+local function actions(key: string, order: number, children: { Element? }): Element
+	return CollaborateLook.row(key, order, children, { name = `CollaborateRow_{key}`, wrap = true })
+end
+
+type FieldProps = {
+	read key: string,
+	read order: number,
+	read collaborate: Collaborate.Service,
+	read value: string,
+	read placeholder: string,
+	read icon: string?,
+	read store: (string) -> (),
+	read submit: ((string) -> ())?,
+}
+
+local Field = Astrux.component<<FieldProps>>("CollaborateViews.Field", function(self)
+	local ref = Astrux.ref<<GuiObject>>()
+	return function(props: FieldProps)
+		local boxName = `CollaborateBox_{props.key}`
+		props.collaborate.reads(props.key, function(): string?
+			local holder = ref.current
+			local box = if holder then holder:FindFirstChild(boxName, true) else nil
+			if box and box:IsA("TextBox") then
+				return box.Text
+			end
+			return nil
+		end)
+		return UI.Field({
+			key = props.key,
+			Name = `CollaborateField_{props.key}`,
+			LayoutOrder = props.order,
+			boxProps = { Name = boxName },
+			value = props.value,
+			placeholder = props.placeholder,
+			icon = props.icon,
+			commitOnBlur = true,
+			onBlur = props.store,
+			onSubmit = function(typed: string)
+				props.store(typed)
+				local submit = props.submit
+				if submit then
+					submit(typed)
+				end
+			end,
+			Size = UDim2.new(1, 0, 0, CollaborateLook.FIELD),
+			[Astrux.Ref] = ref,
+		})
+	end
+end)
+
+local function field(collaborate: Collaborate.Service, key: string, order: number, value: string, placeholder: string, store: (string) -> (), submit: ((string) -> ())?, icon: string?): Element
+	return Field({ key = key, order = order, collaborate = collaborate, value = value, placeholder = placeholder, store = store, submit = submit, icon = icon })
+end
+
+local function grown(key: string, order: number, child: Element): Element
+	return UI.Frame({
+		key = key,
+		LayoutOrder = order,
+		Grow = 1,
+		Size = UDim2.new(0, 0, 0, CollaborateLook.FIELD),
+		children = { child },
+	})
+end
+
+local function attempt(collaborate: Collaborate.Service, work: () -> string?)
+	local problem = work()
+	if problem or collaborate.drafts().problem then
+		collaborate.setDraft(function(next)
+			next.problem = problem
+		end)
+	end
+end
+
+function CollaborateViews.doing(presence: CollaboratePresence.Person?): string?
+	if not presence then
+		return nil
+	end
+	local parts: { string } = {}
+	if presence.scene and presence.scene ~= "" then
+		table.insert(parts, presence.scene)
+	end
+	if presence.tool and presence.tool ~= "" then
+		table.insert(parts, presence.tool)
+	end
+	if presence.activity and presence.activity ~= "" then
+		table.insert(parts, presence.activity)
+	end
+	if presence.away then
+		table.insert(parts, tr("collaborate.presence.away"))
+	end
+	return if #parts > 0 then table.concat(parts, " · ") else nil
+end
+
+local function presenceOf(props: Props, id: number): CollaboratePresence.Person?
+	if props.presence then
+		for _, other in props.presence.people() do
+			if other.id == id then
+				return other
+			end
+		end
+	end
+	return nil
+end
+
+function CollaborateViews.person(props: Props, order: number, who: Collaborate.Person): Element
+	local anchor = Astrux.ref<<GuiObject>>()
+	local presence = presenceOf(props, who.id)
+	local away = presence ~= nil and presence.away
+	local tags: { Element? } = {}
+	if who.role == "admin" then
+		tags[#tags + 1] = CollaborateViews.roleBadge("role", 1, who.role)
+	end
+	if who.me then
+		tags[#tags + 1] = CollaborateLook.badge("you", 2, tr("collaborate.labels.you"), "neutral")
+	end
+	if who.agent then
+		tags[#tags + 1] = CollaborateLook.badge("agent", 3, tr("collaborate.labels.agent"), "info")
+	end
+	return CollaborateLook.item(`person-{who.id}`, order, who.name, {
+		name = `CollaboratePerson_{who.id}`,
+		lead = CollaborateLook.face("face", 1, who.name, who.colour, 26, { dot = if away then "away" else "here", away = away }),
+		tags = tags,
+		detail = CollaborateViews.doing(presence),
+		lit = props.collaborate.picked() == who.id,
+		tail = if who.me
+			then nil
+			else {
+				CollaborateLook.glyph("CollaboratePersonMenu", 1, "more", who.name, function()
+					props.collaborate.openPersonMenu(who.id, anchor.current)
+				end, { ref = anchor }),
+			},
+	})
+end
+
+local function clashCard(collaborate: Collaborate.Service, order: number, clash: Collaborate.Clash): Element
+	local what = if clash.field ~= "" then `{clash.subject} · {clash.field}` else clash.subject
+	local detail = if clash.kind == "deleted"
+		then tr("collaborate.clashes.deleted", { who = clash.by })
+		else tr("collaborate.clashes.changed", { who = clash.by, mine = clash.mine or "—", theirs = clash.theirs or "—" })
+	return CollaborateLook.card(`clash-{clash.index}`, order, {
+		CollaborateLook.text("what", 1, what, "name"),
+		CollaborateLook.text("detail", 2, detail, "muted"),
+		actions("choices", 3, {
+			button("mine", 1, tr("collaborate.actions.keep_mine"), function()
+				attempt(collaborate, function()
+					return collaborate.resolve({ clash.index }, true)
+				end)
+			end, "primary"),
+			button("theirs", 2, tr("collaborate.actions.keep_theirs"), function()
+				attempt(collaborate, function()
+					return collaborate.resolve({ clash.index }, false)
+				end)
+			end),
+		}),
+	}, { name = `CollaborateClash_{clash.index}` })
+end
+
+function CollaborateViews.linkNotice(collaborate: Collaborate.Service, live: Collaborate.Live, order: number): Element?
+	if live.status == "live" and not live.readOnly then
+		return nil
+	end
+	local quiet = live.readOnly ~= nil or live.status == "connecting"
+	local words = Collaborate.pill(live)
+	if live.reason and live.reason ~= "" and live.status ~= "live" then
+		words = `{words} · {live.reason}`
+	end
+	return CollaborateLook.notice("link", order, words, if quiet then "info" else "warning", {
+		name = "CollaborateLinkNotice",
+		icon = if live.readOnly then "eye" elseif live.status == "connecting" then "sync" else "cloud-slash",
+		actions = if live.status ~= "live"
+			then {
+				button("reconnect", 1, tr("collaborate.actions.reconnect"), function()
+					attempt(collaborate, collaborate.reconnect)
+				end, "secondary", nil, "sync"),
+			}
+			else nil,
+	})
+end
+
+function CollaborateViews.clashes(collaborate: Collaborate.Service, live: Collaborate.Live, order: number): Element?
+	if #live.clashes == 0 then
+		return nil
+	end
+	local function all(): { number }
+		local out = {}
+		for _, clash in live.clashes do
+			table.insert(out, clash.index)
+		end
+		return out
+	end
+	local rows: { Element? } = {
+		CollaborateLook.text("explain", 1, tr("collaborate.clashes.explain", { count = #live.clashes }), "muted"),
+		actions("all", 2, {
+			button("all-mine", 1, tr("collaborate.actions.keep_all_mine"), function()
+				attempt(collaborate, function()
+					return collaborate.resolve(all(), true)
+				end)
+			end),
+			button("all-theirs", 2, tr("collaborate.actions.keep_all_theirs"), function()
+				attempt(collaborate, function()
+					return collaborate.resolve(all(), false)
+				end)
+			end, "ghost"),
+		}),
+	}
+	for index, clash in live.clashes do
+		rows[#rows + 1] = clashCard(collaborate, 2 + index, clash)
+	end
+	return CollaborateLook.section("clashes", order, tr("collaborate.labels.clashes"), rows, {
+		tail = tr("collaborate.clashes.count", { count = #live.clashes }),
+	})
+end
+
+function CollaborateViews.invite(collaborate: Collaborate.Service, state: Collaborate.State, order: number): Element
+	local drafts = collaborate.drafts()
+	local row: { Element? } = {}
+	if collaborate.admin() then
+		local roles = {}
+		for _, role in ROLES do
+			table.insert(roles, { id = role, label = CollaborateViews.role(role) })
+		end
+		row[#row + 1] = UI.Select({
+			key = "role",
+			hostProps = { Name = "Collaborate_inviteRole", LayoutOrder = 1, Size = UDim2.fromOffset(104, CollaborateLook.BUTTON) },
+			items = roles,
+			value = drafts.role,
+			width = 104,
+			onChange = function(role: string)
+				collaborate.setDraft(function(next)
+					next.role = role
+				end)
+			end,
+		})
+	end
+	local link = state.inviteLink
+	row[#row + 1] = UI.Frame({
+		key = "make",
+		LayoutOrder = 2,
+		Grow = 1,
+		Size = UDim2.fromOffset(0, CollaborateLook.BUTTON),
+		children = {
+			CollaborateLook.button("Collaborate_make", 1, if link then tr("collaborate.actions.new_invite") else tr("collaborate.actions.make_invite"), function()
+				attempt(collaborate, function()
+					return collaborate.invite(if collaborate.admin() then collaborate.drafts().role else "member", nil)
+				end)
+			end, { kind = if link then "secondary" else "primary", icon = "link", width = -1, disabled = Collaborate.busy(state, "invite") }),
+		},
+	})
+	local children: { Element? } = {
+		CollaborateLook.row("make", 1, row, { name = "CollaborateRow_make", gap = 6 }),
+	}
+	if link then
+		children[#children + 1] = CollaborateLook.row("link", 2, {
+			grown("url", 1, UI.Field({
+				key = "url",
+				Name = "Collaborate_link",
+				value = link,
+				mono = true,
+				icon = "link",
+				Size = UDim2.fromScale(1, 1),
+			})),
+			CollaborateLook.glyph("Collaborate_copy", 2, "copy", tr("common.actions.copy"), function()
+				collaborate.copy(link)
+			end, { size = CollaborateLook.FIELD }),
+		}, { gap = 4 })
+		children[#children + 1] = CollaborateLook.text("expires", 3, tr("collaborate.invite.explain"), "meta")
+	end
+	return CollaborateLook.column("invite", order, children, { gap = 6 })
+end
+
+local function shareSection(props: Props, state: Collaborate.State, order: number): Element
+	local collaborate = props.collaborate
+	local drafts = collaborate.drafts()
+	local signedIn: { string } = {}
+	for _, server in state.servers do
+		if server.account then
+			table.insert(signedIn, server.url)
+		end
+	end
+	local server = drafts.shareServer or signedIn[1]
+	local children: { Element? } = {
+		CollaborateLook.row("head", 1, {
+			CollaborateLook.well("glyph", 1, "shared", t.color.accentText, 32),
+			CollaborateLook.column("words", 2, {
+				CollaborateLook.text("title", 1, tr("collaborate.share.title"), "title"),
+				CollaborateLook.text("explain", 2, tr("collaborate.share.explain"), "muted"),
+			}, { grow = true, gap = 2 }),
+		}, { gap = 10 }),
+	}
+	if #signedIn == 0 then
+		children[#children + 1] = CollaborateLook.notice("none", 2, tr("collaborate.share.sign_in_first"), "info")
+	else
+		children[#children + 1] = UI.Select({
+			key = "server",
+			hostProps = { Name = "Collaborate_shareServer", LayoutOrder = 2 },
+			items = signedIn,
+			value = server,
+			onChange = function(url: string)
+				collaborate.setDraft(function(next)
+					next.shareServer = url
+				end)
+			end,
+		})
+		children[#children + 1] = field(collaborate, "shareName", 3, drafts.shareName, tr("collaborate.share.name"), function(name: string)
+			collaborate.setDraft(function(next)
+				next.shareName = name
+			end)
+		end)
+		children[#children + 1] = CollaborateLook.text("trust", 4, tr("collaborate.share.trust"), "meta")
+		children[#children + 1] = actions("go", 5, {
+			button("share", 1, tr("collaborate.actions.share"), function()
+				if server then
+					attempt(collaborate, function()
+						return collaborate.share(server, collaborate.typed("shareName", collaborate.drafts().shareName))
+					end)
+				end
+			end, "primary", Collaborate.busy(state, "share") or server == nil, "shared"),
+		})
+	end
+	return CollaborateLook.card("share", order, children, { name = "CollaborateSection_share", gap = 10, pad = 12 })
+end
+
+local function serverCard(props: Props, state: Collaborate.State, server: Collaborate.Server, order: number): Element
+	local collaborate = props.collaborate
+	local account = server.account
+	local rows: { Element? } = {
+		CollaborateLook.item("head", 1, server.name or server.url, {
+			name = "CollaborateServerHead",
+			lead = CollaborateLook.well("glyph", 1, "server", if account then t.color.accentText else nil),
+			detail = if server.name then server.url else nil,
+			tags = if account then nil else { CollaborateLook.badge("out", 1, tr("collaborate.labels.signed_out"), "neutral") },
+			tail = {
+				CollaborateLook.glyph("Collaborate_forget", 1, "trash", tr("collaborate.actions.forget_server"), function()
+					attempt(collaborate, function()
+						return collaborate.forgetServer(server.url)
+					end)
+				end),
+			},
+		}),
+	}
+	if account then
+		rows[#rows + 1] = CollaborateLook.item("account", 2, tr("collaborate.labels.signed_in_as", { name = account.name }), {
+			name = "CollaborateRow_account",
+			lead = CollaborateLook.face("face", 1, account.name, account.colour, 26),
+			tail = {
+				CollaborateLook.glyph("Collaborate_refresh", 1, "sync", tr("collaborate.actions.refresh"), function()
+					attempt(collaborate, function()
+						return collaborate.refreshProjects(server.url)
+					end)
+				end),
+				CollaborateLook.glyph("Collaborate_linkDevice", 2, "devices", tr("collaborate.actions.link_device"), function()
+					attempt(collaborate, function()
+						return collaborate.linkDevice(server.url)
+					end)
+				end, { disabled = Collaborate.busy(state, "linkDevice") }),
+				CollaborateLook.glyph("Collaborate_signOut", 3, "sign-out", tr("collaborate.actions.sign_out"), function()
+					attempt(collaborate, function()
+						return collaborate.signOut(server.url)
+					end)
+				end),
+			},
+		})
+		local code = state.deviceCode
+		if code and code.server == server.url then
+			local minutes = math.max(1, math.floor((code.expiresMs - os.time() * 1000) / 60000))
+			rows[#rows + 1] = UI.Frame({
+				key = "code",
+				Name = "CollaborateDeviceCode",
+				LayoutOrder = 3,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.inset({ x = CollaborateLook.CARD_PAD, y = 8 }),
+					CollaborateLook.notice("deviceCode", 1, tr("collaborate.join.device_code_shown", { code = code.code, minutes = minutes }), "accent", {
+						name = "Collaborate_deviceCode",
+						icon = "devices",
+					}),
+				},
+			})
+		end
+		for index, project in server.projects do
+			rows[#rows + 1] = CollaborateLook.item(`project-{project.slug}`, 10 + index, project.name, {
+				name = `CollaborateProject_{project.slug}`,
+				lead = CollaborateLook.well("glyph", 1, "folder"),
+				tail = {
+					button("open", 1, tr("collaborate.actions.open_project"), function()
+						attempt(collaborate, function()
+							return collaborate.clone(server.url, project.slug)
+						end)
+					end, "primary", Collaborate.busy(state, "clone")),
+				},
+			})
+		end
+		if #server.projects == 0 then
+			rows[#rows + 1] = CollaborateLook.item("noProjects", 10, tr("collaborate.labels.no_projects"), {
+				lead = CollaborateLook.well("glyph", 1, "folder"),
+				titleInk = t.color.textMuted,
+			})
+		end
+		if account.role == "admin" then
+			rows[#rows + 1] = adminPart(props, state, server, 200)
+		end
+	else
+		local key = `deviceCode-{server.url}`
+		local signIns: { Element? } = {}
+		for index, provider in server.providers do
+			signIns[#signIns + 1] = button(`signIn-{provider.id}`, index, tr("collaborate.actions.sign_in_with", { provider = provider.label }), function()
+				attempt(collaborate, function()
+					return collaborate.signIn(server.url, provider.id)
+				end)
+			end, "primary", Collaborate.busy(state, "signIn"))
+		end
+		local body: { Element? } = {
+			UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+			UI.inset({ x = CollaborateLook.CARD_PAD, top = 4, bottom = 10 }),
+			CollaborateLook.text("signedOut", 1, if #server.providers == 0
+				then tr("collaborate.labels.signed_out_invite")
+				else tr("collaborate.labels.signed_out_how"), "muted"),
+		}
+		if #signIns > 0 then
+			body[#body + 1] = actions("signIn", 2, signIns)
+		end
+		body[#body + 1] = CollaborateLook.row("code", 3, {
+			grown("field", 1, field(collaborate, key, 1, collaborate.drafts().deviceCode, tr("collaborate.join.device_code"), function(code: string)
+				collaborate.setDraft(function(next)
+					next.deviceCode = code
+				end)
+			end, function(code: string)
+				attempt(collaborate, function()
+					return collaborate.claimDevice(server.url, code)
+				end)
+			end, "devices")),
+			button("claim", 2, tr("collaborate.actions.sign_in_with_code"), function()
+				attempt(collaborate, function()
+					return collaborate.claimDevice(server.url, collaborate.typed(key, collaborate.drafts().deviceCode))
+				end)
+			end, "secondary", Collaborate.busy(state, "signIn")),
+		}, { gap = 6, wrap = true })
+		rows[#rows + 1] = UI.Frame({
+			key = "signIn",
+			Name = "CollaborateServerSignIn",
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = body,
+		})
+	end
+	return CollaborateLook.list(server.url, order, rows, { name = "CollaborateServer" })
+end
+
+local function memberRow(props: Props, server: Collaborate.Server, order: number, member: CollaborateMember): Element
+	local collaborate = props.collaborate
+	local anchor = Astrux.ref<<GuiObject>>()
+	local detail = member.email
+	if member.lastSeenMs then
+		local seen = tr("collaborate.admin.seen", { when = CollaborateLook.when(member.lastSeenMs, os.time() * 1000) })
+		detail = if detail then `{detail} · {seen}` else seen
+	end
+	local tags: { Element? } = { CollaborateViews.roleBadge("role", 1, member.role) }
+	if member.me then
+		tags[#tags + 1] = CollaborateLook.badge("you", 2, tr("collaborate.labels.you"), "neutral")
+	end
+	return CollaborateLook.item(`member-{member.account}`, order, member.name, {
+		name = `CollaborateMember_{member.account}`,
+		lead = CollaborateLook.face("face", 1, member.name, member.colour, 24),
+		tags = tags,
+		detail = detail,
+		tail = if member.me
+			then nil
+			else {
+				CollaborateLook.glyph(`CollaborateMemberMenu_{member.account}`, 1, "more", member.name, function()
+					local other = if member.role == "admin" then "member" else "admin"
+					collaborate.showMenu({
+						{
+							id = "member-role",
+							label = if other == "admin" then tr("collaborate.admin.make_admin") else tr("collaborate.admin.make_member"),
+							icon = if other == "admin" then "crown" else "person",
+							run = function()
+								attempt(collaborate, function()
+									return collaborate.setRole(server.url, member.account, other)
+								end)
+							end,
+						},
+						{ id = "member-sep" },
+						{
+							id = "member-remove",
+							label = tr("collaborate.admin.remove"),
+							icon = "trash",
+							run = function()
+								attempt(collaborate, function()
+									return collaborate.removeMember(server.url, member.account)
+								end)
+							end,
+						},
+					}, anchor.current)
+				end, { ref = anchor }),
+			},
+	})
+end
+
+function adminPart(props: Props, state: Collaborate.State, server: Collaborate.Server, order: number): Element
+	local collaborate = props.collaborate
+	local rows: { Element? } = {
+		UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+		UI.inset({ x = CollaborateLook.CARD_PAD, top = 6, bottom = 10 }),
+		CollaborateLook.caption("membersHead", 1, tr("collaborate.admin.members"), tostring(#server.members)),
+	}
+	local members: { Element? } = {}
+	for index, member in server.members do
+		members[#members + 1] = memberRow(props, server, index, member)
+	end
+	rows[#rows + 1] = CollaborateLook.list("members", 2, members, { name = "CollaborateMembers" })
+	local invites: { Element? } = {}
+	for index, invite in server.invites do
+		local bits = { CollaborateViews.role(invite.role) }
+		if invite.project then
+			table.insert(bits, invite.project)
+		end
+		table.insert(bits, tr("collaborate.admin.uses_left", { count = invite.usesLeft }))
+		if invite.expiresMs then
+			table.insert(bits, tr("collaborate.admin.expires", { when = CollaborateLook.when(invite.expiresMs, os.time() * 1000) }))
+		end
+		invites[#invites + 1] = CollaborateLook.item(`invite-{invite.id}`, index, invite.note or invite.createdBy or tr("collaborate.admin.invite"), {
+			name = `CollaborateInviteRow_{invite.id}`,
+			lead = CollaborateLook.well("glyph", 1, "link", nil, 24),
+			detail = table.concat(bits, " · "),
+			tail = {
+				CollaborateLook.glyph(`CollaborateRevoke_{invite.id}`, 1, "trash", tr("collaborate.admin.revoke"), function()
+					attempt(collaborate, function()
+						return collaborate.revokeInvite(server.url, invite.id)
+					end)
+				end),
+			},
+		})
+	end
+	rows[#rows + 1] = CollaborateLook.caption("invitesHead", 3, tr("collaborate.admin.invites"), if #server.invites > 0 then tostring(#server.invites) else nil)
+	if #invites > 0 then
+		rows[#rows + 1] = CollaborateLook.list("invites", 4, invites, { name = "CollaborateInvites" })
+	end
+	rows[#rows + 1] = actions("inviteServer", 5, {
+		button(`inviteMember-{server.url}`, 1, tr("collaborate.admin.invite_member"), function()
+			attempt(collaborate, function()
+				return collaborate.invite("member", server.url)
+			end)
+		end, "secondary", Collaborate.busy(state, "invite"), "person-add"),
+		button(`inviteAdmin-{server.url}`, 2, tr("collaborate.admin.invite_admin"), function()
+			attempt(collaborate, function()
+				return collaborate.invite("admin", server.url)
+			end)
+		end, "ghost", Collaborate.busy(state, "invite"), "crown"),
+	})
+	return UI.Frame({
+		key = "admin",
+		Name = "CollaborateServerAdmin",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		children = rows,
+	})
+end
+
+local function lockSection(props: Props, live: Collaborate.Live, order: number): Element
+	local collaborate = props.collaborate
+	local locked = live.locked
+	return CollaborateLook.section("lock", order, tr("collaborate.admin.this_project"), {
+		CollaborateLook.card("card", 1, {
+			CollaborateLook.item("lock", 1, if locked then tr("collaborate.admin.locked") else tr("collaborate.admin.unlocked"), {
+				name = "CollaborateLock",
+				lead = CollaborateLook.well("glyph", 1, "lock", if locked then t.color.warning else nil, 24),
+				detail = locked or tr("collaborate.admin.lock_how"),
+				tail = {
+					button("lockToggle", 1, if locked then tr("collaborate.admin.unlock") else tr("collaborate.admin.lock"), function()
+						attempt(collaborate, function()
+							return collaborate.lock(if locked then nil else tr("collaborate.admin.lock_reason"))
+						end)
+					end, if locked then "primary" else "secondary"),
+				},
+			}),
+		}, { pad = 2 }),
+	})
+end
+
+local function joinSection(props: Props, state: Collaborate.State, order: number, bare: boolean?): Element
+	local collaborate = props.collaborate
+	local drafts = collaborate.drafts()
+	local children: { Element? } = {
+		if bare then nil else CollaborateLook.row("paste", 1, {
+			grown("field", 1, field(collaborate, "invite", 1, drafts.invite, tr("collaborate.join.paste_link"), function(link: string)
+				collaborate.setDraft(function(next)
+					next.invite = link
+				end)
+			end, function(link: string)
+				attempt(collaborate, function()
+					return collaborate.inspectInvite(link)
+				end)
+			end, "link")),
+			button("look", 2, tr("collaborate.actions.look_at_invite"), function()
+				attempt(collaborate, function()
+					return collaborate.inspectInvite(collaborate.typed("invite", collaborate.drafts().invite))
+				end)
+			end, "secondary", Collaborate.busy(state, "invite")),
+		}, { gap = 6 }),
+	}
+	local invite = state.invite
+	if invite then
+		local what = invite.project or invite.serverName
+		local about: { Element? } = {
+			CollaborateLook.row("about", 1, {
+				CollaborateLook.well("glyph", 1, "person-add", t.color.accentText, 32),
+				CollaborateLook.column("words", 2, {
+					CollaborateLook.text("what", 1, what, "title"),
+					CollaborateLook.text("server", 2, tr("collaborate.join.invited", {
+						what = what,
+						server = invite.serverName,
+						role = CollaborateViews.role(invite.role or ""),
+					}), "muted"),
+				}, { grow = true }),
+			}, { gap = 10 }),
+		}
+		if invite.signedIn then
+			about[#about + 1] = actions("accept", 4, {
+				button("join", 1, tr("collaborate.actions.join"), function()
+					attempt(collaborate, function()
+						return collaborate.acceptInvite(nil, nil)
+					end)
+				end, "primary", Collaborate.busy(state, "join")),
+				button("dismiss", 2, tr("common.actions.cancel"), function()
+					attempt(collaborate, collaborate.dismissInvite)
+				end, "ghost"),
+			})
+		elseif invite.needsProvider or #invite.providers > 0 then
+			local choices: { Element? } = {}
+			for index, provider in invite.providers do
+				choices[#choices + 1] = button(`with-{provider.id}`, index, tr("collaborate.actions.sign_in_with", { provider = provider.label }), function()
+					attempt(collaborate, function()
+						return collaborate.acceptInvite(nil, provider.id)
+					end)
+				end, "primary", Collaborate.busy(state, "signIn"))
+			end
+			about[#about + 1] = actions("providers", 4, choices)
+		else
+			about[#about + 1] = field(collaborate, "name", 4, drafts.name, tr("collaborate.join.your_name"), function(name: string)
+				collaborate.setDraft(function(next)
+					next.name = name
+				end)
+			end, function(name: string)
+				attempt(collaborate, function()
+					return collaborate.acceptInvite(name, nil)
+				end)
+			end, "person")
+			about[#about + 1] = actions("accept", 5, {
+				button("join", 1, tr("collaborate.actions.join"), function()
+					attempt(collaborate, function()
+						return collaborate.acceptInvite(collaborate.typed("name", collaborate.drafts().name), nil)
+					end)
+				end, "primary", Collaborate.busy(state, "signIn")),
+				button("dismiss", 2, tr("common.actions.cancel"), function()
+					attempt(collaborate, collaborate.dismissInvite)
+				end, "ghost"),
+			})
+		end
+		children[#children + 1] = CollaborateLook.card("invite", 2, about, { name = "CollaborateInvite", gap = 10, lit = true })
+	end
+	return CollaborateLook.section("join", order, tr("collaborate.join.title"), children)
+end
+
+local function addServerSection(props: Props, order: number): Element
+	local collaborate = props.collaborate
+	local drafts = collaborate.drafts()
+	return CollaborateLook.section("add", order, tr("collaborate.actions.add_server"), {
+		CollaborateLook.row("add", 1, {
+			grown("field", 1, field(collaborate, "server", 1, drafts.server, "https://collaborate.example.com", function(url: string)
+				collaborate.setDraft(function(next)
+					next.server = url
+				end)
+			end, function(url: string)
+				attempt(collaborate, function()
+					return collaborate.addServer(url)
+				end)
+			end, "server")),
+			button("add", 2, tr("common.actions.add"), function()
+				attempt(collaborate, function()
+					return collaborate.addServer(collaborate.typed("server", collaborate.drafts().server))
+				end)
+			end, "secondary", nil, "plus"),
+		}, { gap = 6 }),
+	})
+end
+
+function CollaborateViews.sections(props: Props): { Element }
+	local state = props.state
+	local collaborate = props.collaborate
+	local out: { Element } = {}
+	if not state then
+		out[#out + 1] = CollaborateLook.empty("loading", 1, "sync", tr("collaborate.status.connecting"))
+		return out
+	end
+	local problem = collaborate.drafts().problem or state.problem
+	if problem then
+		out[#out + 1] = CollaborateLook.notice("problem", 1, problem, "warning", {
+			name = "CollaborateProblem",
+			actions = {
+				button("dismissProblem", 1, tr("collaborate.actions.dismiss"), function()
+					collaborate.setDraft(function(next)
+						next.problem = nil
+					end)
+					local _ = collaborate.dismiss()
+				end, "ghost"),
+			},
+		})
+	end
+	if state.canShare and not props.home then
+		out[#out + 1] = shareSection(props, state, 20)
+	end
+	local servers: { Element? } = {}
+	for index, server in state.servers do
+		servers[#servers + 1] = serverCard(props, state, server, index)
+	end
+	if #state.servers == 0 then
+		servers[#servers + 1] = CollaborateLook.empty("noServers", 1, "server", tr("collaborate.labels.no_servers_title"), tr("collaborate.labels.no_servers"))
+	end
+	out[#out + 1] = CollaborateLook.section("servers", 30, tr("collaborate.labels.servers"), servers, {
+		tail = if #state.servers > 0 then tostring(#state.servers) else nil,
+	})
+	out[#out + 1] = joinSection(props, state, 40)
+	out[#out + 1] = addServerSection(props, 50)
+	local live = state.live
+	if live and not props.home and live.role == "admin" then
+		out[#out + 1] = lockSection(props, live, 60)
+	end
+	return out
+end
+
+function CollaborateViews.flyoutSections(props: Props): { Element }
+	local state = props.state
+	local collaborate = props.collaborate
+	local out: { Element } = {}
+	if not state then
+		out[1] = CollaborateLook.empty("loading", 1, "sync", tr("collaborate.status.connecting"))
+		return out
+	end
+	local problem = collaborate.drafts().problem or state.problem
+	if problem then
+		out[#out + 1] = CollaborateLook.notice("problem", 1, problem, "warning", {
+			name = "CollaborateProblem",
+			actions = {
+				button("dismissProblem", 1, tr("collaborate.actions.dismiss"), function()
+					collaborate.setDraft(function(next)
+						next.problem = nil
+					end)
+					local _ = collaborate.dismiss()
+				end, "ghost"),
+			},
+		})
+	end
+	if state.canShare then
+		out[#out + 1] = shareSection(props, state, 10)
+	end
+	out[#out + 1] = joinSection(props, state, 20)
+	out[#out + 1] = CollaborateLook.button("Collaborate_manageServers", 30, tr("collaborate.labels.manage_servers"), function()
+		collaborate.flyout(nil)
+		collaborate.openSettings()
+	end, { kind = "ghost", icon = "server", width = -1 })
+	return out
+end
+
+local MEMBERS = 8
+
+local function serverEntries(props: Props, state: Collaborate.State, server: Collaborate.Server): { MenuEntry.Entry }
+	local collaborate = props.collaborate
+	local entries: { MenuEntry.Entry } = {}
+	if server.account then
+		table.insert(entries, {
+			id = "server-refresh",
+			label = tr("collaborate.actions.refresh"),
+			icon = "sync",
+			run = function()
+				attempt(collaborate, function()
+					return collaborate.refreshProjects(server.url)
+				end)
+			end,
+		})
+		table.insert(entries, {
+			id = "server-link",
+			label = tr("collaborate.actions.link_device"),
+			icon = "devices",
+			disabled = Collaborate.busy(state, "linkDevice"),
+			run = function()
+				attempt(collaborate, function()
+					return collaborate.linkDevice(server.url)
+				end)
+			end,
+		})
+		table.insert(entries, {
+			id = "server-sign-out",
+			label = tr("collaborate.actions.sign_out"),
+			icon = "sign-out",
+			run = function()
+				attempt(collaborate, function()
+					return collaborate.signOut(server.url)
+				end)
+			end,
+		})
+		table.insert(entries, MenuEntry.separator("server-rule"))
+	end
+	table.insert(entries, {
+		id = "server-forget",
+		label = tr("collaborate.actions.forget_server"),
+		icon = "trash",
+		tint = t.color.danger,
+		run = function()
+			attempt(collaborate, function()
+				return collaborate.forgetServer(server.url)
+			end)
+		end,
+	})
+	return entries
+end
+
+local function serverSettings(props: Props, state: Collaborate.State, server: Collaborate.Server, order: number): { Element? }
+	local collaborate = props.collaborate
+	local account = server.account
+	local live = state.live
+	local anchor = Astrux.ref<<GuiObject>>()
+	local rows: { Element? } = {}
+	local detail = if account
+		then tr("collaborate.settings.signed_in_role", { name = account.name, role = CollaborateViews.role(account.role) })
+		else tr("collaborate.labels.signed_out")
+	rows[#rows + 1] = CollaborateLook.item("head", 1, server.name or server.url, {
+		name = "CollaborateServerHead",
+		lead = if account then CollaborateLook.face("face", 1, account.name, account.colour, 28) else CollaborateLook.well("glyph", 1, "server", nil, 28),
+		detail = if server.name then `{detail} · {server.url}` else detail,
+		tail = {
+			CollaborateLook.glyph(`CollaborateServerMenu_{order}`, 1, "more", tr("collaborate.settings.server_actions", { server = server.name or server.url }), function()
+				collaborate.showMenu(serverEntries(props, state, server), anchor.current)
+			end, { ref = anchor }),
+		},
+	})
+	local code = state.deviceCode
+	if account and code and code.server == server.url then
+		local minutes = math.max(1, math.floor((code.expiresMs - os.time() * 1000) / 60000))
+		rows[#rows + 1] = CollaborateLook.notice("deviceCode", 2, tr("collaborate.join.device_code_shown", { code = code.code, minutes = minutes }), "accent", {
+			name = "Collaborate_deviceCode",
+			icon = "devices",
+		})
+	end
+	if account then
+		for index, project in server.projects do
+			local here = live ~= nil and live.server == server.url and (live.project == project.slug or live.project == project.name)
+			rows[#rows + 1] = CollaborateLook.item(`project-{project.slug}`, 10 + index, project.name, {
+				name = `CollaborateProject_{project.slug}`,
+				lead = CollaborateLook.well("glyph", 1, "folder", if here then t.color.accentText else nil, 24),
+				tags = if here then { CollaborateLook.badge("here", 1, tr("collaborate.settings.open_now"), "brand") } else nil,
+				tail = if here
+					then nil
+					else {
+						button("open", 1, tr("collaborate.actions.open_project"), function()
+							attempt(collaborate, function()
+								return collaborate.clone(server.url, project.slug)
+							end)
+						end, "secondary", Collaborate.busy(state, "clone")),
+					},
+			})
+		end
+	else
+		local key = `deviceCode-{server.url}`
+		local signIns: { Element? } = {}
+		for index, provider in server.providers do
+			signIns[#signIns + 1] = button(`signIn-{provider.id}`, index, tr("collaborate.actions.sign_in_with", { provider = provider.label }), function()
+				attempt(collaborate, function()
+					return collaborate.signIn(server.url, provider.id)
+				end)
+			end, "primary", Collaborate.busy(state, "signIn"))
+		end
+		local body: { Element? } = {
+			UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+			UI.inset({ x = CollaborateLook.CARD_PAD, top = 2, bottom = 10 }),
+			CollaborateLook.text("signedOut", 1, if #server.providers == 0
+				then tr("collaborate.labels.signed_out_invite")
+				else tr("collaborate.labels.signed_out_how"), "muted"),
+		}
+		if #signIns > 0 then
+			body[#body + 1] = actions("signIn", 2, signIns)
+		end
+		body[#body + 1] = CollaborateLook.row("code", 3, {
+			grown("field", 1, field(collaborate, key, 1, collaborate.drafts().deviceCode, tr("collaborate.join.device_code"), function(typed: string)
+				collaborate.setDraft(function(next)
+					next.deviceCode = typed
+				end)
+			end, function(typed: string)
+				attempt(collaborate, function()
+					return collaborate.claimDevice(server.url, typed)
+				end)
+			end, "devices")),
+			button("claim", 2, tr("collaborate.actions.sign_in_with_code"), function()
+				attempt(collaborate, function()
+					return collaborate.claimDevice(server.url, collaborate.typed(key, collaborate.drafts().deviceCode))
+				end)
+			end, "secondary", Collaborate.busy(state, "signIn")),
+		}, { gap = 6, wrap = true })
+		rows[#rows + 1] = UI.Frame({
+			key = "signIn",
+			Name = "CollaborateServerSignIn",
+			LayoutOrder = 3,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = body,
+		})
+	end
+	return rows
+end
+
+local function peopleSettings(props: Props, state: Collaborate.State, server: Collaborate.Server, order: number): { Element? }
+	local collaborate = props.collaborate
+	local drafts = collaborate.drafts()
+	local inviteAnchor = Astrux.ref<<GuiObject>>()
+	local out: { Element? } = {}
+	local caption = if #state.servers > 1
+		then tr("collaborate.settings.people_on", { server = server.name or server.url })
+		else tr("collaborate.admin.members")
+	out[#out + 1] = SettingsKit.caption(`people-{order}`, caption, order, {
+		UI.Frame({
+			key = "invite",
+			Size = UDim2.fromOffset(0, CollaborateLook.BUTTON),
+			AutomaticSize = Enum.AutomaticSize.X,
+			[Astrux.Ref] = inviteAnchor,
+			children = {
+		CollaborateLook.button(`Collaborate_invite-{order}`, 1, tr("collaborate.settings.invite"), function()
+			collaborate.showMenu({
+				{
+					id = "invite-member",
+					label = tr("collaborate.admin.invite_member"),
+					icon = "person-add",
+					run = function()
+						attempt(collaborate, function()
+							return collaborate.invite("member", server.url)
+						end)
+					end,
+				},
+				{
+					id = "invite-admin",
+					label = tr("collaborate.admin.invite_admin"),
+					icon = "crown",
+					run = function()
+						attempt(collaborate, function()
+							return collaborate.invite("admin", server.url)
+						end)
+					end,
+				},
+			}, inviteAnchor.current)
+		end, { kind = "ghost", icon = "person-add", disabled = Collaborate.busy(state, "invite") }),
+			},
+		}),
+	})
+	local rows: { Element? } = {}
+	if #server.members > MEMBERS then
+		rows[#rows + 1] = UI.Frame({
+			key = "search",
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = {
+				UI.inset({ x = CollaborateLook.CARD_PAD, top = 8, bottom = 4 }),
+				UI.Field({
+					key = "query",
+					Name = "CollaborateMemberSearch",
+					boxProps = { Name = "CollaborateMemberSearchBox" },
+					value = drafts.memberQuery,
+					placeholder = tr("collaborate.settings.find_member", { count = #server.members }),
+					icon = "search",
+					onChange = function(typed: string)
+						collaborate.setDraft(function(next)
+							next.memberQuery = typed
+						end)
+					end,
+					Size = UDim2.new(1, 0, 0, CollaborateLook.FIELD),
+				}),
+			},
+		})
+	end
+	local query = string.lower(drafts.memberQuery)
+	local matching: { CollaborateMember } = {}
+	for _, member in server.members do
+		local words = string.lower(`{member.name} {member.email or ""}`)
+		if query == "" or string.find(words, query, 1, true) then
+			table.insert(matching, member)
+		end
+	end
+	local shown = if drafts.allMembers or query ~= "" then #matching else math.min(#matching, MEMBERS)
+	for index = 1, shown do
+		rows[#rows + 1] = memberRow(props, server, 10 + index, matching[index])
+	end
+	if #matching == 0 then
+		rows[#rows + 1] = CollaborateLook.item("none", 10, tr("collaborate.settings.no_member", { query = drafts.memberQuery }), {
+			lead = CollaborateLook.well("glyph", 1, "search", nil, 24),
+			titleInk = t.color.textMuted,
+		})
+	end
+	if shown < #matching then
+		rows[#rows + 1] = CollaborateLook.item("all", 500, tr("collaborate.settings.show_all", { count = #matching }), {
+			name = "CollaborateMembersAll",
+			lead = CollaborateLook.well("glyph", 1, "chevron-down", nil, 24),
+			titleInk = t.color.accentText,
+			run = function()
+				collaborate.setDraft(function(next)
+					next.allMembers = true
+				end)
+			end,
+		})
+	end
+	local invitesOpen = drafts.invitesOpen[server.url] == true
+	if #server.invites > 0 then
+		rows[#rows + 1] = CollaborateLook.item("invites", 600, tr("collaborate.settings.open_invites", { count = #server.invites }), {
+			name = "CollaborateInvitesFold",
+			lead = CollaborateLook.well("glyph", 1, "link", nil, 24),
+			detail = tr("collaborate.settings.open_invites_how"),
+			tail = { UI.Icon({ key = "fold", name = if invitesOpen then "chevron-up" else "chevron-down", color = t.color.textMuted, LayoutOrder = 1, Size = UDim2.fromOffset(14, 14) }) },
+			run = function()
+				collaborate.setDraft(function(next)
+					local open = table.clone(next.invitesOpen)
+					open[server.url] = not invitesOpen
+					next.invitesOpen = open
+				end)
+			end,
+		})
+		if invitesOpen then
+			for index, invite in server.invites do
+				local bits = { CollaborateViews.role(invite.role) }
+				if invite.project then
+					table.insert(bits, invite.project)
+				end
+				table.insert(bits, tr("collaborate.admin.uses_left", { count = invite.usesLeft }))
+				if invite.expiresMs then
+					table.insert(bits, tr("collaborate.admin.expires", { when = CollaborateLook.when(invite.expiresMs, os.time() * 1000) }))
+				end
+				rows[#rows + 1] = CollaborateLook.item(`invite-{invite.id}`, 600 + index, invite.note or invite.createdBy or tr("collaborate.admin.invite"), {
+					name = `CollaborateInviteRow_{invite.id}`,
+					lead = UI.Frame({ key = "indent", LayoutOrder = 1, Size = UDim2.fromOffset(24, 1) }),
+					detail = table.concat(bits, " · "),
+					tail = {
+						CollaborateLook.glyph(`CollaborateRevoke_{invite.id}`, 1, "trash", tr("collaborate.admin.revoke"), function()
+							attempt(collaborate, function()
+								return collaborate.revokeInvite(server.url, invite.id)
+							end)
+						end),
+					},
+				})
+			end
+		end
+	end
+	out[#out + 1] = SettingsKit.card(`peopleCard-{order}`, order + 1, rows, { Name = "CollaborateMembers" })
+	return out
+end
+
+function CollaborateViews.settings(props: Props): { header: { title: string?, caption: string?, icon: string? }, body: { Element? } }
+	local state = props.state
+	local collaborate = props.collaborate
+	local body: { Element? } = {}
+	local function add(element: Element?)
+		if element then
+			body[#body + 1] = element
+		end
+	end
+	if not state then
+		add(CollaborateLook.empty("loading", 1, "sync", tr("collaborate.status.connecting")))
+	else
+		local problem = collaborate.drafts().problem or state.problem
+		if problem then
+			add(CollaborateLook.notice("problem", 1, problem, "warning", {
+				name = "CollaborateProblem",
+				actions = {
+					button("dismissProblem", 1, tr("collaborate.actions.dismiss"), function()
+						collaborate.setDraft(function(next)
+							next.problem = nil
+						end)
+						local _ = collaborate.dismiss()
+					end, "ghost"),
+				},
+			}))
+		end
+		local live = state.live
+		if live then
+			local rows: { Element? } = {
+				CollaborateLook.item("project", 1, live.project, {
+					name = "CollaborateProjectHere",
+					lead = CollaborateLook.well("glyph", 1, "shared", t.color.accentText, 28),
+					detail = `{Collaborate.pill(live)} · {live.server}`,
+				}),
+			}
+			if live.role == "admin" then
+				local locked = live.locked
+				rows[#rows + 1] = CollaborateLook.item("lock", 2, tr("collaborate.settings.lock"), {
+					name = "CollaborateLock",
+					lead = CollaborateLook.well("glyph", 1, "lock", if locked then t.color.warning else nil, 28),
+					detail = if locked then locked else tr("collaborate.admin.lock_how"),
+					tail = {
+						UI.Switch({
+							key = "switch",
+							Name = "CollaborateLockSwitch",
+							AccessibleName = tr("collaborate.settings.lock"),
+							on = locked ~= nil,
+							onChange = function(on: boolean)
+								attempt(collaborate, function()
+									return collaborate.lock(if on then tr("collaborate.admin.lock_reason") else nil)
+								end)
+							end,
+						}),
+					},
+				})
+			end
+			add(SettingsKit.caption("projectHead", tr("collaborate.admin.this_project"), 10))
+			add(SettingsKit.card("projectCard", 11, rows, { Name = "CollaborateThisProject" }))
+		elseif state.canShare then
+			add(shareSection(props, state, 10))
+		end
+		add(SettingsKit.caption("serversHead", tr("collaborate.labels.servers"), 20, if #state.servers > 1 then tostring(#state.servers) else nil))
+		if #state.servers == 0 then
+			add(SettingsKit.card("noServers", 21, {
+				CollaborateLook.empty("noServers", 1, "server", tr("collaborate.labels.no_servers_title"), tr("collaborate.labels.no_servers")),
+			}))
+		end
+		for index, server in state.servers do
+			add(SettingsKit.card(`server-{index}`, 20 + index, serverSettings(props, state, server, index), { Name = "CollaborateServer" }))
+		end
+		for index, server in state.servers do
+			if server.account and server.account.role == "admin" then
+				for _, element in peopleSettings(props, state, server, 100 + index * 2) do
+					add(element)
+				end
+			end
+		end
+		local drafts = collaborate.drafts()
+		local join: { Element? } = {
+			UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+			UI.inset({ x = CollaborateLook.CARD_PAD, y = 10 }),
+			CollaborateLook.row("paste", 1, {
+				grown("field", 1, field(collaborate, "invite", 1, drafts.invite, tr("collaborate.join.paste_link"), function(link: string)
+					collaborate.setDraft(function(next)
+						next.invite = link
+					end)
+				end, function(link: string)
+					attempt(collaborate, function()
+						return collaborate.inspectInvite(link)
+					end)
+				end, "link")),
+				button("look", 2, tr("collaborate.actions.look_at_invite"), function()
+					attempt(collaborate, function()
+						return collaborate.inspectInvite(collaborate.typed("invite", collaborate.drafts().invite))
+					end)
+				end, "secondary", Collaborate.busy(state, "invite")),
+			}, { gap = 6 }),
+			CollaborateLook.row("add", 2, {
+				grown("field", 1, field(collaborate, "server", 1, drafts.server, tr("collaborate.settings.server_address"), function(url: string)
+					collaborate.setDraft(function(next)
+						next.server = url
+					end)
+				end, function(url: string)
+					attempt(collaborate, function()
+						return collaborate.addServer(url)
+					end)
+				end, "server")),
+				button("add", 2, tr("collaborate.actions.add_server"), function()
+					attempt(collaborate, function()
+						return collaborate.addServer(collaborate.typed("server", collaborate.drafts().server))
+					end)
+				end, "secondary", nil, "plus"),
+			}, { gap = 6 }),
+		}
+		add(SettingsKit.caption("joinHead", tr("collaborate.settings.join_or_add"), 300))
+		add(SettingsKit.card("joinCard", 301, {
+			UI.Frame({
+				key = "join",
+				Name = "CollaborateJoin",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = join,
+			}),
+		}))
+		if state.invite then
+			add(joinSection(props, state, 302, true))
+		end
+	end
+	return {
+		header = { title = tr("collaborate.labels.collaborate"), caption = tr("collaborate.labels.settings_caption"), icon = "people" },
+		body = {
+			UI.Frame({
+				key = "collaborate",
+				Name = "CollaborateSettings",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.stack({ flow = "column", gap = t.space.sm, align = "stretch" }),
+					table.unpack(body),
+				},
+			}),
+		},
+	}
+end
+
+CollaborateViews.Column = Astrux.view<<Props>>("CollaborateViews.Column", function(props: Props)
+	return CollaborateLook.page(props.key, CollaborateViews.sections(props), { name = "CollaborateColumn", gap = t.space.lg })
+end)
+
+return table.freeze(CollaborateViews)

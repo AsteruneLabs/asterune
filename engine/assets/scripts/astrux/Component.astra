@@ -1,0 +1,211 @@
+--!strict
+
+
+local Runtime = require("@asterune/runtime")
+local Elements = require("./Element")
+
+type Child = Elements.Child
+type Element = Elements.Element
+type Fiber = Elements.Fiber
+
+export type Cell<T> = {
+	read get: () -> T,
+	read set: (value: T) -> (),
+	read update: (change: (T) -> T) -> (),
+}
+export type Self<P> = {
+	read scope: Runtime.Scope,
+	read state: <T>(initial: T) -> Cell<T>,
+	read props: () -> P,
+	read afterDraw: (run: () -> ()) -> (),
+	read watch: <T>(read: (P) -> T, run: (value: T, scope: Runtime.Scope) -> ()) -> (),
+	read use: <T>(store: Runtime.Store<T>) -> () -> T,
+}
+export type Options<P> = {
+	read equal: ((P, P) -> boolean)?,
+}
+
+local Component = {}
+local WEAK_KEYS = { __mode = "k" }
+
+local function keyOf(props: unknown): unknown
+	if type(props) == "table" then
+		return props.key
+	end
+	return nil
+end
+
+local function makeCell<T>(initial: T, invalidate: () -> ()): Cell<T>
+	local value = initial
+	local function set(next: T)
+		if next ~= value then
+			value = next
+			invalidate()
+		end
+	end
+	return table.freeze({
+		get = function(): T
+			return value
+		end,
+		set = set,
+		update = function(change: (T) -> T)
+			set(change(value))
+		end,
+	})
+end
+
+function Component.component<P>(name: string, setup: (Self<P>) -> (P) -> Child, options: Options<P>?): (P) -> Element
+	local identity = { name = name }
+	local equal = if options then options.equal else nil
+	local renders: { [Fiber]: ((P) -> Child)? } = {}
+	local latest: { [Fiber]: { value: P }? } = {}
+	local scopes: { [Fiber]: Runtime.Scope? } = {}
+	setmetatable(renders, WEAK_KEYS)
+	setmetatable(latest, WEAK_KEYS)
+	setmetatable(scopes, WEAK_KEYS)
+
+	local function drop(fiber: Fiber)
+		local scope = scopes[fiber]
+		scopes[fiber] = nil
+		renders[fiber] = nil
+		latest[fiber] = nil
+		if scope then
+			scope:close()
+		end
+	end
+
+	local function start(fiber: Fiber, held: { value: P }): (P) -> Child
+		local scope = Runtime.Scope.new(name)
+		scopes[fiber] = scope
+		local callbacks: { (P) -> () } = {}
+		local function invalidate()
+			fiber.scheduler.invalidate(fiber)
+		end
+
+		local self: Self<P> = table.freeze({
+			scope = scope,
+			state = function<T>(initial: T): Cell<T>
+				return makeCell(initial, invalidate)
+			end,
+			props = function(): P
+				return held.value
+			end,
+			afterDraw = function(run: () -> ())
+				table.insert(callbacks, function(_: P)
+					run()
+				end)
+			end,
+			watch = function<T>(read: (P) -> T, run: (T, Runtime.Scope) -> ())
+				local previous: T? = nil
+				local watching: Runtime.Scope? = nil
+				table.insert(callbacks, function(props: P)
+					local value = read(props)
+					local prior = watching
+					if prior and previous == value then
+						return
+					end
+					if prior then
+						prior:close()
+					end
+					local current = scope:child("watch")
+					previous = value
+					watching = current
+					local ok, problem: unknown = pcall(run, value, current)
+					if not ok then
+						current:close()
+						watching = nil
+						error(tostring(problem), 0)
+					end
+				end)
+			end,
+			use = function<T>(store: Runtime.Store<T>): () -> T
+				scope:add(store.subscribe(function(_: T)
+					invalidate()
+				end))
+				return store.get
+			end,
+		})
+		local render: ((P) -> Child)? = nil
+		local ok, problem: unknown = pcall(function()
+			render = setup(self)
+		end)
+		if not ok then
+			drop(fiber)
+			error(tostring(problem), 0)
+		end
+		local draw = assert(render, "Astrux setup did not return a render function")
+		return function(props: P): Child
+			local child = draw(props)
+			if #callbacks > 0 then
+				fiber.scheduler.afterCommit(function()
+					for _, callback in callbacks do
+						if fiber.dead or fiber.scheduler.stopped then
+							break
+						end
+						callback(props)
+					end
+				end)
+			end
+			return child
+		end
+	end
+
+	return function(props: P): Element
+		local function draw(fiber: Fiber): Child
+			local held = latest[fiber]
+			if held then
+				held.value = props
+			else
+				held = { value = props }
+				latest[fiber] = held
+			end
+			local render = renders[fiber]
+			if render then
+				return render(props)
+			end
+			local started = start(fiber, held)
+			renders[fiber] = started
+			return started(props)
+		end
+
+		local same: ((Fiber) -> boolean)? = nil
+		if equal then
+			local compare = equal
+			same = function(fiber: Fiber): boolean
+				local held = latest[fiber]
+				if held and compare(held.value, props) then
+					held.value = props
+					return true
+				end
+				return false
+			end
+		end
+
+		return {
+			kind = "element",
+			variant = "component",
+			type = identity,
+			key = keyOf(props),
+			draw = draw,
+			same = same,
+			drop = drop,
+		}
+	end
+end
+
+function Component.view<P>(name: string, render: (P) -> Child): (P) -> Element
+	local identity = { name = name }
+	return function(props: P): Element
+		return {
+			kind = "element",
+			variant = "component",
+			type = identity,
+			key = keyOf(props),
+			draw = function(_: Fiber): Child
+				return render(props)
+			end,
+		}
+	end
+end
+
+return table.freeze(Component)

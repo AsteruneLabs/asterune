@@ -1,0 +1,206 @@
+--!strict
+
+local Gesture = require("@studio-internal/features/gesture/Gesture")
+local Marquee = require("@studio-internal/features/viewport/Marquee")
+local Runtime = require("@asterune/runtime")
+
+type Held = { ctrl: boolean, shift: boolean, alt: boolean }
+
+type Recorded = {
+	held: Held,
+	referencePick: boolean,
+	selection: { number },
+	pluginTakes: boolean,
+	plugin: { string },
+	terrain: { string },
+	curveTakes: boolean,
+	curve: { string },
+	marquees: { Marquee.Box | false },
+	selected: { { number } },
+}
+
+local function launch(): (Recorded, Gesture.Service, Runtime.Scope)
+	local r: Recorded = {
+		held = { ctrl = false, shift = false, alt = false },
+		referencePick = false,
+		selection = {},
+		pluginTakes = false,
+		plugin = {},
+		terrain = {},
+		curveTakes = false,
+		curve = {},
+		marquees = {},
+		selected = {},
+	}
+	local scope = Runtime.Scope.new("gesture feature")
+	local service = Gesture.layer.build({
+		region = table.freeze({ name = "gesture", mark = function() end, subscribe = function() end }),
+		shell = {
+			edit = function() end,
+			input = function(): Gesture.Input
+				return {
+					gizmo = nil,
+					tool = "Select",
+					localAxes = false,
+					collisions = false,
+					surfaceSnap = false,
+					snap = 0,
+					referencePick = r.referencePick,
+					meshEditing = false,
+					selection = r.selection,
+					viewport = { x = 100, y = 50, width = 800, height = 600 },
+				}
+			end,
+			held = r.held,
+			setGizmo = function() end,
+			setReadout = function() end,
+			setMarquee = function(box: Marquee.Box?)
+				table.insert(r.marquees, if box then box else false)
+			end,
+			pickMeshElement = function(): boolean return false end,
+			plugin = {
+				pressed = function(): boolean
+					table.insert(r.plugin, "pressed")
+					return r.pluginTakes
+				end,
+				moved = function(): boolean
+					table.insert(r.plugin, "moved")
+					return r.pluginTakes
+				end,
+				released = function(): boolean
+					table.insert(r.plugin, "released")
+					return r.pluginTakes
+				end,
+			},
+			terrain = {
+				pressed = function(): boolean
+					table.insert(r.terrain, "pressed")
+					return false
+				end,
+				moved = function(): boolean
+					table.insert(r.terrain, "moved")
+					return false
+				end,
+				released = function(): boolean
+					table.insert(r.terrain, "released")
+					return false
+				end,
+			},
+			fracture = {
+				pressed = function(): boolean return false end,
+				moved = function(): boolean return false end,
+				released = function(): boolean return false end,
+			},
+			curve = {
+				pressed = function(): boolean
+					table.insert(r.curve, "pressed")
+					return r.curveTakes
+				end,
+				moved = function(): boolean
+					table.insert(r.curve, "moved")
+					return r.curveTakes
+				end,
+				released = function(): boolean
+					table.insert(r.curve, "released")
+					return r.curveTakes
+				end,
+			},
+			select = function(ids: { number }) table.insert(r.selected, ids) end,
+		},
+	}, scope).service
+	return r, service, scope
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["an armed reference pick takes the press from everyone"] = function()
+	local r, gesture, scope = launch()
+	r.referencePick = true
+	gesture.pressed(200, 200)
+	gesture.moved(260, 260)
+	assert(#r.plugin == 1 and r.plugin[1] == "moved" and #r.terrain == 1, "no plugin or terrain press, the move is idle")
+	assert(#r.marquees == 0, "and no marquee")
+	scope:close()
+end
+
+cases["a plugin's tool is offered the pointer before terrain"] = function()
+	local r, gesture, scope = launch()
+	r.pluginTakes = true
+	gesture.pressed(200, 200)
+	assert(r.plugin[1] == "pressed" and #r.terrain == 0, "the plugin took it")
+	gesture.moved(210, 210)
+	assert(r.plugin[2] == "moved" and #r.terrain == 0, "and its moves")
+	gesture.released()
+	assert(r.plugin[3] == "released" and #r.terrain == 0, "and its release")
+	r.pluginTakes = false
+	gesture.moved(220, 220)
+	assert(r.terrain[#r.terrain] == "moved", "a move the plugin passes on reaches terrain")
+	scope:close()
+end
+
+cases["a curve point taken by a press keeps the drag from the marquee"] = function()
+	local r, gesture, scope = launch()
+	r.curveTakes = true
+	gesture.pressed(200, 200)
+	gesture.moved(260, 280)
+	gesture.released()
+	assert(table.concat(r.curve, ",") == "pressed,moved,released", table.concat(r.curve, ","))
+	assert(#r.marquees == 0 and #r.selected == 0, "no marquee and no selection")
+	r.curveTakes = false
+	r.curve = {}
+	gesture.pressed(200, 200)
+	gesture.moved(260, 280)
+	assert(r.curve[1] == "pressed" and #r.curve == 1, "a press on no point is offered once")
+	assert(#r.marquees > 0, "and becomes a marquee")
+	scope:close()
+end
+
+cases["a press becomes a marquee only past the drag threshold"] = function()
+	local r, gesture, scope = launch()
+	gesture.pressed(200, 200)
+	gesture.moved(202, 203)
+	assert(#r.marquees == 0, "a shaky click is still a click")
+	gesture.moved(260, 280)
+	local box = r.marquees[#r.marquees]
+	assert(box and box.x == 100 and box.y == 150 and box.width == 60 and box.height == 80, "the box is in the view's own coordinates")
+	gesture.released()
+	assert(r.marquees[#r.marquees] == false, "released, the box goes")
+	assert(#r.selected == 1 and #r.selected[1] == 0, "and what it caught (nothing) is the selection")
+	scope:close()
+end
+
+cases["with Ctrl held, a marquee adds to the selection"] = function()
+	local r, gesture, scope = launch()
+	r.selection = { 4, 5 }
+	r.held.ctrl = true
+	gesture.pressed(200, 200)
+	gesture.moved(300, 300)
+	gesture.released()
+	local selected = r.selected[1]
+	assert(selected and #selected == 2 and selected[1] == 4 and selected[2] == 5, "what was chosen stays chosen")
+	scope:close()
+end
+
+cases["closing in the middle of a marquee lets go without selecting"] = function()
+	local r, gesture, scope = launch()
+	gesture.pressed(200, 200)
+	gesture.moved(300, 300)
+	scope:close()
+	assert(r.marquees[#r.marquees] == false, "the box goes")
+	assert(#r.selected == 0, "nothing is selected by closing")
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`gesture feature: {#names} cases passed`)

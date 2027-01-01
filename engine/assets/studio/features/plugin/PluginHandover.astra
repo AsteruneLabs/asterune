@@ -1,0 +1,101 @@
+--!strict
+
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+
+local PluginHandover = {}
+
+export type References = {
+	read isRef: (unknown) -> boolean,
+	read current: (unknown) -> number,
+	read restore: (number) -> unknown,
+}
+
+type Key = string | number
+type Fields = { [Key]: unknown }
+
+local INSTANCE = table.freeze({})
+local VALUES: { [string]: boolean } = table.freeze({
+	Vector3 = true,
+	Vector2 = true,
+	Transform = true,
+	Color = true,
+	UDim = true,
+	UDim2 = true,
+	NumberRange = true,
+	EnumItem = true,
+	Rect = true,
+})
+
+local function stash(refs: References, value: unknown, depth: number, seen: { [unknown]: Fields? }): unknown
+	if type(value) == "table" then
+		if refs.isRef(value) then
+			local ok, id = pcall(refs.current, value)
+			return if ok then { [INSTANCE] = id } else nil
+		elseif depth > 32 then
+			return nil
+		end
+		local known = seen[value]
+		if known then
+			return known
+		end
+		local fields: Fields = {}
+		seen[value] = fields
+		for key, child in next, value do
+			if type(key) == "string" or type(key) == "number" then
+				fields[key] = stash(refs, child, depth + 1, seen)
+			end
+		end
+		return fields
+	elseif type(value) == "nil" or type(value) == "boolean" or type(value) == "number" or type(value) == "string" then
+		return value
+	elseif VALUES[typeof(value)] then
+		return value
+	end
+	return nil
+end
+
+function PluginHandover.capture(
+	runtime: Sandbox.Runtime,
+	refs: References,
+	handlers: { (...unknown) -> ...unknown }
+): unknown
+	local merged: Fields? = nil
+	for _, handler in handlers do
+		local ok, data = Sandbox.call(runtime, handler)
+		if ok and type(data) == "table" then
+			local combined: Fields = merged or {}
+			for key, value in next, data do
+				if type(key) == "string" or type(key) == "number" then
+					combined[key] = value
+				end
+			end
+			merged = combined
+		end
+	end
+	return stash(refs, merged, 0, {})
+end
+
+local function restore(refs: References, value: unknown, depth: number): unknown
+	if type(value) ~= "table" then
+		return value
+	end
+	local id = value[INSTANCE]
+	if type(id) == "number" then
+		return refs.restore(id)
+	elseif depth > 32 then
+		return nil
+	end
+	local fields: Fields = {}
+	for key, child in value do
+		if type(key) == "string" or type(key) == "number" then
+			fields[key] = restore(refs, child, depth + 1)
+		end
+	end
+	return fields
+end
+
+function PluginHandover.restore(refs: References, value: unknown): unknown
+	return restore(refs, value, 0)
+end
+
+return table.freeze(PluginHandover)

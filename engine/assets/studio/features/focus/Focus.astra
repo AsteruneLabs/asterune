@@ -1,0 +1,223 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Subject = require("@studio-internal/shell/Subject")
+
+local Layer = Runtime.Layer
+local mark = I18n.mark
+
+local Focus = {}
+
+export type Subject = Subject.Subject
+
+export type State = {
+	read subjects: { Subject },
+	read origin: string,
+	read hover: Subject?,
+	read canBack: boolean,
+	read canForward: boolean,
+	read revision: number,
+}
+
+export type Change = { read state: State, read previous: { Subject } }
+
+export type Shell = {
+	read selected: () -> { number },
+	read select: (ids: { number }) -> (),
+	read onSelection: (scope: Runtime.Scope, handler: () -> ()) -> (),
+	read hoverInstance: (id: number?) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+}
+
+export type Service = {
+	read state: () -> State,
+	read subjects: () -> { Subject },
+	read first: () -> Subject?,
+	read set: (subjects: { Subject }, origin: string) -> (),
+	read reclaim: () -> (),
+	read hover: (subject: Subject?) -> (),
+	read back: () -> boolean,
+	read forward: () -> boolean,
+	read onChanged: (scope: Runtime.Scope, handler: (Change) -> ()) -> (),
+}
+
+Focus.HISTORY = 64
+
+type Entry = { read subjects: { Subject }, read origin: string }
+
+local function fromIds(ids: { number }): { Subject }
+	local subjects: { Subject } = {}
+	for _, id in ids do
+		table.insert(subjects, Subject.instance(id))
+	end
+	return subjects
+end
+
+local function onlyInstances(subjects: { Subject }): boolean
+	for _, subject in subjects do
+		if Subject.kind(subject) ~= "instance" then
+			return false
+		end
+	end
+	return true
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): (Service, Runtime.Start)
+	local shell = deps.shell
+	local current: Entry = table.freeze({ subjects = fromIds(shell.selected()), origin = "selection" })
+	local hovered: Subject? = nil
+	local revision = 0
+	local back: { Entry } = {}
+	local ahead: { Entry } = {}
+	local selecting = false
+	local changed: Runtime.Signal<Change> = Runtime.Signal.new("Focus.changed")
+	scope:add(function()
+		changed:Destroy()
+	end)
+
+	local function state(): State
+		return table.freeze({
+			subjects = current.subjects,
+			origin = current.origin,
+			hover = hovered,
+			canBack = #back > 0,
+			canForward = #ahead > 0,
+			revision = revision,
+		})
+	end
+
+	local function select(subjects: { Subject })
+		if #subjects == 0 or not onlyInstances(subjects) then
+			return
+		end
+		local ids = Subject.instances(subjects)
+		local now = shell.selected()
+		if #ids == #now then
+			local same = true
+			for index, id in ids do
+				if now[index] ~= id then
+					same = false
+					break
+				end
+			end
+			if same then
+				return
+			end
+		end
+		selecting = true
+		shell.select(ids)
+		selecting = false
+	end
+
+	local function become(next: Entry, remember: boolean)
+		if Subject.same(next.subjects, current.subjects) and next.origin == current.origin then
+			return
+		end
+		local previous = current.subjects
+		if remember and #current.subjects > 0 then
+			table.insert(back, current)
+			if #back > Focus.HISTORY then
+				table.remove(back, 1)
+			end
+			table.clear(ahead)
+		end
+		current = table.freeze({ subjects = table.freeze(table.clone(next.subjects)), origin = next.origin })
+		revision += 1
+		deps.region.mark()
+		changed:Fire({ state = state(), previous = previous })
+	end
+
+	local function set(subjects: { Subject }, origin: string)
+		become({ subjects = subjects, origin = origin }, true)
+		select(subjects)
+	end
+
+	local function step(from: { Entry }, to: { Entry }): boolean
+		local entry = table.remove(from)
+		if not entry then
+			return false
+		end
+		table.insert(to, current)
+		become(entry, false)
+		select(entry.subjects)
+		return true
+	end
+
+	shell.onSelection(scope, function()
+		if selecting then
+			return
+		end
+		become({ subjects = fromIds(shell.selected()), origin = "selection" }, true)
+	end)
+
+	local service: Service = {
+		state = state,
+		subjects = function(): { Subject }
+			return current.subjects
+		end,
+		first = function(): Subject?
+			return current.subjects[1]
+		end,
+		set = set,
+		reclaim = function()
+			become({ subjects = fromIds(shell.selected()), origin = "selection" }, true)
+		end,
+		hover = function(subject: Subject?)
+			if subject == hovered then
+				return
+			end
+			hovered = subject
+			shell.hoverInstance(if subject then Subject.instanceId(subject) else nil)
+			deps.region.mark()
+		end,
+		back = function(): boolean
+			return step(back, ahead)
+		end,
+		forward = function(): boolean
+			return step(ahead, back)
+		end,
+		onChanged = function(lifetime: Runtime.Scope, handler: (Change) -> ())
+			lifetime:connect(changed, handler)
+		end,
+	}
+
+	local function canBack(): Commands.Availability
+		return if #back > 0 then Commands.ready else Commands.blocked(mark("focus.messages.nothing_back"))
+	end
+	local function canForward(): Commands.Availability
+		return if #ahead > 0 then Commands.ready else Commands.blocked(mark("focus.messages.nothing_forward"))
+	end
+	deps.commands.register(scope, {
+		id = "focus.back", title = mark("focus.actions.back"), icon = "chevron-left",
+		shortcut = "Alt+ArrowLeft", available = canBack, run = function() service.back() end,
+	}, Commands.nothing)
+	deps.commands.register(scope, {
+		id = "focus.forward", title = mark("focus.actions.forward"), icon = "chevron",
+		shortcut = "Alt+ArrowRight", available = canForward, run = function() service.forward() end,
+	}, Commands.nothing)
+	Commands.action(deps.commands, scope, {
+		id = "focus.selection", title = mark("focus.actions.selection"), icon = "cursor",
+	}, service.reclaim)
+
+	return table.freeze(service), function(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+		if current.origin == "selection" then
+			become({ subjects = fromIds(shell.selected()), origin = "selection" }, false)
+		end
+		return Runtime.Result.ok(Runtime.Result.unit)
+	end
+end
+
+Focus.layer = Layer.make("focus", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local service, start = create(deps, scope)
+	return { service = service, start = start }
+end)
+
+return table.freeze(Focus)

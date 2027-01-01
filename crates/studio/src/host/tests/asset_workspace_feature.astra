@@ -1,0 +1,207 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local AssetWorkspace = require("@studio-internal/features/workspace/AssetWorkspace")
+local WorkspaceHost = require("@studio-internal/host/generated/WorkspaceHost")
+
+local Result = Runtime.Result
+
+local function settings(show: { [string]: boolean }?, studio: boolean?): WorkspaceHost.Settings
+	return {
+		show = show or { grid = true, bounds = true, lightRanges = false, soundRanges = false, navAreas = false },
+		look = { studio = if studio == nil then true else studio, sunAzimuth = 135, sunElevation = 50, hdr = "" },
+		orthographic = false,
+	}
+end
+
+type Moved = { id: number, action: string, dx: number?, dy: number?, amount: number?, preset: string?, orthographic: boolean? }
+local renders: { { id: number, width: number, height: number } } = {}
+local moves: { Moved } = {}
+local closedIds: { number } = {}
+local frameSerial = 1
+local renderFails = false
+local shown: { [string]: boolean } = { grid = true, bounds = true }
+local studio = true
+local opened: { [string]: WorkspaceHost.Opened } = {
+	["asset://Materials/Rock"] = {
+		id = 1, label = "Rock", kind = "material", path = "asset://Materials/Rock", object = nil,
+		images = { { name = "color", source = "asset://Materials/Rock/color.png" } }, settings = settings(),
+	},
+	["asset://TextureGraphs/Moss.texgraph"] = {
+		id = 2, label = "Moss", kind = "textureGraph", path = "asset://TextureGraphs/Moss.texgraph", object = nil,
+		images = { { name = "BaseColor", source = "asset://TextureGraphs/Moss.texgraph#BaseColor" } }, settings = settings(),
+	},
+}
+
+local host: WorkspaceHost.Client = {
+	open = function(asset: string?, object: number?): Runtime.Result<WorkspaceHost.Opened, WorkspaceHost.Failure>
+		if object then
+			return Result.ok({
+				id = 3, label = "Crate", kind = "mesh", path = nil, object = object, images = {}, settings = settings(),
+			})
+		end
+		local found = asset and opened[asset]
+		if not found then
+			return Result.err({ kind = "Rejected", code = "missing", message = "not in the project", details = nil })
+		end
+		return Result.ok(found)
+	end,
+	render = function(id: number, width: number, height: number): Runtime.Result<WorkspaceHost.Frame, WorkspaceHost.Failure>
+		table.insert(renders, { id = id, width = width, height = height })
+		if renderFails then
+			return Result.err({ kind = "Rejected", code = "refused", message = "that Object is no longer in the place", details = nil })
+		end
+		return Result.ok({
+			content = `asterune://generated/workspace/{id}/{frameSerial}`, width = width, height = height,
+			eye = { 0, 2, 6 }, focus = { 0, 0, 0 }, orthographic = false, loading = false,
+		})
+	end,
+	camera = function(id: number, action: string, dx: number?, dy: number?, amount: number?, preset: string?, orthographic: boolean?)
+		table.insert(moves, { id = id, action = action, dx = dx, dy = dy, amount = amount, preset = preset, orthographic = orthographic })
+		return Result.ok(Runtime.unit)
+	end,
+	setShow = function(_id: number, name: string, on: boolean)
+		shown[name] = on
+		return Result.ok(settings(table.clone(shown), studio))
+	end,
+	setLook = function(_id: number, wanted: boolean?, _azimuth: number?, _elevation: number?, _hdr: string?)
+		if wanted ~= nil then
+			studio = wanted
+		end
+		return Result.ok(settings(table.clone(shown), studio))
+	end,
+	close = function(id: number)
+		table.insert(closedIds, id)
+		return Result.ok(true)
+	end,
+}
+
+local tabs: { { tab: string, label: string, icon: string } } = {}
+local images: { { source: string, label: string } } = {}
+local graphs: { string } = {}
+local selections: { number } = {}
+local menus: { { MenuEntry.Entry } } = {}
+local notices: { Notice.Notice } = {}
+local visible: { [string]: boolean } = {}
+local held = { shift = false, ctrl = false }
+local marks = 0
+local selectedObject: number? = nil
+
+local registry = Commands.registry()
+local scope = Runtime.Scope.new("asset workspace spec")
+local workspaces = AssetWorkspace.layer.build({
+	shell = {
+		openTab = function(tab: string, label: string, icon: string)
+			table.insert(tabs, { tab = tab, label = label, icon = icon })
+		end,
+		closeTab = function(_tab: string) end,
+		visible = function() return visible end,
+		openImage = function(source: string, label: string) table.insert(images, { source = source, label = label }) end,
+		openGraph = function(path: string) table.insert(graphs, path) end,
+		selectObject = function(id: number) table.insert(selections, id) end,
+		selected = function(): number? return selectedObject end,
+		held = function() return held end,
+		showMenu = function(entries: { MenuEntry.Entry }, _anchor: Instance?) table.insert(menus, entries) end,
+	},
+	commands = registry,
+	region = { name = "shell", mark = function() marks += 1 end, subscribe = function() end },
+	host = host,
+	notify = function(notice: Notice.Notice) table.insert(notices, notice) end,
+}, scope).service
+
+assert(registry.run("workspace.open", "menu", "asset://Materials/Rock"), "workspace.open runs")
+local rock = AssetWorkspace.tabOf(1)
+assert(#tabs == 1 and tabs[1].tab == rock and tabs[1].label == "Rock" and tabs[1].icon == "material", "its tab opens")
+assert(#images == 1 and images[1].source == "asset://Materials/Rock/color.png", "the 2D view shows its first map")
+assert(images[1].label == "Rock · color")
+local workspace = workspaces.workspace(rock)
+assert(workspace and workspace.kind == "material" and workspace.image == images[1].source, "it knows what the 2D view shows")
+assert(#graphs == 0 and #selections == 0, "a material opens no graph and selects nothing")
+
+assert(workspaces.open("asset://Materials/Rock", nil))
+assert(#tabs == 2 and tabs[2].tab == rock, "the same tab")
+
+workspaces.tick()
+assert(#renders == 0, "a tab out of view does not draw")
+visible[rock] = true
+workspaces.tick()
+assert(#renders == 0, "nor one not laid out yet")
+workspaces.resize(rock, 640.6, 360.2)
+workspaces.tick()
+assert(#renders == 1 and renders[1].width == 640 and renders[1].height == 360, "drawn at its size in whole pixels")
+local frame = (assert(workspaces.workspace(rock))).frame
+assert(frame and frame.content == "asterune://generated/workspace/1/1", "its frame is kept")
+local before = marks
+workspaces.tick()
+assert(#renders == 2 and marks == before, "the same frame again redraws nothing")
+frameSerial = 2
+workspaces.tick()
+assert(marks == before + 1, "a new frame redraws the tab")
+
+workspaces.drag(rock, 12, -4)
+held.shift = true
+workspaces.drag(rock, 3, 5)
+held.shift = false
+workspaces.zoom(rock, -1)
+workspaces.view(rock, "Top")
+workspaces.frame(rock)
+workspaces.toggleProjection(rock)
+local actions: { string } = {}
+for _, move in moves do
+	table.insert(actions, move.action)
+end
+assert(table.concat(actions, ",") == "orbit,pan,zoom,view,frame,projection", table.concat(actions, ","))
+assert(moves[1].dx == 12 and moves[1].dy == -4 and moves[3].amount == -1 and moves[4].preset == "Top")
+assert(moves[6].orthographic == true, "projection flips what the last frame was drawn with")
+
+workspaces.openShowMenu(rock, nil)
+local showMenu = menus[#menus]
+local grid: MenuEntry.Entry? = nil
+for _, entry in showMenu do
+	if entry.id == "show-grid" then
+		grid = entry
+	end
+end
+assert(grid and grid.checked == true, "the grid is shown")
+local run = assert(grid.run)
+run()
+assert(shown.grid == false and (assert(workspaces.workspace(rock))).settings.show.grid == false, "the menu turns it off")
+workspaces.openLookMenu(rock, nil)
+local lookMenu = menus[#menus]
+assert(lookMenu[1].id == "look-studio" and lookMenu[1].checked == true, "lit by the studio light")
+local runLook = assert(lookMenu[1].run)
+runLook()
+assert(studio == false and (assert(workspaces.workspace(rock))).settings.look.studio == false, "the scene's light instead")
+
+assert(workspaces.open("asset://TextureGraphs/Moss.texgraph", nil))
+assert(#graphs == 1 and graphs[1] == "asset://TextureGraphs/Moss.texgraph", "the graph opens beside it")
+assert(images[#images].source == "asset://TextureGraphs/Moss.texgraph#BaseColor", "and its first output in the 2D view")
+
+assert(not registry.run("workspace.openSelection", "palette", nil), "nothing selected")
+selectedObject = 42
+assert(registry.run("workspace.openSelection", "palette", nil))
+local crate = AssetWorkspace.tabOf(3)
+local mesh = workspaces.workspace(crate)
+assert(mesh and mesh.kind == "mesh" and mesh.object == 42, "the Object opens as a mesh")
+assert(selections[#selections] == 42, "and is selected, so the UV editor and Properties follow it")
+
+assert(not workspaces.open("asset://Materials/Gone", nil))
+assert(#notices == 1 and notices[1].severity == "warning")
+
+visible[crate] = true
+workspaces.resize(crate, 100, 100)
+renderFails = true
+workspaces.tick()
+local problem = (assert(workspaces.workspace(crate))).problem
+assert(problem and string.find(problem, "no longer in the place", 1, true), `the failure shows: {problem}`)
+renderFails = false
+
+workspaces.closed(rock)
+assert(#closedIds == 1 and closedIds[1] == 1 and not workspaces.owns(rock), "closed")
+workspaces.closed(rock)
+assert(#closedIds == 1, "once")
+scope:close()
+print("asset_workspace_feature: cases passed")

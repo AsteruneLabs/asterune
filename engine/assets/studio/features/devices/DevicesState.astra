@@ -1,0 +1,164 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DevicesHost = require("@studio-internal/host/generated/DevicesHost")
+
+local DevicesState = {}
+
+export type Shape = {
+	read id: string,
+	read label: string,
+	read detail: string,
+	read icon: string,
+	read width: number,
+	read height: number,
+}
+
+export type Notice = { read text: string, read tone: string }
+
+export type Snapshot = {
+	read state: DevicesHost.State?,
+	read problem: string?,
+	read selected: string?,
+	read emulation: string,
+	read running: boolean,
+	read debug: boolean,
+	read shapes: { Shape },
+	read history: { [string]: { number } },
+	read busy: string?,
+	read notice: Notice?,
+	read orientation: string,
+	read size: Vector2,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, (Snapshot) -> ()) -> (),
+}
+
+export type Draft = {
+	state: DevicesHost.State?,
+	problem: string?,
+	selected: string?,
+	emulation: string,
+	running: boolean,
+	debug: boolean,
+	shapes: { Shape },
+	history: { [string]: { number } },
+	busy: string?,
+	notice: Notice?,
+	orientation: string,
+	size: Vector2,
+}
+
+export type State = { read reader: Reader, read draft: Draft, read publish: () -> () }
+
+function DevicesState.create(scope: Runtime.Scope, shapes: { Shape }): State
+	local draft: Draft = {
+		emulation = "none",
+		running = false,
+		debug = true,
+		shapes = shapes,
+		history = {},
+		orientation = "landscape",
+		size = Vector2.zero,
+	}
+
+	local function snapshot(): Snapshot
+		return table.freeze({
+			state = draft.state,
+			problem = draft.problem,
+			selected = draft.selected,
+			emulation = draft.emulation,
+			running = draft.running,
+			debug = draft.debug,
+			shapes = draft.shapes,
+			history = table.freeze(table.clone(draft.history)),
+			busy = draft.busy,
+			notice = draft.notice,
+			orientation = draft.orientation,
+			size = draft.size,
+		})
+	end
+
+	local store = Runtime.Store.create(snapshot())
+	scope:add(store.destroy)
+
+	local reader: Reader = table.freeze({
+		get = store.get,
+		subscribe = function(viewScope: Runtime.Scope, listener: (Snapshot) -> ())
+			viewScope:add(store.subscribe(listener))
+		end,
+	})
+	return table.freeze({
+		reader = reader,
+		draft = draft,
+		publish = function()
+			store.set(snapshot())
+		end,
+	})
+end
+
+function DevicesState.settle(model: Draft)
+	local now = model.state
+	if not now then
+		return
+	end
+	local list = now.devices or {}
+	local picked = model.selected
+	if picked and string.sub(picked, 1, 8) ~= "emulate:" then
+		local still = false
+		for _, view in list do
+			if view.id == picked then
+				still = true
+			end
+		end
+		if not still then
+			picked = nil
+		end
+	end
+	if picked == nil then
+		for _, view in list do
+			if view.run and view.run.state == "running" then
+				picked = view.id
+				break
+			end
+		end
+	end
+	if picked == nil then
+		for _, view in list do
+			if view.connected == true then
+				picked = view.id
+				break
+			end
+		end
+	end
+	model.selected = picked or `emulate:{model.emulation}`
+end
+
+function DevicesState.remember(model: Draft, snapshot: DevicesHost.State, history: number)
+	for _, view in snapshot.devices do
+		local fps = view.stats and view.stats.fps
+		local running = view.run and view.run.state == "running"
+		if running and type(fps) == "number" then
+			local samples = table.clone(model.history[view.id] or {})
+			table.insert(samples, fps)
+			while #samples > history do
+				table.remove(samples, 1)
+			end
+			model.history[view.id] = table.freeze(samples)
+		elseif not running and view.run == nil then
+			model.history[view.id] = nil
+		end
+	end
+end
+
+export type Context = {
+	read host: DevicesHost.Client,
+	read model: Draft,
+	read say: (text: string, tone: string?) -> (),
+	read adopt: (answer: Runtime.Result<DevicesHost.State, DevicesHost.Failure>) -> (),
+	read redraw: () -> (),
+}
+
+return table.freeze(DevicesState)

@@ -1,0 +1,320 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioTokens = require("./StudioTokens")
+local ActivityLine = require("./ActivityLine")
+local StudioWindow = require("@studio-internal/shell/Window")
+
+local h = Astrux.h
+local t = UI.tokens
+local m = StudioTokens.metrics
+
+local TitleBar = {}
+
+type Shape = {
+	width: number,
+	height: number,
+	gap: number,
+	margin: number,
+	glyph: number,
+	radius: number,
+}
+
+local ICONS: { [string]: string } = {
+	close = "close",
+	maximize = "window-maximize",
+	minimize = "window-minimize",
+}
+
+local WINDOWS_CLOSE = Color.fromHex("#C42B1C")
+local WINDOWS_CLOSE_PRESSED = Color.fromHex("#B0271A")
+
+local LEAD = 12
+local TRAIL = 8
+
+local UNFOCUSED = 0.45
+
+local DRAG_SLOP = 4
+local DOUBLE_CLICK = 0.4
+
+local function shapeFor(style: string): Shape
+	return if style == "square" then m.caption.square else m.caption.circle
+end
+
+local function clusterWidth(form: Shape, count: number): number
+	if count == 0 then
+		return 0
+	end
+	return count * form.width + (count - 1) * form.gap + form.margin
+end
+
+local function look(style: string, danger: boolean, state: UI.State): (Color, number, Color)
+	local hot = state.hovered or state.pressed
+	if style == "square" then
+		if danger then
+			return (if state.pressed then WINDOWS_CLOSE_PRESSED else WINDOWS_CLOSE),
+				(if hot then 0 else 1),
+				(if hot then t.color.white else t.color.icon)
+		end
+		return (if state.pressed then t.color.surfacePressed else t.color.surfaceHover),
+			(if hot then 0 else 1),
+			(if hot then t.color.text else t.color.icon)
+	end
+	return (if state.pressed
+			then t.color.surfaceHover
+			elseif state.hovered then UI.colors.mix(t.color.surfaceRaised, t.color.text, 0.1)
+			else t.color.surfaceRaised),
+		0,
+		(if hot then t.color.text else t.color.icon)
+end
+
+export type CaptionProps = {
+	key: string,
+	label: string,
+	icon: string,
+	danger: boolean?,
+	form: Shape,
+	style: string,
+	order: number,
+	onActivated: () -> (),
+}
+
+local Caption = Astrux.component<<CaptionProps>>("TitleBar.Caption", function()
+	local glyphRef = Astrux.ref<<ImageLabel>>()
+
+	return function(props)
+		local danger = props.danger == true
+		local form = props.form
+		local _, _, restInk = look(props.style, danger, UI.restState())
+		return UI.Pressable({
+			Name = `Caption_{props.key}`,
+			AccessibleName = props.label,
+			Size = UDim2.fromOffset(form.width, form.height),
+			LayoutOrder = props.order,
+			CornerRadius = form.radius,
+			onActivated = props.onActivated,
+			paint = function(state)
+				local colour, transparency = look(props.style, danger, state)
+				return { BackgroundColor = colour, BackgroundTransparency = transparency }
+			end,
+			onState = function(state)
+				local glyph = glyphRef.current
+				if glyph then
+					local _, _, ink = look(props.style, danger, state)
+					glyph.ImageColor = ink
+				end
+			end,
+			children = {
+				UI.Icon({
+					key = "glyph",
+					name = props.icon,
+					color = restInk,
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(form.glyph, form.glyph),
+					[Astrux.Ref] = glyphRef,
+				}),
+			},
+		})
+	end
+end)
+
+export type Room = {
+	left: number,
+	right: number,
+	form: Shape,
+	leftButtons: { string },
+	rightButtons: { string },
+}
+
+function TitleBar.room(fullscreen: boolean?): Room
+	local chrome = StudioWindow.chrome()
+	local form = shapeFor(chrome.style)
+	local leftButtons = if chrome.nativeButtons then {} else chrome.titlebar.left
+	local rightButtons = if chrome.nativeButtons then {} else chrome.titlebar.right
+	local inset = if fullscreen and chrome.nativeButtons then { left = 0, right = 0 } else chrome.inset
+	return {
+		left = inset.left + clusterWidth(form, #leftButtons),
+		right = inset.right + clusterWidth(form, #rightButtons),
+		form = form,
+		leftButtons = leftButtons,
+		rightButtons = rightButtons,
+	}
+end
+
+export type DragProps = { read key: string?, read onToggleMaximize: (() -> ())? }
+
+local DragRegion = Astrux.component<<DragProps>>("TitleBar.DragRegion", function(self)
+	local press: { x: number, y: number }? = nil
+	local lastClick: { at: number, x: number, y: number }? = nil
+
+	local function perform(act: string)
+		StudioWindow.perform(act, self.props().onToggleMaximize)
+	end
+
+	return function(props)
+		return h("TextButton", {
+			Name = "DragRegion",
+			Focusable = false,
+			AccessibleHidden = true,
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			AutoButtonColor = false,
+			Text = "",
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				local now = os.clock()
+				local last = lastClick
+				if
+					last
+					and now - last.at <= DOUBLE_CLICK
+					and math.abs(x - last.x) <= DRAG_SLOP
+					and math.abs(y - last.y) <= DRAG_SLOP
+				then
+					lastClick = nil
+					press = nil
+					perform(StudioWindow.chrome().titlebar.doubleClick)
+					return
+				end
+				lastClick = { at = now, x = x, y = y }
+				press = { x = x, y = y }
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				local from = press
+				if from and math.max(math.abs(x - from.x), math.abs(y - from.y)) >= DRAG_SLOP then
+					press = nil
+					lastClick = nil
+					StudioWindow.beginDrag()
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				press = nil
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType == Enum.UserInputType.MouseButton2 then
+					perform(StudioWindow.chrome().titlebar.rightClick)
+				end
+			end,
+		})
+	end
+end)
+
+export type Props = {
+	title: string?,
+	content: UI.Element?,
+	line: ActivityLine.Handle?,
+	maximized: boolean?,
+	fullscreen: boolean?,
+	focused: boolean?,
+	onClose: (() -> ())?,
+	onToggleMaximize: (() -> ())?,
+}
+
+TitleBar.TitleBar = Astrux.component<<Props>>("TitleBar", function(self)
+	self.watch(function(props)
+		return props.title
+	end, function(title)
+		if title then
+			StudioWindow.setTitle(title)
+		end
+	end)
+
+	return function(props)
+		local maximized = props.maximized == true
+		local focused = props.focused ~= false
+		local chrome = StudioWindow.chrome()
+		local room = TitleBar.room(props.fullscreen == true)
+		local form = room.form
+		local markLeft: number = room.left + LEAD
+		local contentLeft: number = markLeft + m.markTile + LEAD
+		local contentRight: number = room.right + (if #room.rightButtons > 0 then TRAIL else LEAD)
+
+		local children: { UI.Element } = {
+			DragRegion({
+				key = "drag",
+				onToggleMaximize = props.onToggleMaximize,
+			}),
+			UI.MarkTile({
+				key = "mark",
+				Name = "HeaderMark",
+				size = m.markTile,
+				CornerRadius = t.radius.tight,
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, markLeft, 0.5, 0),
+				CatchesPointer = false,
+			}),
+			UI.Frame({
+				key = "content",
+				Name = "HeaderContent",
+				Position = UDim2.fromOffset(contentLeft, 0),
+				Size = UDim2.new(1, -contentLeft - contentRight, 1, 0),
+				Opacity = if focused then 1 else 1 - UNFOCUSED * 0.5,
+				children = { props.content },
+			}),
+		}
+
+		local function cluster(side: string, names: { string })
+			if #names == 0 then
+				return
+			end
+			local onRight = side == "right"
+			local buttons: { UI.Element } = {
+				UI.stack({ flow = "row", gap = form.gap, align = "center" }),
+			}
+			for index, name in names do
+				local activate = if name == "close"
+					then (props.onClose or StudioWindow.close)
+					elseif name == "minimize" then StudioWindow.minimize
+					else (props.onToggleMaximize or StudioWindow.toggleMaximize)
+				buttons[#buttons + 1] = Caption({
+					key = name,
+					label = if name == "close" then I18n.tr("shell.window.close")
+						elseif name == "minimize" then I18n.tr("shell.window.minimize")
+						elseif maximized then I18n.tr("shell.window.restore")
+						else I18n.tr("shell.window.maximize"),
+					icon = if name == "maximize" and maximized then "window-restore" else ICONS[name],
+					danger = name == "close",
+					form = form,
+					style = chrome.style,
+					order = index,
+					onActivated = activate,
+				})
+			end
+			children[#children + 1] = UI.Frame({
+				key = `controls-{side}`,
+				Name = if onRight then "CaptionButtons" else "CaptionButtonsLeft",
+				AnchorPoint = Vector2.new(if onRight then 1 else 0, 0.5),
+				Position = UDim2.new(
+					if onRight then 1 else 0,
+					if onRight then -(chrome.inset.right + form.margin) else chrome.inset.left + form.margin,
+					0.5,
+					0
+				),
+				Size = UDim2.fromOffset(clusterWidth(form, #names) - form.margin, form.height),
+				Opacity = if focused then 1 else 1 - UNFOCUSED,
+				children = { buttons },
+			})
+		end
+		cluster("left", room.leftButtons)
+		cluster("right", room.rightButtons)
+		local line = props.line
+		if line then
+			children[#children + 1] = ActivityLine.ActivityLine({ key = "activity", handle = line })
+		end
+
+		return UI.Frame({
+			Name = "TitleBar",
+			FocusScope = Enum.FocusScope.Region,
+			AccessibleName = I18n.tr("shell.labels.title_bar"),
+			Size = UDim2.new(1, 0, 0, m.header),
+			BackgroundColor = StudioTokens.color.chrome,
+			BackgroundTransparency = 0,
+			ZIndex = StudioTokens.layer.header,
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(TitleBar)

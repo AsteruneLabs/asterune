@@ -1,0 +1,210 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local StudioWindow = require("@studio-internal/shell/Window")
+local PluginError = require("./PluginError")
+local PluginJobs = require("./PluginJobs")
+local PluginPackages = require("./PluginPackages")
+local PluginState = require("./PluginState")
+
+local PluginManagement = {}
+local Result = Runtime.Result
+local tr = I18n.tr
+local unavailable = I18n.mark("plugins.labels.currently_unavailable")
+
+export type Install = { read url: string, read reference: string? }
+
+export type Service = {
+	read run: (string, Commands.Source, unknown) -> boolean,
+	read install: (Install) -> PluginError.Outcome<number>,
+	read create: (PluginPackages.Create) -> PluginError.Outcome<PluginsHost.Created>,
+	read link: (string) -> PluginError.Outcome<Runtime.Unit>,
+}
+
+export type Requires = {
+	read commands: Commands.Registry,
+	read state: PluginState.Slice,
+	read packages: PluginPackages.Service,
+	read jobs: PluginJobs.Service,
+	read openSettings: () -> (),
+	read settingsOpen: () -> boolean,
+	read reload: (string) -> (),
+	read reloadAll: () -> (),
+	read retry: (string) -> (),
+	read clearProblems: (string) -> (),
+	read created: (PluginsHost.Created, PluginPackages.Create) -> (),
+	read say: (string, "info" | "warning") -> (),
+}
+
+type Submission<T, U> = { read input: T, answer: PluginError.Outcome<U>? }
+
+local function form<T, U>(
+	registry: Commands.Registry, scope: Runtime.Scope, description: Commands.Description, perform: (T) -> PluginError.Outcome<U>
+): (T) -> PluginError.Outcome<U>
+	local submissions: { [unknown]: Submission<T, U>? } = {}
+	registry.register(scope, {
+		id = description.id,
+		title = description.title,
+		icon = description.icon,
+		available = function(): Commands.Availability
+			return Commands.ready
+		end,
+		run = function(ctx: Commands.Context<Submission<T, U>>)
+			ctx.target.answer = perform(ctx.target.input)
+		end,
+	}, function(target: unknown): Runtime.Result<Submission<T, U>, Runtime.Unit>
+		local submission = if type(target) == "table" then submissions[target] else nil
+		return if submission then Result.ok(submission) else Result.err(Result.unit)
+	end)
+	return function(input: T): PluginError.Outcome<U>
+		local submission: Submission<T, U> = { input = input }
+		local ticket = table.freeze({})
+		submissions[ticket] = submission
+		registry.run(description.id, "view", ticket)
+		submissions[ticket] = nil
+		return submission.answer or Result.err(PluginError.unavailable())
+	end
+end
+
+function PluginManagement.create(deps: Requires, scope: Runtime.Scope): Service
+	local registry = deps.commands
+	local reader = deps.state.reader
+	local packages = deps.packages
+	local jobs = deps.jobs
+
+	local function report<T>(answer: PluginError.Outcome<T>)
+		if not answer.ok then
+			deps.say(PluginError.message(answer.error), "warning")
+		end
+	end
+
+	local function simple(id: string, title: string, icon: string, run: () -> ())
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(): Commands.Availability return Commands.ready end,
+			run = run,
+		}, Commands.nothing)
+	end
+
+	local function byText(
+		id: string, title: string, icon: string, allows: (string) -> boolean, run: (string) -> ()
+	)
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(ctx: Commands.Context<string>): Commands.Availability
+				return if allows(ctx.target) then Commands.ready else Commands.blocked(unavailable)
+			end,
+			run = function(ctx: Commands.Context<string>) run(ctx.target) end,
+		}, function(target: unknown): Runtime.Result<string, Runtime.Unit>
+			return if type(target) == "string" and target ~= "" then Result.ok(target) else Result.err(Result.unit)
+		end)
+	end
+
+	local function known(id: string): boolean
+		for _, entry in reader.get().catalog.plugins do
+			if entry.id == id then return true end
+		end
+		return false
+	end
+
+	local function copy(key: string): boolean
+		return reader.entry(key) ~= nil
+	end
+
+	local function canApprove(key: string): boolean
+		local entry = reader.entry(key)
+		return entry ~= nil and entry.activation.kind == "waiting"
+	end
+
+	local function removable(key: string): boolean
+		local entry = reader.entry(key)
+		if not entry then return false end
+		local source = entry.source.kind
+		return source == "package" or source == "linked"
+	end
+
+	local function preview(id: string): boolean
+		return reader.get().previews[id] ~= nil
+	end
+
+	local function open(formName: PluginState.Form)
+		deps.state.setForm(formName)
+		if not deps.settingsOpen() then deps.openSettings() end
+	end
+
+	simple("plugins.settings", "common.labels.plugins", "class/puzzle-piece", deps.openSettings)
+	simple("plugins.newForm", "plugins.actions.new_plugin", "plus", function() open("new") end)
+	if not StudioWindow.inPage() then
+		simple("plugins.installForm", "plugins.actions.install_git", "download", function() open("install") end)
+		simple("plugins.linkForm", "plugins.actions.link_plugin_folder", "link", function() open("link") end)
+	end
+	simple("plugins.closeForm", "common.actions.close", "close", function() deps.state.setForm(nil) end)
+	simple("plugins.reloadAll", "plugins.actions.reload_all", "reset", deps.reloadAll)
+
+	byText("plugins.enable", "common.actions.enable", "check", copy, function(key) report(packages.setEnabled(key, true)) end)
+	byText("plugins.disable", "common.actions.disable", "close", copy, function(key) report(packages.setEnabled(key, false)) end)
+	byText("plugins.approve", "plugins.labels.allow_run", "check", canApprove, function(key) report(packages.approve(key)) end)
+	byText("plugins.remove", "plugins.actions.uninstall", "trash", removable, function(key) report(packages.uninstall(key)) end)
+	byText("plugins.reload", "common.actions.reload", "reset", known, deps.reload)
+	byText("plugins.retry", "plugins.labels.try_again", "reset", known, deps.retry)
+	byText("plugins.reveal", "common.actions.open_folder", "folder", function() return true end, function(path) report(packages.reveal(path)) end)
+	byText("plugins.clearProblems", "plugins.actions.clear_errors", "close", known, deps.clearProblems)
+	byText("plugins.dismissValidation", "common.actions.close", "close", known, function(id) deps.state.setValidation(id, nil) end)
+	byText("plugins.validate", "plugins.labels.validate", "check", copy, function(key)
+		local entry = reader.entry(key)
+		if entry then packages.validate(entry.id, key) end
+	end)
+	byText("plugins.types", "plugins.actions.update_types", "code", copy, function(key)
+		local answer = packages.updateTypes(key)
+		if answer.ok then
+			deps.say(tr("plugins.messages.updated_plugin_api_types_types"), "info")
+		else
+			report(answer)
+		end
+	end)
+	byText("plugins.checkUpdate", "plugins.labels.check_update", "download", copy, function(key) report(jobs.checkUpdate(key)) end)
+	byText("plugins.applyUpdate", "plugins.actions.update", "download", preview, function(id)
+		local applied = packages.applyUpdate(id)
+		if applied.ok then
+			deps.say(tr("plugins.messages.updated_name_version", { name = applied.value.name, version = applied.value.version }), "info")
+		else
+			report(applied)
+		end
+	end)
+	byText("plugins.discardUpdate", "plugins.labels.not_now", "close", preview, function(id) report(jobs.discardUpdate(id)) end)
+	byText("plugins.rollback", "plugins.labels.previous_version_restored", "reset", copy, function(key)
+		local restored = packages.rollback(key)
+		if restored.ok then
+			deps.say(tr("plugins.labels.previous_version_restored"), "info")
+		else
+			report(restored)
+		end
+	end)
+
+	local install = form(registry, scope, {
+		id = "plugins.install", title = I18n.mark("plugins.actions.install_git"), icon = "download",
+	}, function(input: Install): PluginError.Outcome<number>
+		return jobs.install(input.url, input.reference)
+	end)
+	local create = form(registry, scope, {
+		id = "plugins.create", title = I18n.mark("plugins.actions.create_plugin"), icon = "plus",
+	}, function(input: PluginPackages.Create): PluginError.Outcome<PluginsHost.Created>
+		local made = try packages.create(input)
+		deps.created(made, input)
+		return Result.ok(made)
+	end)
+	local link = form(registry, scope, {
+		id = "plugins.link", title = I18n.mark("plugins.labels.link_plugin_folder"), icon = "link",
+	}, function(path: string): PluginError.Outcome<Runtime.Unit>
+		try packages.link(path)
+		deps.state.setForm(nil)
+		return Result.ok(Result.unit)
+	end)
+
+	return table.freeze({ run = registry.run, install = install, create = create, link = link })
+end
+
+return table.freeze(PluginManagement)

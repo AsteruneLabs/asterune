@@ -1,0 +1,179 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Sandbox = require("./PluginSandbox")
+local SettingsSchema = require("./PluginSettingsSchema")
+local Components = require("./PluginKitComponent")
+local Nodes = require("./PluginNodes")
+local Placement = require("./PluginKitPlacement")
+local Decode = require("./PluginKitDecode")
+local Layout = require("./PluginKitLayout")
+local Text = require("./PluginKitText")
+local Buttons = require("./PluginKitButtons")
+local Fields = require("./PluginKitFields")
+
+export type Props = {
+	read keys: { [string]: boolean? }?,
+	read presets: boolean,
+}
+
+local SettingsForm = {}
+local tr = UI.tr
+
+local function hex(color: Color): string
+	return string.format("#%02X%02X%02X", math.round(color.R * 255), math.round(color.G * 255), math.round(color.B * 255))
+end
+
+local function fromHex(text: string): Color?
+	local red, green, blue = string.match(text, "^%s*#?(%x%x)(%x%x)(%x%x)%s*$")
+	local r, g, b = tonumber(red, 16), tonumber(green, 16), tonumber(blue, 16)
+	return if r and g and b then Color.fromRGB(r, g, b) else nil
+end
+
+function SettingsForm.create(
+	runtime: Sandbox.Runtime,
+	context: Components.Context,
+	nodes: Nodes.Nodes,
+	schema: () -> SettingsSchema.Schema?
+): (unknown) -> Nodes.Render
+	local settings = context.settings
+	local Form = Astrux.component<<Placement.Placed<Props>>>("PluginSettingsForm", function(self: Astrux.Self<Placement.Placed<Props>>)
+		local refresh = self.state(0)
+		local presetName = self.state("")
+		local selected = self.state<<string?>>(nil)
+		Components.subscribe(context, self.scope, settings.changed, function()
+			refresh.set(refresh.get() + 1)
+		end)
+		return function(input: Placement.Placed<Props>)
+			local props = input.value
+			local current = schema()
+			if not current then
+				return Text.Text({
+					text = tr("plugins.messages.no_plugin_settings_declared_define_settings_plugin"),
+					tone = "muted",
+				})(input.place)
+			end
+
+			local rows: { [number]: Nodes.Node, gap: number } = { gap = 8 }
+			local function add(render: Nodes.Render)
+				rows[#rows + 1] = nodes.seal(render)
+			end
+
+			local wanted = props.keys
+			for _, field in current.order do
+				local key = field.key
+				if wanted and not wanted[key] then
+					continue
+				end
+				local stored = field.stored
+				local value = settings:get(key)
+				local label = if field.scope == "project" then `{field.label} · project` else field.label
+				local function change(nextValue: unknown)
+					settings:set(key, nextValue)
+				end
+				if stored.kind == "boolean" then
+					add(Buttons.Toggle(runtime, { label = label, hint = field.description, value = value, onChange = change }))
+				elseif stored.kind == "number" then
+					local range = field.range
+					if range and range.min ~= nil and range.max ~= nil then
+						add(Fields.Slider(runtime, { label = label, value = value, min = range.min, max = range.max, step = range.step, onChange = change }))
+					else
+						add(Fields.NumberField(runtime, { label = label, value = value, min = if range then range.min else nil, max = if range then range.max else nil, onChange = change }))
+					end
+				elseif stored.kind == "choice" then
+					add(Fields.Select(runtime, { label = label, value = value, options = stored.choices, onChange = change }))
+				elseif stored.kind == "vector3" then
+					add(Fields.Vector3Field(runtime, { label = label, value = value, onChange = change }))
+				elseif stored.kind == "color" then
+					add(Fields.TextField(runtime, {
+						label = label,
+						value = if typeof(value) == "Color" then hex(value) else "",
+						placeholder = "#RRGGBB",
+						onChange = function(text: string)
+							local color = fromHex(text)
+							if color then
+								change(color)
+							end
+						end,
+					}))
+				elseif stored.kind == "vector2" then
+					add(Fields.TextField(runtime, {
+						label = label,
+						value = if typeof(value) == "Vector2" then `{value.X}, {value.Y}` else "",
+						onChange = function(text: string)
+							local x, y = string.match(text, "^%s*([%-%d%.]+)%s*,%s*([%-%d%.]+)%s*$")
+							local a, b = tonumber(x), tonumber(y)
+							if a and b then
+								change(Vector2.new(a, b))
+							end
+						end,
+					}))
+				else
+					add(Fields.TextField(runtime, { label = label, value = tostring(value or ""), onChange = change }))
+				end
+				if field.description and stored.kind ~= "boolean" then
+					add(Text.Text({ text = field.description, size = "caption", tone = "muted" }))
+				end
+			end
+			if props.presets then
+				local names: { string } = {}
+				for _, preset in settings:presets() do
+					table.insert(names, preset.name)
+				end
+				local row: { [number]: Nodes.Node, gap: number } = { gap = 6 }
+				local chosen = selected.get()
+				if #names > 0 then
+					row[#row + 1] = nodes.seal(Fields.Select(runtime, {
+						value = chosen or names[1], options = names, onChange = selected.set,
+					}))
+					row[#row + 1] = nodes.seal(Buttons.Button(runtime, {
+						label = tr("common.actions.apply"),
+						kind = "secondary",
+						onClick = function()
+							settings:applyPreset(chosen or names[1])
+						end,
+					}))
+				end
+				row[#row + 1] = nodes.seal(Fields.TextField(runtime, {
+					value = presetName.get(),
+					placeholder = tr("plugins.actions.new_preset"),
+					onInput = presetName.set,
+					onChange = presetName.set,
+				}))
+				row[#row + 1] = nodes.seal(Buttons.Button(runtime, {
+					label = tr("common.actions.save"),
+					kind = "ghost",
+					onClick = function()
+						local name = presetName.get()
+						if name ~= "" then
+							settings:savePreset(name)
+							presetName.set("")
+							selected.set(name)
+						end
+					end,
+				}))
+				add(Text.Text({ text = tr("plugins.labels.presets"), size = "caption", tone = "muted" }))
+				add(Layout.Row(nodes, row))
+			end
+			return Layout.Column(nodes, rows)(input.place)
+		end
+	end)
+
+	return function(raw: unknown): Nodes.Render
+		local values = Decode.field(raw, "keys")
+		local keys: { [string]: boolean? }? = nil
+		if type(values) == "table" then
+			local wanted: { [string]: boolean? } = {}
+			for _, key in Decode.list(values) do
+				if type(key) == "string" then
+					wanted[key] = true
+				end
+			end
+			keys = wanted
+		end
+		return Placement.render(Form, raw, { keys = keys, presets = Decode.field(raw, "presets") ~= false })
+	end
+end
+
+return table.freeze(SettingsForm)

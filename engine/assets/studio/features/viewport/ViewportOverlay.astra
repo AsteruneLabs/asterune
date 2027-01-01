@@ -1,0 +1,692 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local SetupIsland = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local StudioLabels = require("@studio-internal/catalogs/StudioLabels")
+local UI = require("@studio-internal/ui/StudioUI")
+local ViewportTools = require("@studio-internal/catalogs/ViewportTools")
+local ViewModes = require("@studio-internal/catalogs/ViewModes")
+local Properties = require("@studio-internal/features/properties/Properties")
+local Runtime = require("@asterune/runtime")
+local I18n = UI.I18n
+local tr = UI.tr
+
+local t = UI.tokens
+
+local ViewportOverlay = {}
+
+export type ModeChip = {
+	read id: string,
+	read label: string,
+	read hint: string?,
+	read status: string?,
+	read icon: string,
+	read active: boolean,
+	read elements: { string }?,
+	read element: string?,
+}
+
+export type ShelfTool = { read key: string, read label: string, read icon: string?, read ready: boolean, read reason: string? }
+
+export type ToolProps = {
+	key: string?,
+	mode: ModeChip?,
+	onModeToggle: (() -> boolean)?,
+	onModeElement: ((index: number) -> ())?,
+	shelf: { ShelfTool }?,
+	onShelf: ((key: string) -> ())?,
+	tool: string?,
+	snap: number?,
+	localAxes: boolean?,
+	surfaceSnap: boolean?,
+	onTool: ((string) -> ())?,
+	onToggleAxes: (() -> ())?,
+	onSnapMenu: ((Instance?) -> ())?,
+}
+
+export type ViewProps = {
+	key: string?,
+	selection: boolean?,
+	view: string?,
+	orthographic: boolean?,
+	playerView: boolean?,
+	viewMode: number?,
+	studioLight: boolean?,
+	onViewModeMenu: ((Instance?) -> ())?,
+	onShowMenu: ((Instance?) -> ())?,
+	onCameraMenu: ((Instance?) -> ())?,
+	onEnvironmentMenu: ((Instance?) -> ())?,
+	onFrameSelection: (() -> ())?,
+	onFrameAll: (() -> ())?,
+}
+
+export type BarsProps = { read key: string?, read tools: ToolProps, read view: ViewProps }
+
+export type Speed = { read speed: number, read boost: number }
+export type CameraController = { read camera: IslandUI.Feed<Speed> }
+export type SpeedIslandProps = {
+	read key: string?,
+	read controller: CameraController,
+	read speed: number?,
+	read boost: number?,
+	read onResetSpeed: (() -> ())?,
+}
+export type ReadoutProps = { read key: string?, read x: number, read y: number, read text: string }
+export type Pick = Properties.ReferencePick
+export type PickProps = { read key: string?, read pick: Pick, read onCancel: () -> () }
+
+type StripProps = {
+	read Name: string,
+	read AnchorPoint: Vector2?,
+	read Position: UDim2?,
+	read ZIndex: number?,
+	read LayoutOrder: number?,
+	read flow: ("row" | "column")?,
+	read measure: { current: GuiObject? }?,
+}
+
+local ELEMENTS: { [string]: string } = {
+	Vertex = UI.I18n.mark("modes.elements.vertex"),
+	Edge = UI.I18n.mark("modes.elements.edge"),
+	Face = UI.I18n.mark("modes.elements.face"),
+	Island = UI.I18n.mark("modes.elements.island"),
+	Point = UI.I18n.mark("modes.elements.point"),
+	Brush = UI.I18n.mark("modes.elements.brush"),
+}
+local ELEMENT_ICONS: { [string]: string } = {
+	Vertex = "class/bounding-box",
+	Edge = "class/line-segment",
+	Face = "class/square",
+	Island = "class/polygon",
+	Point = "class/crosshair-simple",
+	Brush = "class/paint-brush-broad",
+}
+
+local STRIP = 30
+local PAD = 3
+local GAP = 1
+local SEAM_HEIGHT = 14
+local INSET = 10
+local ROW_GAP = 6
+local BETWEEN = 12
+local SPEED_SHOWN = 1.6
+
+ViewportOverlay.STRIP = STRIP
+ViewportOverlay.INSET = INSET
+ViewportOverlay.ROW_GAP = ROW_GAP
+
+ViewportOverlay.BANNER_ANCHOR = Vector2.new(0.5, 1)
+ViewportOverlay.BANNER_POSITION = UDim2.new(0.5, 0, 1, -(INSET + STRIP + ROW_GAP))
+
+local Strip = Astrux.component<<StripProps & { read cells: { Astrux.Element } }>>("ViewportOverlay.Strip", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	self.watch(function() return true end, function(_, scope)
+		local host = hostRef.current
+		if host then
+			UI.Motion.from(host, { Opacity = 0 }, { Opacity = 1 }, UI.Motion.preset.responsive)
+			scope:add(function()
+				UI.Motion.stop(host)
+			end)
+		end
+	end)
+	local function refTo(instance: Instance?)
+		local frame = if instance and instance:IsA("GuiObject") then instance else nil
+		hostRef.current = frame
+		local measure = self.props().measure
+		if measure then
+			measure.current = frame
+		end
+	end
+
+	return function(props: StripProps & { read cells: { Astrux.Element } })
+		local children: { Astrux.Element } = {
+			UI.stack({ flow = props.flow or "row", gap = GAP, align = "center" }),
+			UI.inset({ x = PAD, y = PAD }),
+		}
+		for _, cell in props.cells do
+			children[#children + 1] = cell
+		end
+		return UI.Glass({
+			Name = props.Name,
+			AnchorPoint = props.AnchorPoint,
+			Position = props.Position,
+			LayoutOrder = props.LayoutOrder,
+			AutomaticSize = Enum.AutomaticSize.XY,
+			Size = UDim2.fromOffset(0, STRIP),
+			ZIndex = props.ZIndex or 30,
+			[Astrux.Ref] = refTo,
+			children = { children },
+		})
+	end
+end)
+
+function ViewportOverlay.strip(props: StripProps, cells: { Astrux.Element }): Astrux.Element
+	return Strip({
+		Name = props.Name,
+		AnchorPoint = props.AnchorPoint,
+		Position = props.Position,
+		ZIndex = props.ZIndex,
+		LayoutOrder = props.LayoutOrder,
+		flow = props.flow,
+		measure = props.measure,
+		cells = cells,
+	})
+end
+
+local strip = ViewportOverlay.strip
+
+local function seam(key: string): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = "CellSeam",
+		Size = UDim2.fromOffset(t.size.hairline, SEAM_HEIGHT),
+		BackgroundColor = if UI.glassy() then t.color.white else t.color.border,
+		BackgroundTransparency = if UI.glassy() then 0.86 else 0.25,
+	})
+end
+
+type Density = "full" | "compact" | "minimal" | "stacked"
+local DENSITIES: { Density } = { "full", "compact", "minimal", "stacked" }
+
+local function toolCells(props: ToolProps, density: Density, report: CoreUI.Report): { Astrux.Element }
+	local full = density == "full"
+	local tool: string = props.tool or "Move"
+	local cells: { Astrux.Element } = {}
+	for _, entry in ViewportTools.TOOLS do
+		local armed = entry.id == tool
+		cells[#cells + 1] = UI.ToolButton({
+			key = entry.id,
+			Name = `Tool_{entry.id}`,
+			icon = entry.icon,
+			active = armed,
+			hint = { label = entry.name, shortcut = entry.shortcut },
+			onHint = report,
+			onActivated = if armed
+				then nil
+				else function()
+					local activate = props.onTool
+					if activate then
+						activate(entry.id)
+					end
+				end,
+		})
+	end
+	cells[#cells + 1] = seam("tool-seam")
+	local gizmo = ViewportTools.hasGizmo(tool)
+	if gizmo then
+		cells[#cells + 1] = UI.ToolButton({
+			key = "axes",
+			Name = "Tool_Axes",
+			tone = "choice",
+			icon = if props.localAxes then "class/cube" else "class/globe-simple",
+			label = if not full then nil
+				elseif props.localAxes then tr("shell.labels.local")
+				else tr("common.labels.world"),
+			active = props.localAxes == true,
+			hint = {
+				label = tr("shortcuts.labels.local_world_axes"),
+				detail = if props.localAxes
+					then tr("shell.labels.object_local_axes")
+					else tr("shell.labels.world_axes"),
+				shortcut = "Ctrl+L",
+			},
+			onHint = report,
+			onActivated = props.onToggleAxes,
+		})
+	end
+	local snap: number = if gizmo then props.snap or 0 else 0
+	cells[#cells + 1] = UI.ToolButton({
+		key = "snap",
+		Name = "Tool_Snap",
+		tone = "choice",
+		icon = if props.surfaceSnap ~= false then "magnet" else "class/dots-nine",
+		label = if gizmo and full then ViewportTools.snapLabel(tool, snap)
+			elseif gizmo and snap > 0 then I18n.plain(snap, 2)
+			else nil,
+		active = snap > 0,
+		chevron = true,
+		hint = {
+			label = tr("shell.snapping.snapping"),
+			detail = tr("shell.snapping.detail"),
+			shortcut = if gizmo then "Alt+G" else nil,
+		},
+		onHint = report,
+		onActivated = props.onSnapMenu,
+	})
+	return cells
+end
+
+local function modeCells(props: ToolProps, density: Density, report: CoreUI.Report): { Astrux.Element }?
+	local mode = props.mode
+	if not mode then
+		return nil
+	end
+	local full = density == "full"
+	local cells: { Astrux.Element } = {
+		UI.ToolButton({
+			key = "mode",
+			Name = `Mode_{mode.id}`,
+			tone = if mode.active then "mode" else "ghost",
+			icon = mode.icon,
+			label = if mode.active then mode.label elseif full then tr("modes.labels.enter", { mode = mode.label }) else nil,
+			active = mode.active,
+			chevron = if mode.active then "close" else nil,
+			hint = {
+				label = if mode.active then tr("modes.actions.exit") else mode.label,
+				detail = mode.hint,
+				shortcut = if mode.active then "Esc" else "Tab",
+			},
+			onHint = report,
+			onActivated = function()
+				local toggle = props.onModeToggle
+				if toggle then
+					toggle()
+				end
+			end,
+		}),
+	}
+	local elements = mode.elements
+	if mode.active and elements and #elements > 1 then
+		cells[#cells + 1] = seam("mode-seam")
+		for index, element in elements do
+			local name = tr(ELEMENTS[element] or element)
+			cells[#cells + 1] = UI.ToolButton({
+				key = `element-{element}`,
+				Name = `ModeElement_{element}`,
+				tone = "tool",
+				icon = ELEMENT_ICONS[element],
+				label = if full or not ELEMENT_ICONS[element] then name else nil,
+				active = element == mode.element,
+				hint = { label = name, shortcut = `Alt+{index}` },
+				onHint = report,
+				onActivated = function()
+					local pick = props.onModeElement
+					if pick then
+						pick(index)
+					end
+				end,
+			})
+		end
+	end
+	if mode.active and mode.status then
+		cells[#cells + 1] = seam("status-seam")
+		cells[#cells + 1] = UI.Text({
+			key = "status",
+			Name = "ModeStatus",
+			Text = mode.status,
+			TextSize = t.type.caption,
+			TextColor = t.color.textMuted,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 0, STRIP - PAD * 2),
+			TextYAlignment = Enum.TextYAlignment.Center,
+			children = { UI.inset({ left = t.space.sm, right = t.space.md }) },
+		})
+	end
+	return cells
+end
+
+local function shelfCells(props: ToolProps, report: CoreUI.Report): { Astrux.Element }
+	local cells: { Astrux.Element } = {}
+	for _, entry in props.shelf or {} do
+		cells[#cells + 1] = UI.ToolButton({
+			key = entry.key,
+			Name = `Shelf_{entry.key}`,
+			icon = entry.icon or "toolbox",
+			disabled = not entry.ready,
+			hint = { label = entry.label, detail = entry.reason, side = "right" },
+			onHint = report,
+			onActivated = function()
+				local run = props.onShelf
+				if run then
+					run(entry.key)
+				end
+			end,
+		})
+	end
+	return cells
+end
+
+local function viewCells(props: ViewProps, density: Density, report: CoreUI.Report): { Astrux.Element }
+	local full = density == "full"
+	local framing = density ~= "minimal"
+	local viewMode = props.viewMode or 0
+	local cameraState: string? = if props.playerView then tr("shell.labels.player_view")
+		elseif props.view then StudioLabels.view(props.view)
+		elseif props.orthographic then tr("shell.labels.ortho")
+		else nil
+	local cells: { Astrux.Element } = {
+		UI.ToolButton({
+			key = "view-mode",
+			Name = "Camera_ViewMode",
+			tone = "choice",
+			icon = "class/circle-half",
+			label = if full then ViewModes.label(viewMode) else nil,
+			active = viewMode ~= 0,
+			chevron = true,
+			hint = { label = tr("shell.view_bar.view_mode"), detail = ViewModes.label(viewMode) },
+			onHint = report,
+			onActivated = props.onViewModeMenu,
+		}),
+		UI.ToolButton({
+			key = "show",
+			Name = "Camera_Show",
+			tone = "choice",
+			icon = "eye",
+			chevron = true,
+			hint = { label = tr("shell.show.show"), detail = tr("shell.show.detail") },
+			onHint = report,
+			onActivated = props.onShowMenu,
+		}),
+		UI.ToolButton({
+			key = "camera",
+			Name = "Camera_Camera",
+			tone = "choice",
+			icon = "camera",
+			label = if full then cameraState else nil,
+			active = props.playerView == true,
+			chevron = true,
+			hint = { label = tr("common.labels.camera"), detail = tr("shell.camera_menu.detail") },
+			onHint = report,
+			onActivated = props.onCameraMenu,
+		}),
+		UI.ToolButton({
+			key = "environment",
+			Name = "Camera_Environment",
+			tone = "choice",
+			icon = "class/sun",
+			active = props.studioLight == true,
+			chevron = true,
+			hint = {
+				label = tr("shell.environment_menu.environment"),
+				detail = if props.studioLight
+					then tr("shell.environment_menu.studio")
+					else tr("shell.environment_menu.scene"),
+			},
+			onHint = report,
+			onActivated = props.onEnvironmentMenu,
+		}),
+	}
+	if not framing then
+		return cells
+	end
+	for _, cell in {
+		seam("view-seam"),
+		UI.ToolButton({
+			key = "focus",
+			Name = "Camera_Focus",
+			icon = "target",
+			disabled = props.selection ~= true,
+			hint = { label = tr("shell.actions.focus"), detail = tr("shell.labels.frame_selection"), shortcut = "F" },
+			onHint = report,
+			onActivated = props.onFrameSelection,
+		}),
+		UI.ToolButton({
+			key = "frame-all",
+			Name = "Camera_FrameAll",
+			icon = "fullscreen",
+			hint = { label = tr("common.labels.frame_all"), detail = tr("shell.labels.frame_everything"), shortcut = "Shift+F" },
+			onHint = report,
+			onActivated = props.onFrameAll,
+		}),
+	} do
+		cells[#cells + 1] = cell
+	end
+	return cells
+end
+
+ViewportOverlay.Bars = Astrux.component<<BarsProps>>("ViewportOverlay.Bars", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local leftRef: { current: GuiObject? } = { current = nil }
+	local rightRef: { current: GuiObject? } = { current = nil }
+	local readHintState, report = CoreUI.tooltipTracking(self, hostRef)
+	local start: Density = "full"
+	local density = self.state(start)
+	local needs: { [Density]: number } = {}
+	CoreUI.LayoutReads.watch(self.scope, function()
+		local host, left, right = hostRef.current, leftRef.current, rightRef.current
+		if not host or not left or not right or not host:IsDescendantOf(game) then
+			return nil
+		end
+		local room = host.AbsoluteSize.X
+		if room <= 0 then
+			return nil
+		end
+		local current = density.get()
+		local level = table.find(DENSITIES, current) or 1
+		local need = left.AbsoluteSize.X + right.AbsoluteSize.X + INSET * 2 + BETWEEN
+		if current ~= "stacked" then
+			needs[current] = need
+		end
+		local want = level
+		if need > room and level < #DENSITIES then
+			want = level + 1
+		elseif level > 1 then
+			local above = needs[DENSITIES[level - 1]]
+			if above and room >= above then
+				want = level - 1
+			end
+		end
+		if want == level then
+			return nil
+		end
+		return function()
+			density.set(DENSITIES[want])
+		end
+	end)
+
+	return function(props: BarsProps)
+		local shown = density.get()
+		local stacked = shown == "stacked"
+		local tools = props.tools
+		local viewBar = strip({
+			Name = "CameraTools",
+			AnchorPoint = if stacked then nil else Vector2.new(1, 0),
+			Position = if stacked then nil else UDim2.new(1, -INSET, 0, INSET),
+			LayoutOrder = 2,
+			measure = rightRef,
+		}, viewCells(props.view, shown, report))
+		local column: { Astrux.Element } = {
+			UI.stack({ flow = "column", gap = ROW_GAP, align = "start" }),
+			strip({ Name = "ViewportTools", LayoutOrder = 1, measure = leftRef }, toolCells(tools, shown, report)),
+		}
+		if stacked then
+			column[#column + 1] = viewBar
+		end
+		local mode = modeCells(tools, shown, report)
+		if mode then
+			column[#column + 1] = strip({ Name = "ModeBar", LayoutOrder = 3 }, mode)
+		end
+		local shelf = shelfCells(tools, report)
+		if #shelf > 0 then
+			column[#column + 1] = strip({ Name = "ModeShelf", LayoutOrder = 4, flow = "column" }, shelf)
+		end
+		return UI.Frame({
+			Name = "ViewportBars",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			CatchesPointer = false,
+			ZIndex = 30,
+			[Astrux.Ref] = hostRef,
+			children = {
+				UI.Frame({
+					key = "left",
+					Name = "ViewportToolsHost",
+					Position = UDim2.fromOffset(INSET, INSET),
+					AutomaticSize = Enum.AutomaticSize.XY,
+					Size = UDim2.fromOffset(0, 0),
+					BackgroundTransparency = 1,
+					CatchesPointer = false,
+					ZIndex = 30,
+					children = column,
+				}),
+				if stacked then nil else viewBar,
+				UI.Tooltip({
+					key = "hint",
+					Name = "CellHint",
+					state = readHintState(),
+					ZIndex = 31,
+				}),
+			},
+		})
+	end
+end)
+
+type SpeedProps = { read speed: number?, read onReset: (() -> ())? }
+
+local SpeedPill = Astrux.component<<SpeedProps>>("ViewportOverlay.SpeedPill", function(self)
+	local visible = self.state(false)
+	local seen: number? = nil
+	local generation = 0
+	local watch: ((SpeedProps) -> number?, (number?, Runtime.Scope) -> ()) -> () = self.watch
+	watch(function(props)
+		return props.speed
+	end, function(speed)
+		if speed == nil then
+			return
+		end
+		local before = seen
+		seen = speed
+		if before == nil or before == speed then
+			return
+		end
+		generation += 1
+		local mine = generation
+		visible.set(true)
+		task.delay(SPEED_SHOWN, function()
+			if generation == mine then
+				visible.set(false)
+			end
+		end)
+	end)
+
+	return function(props: SpeedProps)
+		local speed = props.speed
+		if not visible.get() or speed == nil then
+			return UI.Frame({ Name = "FlySpeed", Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1 })
+		end
+		return strip({
+			Name = "FlySpeed",
+			AnchorPoint = Vector2.new(1, 1),
+			Position = UDim2.new(1, -INSET, 1, -INSET),
+			ZIndex = 30,
+		}, {
+			UI.ToolButton({
+				key = "speed",
+				Name = "Camera_Speed",
+				tone = "readout",
+				icon = "gauge",
+				label = ViewportTools.speedLabel(speed),
+				onActivated = props.onReset,
+			}),
+		})
+	end
+end)
+
+local function drawSpeed(source: SpeedIslandProps, given: Speed?): Astrux.Element
+	local speed = if given then given.speed * given.boost
+		elseif source.speed then source.speed * (source.boost or 1)
+		else nil
+	return SpeedPill({ speed = speed, onReset = source.onResetSpeed })
+end
+
+local Body = SetupIsland.define<<SpeedIslandProps, Speed>>("ViewportOverlay.Body")
+
+ViewportOverlay.SpeedIsland = Astrux.view<<SpeedIslandProps>>("ViewportOverlay.SpeedIsland", function(props: SpeedIslandProps)
+	return Body({
+		Name = "CameraOverlayHost",
+		rootName = "CameraOverlayRoot",
+		attach = props.controller.camera.attach,
+		source = props,
+		render = drawSpeed,
+		redraw = false,
+	})
+end)
+
+ViewportOverlay.Readout = Astrux.view<<ReadoutProps>>("ViewportOverlay.Readout", function(props: ReadoutProps)
+	return strip({
+		Name = "GizmoReadout",
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.fromOffset(props.x, props.y),
+		ZIndex = 25,
+	}, {
+		UI.ToolButton({
+			key = "amount",
+			Name = "GizmoAmount",
+			tone = "choice",
+			label = props.text,
+		}),
+	})
+end)
+
+ViewportOverlay.PickBanner = Astrux.view<<PickProps>>("ViewportOverlay.PickBanner", function(props: PickProps)
+	local pick = props.pick
+	local missed = pick.miss == true
+	return strip({
+		Name = "PickBanner",
+		AnchorPoint = ViewportOverlay.BANNER_ANCHOR,
+		Position = ViewportOverlay.BANNER_POSITION,
+		ZIndex = 32,
+	}, {
+		UI.ToolButton({
+			key = "subject",
+			Name = "PickBannerSubject",
+			tone = "choice",
+			icon = "class/crosshair-simple",
+			label = tr("properties.references.picking_property", { property = pick.label }),
+		}),
+		UI.ToolButton({
+			key = "takes",
+			Name = "PickBannerTakes",
+			tone = "readout",
+			label = if missed and pick.error
+				then pick.error
+				elseif missed then tr("properties.references.pick_missed", { class = pick.class })
+				else tr("properties.references.pick_click", { class = pick.class }),
+		}),
+		seam("pick-seam"),
+		UI.ToolButton({
+			key = "cancel",
+			Name = "PickBannerCancel",
+			tone = "choice",
+			icon = "close",
+			label = tr("common.actions.cancel"),
+			onActivated = props.onCancel,
+		}),
+	})
+end)
+
+export type PackageAction = { read name: string, read label: string, read primary: boolean?, read run: () -> () }
+export type PackageProps = { read label: string, read icon: string, read actions: { PackageAction } }
+
+ViewportOverlay.PackageBanner = Astrux.view<<PackageProps>>("ViewportOverlay.PackageBanner", function(props: PackageProps)
+	local cells: { Astrux.Element } = {
+		UI.ToolButton({
+			key = "subject",
+			Name = "PackageBannerSubject",
+			tone = "readout",
+			icon = props.icon,
+			label = props.label,
+		}),
+	}
+	for index, action in props.actions do
+		table.insert(cells, seam(`package-seam-{index}`))
+		table.insert(cells, UI.ToolButton({
+			key = action.name,
+			Name = `PackageBanner_{action.name}`,
+			tone = "choice",
+			active = action.primary,
+			label = action.label,
+			onActivated = action.run,
+		}))
+	end
+	return strip({
+		Name = "PackageBanner",
+		AnchorPoint = ViewportOverlay.BANNER_ANCHOR,
+		Position = ViewportOverlay.BANNER_POSITION,
+		ZIndex = 31,
+	}, cells)
+end)
+
+return table.freeze(ViewportOverlay)

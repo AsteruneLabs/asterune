@@ -1,0 +1,189 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Island = {}
+
+type Element = Astrux.Element
+
+export type Attach<T> = (scope: Runtime.Scope, draw: (value: T?) -> ()) -> ()
+
+export type Props<S, T> = {
+	read key: string?,
+	read Position: UDim2?,
+	read Size: UDim2?,
+	Name: string,
+	rootName: string,
+	attach: Attach<T>,
+	source: S,
+	render: (source: S, value: T?) -> Element,
+	redraw: boolean?,
+	pure: boolean?,
+	CatchesPointer: boolean?,
+	ZIndex: number?,
+}
+
+export type Redraw = {
+	read draw: () -> (),
+	read mounted: () -> boolean,
+	read generation: () -> number,
+	read attach: (scope: Runtime.Scope, draw: () -> ()) -> (),
+}
+
+export type Feed<T> = {
+	read draw: (value: T) -> (),
+	read mounted: () -> boolean,
+	read generation: () -> number,
+	read attach: Attach<T>,
+}
+
+function Island.feed<T>(): Feed<T>
+	local current: ((T?) -> ())? = nil
+	local attached = 0
+	return table.freeze({
+		draw = function(value: T)
+			local draw = current
+			if draw then
+				draw(value)
+			end
+		end,
+		mounted = function(): boolean
+			return current ~= nil
+		end,
+		generation = function(): number
+			return attached
+		end,
+		attach = function(scope: Runtime.Scope, draw: (T?) -> ())
+			attached += 1
+			current = draw
+			scope:add(function()
+				if current == draw then
+					current = nil
+				end
+			end)
+		end,
+	})
+end
+
+function Island.redraw(): Redraw
+	local feed = Island.feed<<nil>>()
+	return table.freeze({
+		draw = function()
+			feed.draw(nil)
+		end,
+		mounted = feed.mounted,
+		generation = feed.generation,
+		attach = feed.attach,
+	})
+end
+
+local function sameSource(a: unknown, b: unknown): boolean
+	if type(a) == "table" and type(b) == "table" then
+		return Runtime.Equal.shallow(a, b)
+	end
+	return a == b
+end
+
+function Island.define<S, T>(name: string): (Props<S, T>) -> Astrux.Element
+	return Astrux.component<<Props<S, T>>>(name, function(self)
+		local host: Instance? = nil
+		local release: (() -> ())? = nil
+		local redraw: ((T?) -> ())? = nil
+		local previous: { read source: S, read locale: number }? = nil
+
+		local function bind(instance: Instance?)
+			host = instance
+			local close = release
+			if not instance and close then
+				close()
+			end
+		end
+
+		self.watch(function()
+			return host
+		end, function(anchor, scope)
+			if not anchor then
+				return
+			end
+			local props = self.props()
+			local root = Astrux.createRoot(anchor, props.rootName, { localState = true })
+			local rendering = false
+			local waiting = false
+			local pending: T? = nil
+
+			local function draw(value: T?)
+				if scope.closed() then
+					return
+				end
+				if rendering then
+					pending = value
+					if not waiting then
+						waiting = true
+						scope:defer(function()
+							waiting = false
+							draw(pending)
+						end)
+					end
+					return
+				end
+				local current = self.props()
+				local render = current.render
+				rendering = true
+				local ok, problem = xpcall(function()
+					root:render(render(current.source, value))
+				end, debug.traceback)
+				rendering = false
+				if not ok then
+					error(problem, 0)
+				end
+			end
+
+			redraw = draw
+			release = function()
+				scope:close()
+			end
+			scope:add(function()
+				release = nil
+				redraw = nil
+				previous = nil
+				root:unmount()
+			end)
+			local attach = props.attach
+			attach(scope, draw)
+			draw(nil)
+		end)
+
+		self.afterDraw(function()
+			local draw = redraw
+			if not draw then
+				return
+			end
+			local props = self.props()
+			local locale = I18n.revision()
+			local last = previous
+			local relocalized = last ~= nil and last.locale ~= locale
+			local same = last ~= nil and props.pure == true and not relocalized and sameSource(last.source, props.source)
+			if last and (props.redraw ~= false or relocalized) and not same then
+				draw(nil)
+			end
+			previous = { source = props.source, locale = locale }
+		end)
+
+		return function(props: Props<S, T>)
+			return UI.Frame({
+				Name = props.Name,
+				Position = props.Position,
+				Size = props.Size or UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				CatchesPointer = props.CatchesPointer,
+				ZIndex = props.ZIndex,
+				[Astrux.Ref] = bind,
+			})
+		end
+	end)
+end
+
+return table.freeze(Island)

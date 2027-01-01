@@ -1,0 +1,686 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SetupIsland = require("@studio-internal/ui/Island")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./GraphLooks")
+local GraphCanvas = require("./GraphCanvas")
+local GraphRail = require("./GraphRail")
+local BlendEditor = require("./BlendEditor")
+local tr = UI.tr
+
+local UIRef = require("@asterune/ui")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraph = require("./AnimGraph")
+
+type Element = Astrux.Element
+
+export type PreviewProps = {
+	report: UIRef.Report,
+	order: number,
+	live: boolean,
+	run: () -> (),
+}
+
+export type ToolbarProps = {
+	ag: AnimGraph.Panel,
+	model: AnimGraphHost.Model,
+	view: AnimGraph.View,
+	report: UIRef.Report,
+}
+
+export type UnopenedProps = {
+	ag: AnimGraph.Panel,
+	model: AnimGraphHost.Model,
+}
+
+export type Props = {
+	animgraph: AnimGraph.Panel,
+	width: number,
+	height: number,
+	key: string?,
+	Size: UDim2?,
+	docked: boolean?,
+	section: string?,
+	sections: { string }?,
+	onSection: ((string) -> ())?,
+	inspected: boolean?,
+}
+
+
+
+local t = UI.tokens
+local m = UI.metrics
+
+local GraphInspector = require("./GraphInspector")
+
+local AnimGraphPanel = {}
+
+local ROOMY = 1180
+local SNUG = 760
+
+local FitButton = Astrux.component<<{ key: string, ag: AnimGraph.Panel, report: UIRef.Report, width: number }>>("AnimGraphPanel.FitButton", function(self)
+	local shown = self.state(Looks.percent(self.props().ag.camera().zoom))
+	self.props().ag.onCamera(self.scope, function()
+		shown.set(Looks.percent(self.props().ag.camera().zoom))
+	end)
+	return function(props)
+		return UI.ToolButton({
+			Name = "GraphFit",
+			size = m.barControl,
+			width = props.width,
+			mono = true,
+			label = shown.get(),
+			hint = { label = tr("animgraph.labels.frame_every_state"), detail = tr("animgraph.labels.f_current_zoom") },
+			onHint = props.report,
+			onActivated = props.ag.frame,
+		})
+	end
+end)
+
+local PreviewButton = Astrux.component<<PreviewProps>>("AnimGraphPanel.PreviewButton", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local hintForEnter: CoreUI.TooltipHint? = nil
+	local reportForEnter: CoreUI.Report? = nil
+	local enter, leave = UI.hinting(self, function()
+		return hintForEnter, reportForEnter
+	end, anchor)
+
+	return function(props: PreviewProps)
+		local live: boolean = props.live == true
+		hintForEnter = {
+			label = if live then tr("animgraph.actions.stop_preview") else tr("animgraph.labels.preview_rig"),
+			detail = if live then tr("animgraph.labels.resets_rig_rest_pose") else tr("animgraph.messages.previews_graph_viewport_rig_space"),
+		}
+		reportForEnter = props.report
+		return UI.Pressable({
+			Name = "GraphPreview",
+			LayoutOrder = props.order,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, m.barControl),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = props.run,
+			paint = function(state)
+				return if live then UI.on.paint(state, Looks.LIVE) else UI.fill(state)
+			end,
+			deps = { live },
+			children = {
+				UI.stack({ gap = t.space.xs + 2, align = "center" }),
+				UI.inset({ x = t.space.sm + 1 }),
+				if live then UI.on.decor(Looks.LIVE) else nil,
+				UI.Frame({
+					key = "dot",
+					Name = "PreviewDot",
+					LayoutOrder = 1,
+					Size = UDim2.fromOffset(9, 9),
+					BackgroundColor = if live then Looks.LIVE else t.color.textMuted,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.pill,
+				}),
+				UI.Text({
+					key = "label",
+					Name = "PreviewLabel",
+					LayoutOrder = 2,
+					Text = if live then tr("common.labels.live") else tr("common.labels.preview"),
+					TextSize = t.type.caption,
+					FontWeight = t.font.medium,
+					TextColor = if live then Looks.LIVE else t.color.textSoft,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+end)
+
+local function previewWidth(live: boolean): number
+	local label = if live then tr("common.labels.live") else tr("common.labels.preview")
+	local words = math.ceil(game:GetService("Text"):GetTextSize(label, t.type.caption, t.font.medium, Vector2.new(4096, 0)).X)
+	return 2 * (t.space.sm + 1) + 9 + t.space.xs + 2 + words
+end
+
+local Toolbar = Astrux.view<<ToolbarProps>>("AnimGraphPanel.Toolbar", function(props: ToolbarProps)
+	local ag = props.ag
+	local model = props.model
+	local view = props.view
+	local report = props.report
+	local graph = model.graph or Looks.EMPTY_GRAPH
+	local preview = model.preview
+	local rigName = if preview then preview.rigName else nil
+	if not rigName then
+		for _, rig in model.rigs or {} do
+			if rig.id == model.rig then
+				rigName = rig.name
+			end
+		end
+	end
+	local errors, warnings = 0, 0
+	for _, issue in model.issues or {} do
+		if issue.error then
+			errors += 1
+		else
+			warnings += 1
+		end
+	end
+	local items: { UI.BarItem } = {
+		{
+			id = "graph",
+			name = "GraphPicker",
+			group = "graph",
+			pinned = true,
+			keepLabel = true,
+			look = "secondary",
+			icon = "class/tree-structure",
+			label = model.name or tr("animgraph.labels.no_graph"),
+			chevron = true,
+			hint = { label = tr("common.labels.graph"), detail = tr("animgraph.actions.open_create_graph") },
+			onActivated = function(anchor: Instance?)
+				ag.openMenu({ kind = "graphs" }, anchor)
+			end,
+		},
+	}
+	for index, layer in graph.layers or {} do
+		items[#items + 1] = {
+			id = `layer:{layer.name}`,
+			kind = "toggle",
+			name = `GraphLayerTab_{layer.name}`,
+			group = "layers",
+			priority = if layer.name == view.layer then 60 else 45,
+			icon = "class/stack",
+			label = layer.name,
+			keepLabel = layer.name == view.layer,
+			active = layer.name == view.layer,
+			hint = {
+				label = layer.name,
+				detail = if layer.mask then tr("animgraph.messages.masked_mask", { mask = layer.mask }) elseif index == 1 then tr("animgraph.labels.base_layer") else tr("animgraph.labels.animates_all_joints"),
+			},
+			onActivated = function()
+				ag.setLayer(layer.name)
+			end,
+			onAlternate = function(anchor: Instance?)
+				ag.openMenu({ kind = "layer", name = layer.name }, anchor)
+			end,
+		}
+	end
+	items[#items + 1] = {
+		id = "addLayer",
+		name = "GraphToolbarAddLayer",
+		group = "layers",
+		priority = 40,
+		icon = "plus",
+		label = tr("animgraph.actions.add_layer"),
+		hint = { label = tr("animgraph.actions.add_layer") },
+		onActivated = function()
+			local answer = ag.edit({ op = "addLayer", name = "Layer" })
+			if answer.ok and answer.value.kind == "named" then
+				ag.setLayer(answer.value.name)
+			end
+		end,
+	}
+	if errors + warnings > 0 then
+		items[#items + 1] = {
+			id = "issues",
+			kind = "status",
+			name = "GraphIssues",
+			zone = "end",
+			group = "issues",
+			color = if errors > 0 then t.color.danger else t.color.warning,
+			label = tr("animgraph.messages.errors_warnings", { errors = errors, warnings = warnings }),
+			hint = { label = tr("animgraph.messages.errors_warnings", { errors = errors, warnings = warnings }), detail = tr("animgraph.messages.listed_under_graph_inspector") },
+			onActivated = ag.clearSelection,
+		}
+	end
+	local live = preview ~= nil
+	items[#items + 1] = {
+		id = "preview",
+		kind = "custom",
+		name = "GraphPreviewCell",
+		zone = "end",
+		group = "preview",
+		pinned = true,
+		width = previewWidth(live),
+		render = function()
+			return PreviewButton({ key = "preview", order = 1, live = live, report = report, run = ag.togglePreview })
+		end,
+	}
+	items[#items + 1] = {
+		id = "rig",
+		name = "GraphPreviewRig",
+		zone = "end",
+		group = "preview",
+		priority = 55,
+		look = "secondary",
+		icon = "rig",
+		label = rigName or tr("animgraph.labels.no_rig"),
+		chevron = true,
+		hint = { label = tr("animgraph.labels.preview_rig_label"), detail = tr("animgraph.labels.preview_rig_description") },
+		onActivated = function(anchor: Instance?)
+			ag.openMenu({ kind = "rigs" }, anchor)
+		end,
+	}
+	if preview then
+		items[#items + 1] = {
+			id = "pause",
+			name = "GraphPause",
+			zone = "end",
+			group = "preview",
+			priority = 58,
+			icon = if preview.playing then "pause" else "play",
+			hint = { label = if preview.playing then tr("common.actions.pause") else tr("common.actions.play"), shortcut = "Space" },
+			onActivated = function()
+				ag.previewAction({ action = "pause", paused = preview.playing })
+			end,
+		}
+		items[#items + 1] = {
+			id = "restart",
+			name = "GraphRestart",
+			zone = "end",
+			group = "preview",
+			icon = "reset",
+			hint = { label = tr("animgraph.actions.restart"), detail = tr("animgraph.messages.resets_all_layers_their_entry_states") },
+			onActivated = function()
+				ag.previewAction({ action = "restart" })
+			end,
+		}
+		items[#items + 1] = {
+			id = "speed",
+			name = "GraphSpeed",
+			zone = "end",
+			group = "preview",
+			priority = 42,
+			mono = true,
+			label = tr("animgraph.messages.speed", { speed = view.speed or 1 }),
+			chevron = true,
+			keepLabel = true,
+			hint = { label = tr("animgraph.labels.preview_speed") },
+			onActivated = function(anchor: Instance?)
+				ag.openMenu({ kind = "speed" }, anchor)
+			end,
+		}
+	end
+	items[#items + 1] = {
+		id = "zoomOut",
+		name = "GraphZoomOut",
+		zone = "end",
+		group = "camera",
+		priority = 35,
+		icon = "minus",
+		hint = { label = tr("common.labels.zoom_out"), detail = tr("animgraph.labels.turn_wheel") },
+		onActivated = function()
+			ag.zoomBy(1 / 1.2)
+		end,
+	}
+	items[#items + 1] = {
+		id = "fit",
+		kind = "custom",
+		name = "GraphFitCell",
+		zone = "end",
+		group = "camera",
+		priority = 50,
+		width = 46,
+		entry = { id = "fit", label = tr("animgraph.labels.frame_every_state"), icon = "fullscreen", run = ag.frame },
+		render = function(width: number)
+			return FitButton({ key = "fit", ag = ag, report = report, width = width })
+		end,
+	}
+	items[#items + 1] = {
+		id = "zoomIn",
+		name = "GraphZoomIn",
+		zone = "end",
+		group = "camera",
+		priority = 35,
+		icon = "plus",
+		hint = { label = tr("animgraph.labels.zoom"), detail = tr("animgraph.labels.turn_wheel") },
+		onActivated = function()
+			ag.zoomBy(1.2)
+		end,
+	}
+	items[#items + 1] = {
+		id = "arrange",
+		name = "GraphArrange",
+		zone = "end",
+		group = "camera",
+		priority = 45,
+		icon = "layout",
+		label = tr("animgraph.labels.arrange_states"),
+		hint = { label = tr("animgraph.labels.arrange_states"), detail = tr("animgraph.messages.columns_arranged_distance_entry_state") },
+		onActivated = ag.arrange,
+	}
+	items[#items + 1] = {
+		id = "more",
+		name = "GraphMore",
+		zone = "end",
+		group = "settings",
+		pinned = true,
+		icon = "class/sliders-horizontal",
+		hint = { label = tr("common.labels.more"), detail = tr("animgraph.labels.root_motion_layout") },
+		onActivated = function(anchor: Instance?)
+			ag.openMenu({ kind = "more" }, anchor)
+		end,
+	}
+	return UI.PanelBar({ key = "toolbar", Name = "GraphToolbar", items = items })
+end)
+
+local HINTS = UI.I18n.lazy({
+	{ keys = { "Drag" }, text = UI.mark("animgraph.labels.pan") },
+	{ keys = { "Shift", "Drag" }, text = UI.mark("animgraph.actions.select") },
+	{ keys = { UI.mark("animgraph.labels.drag_connector") }, text = UI.mark("animgraph.labels.wire") },
+	{ keys = { "Double-click" }, text = UI.mark("animgraph.actions.open") },
+	{ keys = { "Right-click" }, text = UI.mark("animgraph.actions.add") },
+	{ keys = { "F" }, text = UI.mark("animgraph.labels.frame") },
+}, { "text" })
+
+local function hintBar(key: string, position: UDim2, width: number): Element
+	local items: { UI.BarItem } = {}
+	for index, hint in HINTS do
+		local keys: { string } = {}
+		for _, name in hint.keys do
+			local word = UI.I18n.key(name)
+			keys[#keys + 1] = if word == name then tr(name) else word
+		end
+		items[#items + 1] = {
+			id = `hint{index}`,
+			kind = "keys",
+			priority = 30 - index,
+			keys = { { keys = keys, text = hint.text } },
+		}
+	end
+	return UI.PanelBar({
+		key = key,
+		Name = "GraphHelp",
+		role = "footer",
+		Position = position,
+		Size = UDim2.fromOffset(width, UI.metrics.footer),
+		items = items,
+	})
+end
+
+
+local Unopened = Astrux.view<<UnopenedProps>>("AnimGraphPanel.Unopened", function(props: UnopenedProps)
+	local ag = props.ag
+	local model = props.model
+	local actions: { { kind: ("primary" | "secondary" | "ghost")?, name: string, label: string, icon: string?, run: (() -> ())? } } = {}
+	for _, template in model.templates or {} do
+		actions[#actions + 1] = {
+			name = `GraphNew_{template.key}`,
+			label = if template.key == "blank" then tr("animgraph.actions.new_blank_graph") else tr("animgraph.actions.new_name_graph", { name = template.name }),
+			icon = if template.key == "blank" then "plus" else "class/person-simple-run",
+			kind = if template.key == "blank" then "secondary" else nil,
+			run = function()
+				ag.create(template.key)
+			end,
+		}
+	end
+	table.sort(actions, function(a, b)
+		return (a.kind == nil) and (b.kind ~= nil)
+	end)
+	actions[#actions + 1] = {
+		name = "GraphShowClips",
+		label = tr("animgraph.actions.pose_clips"),
+		icon = "timeline",
+		kind = "secondary",
+		run = ag.showClips,
+	}
+	local tips: { { icon: string, text: string, title: string } } = {}
+	for index, summary in model.graphs or {} do
+		if index > 3 then
+			break
+		end
+		tips[#tips + 1] = {
+			icon = "class/tree-structure",
+			title = summary.name,
+			text = tr(
+				"properties.messages.layers_states_parameters",
+				{ layers = summary.layers, states = summary.states, parameters = summary.parameters }
+			),
+			run = function()
+				ag.openGraph(summary.id)
+			end,
+		}
+	end
+	if #tips == 0 then
+		tips = {
+			{ icon = "class/tree-structure", title = tr("animgraph.labels.states_transitions"), text = tr("animgraph.messages.clips_blends_parameter_driven_transition_rules") },
+			{ icon = "class/stack", title = tr("animgraph.labels.layers_masks"), text = tr("animgraph.messages.masked_upper_body_layer_wave_during_locomotion") },
+			{ icon = "class/grid-four", title = tr("animgraph.labels.blend_spaces"), text = tr("animgraph.messages.directional_locomotion_blended_velocity_one_state") },
+		}
+	end
+	return EmptyState.EmptyState({
+		key = "empty",
+		icon = "class/tree-structure",
+		tone = "accent",
+		title = if #(model.graphs or {}) > 0 then tr("animgraph.actions.open_animation_graph") else tr("animgraph.labels.animate_graph"),
+		text = tr("animgraph.messages.animation_graph_states_parameter_driven_transitions_blends"),
+		actions = actions,
+		tips = tips,
+	})
+end)
+
+AnimGraphPanel.View = Astrux.component<<Props>>("AnimGraphPanel.View", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local sink: { current: CoreUI.Report? } = { current = nil }
+	local report = CoreUI.tooltipRelay(sink)
+
+	return function(props: Props)
+		local ag = props.animgraph
+		local model = ag.model()
+		local view = ag.view()
+		local width: number = props.width or 1200
+		local height: number = (props.height or 330) - m.tabStrip
+		local frame = {
+			Name = "AnimGraphPanel",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			[Astrux.Ref] = hostRef,
+			[Astrux.Event.PointerExited] = function()
+				ag.setHovered(false)
+			end,
+		}
+		local tooltip = CoreUI.RelayedTooltip({ key = "hint", Name = "GraphHint", ZIndex = 80, host = hostRef, sink = sink })
+		local tabs = UI.PanelTabs({
+			hidden = props.docked,
+			key = "tabs",
+			items = props.sections,
+			value = props.section,
+			onChange = props.onSection,
+		})
+		local function framed(children: { Element? }): Element
+			frame.children = {
+				tabs,
+				UI.Frame({
+					key = "body",
+					Name = "AnimGraphBody",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					Size = UDim2.new(1, 0, 1, -m.tabStrip),
+					children = { children },
+				}),
+			}
+			return UI.Frame(frame)
+		end
+		if not model.open then
+			return framed({ Unopened({ key = "unopened", ag = ag, model = model }), tooltip })
+		end
+		local roomy = width >= ROOMY
+		local rail = if roomy then Looks.RAIL else 196
+		local inspector = if props.inspected then 0 elseif roomy then Looks.INSPECTOR elseif width >= SNUG then 272 else 0
+		local body = height - m.bar
+		local middle = width - rail - inspector
+		local layer = nil
+		for _, entry in (model.graph or Looks.EMPTY_GRAPH).layers or {} do
+			if entry.name == view.layer then
+				layer = entry
+			end
+		end
+		local empty = layer ~= nil and #(layer.machine.states or {}) == 0
+		local centre: Element
+		if view.drill then
+			centre = BlendEditor.Editor({
+				key = "blend",
+				ag = ag,
+				width = middle,
+				height = body,
+				report = report,
+				Position = UDim2.fromOffset(rail, m.bar),
+				Size = UDim2.fromOffset(middle, body),
+			})
+		else
+			centre = GraphCanvas.Canvas({
+				key = "canvas",
+				ag = ag,
+				model = model,
+				view = view,
+				width = middle,
+				height = body - m.footer,
+				report = report,
+				Position = UDim2.fromOffset(rail, m.bar),
+				Size = UDim2.fromOffset(middle, body - m.footer),
+				overlay = if empty
+					then UI.Frame({
+						key = "empty",
+						Name = "LayerEmpty",
+						Size = UDim2.fromScale(1, 1),
+						ZIndex = 5,
+						CatchesPointer = false,
+						children = {
+							EmptyState.EmptyState({
+								key = "state",
+								icon = "class/film-strip",
+								tone = "accent",
+								title = tr("animgraph.messages.layer_no_states", { layer = view.layer }),
+								text = tr("animgraph.messages.add_clip_blend_state_right_click_canvas"),
+								actions = {
+									{
+										name = "LayerAddState",
+										label = tr("animgraph.actions.add_state"),
+										icon = "plus",
+										run = function(anchor: Instance?)
+											ag.openMenu({ kind = "addState" }, anchor)
+										end,
+									},
+								},
+							}),
+						},
+					})
+					else nil,
+			})
+		end
+		local canvasHeight = if view.drill then body else body - m.footer
+		local notice = if view.notice
+			then UI.Frame({
+				key = "notice",
+				Name = "GraphNotice",
+				AnchorPoint = Vector2.new(0.5, 0),
+				Position = UDim2.new(0, rail + middle / 2, 0, m.bar + 10),
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 28),
+				BackgroundColor = t.color.dangerSoft,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.pill,
+				ZIndex = 20,
+				children = {
+					UI.stack({ gap = 6, align = "center" }),
+					UI.inset({ left = 10, right = 4 }),
+					UI.stroke({ key = "edge", color = t.color.danger, opacity = 0.5, thickness = 1, align = "inside" }),
+					UI.Icon({ key = "glyph", name = "error", color = t.color.danger, LayoutOrder = 1, Size = UDim2.fromOffset(14, 14) }),
+					UI.Text({
+						key = "text",
+						Text = AnimGraph.message(view.notice),
+						TextSize = t.type.caption,
+						TextColor = t.color.text,
+						LayoutOrder = 2,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+					UI.ToolButton({
+						key = "close",
+						Name = "GraphNoticeClose",
+						LayoutOrder = 3,
+						size = 22,
+						icon = "close",
+						onActivated = function()
+							ag.notice(nil)
+						end,
+					}),
+				},
+			})
+			else nil
+		return framed({
+			Toolbar({ key = "toolbar", ag = ag, model = model, view = view, report = report }),
+			GraphRail.Rail({
+				key = "rail",
+				ag = ag,
+				model = model,
+				view = view,
+				report = report,
+				Position = UDim2.fromOffset(0, m.bar),
+				Size = UDim2.fromOffset(rail, body),
+			}),
+			centre,
+			if view.drill then nil else hintBar("help", UDim2.fromOffset(rail, m.bar + canvasHeight), middle),
+			if inspector > 0
+				then GraphInspector.Inspector({
+					key = "inspector",
+					ag = ag,
+					model = model,
+					view = view,
+					report = report,
+					width = inspector,
+					Position = UDim2.fromOffset(width - inspector, m.bar),
+					Size = UDim2.fromOffset(inspector, body),
+				})
+				else nil,
+			notice,
+			tooltip,
+		})
+	end
+end)
+
+local Sized = Astrux.component<<Props>>("AnimGraphPanel.Sized", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local readSize = Measure.size(self, hostRef)
+
+	return function(props: Props)
+		local size = readSize()
+		local forwarded = table.clone(props)
+		forwarded.width = size.X
+		forwarded.height = size.Y
+		return UI.Frame({
+			Name = "AnimGraphHost",
+			Size = UDim2.fromScale(1, 1),
+			[Astrux.Ref] = hostRef,
+			children = {
+				if size.X > 0 then AnimGraphPanel.View(forwarded) else nil,
+			},
+		})
+	end
+end)
+
+local function draw(source: Props): Element
+	return Sized(source)
+end
+
+local PanelIsland = SetupIsland.define<<Props, nil>>("AnimGraphPanel.Body")
+
+AnimGraphPanel.Island = Astrux.view<<Props>>("AnimGraphPanel.Island", function(props: Props)
+	return PanelIsland({
+		Name = "AnimGraphIsland",
+		rootName = "AnimGraphRoot",
+		attach = function(scope, draw)
+			props.animgraph.state.subscribe(scope, draw)
+			props.animgraph.rail.subscribe(scope, draw)
+		end,
+		source = props,
+		render = draw,
+	})
+end)
+
+return table.freeze(AnimGraphPanel)

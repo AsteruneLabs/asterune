@@ -1,0 +1,690 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local KitComponent = require("@studio-internal/plugins/PluginKitComponent")
+local PluginSignal = require("@studio-internal/plugins/PluginSignal")
+local KitLayout = require("@studio-internal/plugins/PluginKitLayout")
+local KitText = require("@studio-internal/plugins/PluginKitText")
+local KitPlacement = require("@studio-internal/plugins/PluginKitPlacement")
+local PluginNodes = require("@studio-internal/plugins/PluginNodes")
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local PluginAvailability = require("@studio-internal/features/plugin/PluginAvailability")
+local PluginGenerations = require("@studio-internal/features/plugin/PluginGenerations")
+local PluginError = require("@studio-internal/features/plugin/PluginError")
+local PluginWhen = require("@studio-internal/plugins/PluginWhen")
+local PluginSettingsSchema = require("@studio-internal/plugins/PluginSettingsSchema")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local PluginCommands = require("@studio-internal/features/plugin/PluginCommands")
+local PluginJobs = require("@studio-internal/features/plugin/PluginJobs")
+local PluginManagement = require("@studio-internal/features/plugin/PluginManagement")
+local PluginPackages = require("@studio-internal/features/plugin/PluginPackages")
+local PluginState = require("@studio-internal/features/plugin/PluginState")
+local Registration = require("@studio-internal/plugins/PluginRegistration")
+local Api = require("@studio-internal/plugins/PluginApi")
+local GenerationContext = require("@studio-internal/plugins/PluginGenerationContext")
+local Document = require("@studio-internal/plugins/PluginDocument")
+local DocumentError = require("@studio-internal/plugins/PluginDocumentError")
+local PluginIntegration = require("@studio-internal/features/plugin/PluginIntegration")
+local Files = require("@studio-internal/plugins/PluginFiles")
+local Registrations = require("@studio-internal/plugins/PluginRegistrationTypes")
+
+local Result = Runtime.Result
+local scope = Runtime.Scope.new("plugins spec")
+local coordinator = Invalidate.coordinator()
+local state = PluginState.create(coordinator.region("plugins"))
+local events: Runtime.Signal<PluginsHost.JobEvent> = Runtime.Signal.new()
+local installs: { string } = {}
+local notices: { { read message: string, read severity: "info" | "error" } } = {}
+local failed: PluginsHost.Failure = { kind = "Rejected", code = "failed", message = "offline", details = nil }
+local refuse = false
+local discarded: number? = nil
+
+local fake: PluginJobs.Requires = {
+	host = {
+		install = function(url: string, _reference: string?): Runtime.Result<PluginsHost.StartedJob, PluginsHost.Failure>
+			if refuse then
+				return Result.err(failed)
+			end
+			table.insert(installs, url)
+			return Result.ok({ job = 1 })
+		end,
+		checkUpdate = function(_key: string): Runtime.Result<PluginsHost.StartedJob, PluginsHost.Failure>
+			return Result.ok({ job = 4 })
+		end,
+		discardPreview = function(preview: number): Runtime.Result<Runtime.Unit, PluginsHost.Failure>
+			if refuse then
+				return Result.err(failed)
+			end
+			discarded = preview
+			return Result.ok(Result.unit)
+		end,
+		onJob = function(lifetime: Runtime.Scope, handler: (PluginsHost.JobEvent) -> ())
+			lifetime:add(events:Connect(handler))
+		end,
+	},
+	state = state,
+	installed = function(id: string)
+		table.insert(installs, id)
+	end,
+	say = function(message: string, severity: "info" | "error")
+		table.insert(notices, { message = message, severity = severity })
+	end,
+}
+
+local jobs = PluginJobs.create(fake, scope)
+local redraws = 0
+local seen = state.reader.get()
+state.reader.subscribe(scope, function(snapshot: PluginState.Snapshot)
+	redraws += 1
+	seen = snapshot
+end)
+
+local function stateOf(job: number): PluginState.JobStage?
+	local record = state.reader.get().jobs[job]
+	return if record then record.stage else nil
+end
+
+assert(jobs.install("https://example.invalid/fixtures.git", "main").ok)
+assert(jobs.checkUpdate("package:fixture").ok)
+assert(stateOf(1) == "cloning")
+assert(stateOf(4) == "cloning" and redraws == 0 and seen.jobs[1] == nil)
+assert(coordinator.flush() == 1 and redraws == 1 and seen == state.reader.get())
+
+events:Fire({ stage = "checking", job = 1, message = "Reading manifest" })
+assert(stateOf(1) == "checking")
+events:Fire({ stage = "done", job = 1, id = "test.fixture", name = "Fixture", message = "Installed" })
+assert(stateOf(1) == "done" and installs[2] == "test.fixture" and notices[1].message == "Installed")
+
+events:Fire({
+	stage = "preview", job = 4, id = "test.fixture", name = "Fixture", message = "Update fetched",
+	preview = {
+		preview = 4, id = "test.fixture", origin = { kind = "package" }, name = "Fixture",
+		version = "2", commit = "abc", same = false, asksMore = false, added = {},
+	},
+})
+assert(stateOf(4) == "preview")
+local update = state.reader.get().previews["test.fixture"]
+assert(update and update.version == "2")
+
+refuse = true
+local installation = jobs.install("https://example.invalid/offline.git", nil)
+assert(not installation.ok and installation.error.kind == "host")
+local discard = jobs.discardUpdate("test.fixture")
+assert(not discard.ok and discard.error.kind == "host")
+assert(state.reader.get().previews["test.fixture"] == update)
+
+refuse = false
+assert(jobs.discardUpdate("test.fixture").ok and discarded == 4)
+assert(state.reader.get().previews["test.fixture"] == nil)
+local absent = jobs.discardUpdate("test.fixture")
+assert(not absent.ok and absent.error.kind == "missingPreview")
+events:Fire({ stage = "failed", job = 4, message = "refused" })
+assert(stateOf(4) == "failed" and notices[2].severity == "error")
+
+local registry = Commands.registry()
+local context: unknown
+local allowed = true
+local current = true
+local owner: PluginCommands.Owner = { id = "test.fixture", name = "Fixture" }
+local command: PluginCommands.Command = {
+	id = "align", title = "Align", when = { kind = "preset", preset = "selection" },
+	run = function(value: unknown)
+		context = value
+	end,
+}
+local registration = PluginCommands.create({
+	registry = registry,
+	alive = function()
+		return current
+	end,
+	available = function()
+		return if allowed then Commands.ready else Commands.blocked("Choose an object")
+	end,
+	context = function(_owner: PluginCommands.Owner, source: PluginCommands.ContextSource, hit: PluginCommands.HitTarget?): unknown
+		return { source = source, hit = hit }
+	end,
+})
+
+local generation = scope:child("fixture generation")
+local commandScope = generation:child("align")
+registration.register(owner, commandScope, command)
+allowed = false
+assert(registration.invoke(owner, command, "shortcut", nil).kind == "blocked" and context == nil)
+allowed = true
+local function hitPart(invocation: unknown): unknown
+	local hit = if type(invocation) == "table" then invocation.hit else nil
+	local raw = if type(hit) == "table" then hit.raw else nil
+	return if type(raw) == "table" then raw.id else nil
+end
+
+local hit: PluginCommands.HitTarget = {
+	raw = { id = 7, point = { 1, 2, 3 }, normal = { 0, 1, 0 }, distance = 4, terrain = false },
+	origin = Vector3.new(0, 5, 0),
+}
+assert(registration.invoke(owner, command, "menu", { surface = "viewport", hit = hit }).kind == "ready")
+local invocation = context
+assert(type(invocation) == "table" and invocation.source == "viewport" and hitPart(invocation) == 7)
+current = false
+assert(registration.invoke(owner, command, "shortcut", nil).kind == "blocked")
+generation:close()
+assert(not registry.has("plugin:test.fixture/align"))
+
+local key, id = "linked:fixture", "test.fixture"
+local copy: PluginsHost.Entry = {
+	key = key, id = id, name = "Fixture", path = "fixture", source = { kind = "linked" },
+	activation = { kind = "waiting", review = { kind = "initial" } },
+}
+local accepted: PluginsHost.Entry = {
+	key = key, id = id, name = "Fixture", path = "fixture", source = { kind = "linked" },
+	activation = { kind = "enabled" },
+}
+local function catalog(entries: { PluginsHost.Entry }): PluginsHost.Catalog
+	return { plugins = entries, projectDir = "packages", linked = {} }
+end
+
+local packageNotices: { string } = {}
+local lifecycle: { string } = {}
+local settingsOpened = 0
+local packages = PluginPackages.create({
+	host = {
+		list = function() return Result.ok(catalog({ copy })) end,
+		setEnabled = function(_key: string, enabled: boolean)
+			local nextCopy = table.clone(accepted)
+			return Result.ok(catalog({ {
+				key = nextCopy.key, id = nextCopy.id, name = nextCopy.name,
+				path = nextCopy.path, source = nextCopy.source,
+				activation = if enabled then { kind = "enabled" } else { kind = "disabled" },
+			} }))
+		end,
+		approve = function(_key: string)
+			return if refuse then Result.err(failed) else Result.ok(catalog({ accepted }))
+		end,
+		uninstall = function(_key: string)
+			return if refuse then Result.err(failed) else Result.ok(catalog({}))
+		end,
+		applyUpdate = function(_preview: number)
+			return if refuse then Result.err(failed) else Result.ok(catalog({ accepted }))
+		end,
+		reveal = function() return Result.ok(Result.unit) end,
+		validate = function() return Result.err(failed) end,
+		updateTypes = function() return Result.ok(Result.unit) end,
+		create = function() return Result.err(failed) end,
+		rollback = function() return Result.err(failed) end,
+		link = function() return Result.err(failed) end,
+	},
+	state = state,
+	catalogChanged = function(change: PluginPackages.CatalogChange)
+		table.insert(lifecycle, if change.kind == "refresh" then "catalog" else change.id)
+	end,
+})
+assert(packages.refresh().ok)
+local actions = PluginManagement.create({
+	commands = registry,
+	state = state,
+	packages = packages,
+	jobs = jobs,
+	openSettings = function() settingsOpened += 1 end,
+	settingsOpen = function() return false end,
+	reload = function(pluginId: string) table.insert(lifecycle, `reload:{pluginId}`) end,
+	reloadAll = function() end,
+	retry = function() end,
+	clearProblems = function() end,
+	created = function() end,
+	say = function(message: string) table.insert(packageNotices, message) end,
+}, scope)
+
+assert(actions.run("plugins.settings", "ribbon", nil) and settingsOpened == 1)
+assert(actions.run("plugins.installForm", "view", nil) and state.reader.get().form == "install")
+assert(not actions.run("plugins.approve", "view", "unknown"))
+refuse = true
+assert(not actions.install({ url = "https://example.invalid/refused.git" }).ok)
+assert(actions.run("plugins.approve", "view", key))
+assert(state.reader.entry(key) == copy and #lifecycle == 0 and #packageNotices == 1)
+refuse = false
+assert(actions.run("plugins.approve", "view", key))
+assert(state.reader.entry(key) == accepted and lifecycle[1] == id)
+assert(not actions.run("plugins.approve", "view", key))
+assert(actions.install({ url = "https://example.invalid/accepted.git" }).ok)
+local function activation(): string?
+	local entry = state.reader.entry(key)
+	return if entry then entry.activation.kind else nil
+end
+assert(actions.run("plugins.disable", "view", key) and activation() == "disabled")
+assert(actions.run("plugins.enable", "view", key) and activation() == "enabled")
+assert(actions.run("plugins.reload", "view", id) and lifecycle[#lifecycle] == `reload:{id}`)
+
+assert(update)
+state.setPreview(id, update)
+refuse = true
+assert(actions.run("plugins.applyUpdate", "view", id))
+assert(state.reader.get().previews[id] == nil and #packageNotices == 2)
+assert(actions.run("plugins.remove", "view", key))
+assert(state.reader.entry(key) ~= nil and #packageNotices == 3)
+refuse = false
+state.setPreview(id, update)
+assert(actions.run("plugins.applyUpdate", "view", id) and lifecycle[#lifecycle] == id)
+assert(actions.run("plugins.remove", "view", key) and state.reader.entry(key) == nil)
+assert(not actions.run("plugins.remove", "view", key))
+
+local last = state.reader.get()
+scope:close()
+events:Fire({ stage = "checking", job = 3, message = "Late progress" })
+assert(events:Count() == 0 and state.reader.get() == last)
+assert(not registry.has("plugins.install") and not registry.has("plugins.settings"))
+assert(not actions.install({ url = "https://example.invalid/late.git" }).ok)
+local lifetime = Runtime.Scope.new("generation spec")
+local selected = "1"
+local closed: { string } = {}
+local unloaded = 0
+local stale: string? = nil
+local visible: { PluginsHost.Entry } = {
+	{
+		id = "test.fixture", name = "Fixture", key = "project:test.fixture",
+		source = { kind = "project" }, path = "fixture", activation = { kind = "enabled" },
+	},
+}
+local lifetimes = PluginGenerations.create<<string>>({
+	host = {
+		load = function(_id: string): Runtime.Result<PluginsHost.Loaded, PluginsHost.Failure>
+			return Result.ok({
+				main = "init.astra", origin = { kind = "project" }, path = "fixture", sources = {},
+				manifest = {
+					id = "test.fixture", name = "Fixture", version = selected,
+					description = "", authors = {}, main = "init.astra", api = 2, warnings = {},
+					permissions = { document = { kind = "none" }, assets = { kind = "none" }, files = false, scripts = false },
+				},
+			})
+		end,
+		unload = function(_id: string): Runtime.Result<Runtime.Unit, PluginsHost.Failure>
+			unloaded += 1
+			return Result.ok(Result.unit)
+		end,
+	},
+	catalog = function(): PluginsHost.Catalog
+		return { plugins = visible, projectDir = "packages", linked = {} }
+	end,
+	available = function(): boolean
+		return true
+	end,
+	prepare = function(_id: string, loaded: PluginsHost.Loaded, generationScope: Runtime.Scope): PluginGenerations.Program<string>
+		local version = loaded.manifest.version
+		generationScope:add(function()
+			closed[#closed + 1] = version
+		end)
+		local code: Sandbox.Loaded = {
+			run = function(): (boolean, unknown)
+				return true, nil
+			end,
+			execute = function(_path: string) end,
+			problems = if version == "broken" then { ["init.astra"] = "invalid syntax" } else {},
+		}
+		return {
+			runtime = version,
+			code = code,
+			start = function(handover: unknown): PluginError.Outcome<Runtime.Unit>
+				if version == "refused" then
+					return Result.err({ kind = "execution", text = "activation failed" })
+				end
+				assert(handover == nil or handover == version)
+				return Result.ok(Result.unit)
+			end,
+			keep = function(): unknown
+				return version
+			end,
+			close = function() end,
+		}
+	end,
+	changed = function() end,
+	stopped = function(_version: string, _reason: PluginGenerations.Retirement) end,
+	started = function(_version: string) end,
+	stale = function(_version: string, failure: PluginError.Error)
+		stale = PluginError.message(failure)
+	end,
+	didNotStart = function(_version: string, _entry: PluginsHost.Entry?)
+		error("the initial plugin generation should start")
+	end,
+	report = function(_failure: PluginError.Error)
+		error("the host should let go of the plugin")
+	end,
+}, lifetime)
+
+lifetimes.reconcile()
+assert(lifetimes.phase("test.fixture").kind == "running")
+assert(lifetimes.values()["test.fixture"] == "1")
+selected = "broken"
+lifetimes.reload("test.fixture")
+assert(lifetimes.values()["test.fixture"] == "1" and stale == "invalid syntax" and unloaded == 0)
+assert(closed[1] == "broken")
+selected = "refused"
+lifetimes.reload("test.fixture")
+assert(lifetimes.values()["test.fixture"] == "1" and stale == "activation failed")
+assert(closed[2] == "1" and closed[3] == "refused")
+lifetime:close()
+assert(lifetimes.phase("test.fixture").kind == "stopped" and unloaded == 3 and closed[4] == "1")
+
+local count, frame = 0, 1
+local available = PluginAvailability.create({
+	count = function() return count end,
+	playing = function() return false end,
+	facts = function(): { PluginsHost.SelectionFact } return {} end,
+	isA = function() return false end,
+	frame = function() return frame end,
+})
+local function contextForCheck(): unknown return nil end
+assert(available({ kind = "preset", preset = "selection" }, contextForCheck).kind == "blocked")
+count = 1
+assert(available({ kind = "preset", preset = "selection" }, contextForCheck).kind == "ready")
+assert(available({ kind = "condition", tag = "fixture" }, contextForCheck).kind == "blocked")
+local calls = 0
+local predicate: PluginWhen.Rule = {
+	kind = "predicate",
+	test = function(_context: unknown): (boolean, string?)
+		calls += 1
+		return true, nil
+	end,
+}
+local first = available(predicate, contextForCheck)
+assert(first.kind == "ready" and available(predicate, contextForCheck) == first and calls == 1)
+frame += 1
+assert(available(predicate, contextForCheck).kind == "ready" and calls == 2)
+
+local settings = PluginSettingsSchema.decode({
+	version = 2,
+	fields = {
+		{ key = "height", type = "number", default = 3, min = 1, max = 10, step = 1 },
+		{ key = "direction", type = "vector3", default = Vector3.one, scope = "project" },
+	},
+})
+assert(settings.ok and settings.value.version == 2)
+local height = assert(settings.value.fields.height)
+assert(height.stored.kind == "number" and PluginSettingsSchema.encodeValue(height, 4).ok)
+assert(not PluginSettingsSchema.encodeValue(height, "4").ok)
+assert(PluginSettingsSchema.decodeValue(height.stored, 15) == nil)
+local invalid = PluginSettingsSchema.decode({ fields = { { key = "height", type = "number", default = 11, max = 10 } } })
+assert(not invalid.ok and invalid.error.kind == "default")
+
+local nodes = PluginNodes.create()
+local text = nodes.seal(KitText.Text({ text = "Both layouts" }))
+local spacer = nodes.seal(KitLayout.Spacer({ size = 9 }))
+local cyclic: { unknown } = {}
+cyclic[1] = cyclic
+local row = nodes.seal(KitLayout.Row(nodes, { spacer, { false, text }, cyclic }))
+local host = Instance.new("Frame")
+local layout = Astrux.createRoot(host, "Plugin kit layout")
+layout:render(KitLayout.Column(nodes, { text, row })(KitPlacement.root()))
+
+local column = assert(host:FindFirstChild("Column"))
+local columnText = assert(column:FindFirstChild("Text"))
+local rowFrame = assert(column:FindFirstChild("Row"))
+local rowText = assert(rowFrame:FindFirstChild("Text"))
+local rowSpacer = assert(rowFrame:FindFirstChild("Spacer"))
+assert(columnText:IsA("TextLabel") and rowText:IsA("TextLabel") and rowSpacer:IsA("Frame"))
+assert(columnText.Text == rowText.Text)
+assert(columnText.LayoutOrder == 1 and columnText.Size.X.Scale == 1)
+assert(rowText.LayoutOrder == 2 and rowText.Size.X.Scale == 0 and rowText.Grow == 1)
+assert(rowSpacer.LayoutOrder == 1 and rowSpacer.Size.X.Offset == 9)
+layout:unmount()
+host:Destroy()
+
+local pluginScope = Runtime.Scope.new("kit generation")
+local pluginRuntime: Sandbox.Runtime = {
+	id = "test.kit", name = "Kit fixture",
+	report = function(message: string) error(message) end,
+	print = function() end,
+}
+local denied = Sandbox.invoke(pluginRuntime, {
+	call = function(): (boolean, unknown)
+		return false, { code = "permissionDenied", message = "Document write is not allowed" }
+	end,
+}, "document.edit", {})
+assert(not denied.ok and denied.error.kind == "refused" and denied.error.code == "permissionDenied")
+local malformed = Sandbox.invoke(pluginRuntime, {
+	call = function(): (boolean, unknown) return false, "permissionDenied" end,
+}, "document.edit", {})
+assert(not malformed.ok and malformed.error.kind == "invalidRefusal")
+
+local scopes = PluginSignal.scopes(pluginScope)
+local changed = PluginSignal.create(pluginScope, scopes, pluginRuntime)
+local kit, internal = Kit.create(pluginRuntime, {
+	scope = scopes.make,
+	selection = { changed = changed, get = function() return Result.ok({}) end },
+	document = { changed = changed, revision = function() return Result.ok(0) end },
+	settings = {
+		changed = changed,
+		get = function(_, _, default: unknown) return default end,
+		set = function() end,
+		presets = function() return {} end,
+		savePreset = function() end,
+		applyPreset = function() end,
+	},
+	schema = function() return nil end,
+	isRef = function() return false end,
+})
+local setups, effects, closedEffects = 0, 0, 0
+local mountedState: Astrux.Cell<unknown>? = nil
+local Counter = kit.component(function(self: KitComponent.Self)
+	setups += 1
+	local cell = self.state(0)
+	mountedState = cell
+	self.effect(function()
+		effects += 1
+		return function()
+			closedEffects += 1
+		end
+	end)
+	return function()
+		return kit.Text({ text = tostring(cell.get()), wrap = false })
+	end
+end)
+local panelHost = Instance.new("Frame")
+local panel = Astrux.createRoot(panelHost, "Plugin kit setup", { localState = true })
+panel:render(internal.Root({
+	render = internal.bind(function()
+		return kit.Row({ kit.Spacer({ size = 4 }), Counter({ key = "counter" }) })
+	end, {}),
+}))
+local rootFrame = assert(panelHost:FindFirstChild("PluginRoot"))
+local frame = assert(rootFrame:FindFirstChild("Row"))
+local cellLabel = assert(frame:FindFirstChild("Text"))
+assert(cellLabel:IsA("TextLabel") and cellLabel.Text == "0" and cellLabel.LayoutOrder == 2)
+assert(setups == 1 and effects == 1)
+assert(mountedState).set(1)
+assert(cellLabel.Text == "1" and setups == 1 and effects == 1)
+panel:unmount()
+assert(closedEffects == 1)
+pluginScope:close()
+panelHost:Destroy()
+
+
+local surfaceScope = Runtime.Scope.new("plugin surfaces")
+local surfaceCommands = Commands.registry()
+local invoked: unknown = nil
+local surfaceAdapter = PluginCommands.create({
+	registry = surfaceCommands,
+	alive = function() return true end,
+	available = function(_owner, rule)
+		return available(rule, contextForCheck)
+	end,
+	context = function(_owner, source, hit): unknown
+		return { source = source, hit = hit }
+	end,
+})
+local hostChanged = PluginSignal.scopes(surfaceScope)
+local surfaceRuntime: GenerationContext.Runtime = {
+	id = "test.surfaces", name = "Surfaces", version = "1", disposed = false,
+	permissions = { document = "write", assets = "none", files = false, scripts = false },
+	registry = Api.registry(), scope = surfaceScope, subscriptions = hostChanged,
+	channel = { call = function() return true, nil end },
+	report = function(message: string) error(message) end,
+	print = function() end,
+	changed = function() end,
+	defer = function(action) action() end,
+	cleanups = {}, reloadHandlers = {},
+	studio = {
+		viewportRect = function() return { x = 1, y = 1 } end,
+		snapStep = function() return 0 end,
+		registerCommand = surfaceAdapter.register,
+		openPanel = function() end, closePanel = function() end, togglePanel = function() end,
+		isPanelOpen = function() return false end,
+		activateTool = function() end, deactivateTool = function() end, isToolActive = function() return false end,
+		refreshCursor = function() end,
+		jobStarted = function() end, jobChanged = function() end, jobEnded = function() end, jobCount = function() return 0 end,
+		notify = function() end,
+	},
+}
+local sdk = Registration.create(surfaceRuntime)
+local blocked = true
+local ribbon = sdk.ribbon(nil, {
+	group = "Fixture",
+	items = {
+		{ label = "Refresh", icon = "reset", disabled = function() return blocked end,
+			run = function() invoked = "refresh" end },
+	},
+})
+local menu = sdk.contextMenu(nil, {
+	id = "fixture",
+	items = {
+		{ label = "Inspect", icon = "cursor", when = "selection",
+			run = function(ctx: unknown) invoked = ctx end },
+	},
+})
+local ribbonId, menuId = table.unpack(surfaceCommands.ids())
+local description = assert(surfaceCommands.describe(ribbonId))
+assert(string.find(ribbonId, "plugin:test.surfaces/ribbon/", 1, true) == 1)
+assert(description.title == "Refresh" and description.icon == "reset")
+assert(not surfaceCommands.run(ribbonId, "ribbon", nil) and invoked == nil)
+blocked = false
+assert(surfaceCommands.run(ribbonId, "ribbon", nil) and invoked == "refresh")
+
+local menuItem = surfaceRuntime.registry.menus[1].items[1]
+assert(menuItem.kind == "command")
+local click = PluginCommands.target(menuItem.command, {
+	surface = "viewport",
+	hit = { raw = { id = 17, point = { 0, 0, 0 }, normal = { 0, 1, 0 }, distance = 1, terrain = false } },
+})
+count = 0
+assert(not surfaceCommands.run(menuId, "menu", click))
+count = 1
+assert(not surfaceCommands.run(menuId, "palette", nil))
+assert(surfaceCommands.run(menuId, "menu", click))
+local clicked = invoked
+assert(type(clicked) == "table" and clicked.source == "viewport" and hitPart(clicked) == 17)
+sdk.ribbon(nil, { group = "Another", items = { { label = "Other", run = function() end } } })
+local otherId = surfaceCommands.ids()[3]
+ribbon.dispose()
+assert(not surfaceCommands.has(ribbonId) and surfaceCommands.has(menuId))
+menu.dispose()
+assert(not surfaceCommands.has(menuId) and surfaceCommands.has(otherId))
+
+local importing, readable, callbackFails, opened, imported = true, true, false, 0, 0
+local importDeps: PluginIntegration.ImportRequires = {
+	live = function() return importing end,
+	open = function(path: string): Runtime.Result<PluginsHost.FilePayload, PluginsHost.Failure>
+		assert(path == "fixture.csv")
+		opened += 1
+		if not readable then return Result.err(failed) end
+		return Result.ok({ name = path, extension = "csv", size = 3, text = "1,2" })
+	end,
+	position = function() return Vector3.new(1, 2, 3) end,
+}
+local importer: Registrations.Importer = {
+	id = "csv", label = "CSV", extensions = { "csv" },
+	import = function(file: Files.File, context: { read position: Vector3 })
+		assert(file.contents == "1,2" and context.position == Vector3.new(1, 2, 3))
+		imported += 1
+		if callbackFails then error("invalid CSV") end
+	end,
+}
+assert(PluginIntegration.importFile(importDeps, surfaceRuntime, importer, "fixture.csv").ok)
+assert(opened == 1 and imported == 1)
+importing = false
+local unloadedImport = PluginIntegration.importFile(importDeps, surfaceRuntime, importer, "fixture.csv")
+assert(not unloadedImport.ok and unloadedImport.error.kind == "unavailable" and opened == 1)
+importing, readable = true, false
+local refusedImport = PluginIntegration.importFile(importDeps, surfaceRuntime, importer, "fixture.csv")
+assert(not refusedImport.ok and refusedImport.error.kind == "host" and imported == 1)
+readable, callbackFails = true, true
+local rejectedImport = PluginIntegration.importFile(importDeps, surfaceRuntime, importer, "fixture.csv")
+assert(not rejectedImport.ok and rejectedImport.error.kind == "execution" and imported == 2)
+
+local outside = Sandbox.resolvePath("src/init.astra", "../../outside")
+assert(not outside.ok and outside.error.kind == "outsidePlugin")
+local bare = Sandbox.resolvePath("src/init.astra", "Util")
+assert(not bare.ok and bare.error.kind == "unsupportedPath")
+local resolved = Sandbox.resolvePath("src/init.astra", "@self/Util")
+assert(resolved.ok and resolved.value == "src/Util")
+
+local commandsSent: { string } = {}
+local denyOperation: string? = nil
+local badReply: string? = nil
+local refusedDocument: DocumentError.Error = {
+	kind = "refused", code = "permissionDenied", message = "Document write is not allowed", details = nil,
+}
+local function request(operation: string, _: unknown?): DocumentError.Outcome<unknown>
+	table.insert(commandsSent, operation)
+	if operation == denyOperation then
+		return Result.err(refusedDocument)
+	elseif operation == badReply then
+		return Result.ok("bad reply")
+	elseif operation == "document.begin" then
+		return Result.ok({ session = 42 })
+	elseif operation == "document.cancel" then
+		return Result.ok(false)
+	elseif operation == "document.find" then
+		return Result.ok(nil)
+	end
+	return Result.ok({})
+end
+
+local doc, documentDriver = Document.create({
+	invoke = request,
+	signal = function() return PluginSignal.create(surfaceScope, hostChanged, surfaceRuntime) end,
+	changed = PluginSignal.create(surfaceScope, hostChanged, surfaceRuntime),
+	revision = function() return Result.ok("1:0") end,
+	invalidate = function() end,
+})
+local absentNode = doc:find("World.Missing")
+assert(absentNode.ok and absentNode.value == nil)
+badReply = "document.find"
+local invalidNode = doc:find("World.Missing")
+assert(not invalidNode.ok and invalidNode.error.kind == "invalidReply")
+local invalid = doc:begin("")
+assert(not invalid.ok and invalid.error.kind == "invalidLabel")
+denyOperation = "document.begin"
+local refusedStart = doc:begin("Preview")
+assert(not refusedStart.ok and refusedStart.error == refusedDocument)
+denyOperation = nil
+local begun = doc:begin("Preview")
+assert(begun.ok)
+local session = begun.value
+
+local called = #commandsSent
+local failedBuild = session:preview(function()
+	error("the edit callback failed")
+end)
+assert(not failedBuild.ok and failedBuild.error.kind == "callback" and #commandsSent == called)
+denyOperation = "document.preview"
+local rejectedPreview = session:preview(function() return "draft" end)
+assert(not rejectedPreview.ok and rejectedPreview.error == refusedDocument and session:isOpen())
+denyOperation = "document.cancel"
+local rejectedCancel = session:cancel()
+assert(not rejectedCancel.ok and rejectedCancel.error == refusedDocument and session:isOpen())
+denyOperation = nil
+local cancelled = session:cancel()
+assert(cancelled.ok and cancelled.value == false and not session:isOpen())
+local after = session:commit()
+assert(not after.ok and after.error.kind == "sessionEnded" and after.error.reason == "cancelled")
+
+local nextSession = doc:begin("Another preview")
+assert(nextSession.ok)
+documentDriver.sessionEnded(42, "undo")
+local late = nextSession.value:apply(function() return 9 end)
+assert(not late.ok and late.error.kind == "sessionEnded" and late.error.reason == "undo")
+surfaceScope:close()
+assert(not surfaceCommands.has(otherId))
+
+print("plugin feature cases passed")

@@ -1,0 +1,339 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local SelectionHost = require("@studio-internal/host/generated/SelectionHost")
+local Transport = require("@studio-internal/host/Transport")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Commands = require("@studio-internal/shell/Commands")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local PluginWhen = require("@studio-internal/plugins/PluginWhen")
+local Protocol = require("@studio-internal/plugins/PluginTestProtocol")
+local PluginCommands = require("./PluginCommands")
+local PluginDock = require("./PluginDock")
+local PluginTestQueue = require("./PluginTestQueue")
+local PluginTools = require("./PluginTools")
+local PluginToolCommands = require("./PluginToolCommands")
+
+local PluginTestDriver = {}
+
+type Request = Protocol.Request
+
+export type Run = {
+	read errors: { string },
+	read specs: { string },
+	read runAll: (({ string }, string?) -> ())?,
+	deadline: number?,
+}
+
+type Exporter = { read when: PluginWhen.Rule? }
+type Dock = { read panel: string }
+
+export type Testable = PluginTools.Owner & {
+	read scope: Runtime.Scope,
+	read testing: Run?,
+	read registry: {
+		read commands: { [string]: PluginCommands.Command? },
+		read exporters: { [string]: Exporter? },
+		read docks: { [string]: Dock? },
+		read tools: { [string]: PluginTools.Entry? },
+	},
+}
+
+export type Requires = {
+	read host: PluginsHost.Client,
+	read document: DocumentHost.Client,
+	read select: ({ InstanceId.InstanceId }) -> Runtime.Result<Runtime.Unit, SelectionHost.Failure>,
+	read rect: () -> DocumentView.Rect,
+	read find: (string) -> Testable?,
+	read status: (string) -> (PluginDock.Status, string?),
+	read tools: PluginTools.Service,
+	read toolCommands: PluginToolCommands.Service,
+	read commands: PluginCommands.Service,
+	read available: (Testable, PluginWhen.Rule?) -> Commands.Availability,
+	read context: (PluginCommands.Owner, PluginCommands.ContextSource, PluginCommands.HitTarget?) -> unknown,
+	read menu: ("explorer" | "viewport") -> { unknown },
+	read panels: { read isOpen: (string) -> boolean, read open: (string) -> () },
+	read reset: () -> (),
+	read report: (PluginsHost.Failure) -> (),
+}
+
+export type Driver = {
+	read seed: (PluginsHost.TestPlan?) -> (),
+	read submit: (Testable, Request) -> unknown,
+	read tick: () -> (),
+}
+
+type Plan = { read kind: "waiting", read test: PluginsHost.TestPlan, read since: number }
+	| { read kind: "started" }
+
+local function value<T, C>(result: Runtime.Result<T, Transport.Failure<C>>): T
+	if result.ok then
+		return result.value
+	end
+	error(Transport.message(result.error), 0)
+end
+
+local function frames(count: number)
+	for _ = 1, count do
+		task.wait()
+	end
+end
+
+local function noSuch<T>(kind: string, id: string, entries: { [string]: T }): never
+	local names: { string } = {}
+	for name in entries do
+		names[#names + 1] = `"{name}"`
+	end
+	table.sort(names)
+	error(`Unknown {kind} "{id}"`
+		.. (if #names > 0 then `. Available IDs: {table.concat(names, ", ")}` else ". No entries registered"), 0)
+end
+
+local function menuLabels(items: unknown): { string }
+	local labels: { string } = {}
+	local function walk(nodes: unknown, prefix: string)
+		if type(nodes) ~= "table" then
+			return
+		end
+		for _, item in nodes do
+			if type(item) ~= "table" or item.separator or item.kind == "separator" then
+				continue
+			end
+			local label = tostring(item.label or item.text or "")
+			if type(item.items) == "table" then
+				walk(item.items, `{prefix}{label} › `)
+			elseif type(item.children) == "table" then
+				walk(item.children, `{prefix}{label} › `)
+			elseif label ~= "" then
+				labels[#labels + 1] = prefix .. label
+			end
+		end
+	end
+	walk(items, "")
+	return labels
+end
+
+function PluginTestDriver.create(deps: Requires): Driver
+	local host = deps.host
+	local queue = PluginTestQueue.create()
+	local plan: Plan? = nil
+
+	local function runnerDo(input: PluginsHost.TestInput): PluginsHost.InputAnswer
+		local serial = value(host.testInput(input))
+		while true do
+			task.wait()
+			local ready = value(host.testAnswer(serial))
+			if ready.kind == "answered" then
+				return ready.answer
+			end
+		end
+	end
+
+	local function pointer(point: { number }): (number, number)
+		local rect = deps.rect()
+		local x, y = point[1], point[2]
+		if #point == 3 then
+			local projected = DocumentView.project({ point })[1]
+			if not projected then
+				error("Point outside the viewport. Aim the camera with plugin.viewport:lookAt first", 0)
+			end
+			x, y = projected[1], projected[2]
+		end
+		return rect.x + x, rect.y + y
+	end
+
+	local function input(request: PluginsHost.TestInput): PluginsHost.InputAnswer
+		local answer = runnerDo(request)
+		if answer.ok then
+			return answer
+		elseif answer.error then
+			error(answer.error, 0)
+		elseif request.kind == "click" then
+			error(`No element named "{request.name}"` .. (if request.within then " in that panel" else ""), 0)
+		end
+		error(`Window action "{request.kind}" failed`, 0)
+	end
+
+	local function run(runtime: Testable, id: string, command: PluginCommands.Command)
+		local session = runtime.testing
+		assert(session, "No plugin test is running")
+		local errors = session.errors
+		local before = #errors
+		local availability = deps.commands.invoke(runtime, command, "test", nil)
+		if availability.kind == "blocked" then
+			error(`the command "{id}" is not available: {availability.reason}`, 0)
+		end
+		frames(1)
+		local raised = errors[before + 1]
+		if raised then
+			table.remove(errors, before + 1)
+			error(`the command "{id}" raised an error: {raised}`, 0)
+		end
+	end
+
+	local function perform(runtime: Testable, request: Request): unknown
+		local registry = runtime.registry
+		if request.kind == "report" then
+			value(host.testReport(request.event))
+		elseif request.kind == "edit" then
+			local edit = value(host.testEdit("Test fixture", request.operations, request.selection))
+			frames(1)
+			return edit
+		elseif request.kind == "reset" then
+			deps.reset()
+			value(host.testReset())
+			frames(2)
+		elseif request.kind == "select" then
+			local ids: { InstanceId.InstanceId } = {}
+			for index, id in request.ids do
+				local decoded = InstanceId.decode(id, `selection[{index}]`)
+				if not decoded.ok then
+					error(decoded.error.message, 0)
+				end
+				ids[index] = decoded.value
+			end
+			value(deps.select(ids))
+			frames(2)
+		elseif request.kind == "run" then
+			local command = registry.commands[request.id]
+			if not command then
+				return noSuch("command", request.id, registry.commands)
+			end
+			run(runtime, request.id, command)
+		elseif request.kind == "available" then
+			local command = registry.commands[request.id]
+			if not command then
+				return noSuch("command", request.id, registry.commands)
+			end
+			local ready = deps.available(runtime, command.when)
+			return { ok = ready.kind == "ready", reason = if ready.kind == "blocked" then ready.reason else nil }
+		elseif request.kind == "undo" then
+			value(deps.document.command({ command = "undo" }))
+			frames(2)
+		elseif request.kind == "redo" then
+			value(deps.document.command({ command = "redo" }))
+			frames(2)
+		elseif request.kind == "step" then
+			frames(request.frames)
+		elseif request.kind == "tool" then
+			local tool = registry.tools[request.id]
+			if not tool then
+				return noSuch("tool", request.id, registry.tools)
+			end
+			deps.toolCommands.pick(runtime, tool, "test")
+			frames(1)
+			if not deps.tools.isActive(runtime, tool) then
+				error(`Could not activate tool "{request.id}"`, 0)
+			end
+		elseif request.kind == "putDown" then
+			deps.toolCommands.putDown("test")
+			frames(1)
+		elseif request.kind == "pointerDown" then
+			local x, y = pointer(request.point)
+			runnerDo({ kind = "down", x = x, y = y })
+		elseif request.kind == "pointerMove" then
+			local x, y = pointer(request.point)
+			runnerDo({ kind = "move", x = x, y = y })
+		elseif request.kind == "pointerUp" then
+			runnerDo({ kind = "up" })
+		elseif request.kind == "input" then
+			return input(request.input)
+		elseif request.kind == "panelElement" or request.kind == "panel" then
+			local dock = registry.docks[request.id]
+			if not dock then
+				return noSuch("panel", request.id, registry.docks)
+			end
+			local element = `DockPanel_{dock.panel}`
+			if request.kind == "panelElement" then
+				return element
+			end
+			if not deps.panels.isOpen(dock.panel) then
+				deps.panels.open(dock.panel)
+				frames(3)
+			end
+			return input({ kind = "text", name = element })
+		elseif request.kind == "menu" then
+			return menuLabels(deps.menu(request.target))
+		elseif request.kind == "exportContext" then
+			local exporter = registry.exporters[request.id]
+			if not exporter then
+				return noSuch("exporter", request.id, registry.exporters)
+			end
+			local ready = deps.available(runtime, exporter.when)
+			if ready.kind == "blocked" then
+				error(`the exporter "{request.id}" is not available: {ready.reason}`, 0)
+			end
+			return deps.context(runtime, "export", nil)
+		else
+			return Runtime.absurd(request)
+		end
+		return nil
+	end
+
+	local function submit(runtime: Testable, request: Request): unknown
+		local outcome = queue.submit(runtime.scope, function(): number?
+			local session = runtime.testing
+			if session and request.kind ~= "report" and request.kind ~= "reset" then
+				return session.deadline
+			end
+			return nil
+		end, function(): unknown
+			return perform(runtime, request)
+		end)
+		if not outcome.ok then
+			error(PluginTestQueue.message(outcome.error), 0)
+		end
+		return outcome.value
+	end
+
+	local function fatal(message: string)
+		local reported = host.testReport({ kind = "fatal", message = message })
+		if not reported.ok then
+			deps.report(reported.error)
+		end
+	end
+
+	local function tick()
+		local active = plan
+		if not active then
+			return
+		end
+		queue.tick()
+		if active.kind == "started" then
+			return
+		end
+		local test = active.test
+		local id = test.plugin
+		local runtime = deps.find(id)
+		local session = if runtime then runtime.testing else nil
+		local runAll = if session then session.runAll else nil
+		if runtime and session and runAll then
+			plan = { kind = "started" }
+			Sandbox.call(runtime, function()
+				local ok, problem = pcall(runAll, session.specs, test.filter)
+				if not ok then
+					submit(runtime, { kind = "report", event = { kind = "fatal", message = `Plugin test runner failed: {problem}` } })
+				end
+			end)
+			return
+		end
+		local status, problem = deps.status(id)
+		if status ~= "stopped" or os.clock() - active.since > 15 then
+			plan = { kind = "started" }
+			fatal(if problem then `{id} did not start: {problem}` else `{id} did not start`)
+		end
+	end
+
+	return table.freeze({
+		seed = function(test: PluginsHost.TestPlan?)
+			plan = if test then { kind = "waiting", test = test, since = os.clock() } else nil
+		end,
+		submit = submit,
+		tick = tick,
+	})
+end
+
+return table.freeze(PluginTestDriver)

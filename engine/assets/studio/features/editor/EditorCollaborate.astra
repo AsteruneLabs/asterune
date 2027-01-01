@@ -1,0 +1,251 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateTextHost = require("@studio-internal/host/generated/CollaborateTextHost")
+local Transport = require("@studio-internal/host/Transport")
+local EditorBuffer = require("./EditorBuffer")
+local EditorSessions = require("./EditorSessions")
+
+type Session = EditorSessions.Session
+
+export type Service = {
+	read attach: (session: Session) -> (),
+	read detach: (session: Session) -> (),
+	read isCollaborate: (tab: string) -> boolean,
+	read flush: (tab: string) -> boolean,
+	read undo: (session: Session, redo: boolean) -> boolean,
+	read tick: () -> (),
+}
+
+type Tracked = {
+	session: Session,
+	synced: string,
+	version: number,
+}
+
+type Base = {
+	text: string,
+	version: number,
+}
+
+local EditorCollaborate = {}
+
+local function applyPatches(text: string, patches: { EditorBuffer.Patch }): string
+	for _, patch in patches do
+		text = string.sub(text, 1, patch.at) .. patch.inserted .. string.sub(text, patch.at + patch.removed + 1)
+	end
+	return text
+end
+
+function EditorCollaborate.rebase(base: string, mine: string, shared: string): { EditorBuffer.Patch }
+	local ours = EditorBuffer.diff(base, mine)
+	local theirs = EditorBuffer.diff(base, shared)
+	if #ours == 0 then
+		return {}
+	elseif #theirs == 0 then
+		return ours
+	end
+	local o, t = ours[1], theirs[1]
+	if o.at + o.removed < t.at then
+		return ours
+	elseif t.at + t.removed < o.at then
+		return { { at = o.at + #t.inserted - t.removed, removed = o.removed, inserted = o.inserted } }
+	end
+	return EditorBuffer.diff(shared, mine)
+end
+
+local function eligible(session: Session): boolean
+	return not session.readOnly
+		and session.id >= 0
+		and session.builtin == nil
+		and (session.language == nil or session.language == "astra" or session.language == "rust")
+end
+
+function EditorCollaborate.create(
+	say: (Notice.Notice) -> (),
+	text: CollaborateTextHost.Client,
+	collaborateChanged: (scope: Runtime.Scope, handler: () -> ()) -> (),
+	redraw: () -> (),
+	scope: Runtime.Scope
+): Service
+	local tracked: { [string]: Tracked } = {}
+	local known: { [string]: Session } = {}
+	local bases: { [string]: Base } = {}
+	local waiting: { [number]: boolean } = {}
+
+	local function warn(failure: CollaborateTextHost.Failure)
+		say(Notice.make(Transport.message(failure), "warning"))
+	end
+
+	local function take(entry: Tracked, patches: { EditorBuffer.Patch })
+		local buffer = entry.session.buffer
+		if EditorBuffer.patch(buffer, patches) then
+			redraw()
+		end
+		EditorBuffer.markSaved(buffer)
+		entry.synced = EditorBuffer.text(buffer)
+		entry.version = buffer.version
+	end
+
+	local function noteBase(session: Session)
+		local buffer = session.buffer
+		local base = bases[session.tab]
+		if not EditorBuffer.isDirty(buffer) and (base == nil or base.version ~= buffer.version) then
+			bases[session.tab] = { text = EditorBuffer.text(buffer), version = buffer.version }
+		end
+	end
+
+	local function attach(session: Session): boolean
+		if not eligible(session) then
+			return false
+		end
+		known[session.tab] = session
+		if tracked[session.tab] then
+			return true
+		end
+		noteBase(session)
+		local buffer = session.buffer
+		local now = EditorBuffer.text(buffer)
+		local opened = text.open(session.id, now)
+		if not opened.ok or not opened.value.collaborate then
+			return false
+		end
+		local entry: Tracked = { session = session, synced = "", version = -1 }
+		tracked[session.tab] = entry
+		local base = bases[session.tab]
+		if not EditorBuffer.isDirty(buffer) or base == nil then
+			take(entry, opened.value.patches)
+			return true
+		end
+		local shared = applyPatches(now, opened.value.patches)
+		local edits = EditorCollaborate.rebase(base.text, now, shared)
+		local sent = text.edit(session.id, edits)
+		if not sent.ok then
+			warn(sent.error)
+			take(entry, opened.value.patches)
+			return true
+		end
+		local wanted = applyPatches(applyPatches(shared, edits), sent.value.patches)
+		take(entry, EditorBuffer.diff(now, wanted))
+		return true
+	end
+
+	local function detach(session: Session)
+		known[session.tab] = nil
+		bases[session.tab] = nil
+		if tracked[session.tab] then
+			tracked[session.tab] = nil
+			local _ = text.close(session.id)
+		end
+	end
+
+	local function refused(entry: Tracked, failure: CollaborateTextHost.Failure)
+		local session = entry.session
+		tracked[session.tab] = nil
+		local unsent = EditorBuffer.text(session.buffer) ~= entry.synced
+		bases[session.tab] = { text = entry.synced, version = if unsent then -1 else session.buffer.version }
+		if attach(session) then
+			warn(failure)
+		elseif unsent then
+			session.buffer.savedVersion = -1
+		end
+	end
+
+	local function sync(entry: Tracked, probe: boolean?)
+		local session = entry.session
+		if session.lifetime == "closed" then
+			detach(session)
+			return
+		end
+		local buffer = session.buffer
+		local edits: { CollaborateTextHost.Patch } = {}
+		local before = entry.synced
+		if buffer.version ~= entry.version then
+			local now = EditorBuffer.text(buffer)
+			edits = EditorBuffer.diff(entry.synced, now)
+			entry.synced = now
+			entry.version = buffer.version
+		end
+		if #edits == 0 and not waiting[session.id] and not probe then
+			EditorBuffer.markSaved(buffer)
+			return
+		end
+		waiting[session.id] = nil
+		local answer = text.edit(session.id, edits)
+		if not answer.ok then
+			entry.synced = before
+			refused(entry, answer.error)
+			return
+		end
+		take(entry, answer.value.patches)
+	end
+
+	local function flush(tab: string): boolean
+		local entry = tracked[tab]
+		if not entry then
+			return false
+		end
+		sync(entry)
+		return tracked[tab] ~= nil
+	end
+
+	local function undo(session: Session, redo: boolean): boolean
+		local entry = tracked[session.tab]
+		if not entry then
+			return false
+		end
+		sync(entry)
+		entry = tracked[session.tab]
+		if not entry then
+			return false
+		end
+		local answer = text.undo(session.id, redo)
+		if not answer.ok then
+			refused(entry, answer.error)
+			return tracked[session.tab] ~= nil
+		end
+		take(entry, answer.value.patches)
+		return true
+	end
+
+	text.onWaiting(scope, function(event: CollaborateTextHost.Script)
+		waiting[event.script] = true
+	end)
+	collaborateChanged(scope, function()
+		for _, session in known do
+			if session.lifetime == "closed" then
+				known[session.tab] = nil
+				bases[session.tab] = nil
+			elseif tracked[session.tab] then
+				sync(tracked[session.tab], true)
+			else
+				attach(session)
+			end
+		end
+	end)
+
+	return table.freeze({
+		attach = function(session: Session)
+			attach(session)
+		end,
+		detach = detach,
+		isCollaborate = function(tab: string): boolean
+			return tracked[tab] ~= nil
+		end,
+		flush = flush,
+		undo = undo,
+		tick = function()
+			for _, entry in tracked do
+				sync(entry)
+			end
+			for tab, session in known do
+				if not tracked[tab] then
+					noteBase(session)
+				end
+			end
+		end,
+	})
+end
+
+return table.freeze(EditorCollaborate)

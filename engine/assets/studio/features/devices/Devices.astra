@@ -1,0 +1,294 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local Desktop = require("@studio-internal/shell/Desktop")
+local DevicesHost = require("@studio-internal/host/generated/DevicesHost")
+local Transport = require("@studio-internal/host/Transport")
+local I18n = require("@studio-internal/i18n/I18n")
+local tr = I18n.tr
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local DevicesState = require("./DevicesState")
+local DevicesPairing = require("./DevicesPairing")
+local DevicesRunning = require("./DevicesRunning")
+local StudioWindow = require("@studio-internal/shell/Window")
+
+local Layer = Runtime.Layer
+
+local Devices = {}
+
+export type Shell = {
+	read managing: () -> boolean,
+	read redrawSettings: () -> (),
+	read emulation: () -> string,
+	read running: () -> boolean,
+	read building: () -> boolean,
+	read setRunning: (boolean) -> (),
+	read panel: { read showing: () -> boolean, read reveal: () -> () },
+	read dialogs: { read openSettings: (page: string) -> (), read close: () -> () },
+	read playtest: {
+		read emulate: (shape: string) -> (),
+		read start: () -> (),
+		read stop: () -> (),
+		read launchTools: () -> DevicesHost.DevToolsPatch,
+	},
+}
+
+export type Requires = {
+	read host: DevicesHost.Client,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read now: () -> number,
+}
+
+export type State = DevicesHost.State
+export type DeviceView = DevicesHost.DeviceView
+
+export type Snapshot = DevicesState.Snapshot
+export type Notice = DevicesState.Notice
+export type Shape = DevicesState.Shape
+export type Island = IslandUI.Redraw
+export type RunError = DevicesRunning.RunError
+
+export type Service = {
+	read state: DevicesState.Reader,
+	read island: Island,
+	read measure: (Vector2) -> (),
+	read tick: () -> (),
+	read onHost: (unknown) -> (),
+	read model: () -> Snapshot,
+	read refresh: () -> (),
+	read connected: () -> { DeviceView },
+	read show: () -> (),
+	read manage: () -> (),
+	read pairFromAnywhere: () -> (),
+	read test: (string) -> (),
+	read select: (string) -> (),
+	read setDebug: (boolean) -> (),
+	read setOrientation: (string) -> (),
+	read pair: () -> (),
+	read cancelPairing: () -> (),
+	read setNetwork: (boolean) -> (),
+	read forget: (string, string?) -> (),
+	read setUpUsb: (string) -> (),
+	read run: (string?) -> (),
+	read stop: () -> (),
+	read screenshot: (string) -> (),
+	read revealScreenshot: (string) -> (),
+}
+
+local HISTORY = 90
+
+local shapes: { Shape } = {
+	{ id = "none", label = I18n.mark("common.labels.computer"), detail = I18n.mark("devices.messages.keyboard_mouse_current_window_size"), icon = "class/monitor", width = 0, height = 0 },
+	{ id = "phone", label = I18n.mark("common.labels.phone"), detail = I18n.mark("devices.labels.n915_412_touch"), icon = "device-landscape", width = 915, height = 412 },
+	{ id = "phone-portrait", label = I18n.mark("devices.labels.phone_portrait"), detail = I18n.mark("devices.labels.n412_915_touch"), icon = "device-mobile", width = 412, height = 915 },
+	{ id = "tablet", label = I18n.mark("common.labels.tablet"), detail = I18n.mark("devices.labels.n1280_800_touch"), icon = "device-tablet", width = 1280, height = 800 },
+}
+I18n.lazy(shapes, { "label", "detail" })
+Devices.SHAPES = table.freeze(shapes)
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host, now = deps.shell, deps.host, deps.now
+	local island: Island = IslandUI.redraw()
+	local devices = { island = island }
+
+	local state = DevicesState.create(scope, Devices.SHAPES)
+	local model: DevicesState.Draft = state.draft
+	local showing, dirty = false, true
+	local lastPoll, noticeAt = -math.huge, 0
+
+	local function redraw()
+		state.publish()
+		island.draw()
+		if shell.managing() then
+			shell.redrawSettings()
+		end
+	end
+
+	local function say(text: string, tone: string?)
+		model.notice = table.freeze({ text = text, tone = tone or "info" })
+		noticeAt = now()
+	end
+
+	local function connected(view: DeviceView): boolean
+		return view.connected == true
+	end
+
+	local function poll()
+		lastPoll = now()
+		dirty = false
+		local answer = host.state(not showing)
+		model.problem = if answer.ok then nil else Transport.message(answer.error)
+		if answer.ok then
+			model.state = answer.value
+			DevicesState.remember(model, answer.value, HISTORY)
+			DevicesState.settle(model)
+		end
+		redraw()
+	end
+
+	local function adopt(answer: Runtime.Result<State, DevicesHost.Failure>)
+		if answer.ok then
+			model.state = answer.value
+			DevicesState.settle(model)
+		else
+			say(Transport.message(answer.error), "danger")
+		end
+		redraw()
+	end
+
+	local function deviceRunning(): boolean
+		for _, view in (model.state and model.state.devices) or {} do
+			local run = view.run
+			if run and (run.state == "running" or run.state == "sending" or run.state == "receiving" or run.state == "starting") then
+				return true
+			end
+		end
+		return false
+	end
+
+	function devices.measure(size: Vector2)
+		model.size = size
+		redraw()
+	end
+
+	function devices.tick()
+		local emulation = shell.emulation() or "none"
+		local running = shell.running() == true and not deviceRunning()
+		if emulation ~= model.emulation or running ~= model.running then
+			model.emulation = emulation
+			model.running = running
+			dirty = true
+		end
+		local visible = shell.panel.showing() or shell.managing()
+		if visible ~= showing then
+			showing = visible
+			dirty = true
+		end
+		if model.notice and now() - noticeAt > 8 then
+			model.notice = nil
+			dirty = true
+		end
+		local every = if showing then 0.5 else 2
+		if dirty or now() - lastPoll >= every then
+			poll()
+		end
+	end
+
+	function devices.onHost(_event: unknown)
+		dirty = true
+	end
+
+	devices.state = state.reader
+	devices.model = state.reader.get
+
+	function devices.refresh()
+		poll()
+	end
+
+	function devices.connected(): { DeviceView }
+		local list: { DeviceView } = {}
+		for _, view in (model.state and model.state.devices) or {} do
+			if connected(view) then
+				table.insert(list, view)
+			end
+		end
+		return list
+	end
+
+	function devices.show()
+		shell.panel.reveal()
+	end
+
+	function devices.manage()
+		shell.dialogs.openSettings("devices")
+	end
+
+	function devices.pairFromAnywhere()
+		devices.pair()
+		devices.manage()
+	end
+
+	function devices.test(id: string)
+		model.selected = id
+		shell.dialogs.close()
+		devices.show()
+		redraw()
+	end
+
+
+	function devices.select(id: string)
+		model.selected = id
+		if string.sub(id, 1, 8) == "emulate:" then
+			local shape = string.sub(id, 9)
+			shell.playtest.emulate(shape)
+			model.emulation = shell.emulation() or shape
+		end
+		redraw()
+	end
+
+	function devices.setDebug(on: boolean)
+		model.debug = on
+		redraw()
+	end
+
+	function devices.setOrientation(orientation: string)
+		model.orientation = orientation
+		redraw()
+	end
+
+	local context: DevicesState.Context = table.freeze({
+		host = host,
+		model = model,
+		say = say,
+		adopt = adopt,
+		redraw = redraw,
+	})
+	local pairing = DevicesPairing.create(context)
+	devices.pair = pairing.pair
+	devices.cancelPairing = pairing.cancelPairing
+	devices.setNetwork = pairing.setNetwork
+	devices.forget = pairing.forget
+	devices.setUpUsb = pairing.setUpUsb
+
+	local running = DevicesRunning.create(context, {
+		emulation = shell.emulation,
+		running = shell.running,
+		building = shell.building,
+		setRunning = shell.setRunning,
+		playtest = shell.playtest,
+		connected = devices.connected,
+		show = devices.show,
+	}, deps.commands, scope)
+	devices.run = running.run
+	devices.stop = running.stop
+	devices.screenshot = running.screenshot
+
+	function devices.revealScreenshot(path: string)
+		Desktop.reveal(path)
+	end
+
+	if StudioWindow.inPage() then
+		return table.freeze(devices)
+	end
+	Commands.action(deps.commands, scope, {
+		id = "devices.show", title = I18n.mark("shell.actions.open_devices_panel"), icon = "devices",
+	}, devices.show)
+	Commands.action(deps.commands, scope, {
+		id = "devices.pair", title = I18n.mark("shell.labels.pair_device"), icon = "plus",
+	}, devices.pairFromAnywhere)
+	Commands.action(deps.commands, scope, {
+		id = "devices.manage", title = I18n.mark("shell.labels.manage_devices"), icon = "gear",
+	}, devices.manage)
+
+	return table.freeze(devices)
+end
+
+
+Devices.layer = Layer.make("devices", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Devices)

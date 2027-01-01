@@ -1,0 +1,511 @@
+--!strict
+
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+local Search = require("@studio-internal/ui/Search")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+
+local THEME = StudioUI.themeGeneration
+
+local OutputLog = {}
+
+export type Category = "output" | "error" | "warning" | "studio"
+
+export type Event = OutputHost.Message
+
+export type Link = {
+	chunk: string,
+	line: number,
+	column: number?,
+	from: number,
+	to: number,
+}
+
+export type Entry = {
+	read id: number,
+	read category: Category,
+	read text: string,
+	read source: string,
+	read time: string?,
+	read count: number,
+	read continuation: boolean,
+	read link: Link?,
+}
+
+export type Log = {
+	entries: { [number]: Entry },
+	first: number,
+	last: number,
+	nextId: number,
+	limit: number,
+	counts: { [string]: number },
+	revision: number,
+}
+
+export type Options = {
+	collapse: boolean,
+	timestamps: boolean,
+	show: { [string]: boolean },
+	query: string,
+	palette: Palette,
+}
+
+export type Palette = {
+	read output: Color,
+	read error: Color,
+	read warning: Color,
+	read studio: Color,
+	read time: Color,
+	read count: Color,
+	read link: Color?,
+	read match: Color,
+}
+
+export type Row = {
+	entry: Entry,
+	link: Link?,
+}
+
+export type View = {
+	markup: string,
+	rows: { Row },
+	columns: number,
+	plain: string,
+}
+
+local TIME_COLUMNS = 9
+local TAB_COLUMNS = 4
+
+function OutputLog.new(limit: number?): Log
+	return {
+		entries = {},
+		first = 1,
+		last = 0,
+		nextId = 1,
+		limit = limit or 2000,
+		counts = { output = 0, error = 0, warning = 0, studio = 0 },
+		revision = 0,
+	}
+end
+
+function OutputLog.size(log: Log): number
+	return log.last - log.first + 1
+end
+
+function OutputLog.clear(log: Log)
+	log.entries = {}
+	log.first = 1
+	log.last = 0
+	log.counts = { output = 0, error = 0, warning = 0, studio = 0 }
+	log.revision += 1
+end
+
+function OutputLog.setLimit(log: Log, limit: number)
+	log.limit = math.max(math.floor(limit), 1)
+	OutputLog.trim(log)
+end
+
+function OutputLog.trim(log: Log)
+	local dropped = false
+	while log.last - log.first + 1 > log.limit do
+		log.entries[log.first] = nil
+		log.first += 1
+		dropped = true
+	end
+	if dropped then
+		log.revision += 1
+	end
+end
+
+function OutputLog.category(event: Event): Category
+	local severity = event.severity
+	if severity == "error" then
+		return "error"
+	elseif severity == "warning" then
+		return "warning"
+	elseif severity == "output" then
+		return "output"
+	end
+	return "studio"
+end
+
+local function expandTabs(line: string): string
+	if not string.find(line, "\t", 1, true) then
+		return line
+	end
+	local out = table.create(#line)
+	local column = 0
+	for _, code in utf8.codes(line) do
+		if code == 9 then
+			local stop = (math.floor(column / TAB_COLUMNS) + 1) * TAB_COLUMNS
+			out[#out + 1] = string.rep(" ", stop - column)
+			column = stop
+		else
+			out[#out + 1] = utf8.char(code)
+			column += 1
+		end
+	end
+	return table.concat(out)
+end
+
+local function scrub(line: string): string
+	return (string.gsub(line, "[%z\1-\8\11-\31\127]", ""))
+end
+
+function OutputLog.findLink(text: string, category: Category): Link?
+	if string.find(text, ".rs:", 1, true) then
+		local first, last, file, number = string.find(text, "([%w_%-%./\\~]+%.rs):(%d+)")
+		local lineNumber = if number then tonumber(number) else nil
+		if first and last and file and lineNumber then
+			local _, columnEnd, column = string.find(text, "^:(%d+)", last + 1)
+			if columnEnd then
+				last = columnEnd
+			end
+			return {
+				chunk = file,
+				line = lineNumber,
+				column = if column then tonumber(column) else nil,
+				from = utf8.len(string.sub(text, 1, first - 1)) or (first - 1),
+				to = utf8.len(string.sub(text, 1, last)) or last,
+			}
+		end
+	end
+	local open, close, chunk, line = string.find(text, '%[string "([^"]+)"%]:(%d+)')
+	local lineNumber = if line then tonumber(line) else nil
+	if open and close and chunk and lineNumber then
+		return {
+			chunk = chunk,
+			line = lineNumber,
+			from = (utf8.len(string.sub(text, 1, open - 1)) or (open - 1)),
+			to = (utf8.len(string.sub(text, 1, close)) or close),
+		}
+	end
+	if category ~= "error" and category ~= "warning" then
+		return nil
+	end
+	local pluginOpen, pluginClose, pluginChunk, pluginLine
+	if string.find(text, "@", 1, true) then
+		pluginOpen, pluginClose, pluginChunk, pluginLine =
+			string.find(text, "(@[%l][%w%-]*/[%l][%w%-]*/[%w_%-%./]+%.%a+):(%d+)")
+	end
+	local pluginNumber = if pluginLine then tonumber(pluginLine) else nil
+	if pluginOpen and pluginClose and pluginChunk and pluginNumber then
+		local first: number = pluginOpen
+		local last: number = pluginClose
+		local link: Link = {
+			chunk = pluginChunk,
+			line = pluginNumber,
+			from = utf8.len(string.sub(text, 1, first - 1)) or (first - 1),
+			to = utf8.len(string.sub(text, 1, last)) or last,
+		}
+		return link
+	end
+	local start = 1
+	while true do
+		local first, last, name, number = string.find(text, "([%a_][%w_%.]*):(%d+)", start)
+		local fallbackNumber = if number then tonumber(number) else nil
+		if not first or not last or not name or not fallbackNumber then
+			return nil
+		end
+		local follows = string.sub(text, last + 1, last + 1)
+		if string.find(name, ".", 1, true) or follows == ":" then
+			return {
+				chunk = name,
+				line = fallbackNumber,
+				from = (utf8.len(string.sub(text, 1, first - 1)) or (first - 1)),
+				to = (utf8.len(string.sub(text, 1, last)) or last),
+			}
+		end
+		start = last + 1
+	end
+end
+
+function OutputLog.push(log: Log, event: Event, stamp: string?)
+	local category = OutputLog.category(event)
+	local source = event.source or "Studio"
+	local text = string.gsub(event.text, "\r\n?", "\n")
+	local lines = string.split(text, "\n")
+	if #lines > 1 and lines[#lines] == "" then
+		table.remove(lines)
+	end
+	log.counts[category] = (log.counts[category] or 0) + 1
+	for index, raw in lines do
+		local line = scrub(expandTabs(raw))
+		local continuation = index > 1
+		local last = log.entries[log.last]
+		if
+			last
+			and last.text == line
+			and last.category == category
+			and last.source == source
+			and last.continuation == continuation
+		then
+			log.entries[log.last] = table.freeze({
+				id = last.id, category = last.category, text = last.text, source = last.source,
+				time = stamp, count = last.count + 1, continuation = last.continuation, link = last.link,
+			})
+		else
+			log.last += 1
+			log.entries[log.last] = table.freeze({
+				id = log.nextId,
+				category = category,
+				text = line,
+				source = source,
+				time = stamp,
+				count = 1,
+				continuation = continuation,
+				link = OutputLog.findLink(line, category),
+			})
+			log.nextId += 1
+		end
+	end
+	log.revision += 1
+	OutputLog.trim(log)
+end
+
+local function hex(color: Color): string
+	return string.format(
+		"#%02X%02X%02X",
+		math.clamp(math.round(color.R * 255), 0, 255),
+		math.clamp(math.round(color.G * 255), 0, 255),
+		math.clamp(math.round(color.B * 255), 0, 255)
+	)
+end
+
+function OutputLog.escape(text: string): string
+	return (string.gsub(text, '[<>&"]', {
+		["<"] = "&lt;",
+		[">"] = "&gt;",
+		["&"] = "&amp;",
+		['"'] = "&quot;",
+	}))
+end
+
+local LABELS: { [string]: string } = {
+	error = "ERROR: ",
+	warning = "WARNING: ",
+}
+
+local function passes(entry: Entry, options: Options, needle: Search.Query?): boolean
+	if options.show[entry.category] == false then
+		return false
+	end
+	if needle then
+		return Search.contains(needle, entry.text)
+	end
+	return true
+end
+
+local function spans(text: string, needle: Search.Query): { { number } }
+	local lower = string.lower(text)
+	local found: { { number } } = {}
+	for _, term in needle.terms do
+		local at = 1
+		while true do
+			local first, last = string.find(lower, term.text, at, true)
+			if not first or not last then
+				break
+			end
+			found[#found + 1] = { first, last }
+			at = last + 1
+		end
+	end
+	table.sort(found, function(a, b)
+		return a[1] < b[1]
+	end)
+	local merged: { { number } } = {}
+	for _, range in found do
+		local last = merged[#merged]
+		if last and range[1] <= last[2] + 1 then
+			last[2] = math.max(last[2], range[2])
+		else
+			merged[#merged + 1] = { range[1], range[2] }
+		end
+	end
+	return merged
+end
+
+local function message(entry: Entry, needle: Search.Query?, options: Options): string
+	local text = entry.text
+	if #text == 0 then
+		return ""
+	end
+	local cuts: { [number]: boolean } = { [1] = true, [#text + 1] = true }
+	local matches: { { number } } = {}
+	if needle then
+		for _, range in spans(text, needle) do
+			matches[#matches + 1] = range
+			cuts[range[1]] = true
+			cuts[range[2] + 1] = true
+		end
+	end
+	local link = entry.link
+	local linkFrom, linkTo = 0, -1
+	if link then
+		linkFrom = utf8.offset(text, link.from + 1) or 1
+		linkTo = (utf8.offset(text, link.to + 1) or (#text + 1)) - 1
+		cuts[linkFrom] = true
+		cuts[linkTo + 1] = true
+	end
+	local ordered = {}
+	for at in cuts do
+		if at >= 1 and at <= #text + 1 then
+			ordered[#ordered + 1] = at
+		end
+	end
+	table.sort(ordered)
+	local matchColor = hex(options.palette.match)
+	local linkColor = if options.palette.link then hex(options.palette.link) else nil
+	local out = table.create(#ordered)
+	local nextMatch = 1
+	for index = 1, #ordered - 1 do
+		local from, to = ordered[index], ordered[index + 1] - 1
+		local piece = OutputLog.escape(string.sub(text, from, to))
+		while matches[nextMatch] and matches[nextMatch][2] < from do
+			nextMatch += 1
+		end
+		local current = matches[nextMatch]
+		if from >= linkFrom and to <= linkTo then
+			piece = if linkColor
+				then `<u><font color="{linkColor}">{piece}</font></u>`
+				else `<u>{piece}</u>`
+		end
+		if current and from >= current[1] and to <= current[2] then
+			piece = `<mark color="{matchColor}">{piece}</mark>`
+		end
+		out[#out + 1] = piece
+	end
+	return table.concat(out)
+end
+
+type Drawing = {
+	read key: string, read palette: Palette, read markup: string, read plain: string, read prefix: number,
+}
+local drawings: { [Entry]: Drawing } = setmetatable({}, { __mode = "k" })
+
+local function drawn(entry: Entry, options: Options, needle: Search.Query?): (string, string, number)
+	local key = `{THEME()}|{options.collapse}|{options.timestamps}|{if needle then needle.raw else ""}|{if options.collapse
+		then entry.count
+		else 1}|{if options.timestamps then entry.time or "" else ""}`
+	local cached = drawings[entry]
+	if cached and cached.key == key and cached.palette == options.palette then
+		return cached.markup, cached.plain, cached.prefix
+	end
+	local palette = options.palette
+	local line = {}
+	local text = {}
+	local prefix = 0
+	if options.timestamps then
+		local stamp = entry.time or "--:--:--"
+		line[#line + 1] = `<font color="{hex(palette.time)}">{stamp} </font>`
+		text[#text + 1] = stamp .. " "
+		prefix += TIME_COLUMNS
+	end
+	line[#line + 1] = if entry.continuation
+		then `<font color="{hex(palette[entry.category])}" transparency="0.3">`
+		else `<font color="{hex(palette[entry.category])}">`
+	local label = LABELS[entry.category]
+	if label then
+		if entry.continuation then
+			local indent = string.rep(" ", #label)
+			line[#line + 1] = indent
+			text[#text + 1] = indent
+		else
+			line[#line + 1] = `<b>{label}</b>`
+			text[#text + 1] = label
+		end
+		prefix += #label
+	end
+	if options.collapse and entry.count > 1 then
+		local counted = `({entry.count}) `
+		line[#line + 1] = `<b><font color="{hex(palette.count)}">{counted}</font></b>`
+		text[#text + 1] = counted
+		prefix += #counted
+	end
+	line[#line + 1] = message(entry, needle, options)
+	line[#line + 1] = "</font>"
+	text[#text + 1] = entry.text
+	local markup, plain = table.concat(line), table.concat(text)
+	drawings[entry] = {
+		key = key,
+		palette = palette,
+		markup = markup,
+		plain = plain,
+		prefix = prefix,
+	}
+	return markup, plain, prefix
+end
+
+function OutputLog.view(log: Log, options: Options): View
+	local parsed = Search.parse(options.query)
+	local needle: Search.Query? = if parsed.empty then nil else parsed
+	local shown: { [number]: boolean } = {}
+	local headShown = false
+	for index = log.first, log.last do
+		local entry = log.entries[index]
+		if not entry then
+			continue
+		end
+		if entry.continuation then
+			shown[index] = headShown and options.show[entry.category] ~= false
+		else
+			headShown = passes(entry, options, needle)
+			shown[index] = headShown
+		end
+	end
+	local start, skip = log.first, 0
+	local budget = log.limit
+	for index = log.last, log.first, -1 do
+		if not shown[index] then
+			continue
+		end
+		local entry = log.entries[index]
+		local lines = if options.collapse then 1 else entry.count
+		if lines >= budget then
+			start, skip = index, lines - budget
+			break
+		end
+		budget -= lines
+	end
+	local markup = {}
+	local plain = {}
+	local rows: { Row } = {}
+	local columns = 0
+	for index = start, log.last do
+		if not shown[index] then
+			continue
+		end
+		local entry = log.entries[index]
+		local line, text, prefix = drawn(entry, options, needle)
+		local width = utf8.len(text) or #text
+		columns = math.max(columns, width)
+		local link = entry.link
+		local row: Row = {
+			entry = entry,
+			link = if link
+				then {
+					chunk = link.chunk,
+					line = link.line,
+					from = prefix + link.from,
+					to = prefix + link.to,
+				}
+				else nil,
+		}
+		local repeats = if options.collapse then 1 else entry.count
+		if index == start then
+			repeats -= skip
+		end
+		for _ = 1, repeats do
+			markup[#markup + 1] = line
+			plain[#plain + 1] = text
+			rows[#rows + 1] = row
+		end
+	end
+	return {
+		markup = table.concat(markup, "\n"),
+		rows = rows,
+		columns = columns,
+		plain = table.concat(plain, "\n"),
+	}
+end
+
+return table.freeze(OutputLog)

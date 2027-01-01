@@ -1,0 +1,153 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local DocModel = require("@studio-internal/shell/DocModel")
+local DockModel = require("./DockModel")
+
+local LayoutState = {}
+
+export type Size = { read w: number, read h: number }
+export type Motion = "glide" | "snap" | "tab"
+export type Origins = { [string]: DocModel.Rect }
+
+export type DockDrag = {
+	read kind: "dock",
+	read mode: "panel" | "stack" | "window",
+	read panel: string?,
+	read source: string,
+	read x: number,
+	read y: number,
+	read grab: { read x: number, read y: number },
+	read size: Size,
+	read target: DockModel.Target?,
+	read hover: string?,
+	read start: DockModel.Rect,
+	read label: string,
+	read icon: string,
+	read extra: number,
+}
+
+export type DocumentDrag = {
+	read kind: "doc",
+	read tab: string,
+	read source: string,
+	read x: number,
+	read y: number,
+	read grab: { read x: number, read y: number },
+	read size: Size,
+	read target: DocModel.Target?,
+	read hover: string?,
+	read label: string,
+	read icon: string,
+}
+
+export type DocumentWindow = {
+	read kind: "docwindow",
+	read source: string,
+	read x: number,
+	read y: number,
+	read start: DocModel.Rect,
+}
+
+export type Drag = DockDrag | DocumentDrag | DocumentWindow
+
+export type Snapshot = {
+	read dock: DockModel.Layout,
+	read size: Size,
+	read motion: Motion,
+	read origins: Origins?,
+	read originSerial: number,
+	read drag: Drag?,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+}
+
+export type Slice = {
+	read reader: Reader,
+	read setDock: (DockModel.Layout, Motion, Origins?) -> (),
+	read restore: (DockModel.Layout) -> (),
+	read setSize: (Size) -> (),
+	read setDrag: (Drag?) -> (),
+	read setMotion: (Motion, Origins?) -> (),
+}
+
+local function freezeTree(value: unknown)
+	if type(value) ~= "table" or table.isfrozen(value) then
+		return
+	end
+	for _, child in value do
+		freezeTree(child)
+	end
+	table.freeze(value)
+end
+
+function LayoutState.create(
+	region: Invalidate.Region,
+	dock: DockModel.Layout,
+	size: Size,
+	publish: (Snapshot) -> ()
+): Slice
+	freezeTree(dock)
+	local current: Snapshot = table.freeze({
+		dock = dock,
+		size = table.freeze(size),
+		motion = "snap",
+		originSerial = 0,
+	})
+	publish(current)
+
+	local function write(
+		nextDock: DockModel.Layout,
+		nextSize: Size,
+		motion: Motion,
+		origins: Origins?,
+		originSerial: number,
+		drag: Drag?
+	)
+		freezeTree(nextDock)
+		freezeTree(origins)
+		freezeTree(drag)
+		current = table.freeze({
+			dock = nextDock,
+			size = nextSize,
+			motion = motion,
+			origins = origins,
+			originSerial = originSerial,
+			drag = drag,
+		})
+		publish(current)
+		region.mark()
+	end
+
+	local function setDock(next: DockModel.Layout, motion: Motion, origins: Origins?)
+		write(next, current.size, motion, origins or current.origins,
+			current.originSerial + (if origins then 1 else 0), current.drag)
+	end
+
+	local reader: Reader = table.freeze({
+		get = function(): Snapshot return current end,
+		subscribe = region.subscribe,
+	})
+	return table.freeze({
+		reader = reader,
+		setDock = setDock,
+		restore = function(next: DockModel.Layout)
+			write(next, current.size, "snap", nil, current.originSerial, current.drag)
+		end,
+		setSize = function(next: Size)
+			write(current.dock, table.freeze(next), "snap", current.origins, current.originSerial, current.drag)
+		end,
+		setDrag = function(next: Drag?)
+			write(current.dock, current.size, current.motion, current.origins, current.originSerial, next)
+		end,
+		setMotion = function(motion: Motion, origins: Origins?)
+			setDock(current.dock, motion, origins)
+		end,
+	})
+end
+
+return table.freeze(LayoutState)

@@ -1,0 +1,556 @@
+--!strict
+
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local DocModel = require("@studio-internal/shell/DocModel")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local DockModel = require("./DockModel")
+local LayoutState = require("./LayoutState")
+local LayoutPreferences = require("./LayoutPreferences")
+local LayoutError = require("./LayoutError")
+
+local LayoutSession = {}
+
+export type Shell = {
+	read screen: ScreenGui,
+	read documents: () -> DocModel.Docs,
+	read publish: (LayoutState.Snapshot) -> (),
+	read resetAssetPath: () -> (),
+	read setAnimationGraph: () -> (),
+	read refreshProblems: () -> (),
+	read showScenes: () -> (),
+	read isRust: () -> boolean,
+}
+
+
+export type Requires = {
+	read shell: Shell,
+	read notify: (Notice.Notice) -> (),
+	read region: Invalidate.Region,
+	read write: LayoutPreferences.Write,
+}
+
+export type Options = { motion: LayoutState.Motion?, origins: LayoutState.Origins?, persist: boolean? }
+
+export type Service = {
+	read state: LayoutState.Reader,
+	read measured: () -> DockModel.Measured,
+	read documents: () -> DocModel.Measured,
+	read showing: (string) -> boolean,
+	read isOpen: (string) -> boolean,
+	read available: (string) -> boolean,
+	read refresh: () -> (),
+	read restore: (unknown) -> (),
+	read restoreSaved: (unknown) -> (),
+	read savedNames: () -> { string },
+	read suggestedName: () -> string,
+	read saveAs: (string) -> (),
+	read applySaved: (string) -> (),
+	read deleteSaved: (string) -> (),
+	read bindArea: (Instance?) -> (),
+	read measure: () -> (() -> ())?,
+	read reveal: (string) -> (),
+	read activate: (string) -> (),
+	read close: (string) -> (),
+	read toggle: (string) -> (),
+	read togglePanel: (string) -> (),
+	read setFocus: (boolean) -> (),
+	read toggleFocus: () -> (),
+	read togglePanels: () -> (),
+	read focused: () -> boolean,
+	read preset: (string) -> (),
+	read reset: () -> (),
+	read ensure: (string, DockModel.Axis, number) -> (),
+	read float: (string) -> (),
+	read dockWindow: (string) -> (),
+	read closeStack: (string) -> (),
+	read raise: (string) -> (),
+	read moveToEdge: (string, DockModel.Side) -> (),
+	read showConsole: (string) -> (),
+	read showExplorer: (string) -> (),
+	read setExplorerSection: (string) -> (),
+	read showScenes: () -> (),
+	read showAssets: () -> (),
+	read firstShowing: ({ string }) -> string?,
+	read resize: (string, number) -> (),
+	read settle: () -> (),
+	read origin: () -> Vector2,
+	read commit: (DockModel.Change, Options?) -> (),
+	read persist: (DockModel.Layout?) -> (),
+	read locks: () -> { [string]: { string } },
+	read setLock: (panel: string, subjects: { string }?) -> (),
+	read openBeside: (panel: string, beside: string, side: DockModel.Side) -> (),
+	read summon: (panel: string) -> (),
+	read dismiss: (panel: string) -> (),
+	read pin: (panel: string) -> (),
+	read came: (panel: string) -> boolean,
+}
+
+local LEGACY: { [string]: string } = {
+	explorer = "Explorer",
+	properties = "Properties",
+	console = "Output",
+}
+
+function LayoutSession.create(deps: Requires): (Service, LayoutState.Slice)
+	local shell, notify = deps.shell, deps.notify
+	local size = shell.screen.AbsoluteSize
+	local metrics = StudioUI.metrics
+	local w = if size.X > 0 then size.X else 1600
+	local h = if size.Y > 0 then size.Y - metrics.header - metrics.ribbon else 776
+	local state = LayoutState.create(deps.region, DockModel.default(), {
+		w = math.floor(w),
+		h = math.floor(h),
+	}, shell.publish)
+	local read = state.reader.get
+	local preferences = LayoutPreferences.create(deps.write, deps.region)
+	local layout = { state = state.reader }
+
+	local area: GuiObject? = nil
+	local cache: {
+		dock: DockModel.Layout?,
+		size: LayoutState.Size?,
+		gap: number?,
+		margin: number?,
+		top: number?,
+		rust: boolean?,
+		measured: DockModel.Measured?,
+		docs: DocModel.Docs?,
+		docsFrom: DockModel.Measured?,
+		documents: DocModel.Measured?,
+	} = {}
+
+	local function available(panel: string): boolean
+		local catalog = DockModel.panel(panel)
+		return not (catalog and catalog.rust) or shell.isRust()
+	end
+
+	function layout.measured(): DockModel.Measured
+		local dock = read().dock
+		local size = read().size
+		local spacing = StudioUI.dock
+		local rust = shell.isRust()
+		if
+			cache.dock ~= dock
+			or cache.size ~= size
+			or cache.gap ~= spacing.gap
+			or cache.margin ~= spacing.margin
+			or cache.top ~= spacing.top
+			or cache.rust ~= rust
+			or not cache.measured
+		then
+			cache.dock = dock
+			cache.size = size
+			cache.gap = spacing.gap
+			cache.margin = spacing.margin
+			cache.top = spacing.top
+			cache.rust = rust
+			cache.measured = DockModel.measure(dock, size, available, spacing)
+		end
+		local measured = cache.measured
+		assert(measured, "dock measurement has been computed")
+		return measured
+	end
+
+	function layout.documents(): DocModel.Measured
+		local measured = layout.measured()
+		local docs = shell.documents()
+		if cache.docs ~= docs or cache.docsFrom ~= measured or not cache.documents then
+			cache.docs = docs
+			cache.docsFrom = measured
+			cache.documents = DocModel.measure(docs, measured.document, measured.area, {
+				gap = StudioUI.dock.gap,
+				header = StudioUI.metrics.tabStrip,
+				floatBar = DockModel.FLOAT_BAR,
+			})
+		end
+		local documents = cache.documents
+		assert(documents, "document measurement has been computed")
+		return documents
+	end
+
+	function layout.showing(panel: string): boolean
+		return DockModel.showing(layout.measured(), panel)
+	end
+
+	function layout.isOpen(panel: string): boolean
+		return (DockModel.locate(read().dock, panel)) ~= nil
+	end
+
+	function layout.available(panel: string): boolean
+		return available(panel)
+	end
+
+	local function report(problem: LayoutError.Error)
+		notify(Notice.make(LayoutError.message(problem), if problem.kind == "Preference" then "error" else "warning"))
+	end
+
+	local came: { [string]: boolean } = {}
+
+	local function persist(dock: DockModel.Layout?)
+		local saved = dock or read().dock
+		for panel in came do
+			if DockModel.locate(saved, panel) then
+				local closed = DockModel.close(saved, panel, nil)
+				if closed.ok then
+					saved = closed.value
+				end
+			end
+		end
+		local answer = preferences.persist(saved)
+		if not answer.ok then
+			report(answer.error)
+		end
+	end
+
+
+	local function commit(result: DockModel.Change, options: Options?)
+		if not result.ok then
+			report(result.error)
+			return
+		end
+		local next = result.value
+		if next == read().dock then
+			return
+		end
+		local settings: Options = options or {}
+		local problems = layout.showing("Problems")
+		state.setDock(next, settings.motion or "glide", settings.origins)
+		if settings.persist ~= false then
+			persist(next)
+		end
+		if not problems and layout.showing("Problems") then
+			shell.refreshProblems()
+		end
+	end
+
+	function layout.refresh()
+		cache.measured = nil
+		state.setDock(DockModel.normalize(read().dock), "snap")
+	end
+
+	function layout.restore(saved: unknown)
+		if type(saved) ~= "table" then
+			return
+		end
+		state.restore(DockModel.normalize(saved))
+	end
+
+	layout.restoreSaved = preferences.restore
+	layout.savedNames = preferences.names
+
+	function layout.suggestedName(): string
+		return `Layout {#preferences.names() + 1}`
+	end
+
+	function layout.saveAs(name: string)
+		local answer = preferences.save(name, read().dock)
+		if not answer.ok then
+			report(answer.error)
+		end
+	end
+
+	function layout.applySaved(name: string)
+		local answer = preferences.load(name)
+		if answer.ok then
+			commit(Runtime.Result.ok(answer.value))
+		else
+			report(answer.error)
+		end
+	end
+
+	function layout.deleteSaved(name: string)
+		local answer = preferences.delete(name)
+		if not answer.ok then
+			report(answer.error)
+		end
+	end
+
+	function layout.bindArea(instance: Instance?)
+		area = if instance and instance:IsA("GuiObject") then instance else nil
+	end
+
+	function layout.origin(): Vector2
+		local frame = area
+		if not frame then
+			return Vector2.new(0, 0)
+		end
+		return frame.AbsolutePosition
+	end
+
+	function layout.measure(): (() -> ())?
+		local frame = area
+		if not frame then
+			return nil
+		end
+		local size = frame.AbsoluteSize
+		local w, h = math.floor(size.X + 0.5), math.floor(size.Y + 0.5)
+		if w <= 0 or h <= 0 then
+			return nil
+		end
+		local current = read().size
+		if current.w == w and current.h == h then
+			return nil
+		end
+		return function()
+			state.setSize({ w = w, h = h })
+		end
+	end
+
+
+	local function reveal(panel: string)
+		if not DockModel.panel(panel) or not available(panel) then
+			report({ kind = "MissingPanel", panel = panel })
+			return
+		end
+		local dock = read().dock
+		local opened = DockModel.open(dock, panel, layout.measured())
+		if not opened.ok then
+			report(opened.error)
+			return
+		end
+		local next = opened.value
+		local stack, floating = DockModel.locate(next, panel)
+		if next.focus and stack and not floating then
+			commit(DockModel.setFocus(next, false))
+		else
+			commit(opened)
+		end
+		if panel == "Problems" then
+			shell.refreshProblems()
+		end
+	end
+
+	function layout.reveal(panel: string)
+		if came[panel] then
+			layout.pin(panel)
+		end
+		reveal(panel)
+	end
+
+	function layout.activate(panel: string)
+		commit(DockModel.activate(read().dock, panel), { motion = "tab" })
+		if panel == "Problems" then
+			shell.refreshProblems()
+		end
+	end
+
+	function layout.close(panel: string)
+		came[panel] = nil
+		commit(DockModel.close(read().dock, panel, layout.measured()))
+	end
+
+	function layout.summon(panel: string)
+		if layout.isOpen(panel) then
+			if not layout.showing(panel) then
+				layout.activate(panel)
+			end
+			return
+		end
+		came[panel] = true
+		reveal(panel)
+		if not layout.isOpen(panel) then
+			came[panel] = nil
+		end
+	end
+
+	function layout.dismiss(panel: string)
+		if not came[panel] then
+			return
+		end
+		came[panel] = nil
+		if layout.isOpen(panel) then
+			commit(DockModel.close(read().dock, panel, layout.measured()))
+		end
+	end
+
+	function layout.pin(panel: string)
+		if came[panel] then
+			came[panel] = nil
+			state.setDock(read().dock, "snap")
+			persist()
+		end
+	end
+
+	function layout.came(panel: string): boolean
+		return came[panel] == true
+	end
+
+	function layout.toggle(panel: string)
+		if layout.isOpen(panel) then
+			layout.close(panel)
+		else
+			reveal(panel)
+		end
+	end
+
+	function layout.togglePanel(name: string)
+		layout.toggle(LEGACY[name] or name)
+	end
+
+	function layout.setFocus(focus: boolean)
+		commit(DockModel.setFocus(read().dock, focus))
+	end
+
+	function layout.toggleFocus()
+		layout.setFocus(not read().dock.focus)
+	end
+
+	layout.togglePanels = layout.toggleFocus
+
+	function layout.focused(): boolean
+		return read().dock.focus == true
+	end
+
+	function layout.preset(id: string)
+		local next = DockModel.preset(id)
+		if next then
+			if id == "animation" then
+				shell.setAnimationGraph()
+			end
+			commit(Runtime.Result.ok(next))
+		end
+	end
+
+	function layout.reset()
+		layout.preset("default")
+	end
+
+	function layout.ensure(panel: string, axis: DockModel.Axis, extent: number)
+		commit(DockModel.ensure(read().dock, panel, axis, extent, layout.measured()))
+	end
+
+	local function windowRect(id: string): DockModel.Rect?
+		local view = layout.measured().stacks[id]
+		return if view then view.rect else nil
+	end
+
+	function layout.float(panel: string)
+		local stack = DockModel.locate(read().dock, panel)
+		if not stack then
+			return
+		end
+		local measured = layout.measured()
+		local view = measured.stacks[stack]
+		local size = DockModel.FLOAT_MIN
+		local w = math.clamp(if view then view.rect.w else 340, math.max(size.w, 300), 480)
+		local h = math.clamp(if view then view.rect.h else 400, math.max(size.h, 320), 520)
+		local at = if view
+			then { x = view.rect.x + 36, y = view.rect.y + 36 }
+			else { x = (measured.area.w - w) / 2, y = (measured.area.h - h) / 2 }
+		local rect = DockModel.clampWindow({ x = at.x, y = at.y, w = w, h = h }, measured.area)
+		local source = if view and #view.panels == 1 then nil else panel
+		local next, made = DockModel.float(read().dock, stack, source, rect, measured)
+		commit(next, { origins = if made then { [`card:{made}`] = view and view.rect or rect } else nil })
+	end
+
+	function layout.dockWindow(id: string)
+		local next, made = DockModel.dock(read().dock, id, layout.measured())
+		local from = windowRect(id)
+		commit(next, { origins = if made and from then { [`card:{made}`] = from } else nil })
+	end
+
+	function layout.closeStack(id: string)
+		commit(DockModel.closeStack(read().dock, id, layout.measured()))
+	end
+
+	function layout.raise(id: string)
+		commit(DockModel.raise(read().dock, id), { motion = "snap", persist = false })
+	end
+
+	function layout.moveToEdge(panel: string, side: DockModel.Side)
+		local stack = DockModel.locate(read().dock, panel)
+		if not stack then
+			return
+		end
+		local measured = layout.measured()
+		local extent = math.floor(math.min(DockModel.EXTENT[side], (if side == "left" or side == "right"
+			then measured.root.w
+			else measured.root.h) * 0.3))
+		local drag: DockModel.Drag = {
+			mode = if measured.stacks[stack] and #measured.stacks[stack].panels == 1 then "stack" else "panel",
+			panel = panel,
+			source = stack,
+			x = 0,
+			y = 0,
+			grab = { x = 0, y = 0 },
+			size = { w = 0, h = 0 },
+		}
+		local rect = measured.root
+		local target: DockModel.Target = {
+			kind = "edge",
+			side = side,
+			extent = extent,
+			rect = if side == "left"
+				then { x = rect.x, y = rect.y, w = extent, h = rect.h }
+				elseif side == "right" then { x = rect.x + rect.w - extent, y = rect.y, w = extent, h = rect.h }
+				elseif side == "top" then { x = rect.x, y = rect.y, w = rect.w, h = extent }
+				else { x = rect.x, y = rect.y + rect.h - extent, w = rect.w, h = extent },
+		}
+		local next, made = DockModel.drop(read().dock, drag, target, measured)
+		commit(next, { origins = if made then { [`card:{made}`] = target.rect } else nil })
+	end
+
+
+	function layout.showConsole(section: string)
+		reveal(section)
+	end
+
+	function layout.showExplorer(section: string)
+		reveal(section)
+	end
+
+	function layout.setExplorerSection(section: string)
+		reveal(section)
+	end
+
+	function layout.showScenes()
+		shell.showScenes()
+	end
+
+	function layout.showAssets()
+		shell.resetAssetPath()
+		layout.showConsole("Assets")
+	end
+
+	function layout.firstShowing(panels: { string }): string?
+		for _, panel in panels do
+			if layout.showing(panel) then
+				return panel
+			end
+		end
+		return nil
+	end
+
+
+	function layout.resize(id: string, delta: number)
+		for _, splitter in layout.measured().splitters do
+			if splitter.id == id then
+				commit(DockModel.resize(read().dock, splitter, delta), { motion = "snap", persist = false })
+				return
+			end
+		end
+	end
+
+	layout.commit = commit
+	layout.persist = persist
+	function layout.locks(): { [string]: { string } }
+		return read().dock.locks
+	end
+	function layout.openBeside(panel: string, beside: string, side: DockModel.Side)
+		commit(DockModel.openBeside(read().dock, panel, beside, side, layout.measured()))
+	end
+	function layout.setLock(panel: string, subjects: { string }?)
+		commit(DockModel.setLock(read().dock, panel, subjects), { motion = "snap" })
+	end
+
+	function layout.settle()
+		persist()
+	end
+
+
+	return table.freeze(layout), state
+end
+
+return table.freeze(LayoutSession)

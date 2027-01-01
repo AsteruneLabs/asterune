@@ -1,0 +1,376 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local EditorTheme = require("./EditorTheme")
+local AstraSyntax = require("./AstraSyntax")
+local LocalHighlighter = require("./LocalHighlighter")
+local Language = require("@studio-internal/shell/Language")
+local Markdown = require("@studio-internal/ui/markdown/Markdown")
+local MarkdownView = require("@studio-internal/ui/markdown/MarkdownView")
+
+type Element = Astrux.Element
+local t = UI.tokens
+local syntax = EditorTheme.syntax
+local EditorPopupStyle = {}
+local CARD_RADIUS = t.radius.panel
+
+local KINDS: { [string]: { glyph: string, color: Color, icon: string? } } = {
+	["local"] = { glyph = "v", color = syntax["local"] },
+	parameter = { glyph = "p", color = syntax.parameter },
+	["function"] = { glyph = "ƒ", color = syntax["function"] },
+	global = { glyph = "g", color = syntax.global },
+	library = { glyph = "L", color = syntax.library },
+	keyword = { glyph = "k", color = syntax.keyword },
+	snippet = { glyph = "…", color = syntax.comment },
+	property = { glyph = "P", color = syntax.property },
+	method = { glyph = "M", color = syntax.method },
+	event = { glyph = "E", color = syntax.event, icon = "class/lightning" },
+	callback = { glyph = "C", color = syntax.event, icon = "class/lightning" },
+	field = { glyph = "F", color = syntax.field },
+	class = { glyph = "C", color = syntax.class },
+	enum = { glyph = "E", color = syntax.enumItem },
+	enumItem = { glyph = "e", color = syntax.enumItem },
+	type = { glyph = "T", color = syntax.type },
+	module = { glyph = "m", color = syntax.library },
+	child = { glyph = "◆", color = syntax.child },
+	service = { glyph = "S", color = syntax.global },
+	value = { glyph = "=", color = syntax.string },
+}
+
+EditorPopupStyle.KINDS = KINDS
+
+local function escape(text: string): string
+	return (string.gsub(string.gsub(string.gsub(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"))
+end
+
+EditorPopupStyle.escape = escape
+local SCAN_KINDS: { [string]: string } = {
+	keyword = "keyword",
+	global = "library",
+	string = "string",
+	number = "number",
+	comment = "comment",
+	member = "property",
+	plain = "plain",
+}
+
+local function richTokens(text: string, tokens: { Language.HighlightToken }): string
+	local parts: { string } = {}
+	local at = 1
+	local plain = EditorTheme.kindHex("plain")
+	for _, token in tokens do
+		if token.column > at then
+			parts[#parts + 1] = `<font color="{plain}">{escape(string.sub(text, at, token.column - 1))}</font>`
+		end
+		local last = token.column + token.length - 1
+		parts[#parts + 1] = `<font color="{EditorTheme.kindHex(token.kind)}">{escape(string.sub(text, token.column, last))}</font>`
+		at = last + 1
+	end
+	if at <= #text then
+		parts[#parts + 1] = `<font color="{plain}">{escape(string.sub(text, at))}</font>`
+	end
+	return table.concat(parts)
+end
+
+function EditorPopupStyle.richCode(code: string, language: string?): string
+	local lines = string.split(code, "\n")
+	local scanner = if language and language ~= "astra" and language ~= "luau" then LocalHighlighter.syntax(language) else nil
+	if scanner then
+		local out: { string } = {}
+		local carry: LocalHighlighter.Carry = nil
+		for index, text in lines do
+			local tokens
+			tokens, carry = scanner.scan(text, carry)
+			out[index] = richTokens(text, tokens)
+		end
+		return table.concat(out, "\n")
+	end
+	local coloured = AstraSyntax.scanAll(lines)
+	local out: { string } = {}
+	for index, runs in coloured do
+		local parts: { string } = {}
+		for _, run in runs do
+			local kind = SCAN_KINDS[run.kind] or "plain"
+			local text = run.text
+			if kind == "plain" and string.match(text, "^%s*[%u][%w_]*%s*$") then
+				kind = "type"
+			end
+			parts[#parts + 1] = `<font color="{EditorTheme.kindHex(kind)}">{escape(text)}</font>`
+		end
+		out[index] = table.concat(parts)
+	end
+	return table.concat(out, "\n")
+end
+
+function EditorPopupStyle.markedLine(text: string, from: number, to: number, mark: string): string
+	local indent = #(string.match(text, "^%s*") or "")
+	local cut = indent
+	local LEAD = 28
+	if from - cut > 56 then
+		cut = from - LEAD - 1
+		while cut > indent and string.match(string.sub(text, cut, cut), "[%w_]") do
+			cut -= 1
+		end
+	end
+	local line = string.sub(text, cut + 1)
+	local markFrom, markTo = from - cut, math.max(to - cut, from - cut + 1)
+	local runs = AstraSyntax.scanAll({ line })[1] or {}
+	local parts: { string } = {}
+	if cut > indent then
+		parts[1] = `<font color="{EditorTheme.kindHex("comment")}">…</font>`
+	end
+	for _, run in runs do
+		local kind = SCAN_KINDS[run.kind] or "plain"
+		local colour = EditorTheme.kindHex(kind)
+		local first = run.column + 1
+		local last = first + #run.text
+		local function piece(a: number, b: number, lit: boolean)
+			if b <= a then
+				return
+			end
+			local chunk = escape(string.sub(run.text, a - first + 1, b - first))
+			parts[#parts + 1] = if lit
+				then `<mark color="{mark}" transparency="0.35"><font color="#FFFFFF">{chunk}</font></mark>`
+				else `<font color="{colour}">{chunk}</font>`
+		end
+		if markFrom < last and markTo > first then
+			local a, b = math.max(first, markFrom), math.min(last, markTo)
+			piece(first, a, false)
+			piece(a, b, true)
+			piece(b, last, false)
+		else
+			piece(first, last, false)
+		end
+	end
+	return table.concat(parts)
+end
+
+function EditorPopupStyle.richProse(text: string): string
+	local colour = EditorTheme.hex(t.color.accentText)
+	local out = string.gsub(escape(text), "`([^`]+)`", function(code: string)
+		return `<font face="mono" color="{colour}">{code}</font>`
+	end)
+	return out
+end
+function EditorPopupStyle.docs(
+	text: string,
+	width: number,
+	language: string?,
+	most: number,
+	onPointer: ((boolean) -> ())?
+): (number, (order: number) -> Element)
+	local options: MarkdownView.Options = {
+		size = t.type.caption,
+		color = t.color.textSoft,
+		highlight = function(code: string, fence: string?): string?
+			local named = if fence and fence ~= "" then fence else language
+			return EditorPopupStyle.richCode(code, if named == "rs" then "rust" else named)
+		end,
+	}
+	local document = Markdown.parse(text)
+	local laid = MarkdownView.layout(document, width, options)
+	local height = math.min(laid.height, most)
+	return height, function(order: number): Element
+		local body = MarkdownView.Markdown({
+			key = "body",
+			Name = "PopupDocText",
+			document = document,
+			width = width,
+			options = options,
+			laid = laid,
+		})
+		if laid.height <= most then
+			return UI.Frame({
+				key = "docs",
+				Name = "PopupDocs",
+				LayoutOrder = order,
+				Size = UDim2.fromOffset(width, laid.height),
+				children = { body },
+			})
+		end
+		return UI.ScrollArea({
+			key = "docs",
+			Name = "PopupDocs",
+			LayoutOrder = order,
+			Size = UDim2.fromOffset(width + t.space.md, height),
+			ground = t.color.surfaceRaised,
+			fade = 18,
+			ScrollBarThickness = 4,
+			[Astrux.Event.PointerEntered] = if onPointer then function()
+				onPointer(true)
+			end else nil,
+			[Astrux.Event.PointerExited] = if onPointer then function()
+				onPointer(false)
+			end else nil,
+			children = { body },
+		})
+	end
+end
+
+function EditorPopupStyle.chip(key: string, order: number, text: string, color: Color, ground: Color?, groundTransparency: number?): Element
+	return UI.Text({
+		key = key,
+		Name = "PopupChip",
+		LayoutOrder = order,
+		Text = text,
+		TextSize = 10,
+		FontWeight = t.font.semibold,
+		TextColor = color,
+		BackgroundColor = ground or color,
+		BackgroundTransparency = groundTransparency or 0.86,
+		CornerRadius = t.radius.tight,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 16),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		children = { UI.inset({ x = 5 }) },
+	})
+end
+
+export type CardProps = {
+	key: string,
+	Name: string,
+	Position: UDim2,
+	AnchorPoint: Vector2?,
+	Size: UDim2,
+	AutomaticSize: Enum.AutomaticSize?,
+	ZIndex: number?,
+	clips: boolean?,
+	onWheel: ((up: boolean) -> ())?,
+	onPointer: ((boolean) -> ())?,
+}
+
+local function card(props: CardProps, children: { Element }): Element
+	local onWheel, onPointer = props.onWheel, props.onPointer
+	local all: { Element } = {
+		UI.shadow({ key = "shadow", elevation = "floating", opacity = 0.5 }),
+		UI.stroke({ key = "edge", color = t.color.floatEdge, thickness = t.size.hairline }),
+	}
+	for _, child in children do
+		all[#all + 1] = child
+	end
+	return UI.Frame({
+		key = props.key,
+		Name = props.Name,
+		Position = props.Position,
+		AnchorPoint = props.AnchorPoint,
+		Size = props.Size,
+		AutomaticSize = props.AutomaticSize,
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = CARD_RADIUS,
+		ZIndex = props.ZIndex or 40,
+		CatchesPointer = true,
+		ClipsDescendants = props.clips,
+		[Astrux.Event.MouseWheelForward] = if onWheel then function()
+			onWheel(true)
+		end else nil,
+		[Astrux.Event.MouseWheelBackward] = if onWheel then function()
+			onWheel(false)
+		end else nil,
+		[Astrux.Event.PointerEntered] = if onPointer then function()
+			onPointer(true)
+		end else nil,
+		[Astrux.Event.PointerExited] = if onPointer then function()
+			onPointer(false)
+		end else nil,
+		children = { all },
+	})
+end
+
+local function kindBadge(kind: string, icon: string?, tint: Color?, key: string): Element
+	local look = KINDS[kind] or KINDS["local"]
+	if look.icon and not icon then
+		return UI.Frame({
+			key = key,
+			Name = "KindBadge",
+			Size = UDim2.fromOffset(16, 16),
+			BackgroundColor = look.color,
+			BackgroundTransparency = 0.82,
+			CornerRadius = 4,
+			LayoutOrder = 1,
+			children = {
+				UI.Icon({
+					key = "glyph",
+					name = look.icon,
+					color = look.color,
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(12, 12),
+				}),
+			},
+		})
+	end
+	if icon then
+		return UI.Icon({
+			key = key,
+			Name = "KindIcon",
+			name = icon,
+			color = tint or t.color.textMuted,
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(16, 16),
+		})
+	end
+	return UI.Frame({
+		key = key,
+		Name = "KindBadge",
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor = look.color,
+		BackgroundTransparency = 0.82,
+		CornerRadius = 4,
+		LayoutOrder = 1,
+		children = {
+			UI.Text({
+				key = "glyph",
+				Text = look.glyph,
+				TextSize = 11,
+				FontWeight = t.font.bold,
+				FontMono = true,
+				TextColor = look.color,
+				Size = UDim2.fromScale(1, 1),
+				TextXAlignment = Enum.TextXAlignment.Center,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local function key(name: string, order: number, legend: string): Element
+	return UI.Text({
+		key = name,
+		LayoutOrder = order,
+		Text = legend,
+		TextSize = 10,
+		FontWeight = t.font.semibold,
+		TextColor = t.color.textMuted,
+		BackgroundColor = t.color.surfaceHover,
+		BackgroundTransparency = 0,
+		CornerRadius = 3,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 15),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		children = { UI.inset({ x = 4 }) },
+	})
+end
+
+local function word(name: string, order: number, text: string): Element
+	return UI.Text({
+		key = name,
+		LayoutOrder = order,
+		Text = text,
+		TextSize = t.type.micro,
+		TextColor = t.color.textSubtle,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextYAlignment = Enum.TextYAlignment.Center,
+	})
+end
+
+EditorPopupStyle.card = card
+EditorPopupStyle.kindBadge = kindBadge
+EditorPopupStyle.key = key
+EditorPopupStyle.word = word
+
+return table.freeze(EditorPopupStyle)

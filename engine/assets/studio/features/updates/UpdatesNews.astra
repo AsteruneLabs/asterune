@@ -1,0 +1,188 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local I18n = require("@studio-internal/i18n/I18n")
+local Desktop = require("@studio-internal/shell/Desktop")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local Updates = require("./Updates")
+local UpdatesText = require("./UpdatesText")
+
+local tr = I18n.tr
+
+local UpdatesNews = {}
+
+export type Requires = {
+	read updates: Updates.Service,
+	read inbox: { read post: (spec: Inbox.Spec) -> string, read withdraw: (key: string) -> () },
+	read openSettings: (page: string) -> (),
+	read fail: (text: string) -> (),
+}
+
+local OFFER = "updates:offer"
+local NEW = "updates:new"
+local SOURCE = table.freeze({ kind = "studio", label = "Updates", icon = "download" })
+
+function UpdatesNews.downloadPage(channel: string): string
+	if channel == "stable" or channel == "dev" then
+		return "https://asterune.com/download"
+	end
+	return `https://asterune.com/download/{channel}`
+end
+
+function UpdatesNews.inPlace(status: Updates.Status): boolean
+	return status.unavailable == nil and status.manager == nil and status.install ~= "unmanaged"
+end
+
+local function attempt(deps: Requires, run: () -> string?)
+	local problem = run()
+	if problem then
+		deps.fail(problem)
+	end
+end
+
+function UpdatesNews.whatsNew(news: Updates.WhatsNew): Inbox.Spec
+	local actions = {}
+	local url = news.notesUrl
+	if url then
+		actions[1] = { label = tr("updates.actions.release_notes"), run = function() Desktop.openUrl(url) end }
+	end
+	if news.rolledBackFrom then
+		return {
+			key = NEW,
+			source = SOURCE,
+			tone = "warning",
+			icon = "reset",
+			title = tr("updates.news.rolled_back_title", { version = news.to }),
+			text = tr("updates.news.rolled_back", { version = news.rolledBackFrom }),
+			linger = false,
+		}
+	end
+	return {
+		key = NEW,
+		source = SOURCE,
+		tone = "success",
+		icon = "sparkle",
+		title = tr("updates.news.updated_title", { version = news.to }),
+		text = if news.from then tr("updates.news.updated_from", { version = news.from }) else nil,
+		notes = news.notes,
+		actions = actions,
+	}
+end
+
+function UpdatesNews.offer(deps: Requires, status: Updates.Status): Inbox.Spec?
+	local phase = status.phase
+	local updates = deps.updates
+	if phase.kind == "available" then
+		local actions = {}
+		if phase.inPlace then
+			actions[#actions + 1] = {
+				label = tr("updates.actions.update"),
+				primary = true,
+				run = function() attempt(deps, updates.download) end,
+			}
+		elseif not status.manager then
+			actions[#actions + 1] = {
+				label = tr("updates.actions.download"),
+				primary = true,
+				run = function() Desktop.openUrl(UpdatesNews.downloadPage(status.channel)) end,
+			}
+		end
+		local url = phase.notesUrl
+		if url then
+			actions[#actions + 1] = { label = tr("updates.actions.whats_new"), run = function() Desktop.openUrl(url) end }
+		end
+		return {
+			key = OFFER,
+			source = SOURCE,
+			tone = "info",
+			icon = "download",
+			title = tr("updates.news.available_title", { version = phase.label }),
+			text = UpdatesText.detail(status),
+			notes = if phase.notes ~= "" then phase.notes else nil,
+			actions = actions,
+		}
+	elseif phase.kind == "ready" then
+		return {
+			key = OFFER,
+			source = SOURCE,
+			tone = "success",
+			icon = "reset",
+			title = if phase.rollback
+				then tr("updates.news.ready_rollback_title", { version = phase.version })
+				else tr("updates.news.ready_title", { version = phase.version }),
+			text = tr("updates.news.ready"),
+			linger = false,
+			actions = {
+				{ label = tr("updates.actions.restart"), primary = true, run = function() attempt(deps, updates.restart) end },
+				{ label = tr("updates.actions.later"), run = function() end },
+			},
+		}
+	elseif phase.kind == "yanked" then
+		local actions = {}
+		if phase.offer and phase.inPlace and UpdatesNews.inPlace(status) then
+			actions[1] = { label = tr("updates.actions.update"), primary = true, run = function() attempt(deps, updates.download) end }
+		elseif phase.offer and not status.manager then
+			actions[1] = {
+				label = tr("updates.actions.download"),
+				primary = true,
+				run = function() Desktop.openUrl(UpdatesNews.downloadPage(status.channel)) end,
+			}
+		end
+		actions[#actions + 1] = {
+			label = tr("updates.actions.settings"),
+			run = function() deps.openSettings("updates") end,
+		}
+		return {
+			key = OFFER,
+			source = SOURCE,
+			tone = "warning",
+			icon = "warning",
+			title = tr("updates.news.yanked_title"),
+			text = phase.reason,
+			linger = false,
+			actions = actions,
+		}
+	end
+	return nil
+end
+
+function UpdatesNews.moment(status: Updates.Status): string?
+	local phase = status.phase
+	if phase.kind == "available" then
+		if status.mode == "auto" and phase.inPlace then
+			return nil
+		end
+		return `available:{phase.version}`
+	elseif phase.kind == "ready" then
+		return `ready:{phase.version}`
+	elseif phase.kind == "yanked" then
+		return `yanked:{status.version}`
+	end
+	return nil
+end
+
+function UpdatesNews.start(deps: Requires, scope: Runtime.Scope)
+	local news = deps.updates.whatsNew()
+	if news then
+		deps.inbox.post(UpdatesNews.whatsNew(news))
+		deps.updates.seenWhatsNew()
+	end
+	local told: { [string]: boolean } = {}
+	local function hear(status: Updates.Status)
+		local moment = UpdatesNews.moment(status)
+		if moment and not told[moment] then
+			local spec = UpdatesNews.offer(deps, status)
+			if spec then
+				told[moment] = true
+				deps.inbox.post(spec)
+			end
+		end
+	end
+	deps.updates.subscribe(scope, hear)
+	local status = deps.updates.status()
+	if status then
+		hear(status)
+	end
+end
+
+return table.freeze(UpdatesNews)

@@ -1,0 +1,182 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Geometry = require("@studio-internal/ui/graph/GraphGeometry")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraphState = require("./AnimGraphState")
+local AnimGraphError = require("./AnimGraphError")
+local GraphLooks = require("./GraphLooks")
+local I18n = require("@studio-internal/i18n/I18n")
+local Animation = require("@studio-internal/features/animation/Animation")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Document = require("@studio-internal/shell/Document")
+local AnimGraphNavigation = require("./AnimGraphNavigation")
+
+local Result = Runtime.Result
+
+local AnimGraphSession = {}
+
+export type Shell = {
+	read edit: (Document.Command) -> (),
+	read revision: (Runtime.Scope, () -> ()) -> (),
+	read stopClipPlayback: () -> (),
+	read held: { read ctrl: boolean, read shift: boolean, read alt: boolean },
+	read layout: {
+		read showing: (name: string) -> boolean,
+		read reveal: (name: string) -> (),
+		read ensure: (name: string, axis: "x" | "y", dock: number) -> (),
+		read isOpen: (name: string) -> boolean,
+	},
+	read select: (ids: { number }) -> (),
+	read openDialog: (name: string) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+	read animation: {
+		read mode: () -> Animation.View,
+		read setView: (view: Animation.View) -> (),
+		read open: (sequence: number, rig: number?, from: Animation.Origin?) -> Animation.Outcome<Runtime.Unit>,
+	},
+}
+
+
+export type Session = {
+	read showing: () -> boolean,
+	read refresh: (boolean?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read invalidate: () -> (),
+	read show: () -> AnimGraphError.Outcome<Runtime.Unit>,
+	read showClips: () -> (),
+	read open: (number?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read create: (string, string?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read openFrom: (number?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read followSelection: (number?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read editClip: (string?, string?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read reveal: (number, string?, string?) -> AnimGraphError.Outcome<Runtime.Unit>,
+}
+
+local PANEL = "Animation"
+
+function AnimGraphSession.create(
+	slice: AnimGraphState.Slice, host: AnimGraphHost.Client, shell: Shell,
+	navigation: AnimGraphNavigation.Navigation, stopPreview: () -> AnimGraphError.Outcome<Runtime.Unit>
+): Session
+	local model, view = slice.reader.model, slice.reader.view
+	local session = {}
+	local stale = true
+	local locale = I18n.revision()
+
+	local function replace(next: AnimGraphHost.Model)
+		stale = false
+		locale = I18n.revision()
+		slice.replace(next)
+		navigation.settle()
+	end
+
+	function session.invalidate()
+		stale = true
+	end
+
+	function session.showing(): boolean
+		return shell.animation.mode() == "graph" and shell.layout.showing(PANEL)
+	end
+
+	function session.refresh(force: boolean?): AnimGraphError.Outcome<Runtime.Unit>
+		if not force and (not session.showing() or (not stale and locale == I18n.revision())) then
+			return Result.ok(Result.unit)
+		end
+		stale = false
+		locale = I18n.revision()
+		local next = try host.state() |> Result.mapError(AnimGraphError.host)
+		replace(next)
+		return Result.ok(Result.unit)
+	end
+
+	function session.show(): AnimGraphError.Outcome<Runtime.Unit>
+		shell.animation.setView("graph")
+		shell.layout.ensure(PANEL, "y", 380)
+		return session.refresh(true)
+	end
+
+	function session.showClips()
+		shell.animation.setView("clip")
+	end
+
+	local function resetSelection()
+		navigation.clearSelection()
+		slice.setDrill(nil)
+		slice.setRenaming(nil)
+		slice.setNotice(nil)
+	end
+
+	function session.open(id: number?): AnimGraphError.Outcome<Runtime.Unit>
+		if model().preview then try stopPreview() end
+		local next = try host.open(id or 0) |> Result.mapError(AnimGraphError.host)
+		resetSelection()
+		replace(next)
+		return Result.ok(Result.unit)
+	end
+
+	function session.create(template: string, name: string?): AnimGraphError.Outcome<Runtime.Unit>
+		local next = try host.create(template, name, nil) |> Result.mapError(AnimGraphError.host)
+		resetSelection()
+		navigation.resetCameras()
+		replace(next)
+		return session.show()
+	end
+
+	function session.openFrom(id: number?): AnimGraphError.Outcome<Runtime.Unit>
+		for _, summary in model().graphs do
+			if summary.id == id then
+				try session.open(id)
+				return session.show()
+			end
+		end
+		return Result.ok(Result.unit)
+	end
+
+	function session.followSelection(id: number?): AnimGraphError.Outcome<Runtime.Unit>
+		if id and session.showing() and model().open ~= id then
+			return session.openFrom(id)
+		end
+		return Result.ok(Result.unit)
+	end
+
+	function session.editClip(name: string?, stateName: string?): AnimGraphError.Outcome<Runtime.Unit>
+		local before = model()
+		for _, clip in before.clips or {} do
+			if clip.name == name then
+				local preview = before.preview
+				if preview then try stopPreview() end
+				local id = before.open
+				local origin: Animation.Origin? = if stateName and id then
+					{ graph = id, layer = view().layer, state = stateName } else nil
+				return shell.animation.open(clip.sequence, if preview then preview.rig else before.rig, origin)
+					|> Result.mapError(AnimGraphError.clip)
+			end
+		end
+		return Result.err({ kind = "noClip", name = name })
+	end
+
+	function session.reveal(id: number, layer: string?, stateName: string?): AnimGraphError.Outcome<Runtime.Unit>
+		if model().open ~= id then try session.open(id) end
+		try session.show()
+		if layer and layer ~= view().layer and navigation.layerDef(layer) then
+			navigation.setLayer(layer)
+		end
+		slice.setDrill(nil)
+		local entry = if stateName then navigation.stateDef(view().layer, stateName) else nil
+		if entry then
+			navigation.select({ kind = "state", name = entry.name })
+			local at = entry.at or { 0, 0 }
+			local camera, size = navigation.camera(), view().size
+			local sx, sy = Geometry.toScreen(camera, size.w, size.h, at[1], at[2])
+			local margin = 60
+			if sx < margin or sy < margin or sx > size.w - margin or sy > size.h - margin then
+				navigation.setCamera({ x = at[1], y = at[2], zoom = camera.zoom })
+			end
+		end
+		return Result.ok(Result.unit)
+	end
+
+	return table.freeze(session)
+end
+
+return table.freeze(AnimGraphSession)

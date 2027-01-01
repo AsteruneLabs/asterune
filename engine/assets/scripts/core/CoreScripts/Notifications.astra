@@ -1,0 +1,120 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Schema = Runtime.Schema
+
+local Time = game:GetService("Time")
+local EngineUI = game:GetService("EngineUI")
+
+export type Notice = {
+	category: string,
+	severity: string,
+	message: string,
+	title: string?,
+	duration: number?,
+}
+
+local Notifications = {}
+
+local REPEAT_WINDOW = 3
+local REMEMBERED = 8
+
+local changed: Runtime.Signal<Notice> = Runtime.Signal.new("Notifications")
+local recent: { { message: string, age: number } } = {}
+local lastId = 0
+
+local function suppressed(message: string): boolean
+	for index = #recent, 1, -1 do
+		local entry = recent[index]
+		if entry.age >= REPEAT_WINDOW then
+			table.remove(recent, index)
+		elseif entry.message == message then
+			return true
+		end
+	end
+	return false
+end
+
+function Notifications.push(notice: Notice)
+	if suppressed(notice.message) then
+		return
+	end
+	if #recent >= REMEMBERED then
+		table.remove(recent, 1)
+	end
+	table.insert(recent, { message = notice.message, age = 0 })
+	changed:Fire(notice)
+end
+
+function Notifications.onNotice(scope: Runtime.Scope, listener: (Notice) -> ())
+	scope:connect(changed, listener)
+end
+
+type Posted = { id: number, notice: Notice }
+
+local positiveId = Schema.refine(Schema.number(), function(value: number): boolean
+	return value > 0 and value % 1 == 0
+end, "expected a positive notice id")
+local duration = Schema.refine(Schema.number(), function(value: number): boolean
+	return value >= 0
+end, "expected a duration that is not negative")
+
+local postedSchema = Schema.map6(
+	Schema.field("id", positiveId),
+	Schema.field("message", Schema.string()),
+	Schema.field("category", Schema.optional(Schema.string(), "engine")),
+	Schema.field("severity", Schema.optional(Schema.string(), "info")),
+	Schema.field("title", Schema.optional(Schema.string())),
+	Schema.field("duration", Schema.optional(duration)),
+	function(id: number, message: string, category: string?, severity: string?, title: string?, seconds: number?): Posted
+		return {
+			id = id,
+			notice = {
+				message = message,
+				category = category or "engine",
+				severity = severity or "info",
+				title = title,
+				duration = seconds,
+			},
+		}
+	end
+)
+
+local feed = Runtime.Scope.new("Engine notices")
+feed:connect(EngineUI.Destroying, function()
+	feed:close()
+end)
+feed:connect(Time.Update, function(deltaTime: number)
+	for _, entry in recent do
+		entry.age += deltaTime
+	end
+	local value = EngineUI:GetAttribute("EngineNotices")
+	if type(value) ~= "string" or value == "" then
+		return
+	end
+	local ok, records: unknown = pcall(json.decode, value)
+	if not ok or type(records) ~= "table" then
+		return
+	end
+	for _, record in records do
+		local posted = postedSchema.decode(record)
+		if posted.ok and posted.value.id > lastId then
+			lastId = posted.value.id
+			Notifications.push(posted.value.notice)
+		end
+	end
+end)
+
+game:GetService("UI"):RegisterSetCore("SendNotification", function(value: unknown)
+	assert(type(value) == "table", "SendNotification expects a table")
+	assert(type(value.Text) == "string", "SendNotification expects Text")
+	Notifications.push({
+		category = "game",
+		severity = "info",
+		message = value.Text,
+		title = if type(value.Title) == "string" then value.Title else nil,
+		duration = if type(value.Duration) == "number" then value.Duration else nil,
+	})
+end)
+
+return Notifications

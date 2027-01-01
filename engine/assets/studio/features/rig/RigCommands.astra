@@ -1,0 +1,188 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local InstanceIds = require("@studio-internal/host/ids/InstanceId")
+local RigHost = require("@studio-internal/host/generated/RigHost")
+local RigError = require("./RigError")
+local RigState = require("./RigState")
+
+local Result = Runtime.Result
+local Schema = Runtime.Schema
+
+local RigCommands = {}
+
+type InstanceId = InstanceIds.InstanceId
+
+export type ControlChange = {
+	read id: InstanceId,
+	read enabled: boolean?,
+	read weight: number?,
+	read priority: number?,
+}
+
+export type UseSource = { read source: RigHost.Source, read recapture: boolean }
+
+export type Ports = {
+	read host: RigHost.Client,
+	read select: (ids: { number }) -> (),
+	read deleteSelection: () -> (),
+	read buildRig: (kind: string) -> (),
+	read reveal: () -> (),
+	read refresh: (force: boolean) -> (),
+}
+
+local instance: Runtime.Schema<InstanceId> = Schema.make(InstanceIds.decode)
+
+local TABS: { [string]: RigState.Tab } = table.freeze({ controls = "controls", retarget = "retarget", skeleton = "skeleton" })
+local tab: Runtime.Schema<RigState.Tab> = Schema.make(function(value: unknown, at: string): Runtime.Decoded<RigState.Tab>
+	local found = if type(value) == "string" then TABS[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return Result.err({ path = at, message = "expected controls, retarget, or skeleton" })
+end)
+
+local controlChange = Schema.map4(
+	Schema.field("id", instance),
+	Schema.field("enabled", Schema.optional(Schema.boolean())),
+	Schema.field("weight", Schema.optional(Schema.number())),
+	Schema.field("priority", Schema.optional(Schema.number())),
+	function(id: InstanceId, enabled: boolean?, weight: number?, priority: number?): ControlChange
+		return table.freeze({ id = id, enabled = enabled, weight = weight, priority = priority })
+	end
+)
+
+local useSource = Schema.map2(
+	Schema.field("source", RigHost.schema.Source),
+	Schema.field("recapture", Schema.boolean()),
+	function(source: RigHost.Source, recapture: boolean): UseSource
+		return table.freeze({ source = source, recapture = recapture })
+	end
+)
+
+function RigCommands.register(scope: Runtime.Scope, registry: Commands.Registry, slice: RigState.Slice, ports: Ports)
+	local host = ports.host
+	local state = slice.reader
+
+	local function rigId(): RigError.Outcome<InstanceId>
+		local rig = state.rig()
+		return if rig then Result.ok(rig.id) else Result.err({ kind = "noRig" })
+	end
+
+	local function hosted<T>(answer: Runtime.Result<T, RigHost.Failure>): RigError.Outcome<T>
+		return answer |> Result.mapError(RigError.host)
+	end
+
+	local function report<T>(answer: RigError.Outcome<T>)
+		slice.setNotice(if answer.ok then nil else answer.error)
+	end
+
+	local function togglePreview(): RigError.Outcome<Runtime.Unit>
+		local rig = try rigId()
+		try hosted(host.preview(rig, state.get().host.preview == nil))
+		ports.refresh(true)
+		return Result.ok(Result.unit)
+	end
+
+	local function addControl(preset: string): RigError.Outcome<Runtime.Unit>
+		local rig = try rigId()
+		try hosted(host.addControl(rig, preset))
+		slice.setTab("controls")
+		ports.refresh(true)
+		if state.get().host.preview == nil then
+			try togglePreview()
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function setControl(change: ControlChange): RigError.Outcome<Runtime.Unit>
+		try hosted(host.setControl(change.id, change.enabled, change.weight, change.priority))
+		ports.refresh(true)
+		return Result.ok(Result.unit)
+	end
+
+	local function retarget(edit: RigHost.Edit): RigError.Outcome<Runtime.Unit>
+		local rig = state.rig()
+		local profile = if rig then rig.profile else nil
+		if not profile then
+			return Result.err({ kind = "noProfile" })
+		end
+		try hosted(host.retarget(profile.id, edit))
+		ports.refresh(true)
+		return Result.ok(Result.unit)
+	end
+
+	local function use(target: UseSource): RigError.Outcome<Runtime.Unit>
+		if target.recapture then
+			return retarget({ op = "recapture", source = target.source })
+		end
+		local rig = try rigId()
+		try hosted(host.createProfile(rig, target.source))
+		slice.setTab("retarget")
+		ports.refresh(true)
+		return Result.ok(Result.unit)
+	end
+
+	local function select(id: InstanceId)
+		ports.select({ InstanceIds.encode(id) })
+	end
+
+	local function hasRig(): Commands.Availability
+		return if state.rig() then Commands.ready else Commands.blocked(I18n.mark("rig.actions.select_rig"))
+	end
+
+	local function on<T>(description: Commands.Description, schema: Runtime.Schema<T>, needsRig: boolean, act: (T) -> RigError.Outcome<Runtime.Unit>)
+		registry.register(scope, {
+			id = description.id,
+			title = description.title,
+			icon = description.icon,
+			available = if needsRig then function(_: Commands.Context<T>): Commands.Availability return hasRig() end else nil,
+			run = function(ctx: Commands.Context<T>)
+				report(act(ctx.target))
+			end,
+		}, Commands.decoded(schema))
+	end
+
+	local function done(): RigError.Outcome<Runtime.Unit>
+		return Result.ok(Result.unit)
+	end
+
+	Commands.action(registry, scope, { id = "rig.show", title = I18n.mark("common.labels.rig"), icon = "class/person-arms-spread" }, ports.reveal)
+	Commands.action(registry, scope, {
+		id = "rig.togglePreview", title = I18n.mark("animation.labels.live_controls"), icon = "sync",
+	}, function() report(togglePreview()) end, hasRig)
+	Commands.action(registry, scope, { id = "rig.pin", title = I18n.mark("rig.labels.pin_rig"), icon = "pin" }, function()
+		local pinned = state.get().pinned
+		local rig = state.rig()
+		slice.setPinned(if pinned then nil elseif rig then rig.id else nil)
+		ports.refresh(true)
+	end, function(): Commands.Availability
+		return if state.get().pinned ~= nil then Commands.ready else hasRig()
+	end)
+	Commands.action(registry, scope, { id = "rig.buildRig", title = I18n.mark("animation.actions.build_rig"), icon = "rig" }, function()
+		ports.buildRig("Body")
+		ports.refresh(true)
+	end)
+	on({ id = "rig.setTab", title = I18n.mark("rig.actions.show_tab"), icon = "class/person-arms-spread" }, tab, false, function(next: RigState.Tab)
+		slice.setTab(next)
+		return done()
+	end)
+	on({ id = "rig.addControl", title = I18n.mark("rig.actions.add_control"), icon = "plus" }, Schema.string(), true, addControl)
+	on({ id = "rig.setControl", title = I18n.mark("rig.actions.change_control"), icon = "check" }, controlChange, true, setControl)
+	on({ id = "rig.deleteControl", title = I18n.mark("common.actions.delete"), icon = "trash" }, instance, true, function(id: InstanceId)
+		select(id)
+		ports.deleteSelection()
+		ports.refresh(true)
+		return done()
+	end)
+	on({ id = "rig.select", title = I18n.mark("common.actions.select"), icon = "cursor" }, instance, false, function(id: InstanceId)
+		select(id)
+		return done()
+	end)
+	on({ id = "rig.useSource", title = I18n.mark("rig.actions.retarget_from"), icon = "class/person-simple" }, useSource, true, use)
+	on({ id = "rig.retarget", title = I18n.mark("rig.actions.edit_profile"), icon = "rig" }, RigHost.schema.Edit, true, retarget)
+end
+
+return table.freeze(RigCommands)

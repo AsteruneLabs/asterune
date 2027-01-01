@@ -1,0 +1,186 @@
+--!strict
+
+
+local Runtime = require("@asterune/runtime")
+local Elements = require("./Element")
+local Host = require("./Host")
+local Reconciler = require("./Reconciler")
+
+type Element = Elements.Element
+type Fiber = Elements.Fiber
+
+export type RootOptions = {
+	read localState: boolean?,
+}
+
+export type Root = {
+	read scope: Runtime.Scope,
+	read render: (self: Root, element: Element?) -> Root,
+	read unmount: (self: Root) -> (),
+}
+
+local Root = {}
+local MAX_PASSES = 100
+
+local renders = 0
+
+function Root.renders(): number
+	return renders
+end
+
+function Root.createRoot(parent: Instance, name: string?, options: RootOptions?): Root
+	local label = name or "AstruxRoot"
+	local scope = Runtime.Scope.new(label)
+	local localState = options ~= nil and options.localState == true
+	local fiber: Fiber? = nil
+	local requested: Element? = nil
+	local callbacks: { () -> () } = {}
+	local rendering = false
+	local closing = false
+
+	local function closed(): boolean
+		return closing or scope.closed()
+	end
+
+	local function dispose()
+		local mounted = fiber
+		fiber = nil
+		requested = nil
+		table.clear(callbacks)
+		scope:close()
+		if mounted then
+			Reconciler.unmount(mounted)
+		end
+	end
+
+	local function flush()
+		local committed = callbacks
+		callbacks = {}
+		for _, run in committed do
+			if closed() then
+				break
+			end
+			run()
+		end
+	end
+
+	local schedule: () -> ()
+	local scheduler: Elements.Scheduler = {
+		stopped = false,
+		afterCommit = function(run: () -> ())
+			table.insert(callbacks, run)
+		end,
+		invalidate = function(changed: Fiber)
+			if changed.dead or closed() then
+				return
+			end
+			Reconciler.markDirty(changed)
+			local mounted = fiber
+			if mounted and not localState then
+				requested = requested or mounted.element
+			end
+			schedule()
+		end,
+	}
+
+	local function draw(element: Element)
+		local mounted = fiber
+		if mounted and mounted.element.type ~= element.type then
+			fiber = nil
+			Reconciler.unmount(mounted)
+			mounted = nil
+		end
+		if not closed() then
+			if not mounted then
+				mounted = Reconciler.create(scheduler, nil, parent, label, element)
+				fiber = mounted
+			end
+			Host.beginChildren(parent)
+			Reconciler.draw(mounted, element)
+		end
+	end
+
+	local function run()
+		for _ = 1, MAX_PASSES do
+			if closed() then
+				return
+			end
+			local element = requested
+			local mounted = fiber
+			if element then
+				requested = nil
+				draw(element)
+			elseif mounted and (mounted.dirty or mounted.pending) then
+				Reconciler.update(mounted)
+			else
+				return
+			end
+			flush()
+		end
+		local mounted = fiber
+		if not closed() and (requested or (mounted and (mounted.dirty or mounted.pending))) then
+			warn(`Astrux root {label} kept changing state after {MAX_PASSES} renders; it stopped`)
+		end
+	end
+
+	schedule = function()
+		if rendering or closed() then
+			return
+		end
+		rendering = true
+		local ok, problem: unknown = pcall(run)
+		rendering = false
+		if closing then
+			dispose()
+		end
+		if not ok then
+			table.clear(callbacks)
+			error(tostring(problem), 0)
+		end
+	end
+
+	local function unmount(_: Root)
+		if closing then
+			return
+		end
+		closing = true
+		scheduler.stopped = true
+		if not rendering then
+			dispose()
+		end
+	end
+
+	scope:add(function()
+		scheduler.stopped = true
+	end)
+
+	local root: Root = table.freeze({
+		scope = scope,
+		render = function(self: Root, element: Element?): Root
+			assert(not closed(), "cannot render an unmounted root")
+			renders += 1
+			requested = element or Elements.createFragment(nil)
+			schedule()
+			return self
+		end,
+		unmount = unmount,
+	})
+	scope:connect(parent.Destroying, function()
+		root:unmount()
+	end)
+	return root
+end
+
+function Root.mount(element: Element, parent: Instance, name: string?, options: RootOptions?): Root
+	local root = Root.createRoot(parent, name, options)
+	local ok, problem: unknown = pcall(function()
+		root:render(element)
+	end)
+	if not ok then
+		root:unmount()
+		error(tostring(problem), 0)
+	end
+	return root
+end
+
+return table.freeze(Root)

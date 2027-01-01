@@ -1,0 +1,182 @@
+--!strict
+
+local ConsoleFormat = {}
+
+local DEPTH = 2
+local ENTRIES = 24
+local SCAN = 256
+local STRING = 400
+local INLINE = 72
+local OUTPUT = 16_384
+
+local IDENTIFIER = "^[%a_][%w_]*$"
+
+function ConsoleFormat.truncate(text: string, limit: number): string
+	if #text <= limit then
+		return text
+	end
+	local valid, at = pcall(utf8.offset, text, 0, limit + 1)
+	local boundary = if valid then at or limit + 1 else limit + 1
+	return string.sub(text, 1, boundary - 1) .. "…"
+end
+
+local function quote(text: string): string
+	local short = ConsoleFormat.truncate(text, STRING)
+	local quoted = string.format("%q", short)
+	if utf8.len(quoted) == nil then
+		quoted = string.gsub(quoted, "[\128-\255]", function(byte)
+			return string.format("\\%03d", string.byte(byte))
+		end)
+	end
+	return quoted
+end
+
+local function instance(value: Instance): string
+	local ok, text = pcall(function()
+		return `{value.ClassName} {value:GetFullName()}`
+	end)
+	return if ok then text else "Instance (destroyed)"
+end
+
+local function key(value: unknown): string
+	if type(value) == "string" and string.match(value, IDENTIFIER) then
+		return value
+	end
+	if type(value) == "table" then
+		return "[table]"
+	end
+	return `[{ConsoleFormat.inline(value)}]`
+end
+
+local function scalar(value: unknown): string?
+	local kind = typeof(value)
+	if kind == "nil" or kind == "boolean" then
+		return tostring(value)
+	elseif type(value) == "number" then
+		if value == math.floor(value) and math.abs(value) < 1e15 then
+			return string.format("%d", value)
+		end
+		return string.format("%.6g", value)
+	elseif type(value) == "string" then
+		return quote(value)
+	elseif typeof(value) == "Instance" then
+		return instance(value)
+	elseif kind == "EnumItem" or kind == "Enum" or kind == "Enums" then
+		return tostring(value)
+	elseif type(value) == "function" then
+		local ok, name: unknown = pcall(debug.info, value, "n")
+		return if ok and type(name) == "string" and name ~= "" then `function {name}` else "function"
+	elseif type(value) == "thread" then
+		return `thread ({coroutine.status(value)})`
+	elseif kind ~= "table" then
+		return `{kind}({tostring(value)})`
+	end
+	return nil
+end
+
+type Entry = { key: unknown, value: unknown }
+
+local function entries(value: { [unknown]: unknown }): ({ Entry }, number, boolean)
+	local list: { Entry } = {}
+	local entryKey, entryValue = next(value)
+	while entryKey ~= nil and #list < SCAN do
+		list[#list + 1] = { key = entryKey, value = entryValue }
+		entryKey, entryValue = next(value, entryKey)
+	end
+	local more = entryKey ~= nil
+	table.sort(list, function(a, b)
+		local aKey, bKey = a.key, b.key
+		local aType, bType = type(aKey), type(bKey)
+		if aType ~= bType then
+			if aType == "number" then return true end
+			if bType == "number" then return false end
+			return aType < bType
+		end
+		if (type(aKey) == "number" and type(bKey) == "number") or (type(aKey) == "string" and type(bKey) == "string") then
+			return aKey < bKey
+		end
+		return false
+	end)
+	local count = #list
+	while #list > ENTRIES do
+		table.remove(list)
+	end
+	for index, pair in list do
+		if pair.key == index then
+			pair.key = nil
+		else
+			break
+		end
+	end
+	return list, count, more
+end
+
+local function write(value: unknown, depth: number, seen: { [unknown]: boolean }, indent: string): string
+	local simple = scalar(value)
+	if simple then
+		return simple
+	end
+	if type(value) ~= "table" then
+		return tostring(value)
+	end
+	if seen[value] then
+		return "{ …cycle }"
+	end
+	local list, count, more = entries(value)
+	if count == 0 then
+		return "{}"
+	end
+	if depth >= DEPTH then
+		return "{ …" .. count .. (if more then "+" else "") .. " }"
+	end
+	seen[value] = true
+	local inner = indent .. "  "
+	local parts = {}
+	for _, pair in list do
+		local text = write(pair.value, depth + 1, seen, inner)
+		parts[#parts + 1] = if pair.key == nil then text else `{key(pair.key)} = {text}`
+	end
+	seen[value] = nil
+	if more then
+		parts[#parts + 1] = "…more"
+	elseif count > #list then
+		parts[#parts + 1] = `…{count - #list} more`
+	end
+	local flat = "{ " .. table.concat(parts, ", ") .. " }"
+	if #flat <= INLINE and not string.find(flat, "\n", 1, true) then
+		return flat
+	end
+	return "{\n" .. inner .. table.concat(parts, ",\n" .. inner) .. "\n" .. indent .. "}"
+end
+
+function ConsoleFormat.value(value: unknown): string
+	return ConsoleFormat.truncate(write(value, 0, {}, ""), OUTPUT)
+end
+
+function ConsoleFormat.inline(value: unknown): string
+	local text = string.gsub(ConsoleFormat.value(value), "\n%s*", " ")
+	return text
+end
+
+function ConsoleFormat.values(values: { unknown }, count: number): string
+	if count == 0 then
+		return "nil"
+	end
+	local parts = {}
+	local remaining = OUTPUT
+	for index = 1, count do
+		local text = ConsoleFormat.value(values[index])
+		if #text > remaining then
+			parts[index] = ConsoleFormat.truncate(text, remaining)
+			break
+		end
+		parts[index] = text
+		remaining -= #text + 3
+		if remaining <= 0 then
+			break
+		end
+	end
+	return table.concat(parts, ",  ")
+end
+
+return ConsoleFormat

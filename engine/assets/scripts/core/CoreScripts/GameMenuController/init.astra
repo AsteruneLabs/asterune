@@ -1,0 +1,250 @@
+--!strict
+
+local Input = game:GetService("Input")
+local Players = game:GetService("Players")
+local Time = game:GetService("Time")
+local UI = game:GetService("UI")
+local VR = game:GetService("VR")
+
+local Astrux = require("@asterune/astrux")
+local Engine = require(script.Parent:WaitForChild("Engine"))
+local GameUI = require("@asterune/game-ui")
+local MenuCatalog = require(script:WaitForChild("MenuCatalog"))
+local MenuSettings = require(script:WaitForChild("MenuSettings"))
+local MenuView = require(script:WaitForChild("MenuView"))
+local Preferences = require(script.Parent:WaitForChild("Preferences"))
+local Roster = require(script.Parent:WaitForChild("PlayerRoster"))
+
+local Motion = GameUI.motion
+local t = GameUI.tokens
+
+local REFRESH = 0.2
+local RISEN = MenuView.PANEL_POSITION + UDim2.fromOffset(0, t.menu.rise)
+
+local GameMenuController = {}
+
+local function enabled(): boolean
+	return UI:GetBuiltInEnabled(Enum.BuiltInUI.GameMenu)
+end
+
+local function people(): { MenuView.Person }
+	local list: { MenuView.Person } = {}
+	for index, person in Roster.read() do
+		list[index] = {
+			id = person.player.UserId,
+			name = person.name,
+			detail = person.shown,
+			mine = person.player == Players.LocalPlayer,
+		}
+	end
+	return list
+end
+
+local function entries(): { MenuView.Entry }
+	local list: { MenuView.Entry } = {}
+	for _, entry in UI:GetMenuEntries() do
+		table.insert(list, { id = entry.Id, text = entry.Text })
+	end
+	return list
+end
+
+local function firstTab(): string
+	return if #Players:GetPlayers() > 1 then MenuCatalog.PLAYERS else MenuCatalog.settings(VR.VREnabled)[1].id
+end
+
+function GameMenuController.start(parent: ScreenGui)
+	local root = Astrux.createRoot(parent, "GameMenu", { localState = true })
+	local refs: MenuView.Refs = {
+		overlay = Astrux.ref<<GuiObject>>(),
+		panel = Astrux.ref<<GuiObject>>(),
+		page = Astrux.ref<<GuiObject>>(),
+	}
+	local overlay = Motion.reveal(root.scope, refs.overlay, { Opacity = 0 }, { Opacity = 1 })
+
+	local tab = firstTab()
+	local confirm: MenuView.Confirm? = nil
+	local pointed: MenuView.Point? = nil
+	local picking: MenuView.Picking? = nil
+
+	local render: () -> ()
+
+	local function setOpen(open: boolean)
+		UI:SetMenuIsOpen(open)
+	end
+
+	local function answer(yes: boolean)
+		local asked = confirm
+		confirm = nil
+		if yes and asked == "RestoreDefaults" then
+			Preferences.reset()
+		elseif yes and asked == "LeaveGame" then
+			setOpen(false)
+			UI:RequestCoreAction("LeaveGame")
+		end
+		render()
+	end
+
+	local act: MenuView.Act = {
+		close = function()
+			setOpen(false)
+		end,
+		open = function(next: string)
+			if next == tab then
+				return
+			end
+			tab = next
+			pointed = nil
+			MenuSettings.stopCapture()
+			render()
+			local page = refs.page.current
+			if page then
+				page.Position = MenuView.PAGE_POSITION + UDim2.fromOffset(t.menu.slide, 0)
+				page.Opacity = 0
+				Motion.to(page, { Position = MenuView.PAGE_POSITION, Opacity = 1 }, t.motion.enter)
+			end
+		end,
+		entry = function(id: string)
+			UI:PressMenuEntry(id)
+			setOpen(false)
+		end,
+		point = function(row: string, option: number?)
+			if not pointed or pointed.row ~= row or pointed.option ~= option then
+				pointed = { row = row, option = option }
+				render()
+			end
+		end,
+		pick = function(row: string?, at: Vector2?)
+			local overlay = refs.overlay.current
+			picking = if row and at and overlay then { row = row, at = at - overlay.AbsolutePosition } else nil
+			if pointed then
+				pointed = { row = pointed.row }
+			end
+			render()
+		end,
+		ask = function(asked: MenuView.Confirm)
+			confirm = asked
+			render()
+		end,
+		answer = answer,
+		recenter = function()
+			VR:RecenterUserHead()
+			VR:RecenterGuiPanel()
+		end,
+		changed = function()
+			render()
+		end,
+	}
+
+	render = function()
+		local headset = VR.VREnabled
+		local width = parent.AbsoluteSize.X
+		root:render(MenuView.render({
+			version = "Asterune " .. Engine.version(),
+			tab = tab,
+			people = people(),
+			entries = entries(),
+			headset = headset,
+			narrow = width > 0 and width < t.menu.narrow,
+			large = headset or Input.PreferredInput == Enum.PreferredInput.Touch,
+			tall = parent.AbsoluteSize.Y,
+			pointed = pointed,
+			picking = picking,
+			confirm = confirm,
+		}, act, refs))
+	end
+
+	local function open()
+		if not enabled() then
+			return
+		end
+		tab = firstTab()
+		confirm, pointed, picking = nil, nil, nil
+		render()
+		local page, panel = refs.page.current, refs.panel.current
+		if page then
+			Motion.stop(page)
+			page.Position = MenuView.PAGE_POSITION
+			page.Opacity = 1
+		end
+		if panel then
+			if not overlay.isShown() then
+				panel.Position = RISEN
+			end
+			Motion.to(panel, { Position = MenuView.PANEL_POSITION }, t.motion.enter)
+		end
+		overlay.set(true)
+	end
+
+	local function close()
+		MenuSettings.stopCapture()
+		if overlay.isShown() then
+			Motion.to(refs.panel.current, { Position = RISEN }, t.motion.exit)
+			overlay.set(false)
+		end
+	end
+
+	root.scope:connect(UI.MenuOpened, open)
+	root.scope:connect(UI.MenuClosed, close)
+	root.scope:connect(MenuSettings.captured, function()
+		render()
+	end)
+	root.scope:connect(Input.Began, function(input, gameProcessed)
+		if gameProcessed or MenuSettings.isCapturing() then
+			return
+		end
+		local code = input.KeyCode
+		if not enabled() then
+			return
+		end
+		if code == Enum.KeyCode.Escape or code == Enum.KeyCode.ButtonStart then
+			if picking and UI.MenuIsOpen then
+				act.pick()
+			elseif confirm and UI.MenuIsOpen then
+				answer(false)
+			else
+				setOpen(not UI.MenuIsOpen)
+			end
+		elseif UI.MenuIsOpen and (code == Enum.KeyCode.Return or code == Enum.KeyCode.KeypadEnter) then
+			if confirm then
+				answer(true)
+			end
+		elseif UI.MenuIsOpen and not confirm and code == Enum.KeyCode.L then
+			act.ask("LeaveGame")
+		end
+	end)
+
+	local elapsed = 0
+	local wasEnabled = enabled()
+	root.scope:connect(Time.Update, function(deltaTime: number)
+		local isEnabled = enabled()
+		if isEnabled ~= wasEnabled then
+			wasEnabled = isEnabled
+			if not isEnabled then
+				close()
+			end
+		end
+		elapsed += deltaTime
+		if elapsed >= REFRESH then
+			elapsed = 0
+			if overlay.isShown() then
+				render()
+			end
+		end
+	end)
+
+	root.scope:connect(VR:GetPropertyChangedSignal("VREnabled"), function()
+		if not VR.VREnabled and MenuCatalog.find(tab, true).headset then
+			tab = firstTab()
+		end
+		render()
+	end)
+
+	render()
+	overlay.snap(false)
+	if UI.MenuIsOpen then
+		open()
+	end
+	return root
+end
+
+return GameMenuController

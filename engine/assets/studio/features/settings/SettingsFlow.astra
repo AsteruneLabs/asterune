@@ -1,0 +1,311 @@
+--!strict
+
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+local I18n = require("@studio-internal/i18n/I18n")
+local Astrux = require("@asterune/astrux")
+local Island = require("@studio-internal/ui/Island")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local tr = StudioUI.tr
+local Settings = require("./Settings")
+local SettingsCatalog = require("@studio-internal/features/settings/SettingsCatalog")
+local SettingsKit = require("@studio-internal/features/settings/SettingsKit")
+local SettingsSheet = require("@studio-internal/features/settings/SettingsSheet")
+local SettingsSpecs = require("@studio-internal/features/settings/SettingsSpecs")
+
+local ToolButton = StudioUI.ToolButton
+local EmptyState = StudioUI.EmptyState
+local t = StudioUI.tokens
+
+local WIDTH = 1040
+local HEIGHT = 800
+local MARGIN_X = 96
+local MARGIN_Y = 64
+
+export type Props = {
+	read window: () -> string,
+	read settings: Settings.Service,
+	read screen: GuiBase2d?,
+	read close: () -> (),
+	read switch: (string) -> (),
+	read selectPage: (string) -> (),
+	read search: (string) -> (),
+}
+
+local function size(props: Props): (number, number)
+	local screen = props.screen
+	local area = if screen then screen.AbsoluteSize else nil
+	local w = if area then area.X else 1600
+	local hgt = if area then area.Y else 900
+	return math.clamp(w - MARGIN_X, 760, WIDTH), math.clamp(hgt - MARGIN_Y, 520, HEIGHT)
+end
+
+local function resultHead(props: Props, page: SettingsCatalog.PageInfo, count: number, order: number): Astrux.Element
+	return StudioUI.Frame({
+		key = `head-{page.id}`,
+		Name = `Result_{page.id}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 30),
+		children = {
+			StudioUI.stack({ gap = 8, align = "center" }),
+			StudioUI.Icon({
+				key = "icon",
+				LayoutOrder = 1,
+				name = page.icon,
+				color = t.color.textMuted,
+				Size = UDim2.fromOffset(16, 16),
+			}),
+			SettingsKit.text({
+				key = "label",
+				LayoutOrder = 2,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				Text = page.label,
+				TextSize = t.type.bodyStrong,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.text,
+			}),
+			SettingsKit.text({
+				key = "count",
+				LayoutOrder = 3,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				Text = tr("shell.counts.settings", { count = count }),
+				TextColor = t.color.textSubtle,
+			}),
+			ToolButton({
+				key = "open",
+				Name = `ResultOpen_{page.id}`,
+				LayoutOrder = 4,
+				label = tr("shell.actions.open_page"),
+				chevron = "chevron",
+				onActivated = function()
+					props.selectPage(page.id)
+				end,
+			}),
+		},
+	})
+end
+
+local function searchBody(props: Props, context: SettingsSpecs.Context, query: string, window: string): ({ Astrux.Element? }, { [string]: number }, number)
+	local found, counts, total = SettingsCatalog.search(query, context, window)
+	local body: { Astrux.Element? } = {}
+	local order = 0
+	for _, result in found do
+		order += 1
+		local block: { Astrux.Element? } = {
+			StudioUI.stack({ flow = "column", gap = 6, align = "stretch" }),
+			resultHead(props, result.page, result.count, 1),
+		}
+		local rowContext = context
+		if result.page.id == "shortcuts" then
+			rowContext = table.clone(context)
+			local positions: { [string]: number } = {}
+			local top = 30 + 6
+			for _, section in result.sections do
+				if section.title then
+					top += SettingsKit.CAPTION
+				end
+				for _, spec in section.rows or {} do
+					positions[spec.id] = top
+					top += spec.height or 44
+				end
+				top += 6
+			end
+			rowContext.keyPositions = positions
+		end
+		for index, section in result.sections do
+			for _, element in SettingsKit.pageSection(section, index + 1, rowContext, `{result.page.id}-`) do
+				block[#block + 1] = element
+			end
+		end
+		body[#body + 1] = StudioUI.Frame({
+			key = `result-{result.page.id}`,
+			Name = `Results_{result.page.id}`,
+			[Astrux.Ref] = if result.page.id == "shortcuts" then props.settings.bindShortcutSearch else nil,
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = { block },
+		})
+	end
+	if total == 0 then
+		body[1] = StudioUI.Frame({
+			key = "none", LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 300),
+			children = { EmptyState({
+				key = "none",
+				Name = "SettingsNoMatch",
+				icon = "gear",
+				badge = "close",
+				title = tr("shell.labels.no_setting_matches"),
+				text = tr("shell.messages.no_settings_match_query_try_fewer_words", { query = query }),
+				density = "compact",
+			}) },
+		})
+	end
+	return body, counts, total
+end
+
+local function windows(context: SettingsSpecs.Context, current: string, query: string?, here: number?): { SettingsSheet.Window }
+	local list: { SettingsSheet.Window } = {}
+	for _, id in SettingsCatalog.WINDOW_ORDER do
+		local info = SettingsCatalog.WINDOWS[id]
+		local matches: number? = nil
+		if query and query ~= "" then
+			if id == current then
+				matches = here
+			else
+				local _, _, total = SettingsCatalog.search(query, context, id)
+				matches = total
+			end
+		end
+		list[#list + 1] = { id = id, label = tr(info.label), icon = info.icon, matches = matches }
+	end
+	return list
+end
+
+local function render(props: Props): Astrux.Element
+	local settings = props.settings
+	local state = settings.state.get()
+	local window = props.window()
+	local context = settings.context()
+	local query: string? = state.query
+	local pageId: string = if state.page and SettingsCatalog.has(state.page, window)
+		then state.page
+		else SettingsCatalog.WINDOWS[window].default
+	local pages = SettingsCatalog.pages(context, window)
+	local width, height = size(props)
+	local body: { Astrux.Element? } = {}
+	local view: Astrux.Element? = nil
+	local header: SettingsSheet.Header
+	local count: string? = nil
+	local found: number? = nil
+	local providedKey: string? = nil
+	if query and query ~= "" then
+		local results, counts, total = searchBody(props, context, query, window)
+		body = results
+		found = total
+		for _, page in pages do
+			page.matches = counts[page.id] or 0
+		end
+		count = StudioUI.I18n.number(total, 0)
+		header = { title = StudioUI.tr("common.actions.search_label") }
+	else
+		local described = SettingsCatalog.page(pageId)
+		for _, page in pages do
+			if page.id == pageId then
+				described = page
+			end
+		end
+		local provided = settings.provided(pageId)
+		view = SettingsCatalog.view(pageId, context)
+		local sections = if provided then {} else SettingsCatalog.sections(pageId, context)
+		for index, section in sections do
+			for _, element in SettingsKit.pageSection(section, index, context) do
+				body[#body + 1] = element
+			end
+		end
+		local actions: { Astrux.Element? } = {}
+		for index, action in (described and described.actions) or {} do
+			actions[#actions + 1] = SettingsKit.button(action.name or `PageAction_{index}`, action, 10 + index)
+		end
+		local prefs = SettingsSpecs.prefsOf(sections)
+		if #prefs > 0 and SettingsSpecs.anyModified(sections) then
+			table.insert(actions, 1, ToolButton({
+				key = "resetPage",
+				Name = "SettingsResetPage",
+				kind = "secondary",
+				icon = "reset",
+				label = tr("shell.actions.reset_page"),
+				onActivated = function()
+					settings.resetMany(prefs, (described and described.label) or tr("shell.labels.page"))
+				end,
+			}))
+		end
+		header = {
+			title = if described then described.title or described.label else nil,
+			caption = if described then described.caption else nil,
+			icon = if described then described.icon else nil,
+			status = if described then described.status or described.badge else nil,
+			statusTone = if described then (if described.status then described.statusTone else described.badgeTone) else nil,
+			actions = actions,
+		}
+		if provided then
+			local given = provided.header
+			body = provided.body
+			header = {
+				title = given.title or header.title,
+				caption = given.caption or header.caption,
+				icon = given.icon or header.icon,
+				status = given.status,
+				statusTone = given.statusTone,
+				crumb = given.crumb,
+				actions = given.actions or {},
+			}
+			providedKey = provided.key
+		end
+	end
+	local bodyKey = if query and query ~= "" then "search"
+		elseif providedKey then `{pageId}-{providedKey}`
+		else pageId
+	local switch = windows(context, window, query, found)
+	return SettingsSheet.SettingsSheet({
+		Name = "StudioSettings",
+		title = tr(SettingsCatalog.WINDOWS[window].title),
+		windows = switch,
+		window = window,
+		onWindow = props.switch,
+		width = width,
+		height = height,
+		pages = pages,
+		page = pageId,
+		query = query,
+		count = count,
+		header = header,
+		body = body,
+		view = view,
+		bodyKey = bodyKey,
+		notice = state.notice,
+		onNotice = settings.dismissNotice,
+		onPage = props.selectPage,
+		onQuery = props.search,
+		onBody = settings.bindBody(bodyKey),
+		onDismiss = props.close,
+	})
+end
+
+local SettingsIsland = Island.define<<Props, nil>>("SettingsIsland")
+
+local host = Astrux.view<<Props>>("SettingsFlow.host", function(props)
+	return SettingsIsland({
+		Name = "SettingsHost",
+		rootName = "SettingsRoot",
+		attach = props.settings.island.attach,
+		source = props,
+		render = function(source: Props) return render(source) end,
+		redraw = false,
+	})
+end)
+
+local SettingsFlow = {}
+
+function SettingsFlow.register(dialogs: Dialogs.Service, settings: Settings.Service, screen: GuiBase2d?)
+	local function window(): string
+		local active = dialogs.state.get()
+		return if active.kind == "Open" and active.name == "projectSettings" then "project" else "studio"
+	end
+	local function open(inWindow: string, owner: Dialogs.Context)
+		local page = settings.state.get().page
+		settings.open(if SettingsCatalog.has(page, inWindow) then page else SettingsCatalog.WINDOWS[inWindow].default)
+		local props: Props = table.freeze({
+			window = window, settings = settings, screen = screen, close = owner.dismiss,
+			switch = owner.text("switch", I18n.mark("common.labels.settings"), "gear", settings.switchWindow),
+			selectPage = owner.text("page", I18n.mark("shell.actions.open_page"), "folder", settings.setPage),
+			search = owner.text("search", I18n.mark("common.actions.search_label"), "search", settings.setQuery),
+		})
+		return { close = settings.close, render = function() return host(props) end }
+	end
+	dialogs.register("settings", function(owner) return open("studio", owner) end)
+	dialogs.register("projectSettings", function(owner) return open("project", owner) end)
+end
+
+return table.freeze(SettingsFlow)

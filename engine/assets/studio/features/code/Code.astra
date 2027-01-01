@@ -1,0 +1,231 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Notice = require("@studio-internal/shell/Notice")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local CodeState = require("./CodeState")
+local CodeCommands = require("./CodeCommands")
+local CodeOperations = require("./CodeOperations")
+local CodeError = require("./CodeError")
+local CodeRows = require("./CodeRows")
+local CodeTree = require("./CodeTree")
+local CodeView = require("./CodeView")
+local CodeDrag = require("./CodeDrag")
+
+local Code = { ROOT = CodeRows.ROOT }
+local Result = Runtime.Result
+
+export type Target = CodeState.Target
+export type Row = CodeRows.Row
+export type Reader = CodeState.Reader
+export type Error = CodeError.Error
+export type Shell = CodeOperations.Shell & {
+	read showMenu: ({ MenuEntry.Entry }, Instance?) -> (),
+}
+export type Requires = {
+	read shell: Shell,
+	read host: CodeHost.Client,
+	read document: CodeOperations.Document,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+}
+
+export type Service = {
+	read state: Reader,
+	read operations: CodeOperations.Service,
+	read explorer: () -> CodeView.Tree,
+	read row: (number) -> Row?,
+	read chosen: () -> Row?,
+	read isRust: () -> boolean,
+	read refresh: () -> (),
+	read refreshTests: () -> CodeHost.Tests?,
+	read runTests: (string?, { string }?) -> (),
+	read goToFailure: (string, number, number?) -> (),
+	read select: (number) -> (),
+	read clearSelection: () -> (),
+	read reveal: (number) -> (),
+	read toggle: (number, boolean?) -> (),
+	read activate: ({ read id: number }) -> (),
+	read dragPayload: (number) -> CodeView.Drag?,
+	read accepts: (number, unknown) -> boolean,
+	read drop: (number, unknown) -> (),
+	read menu: (number, Instance) -> (),
+	read roleMenu: (Instance?) -> (),
+	read modeLabel: () -> string,
+	read crumbs: (number) -> { CodeView.Crumb }?,
+	read properties: (number) -> CodeView.Subject?,
+	read action: (string, string) -> (),
+	read change: (string, unknown) -> (),
+	read target: () -> Target?,
+	read finishNew: (string) -> (),
+	read finishNewFolder: (string) -> (),
+	read finishRename: (string) -> (),
+	read confirmRename: () -> (),
+	read newFolder: (number) -> (),
+	read insertModule: (string?) -> (),
+	read moveTo: (number, string) -> (),
+	read delete: (number) -> (),
+	read rename: (number) -> (),
+	read cut: (number) -> boolean,
+	read paste: () -> boolean,
+	read trust: () -> (),
+	read install: () -> (),
+}
+
+Code.errorMessage = CodeError.message
+
+Code.layer = Runtime.Layer.make("code", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell, registry = deps.shell, deps.commands
+	local state = CodeState.create(deps.region)
+	local get = state.reader.get
+	local operations = CodeOperations.create(deps.host, deps.document, state, shell, scope)
+	CodeCommands.register(registry, scope, state, deps.host, function(id)
+		local result = deps.document.path(id)
+		if result.ok then return result.value end
+		CodeCommands.report(shell.notify, Result.err(CodeError.document(result.error)))
+		return nil
+	end, operations, shell)
+
+	local function run(id: string, target: unknown?)
+		registry.run(id, "view", target)
+	end
+	local function report<T>(answer: Runtime.Result<T, CodeError.Error>)
+		CodeCommands.report(shell.notify, answer)
+	end
+	local function row(id: number): Row?
+		return CodeTree.find(get().tree, id)
+	end
+	local function chosen(): Row?
+		local id = get().selected
+		return if id and #shell.selection() == 0 then row(id) else nil
+	end
+	local function finish(name: string, kind: "module" | "folder")
+		local target = get().target
+		if target and target.kind == kind then
+			state.target(nil)
+			report(operations.create(target.id, name, kind))
+		end
+	end
+
+	local service: Service = {
+		state = state.reader,
+		operations = operations,
+		row = row,
+		chosen = chosen,
+		isRust = function() return get().status ~= nil end,
+		explorer = function() return CodeView.tree(get()) end,
+		refresh = function() report(operations.refresh()) end,
+		refreshTests = function(): CodeHost.Tests?
+			report(operations.refreshTests())
+			return get().tests
+		end,
+		runTests = function(filter: string?, roles: { string }?) run("code.runTests", { filter = filter, roles = roles }) end,
+		goToFailure = function(file: string, line: number, column: number?) report(operations.goToFailure(file, line, column)) end,
+		select = function(id: number) run("code.select", id) end,
+		clearSelection = function() state.select(nil, nil) end,
+		reveal = function(id: number) run("code.reveal", id) end,
+		toggle = function(id: number, _expanded: boolean?) run("code.expand", id) end,
+		activate = function(target: { read id: number })
+			if not registry.run("code.open", "view", target.id) then run("code.expand", target.id) end
+		end,
+		dragPayload = function(id: number): CodeView.Drag?
+			local item = row(id)
+			if item and CodeRows.movable(item) then
+				local shown = CodeView.row(item, 0)
+				return { kind = "code", id = id, name = shown.name, icon = shown.icon, tint = shown.tint }
+			end
+			return nil
+		end,
+		accepts = function(id: number, payload: unknown): boolean
+			local dragged = CodeDrag.decode(payload)
+			return dragged ~= nil and CodeDrag.resolve(get().tree, dragged.id, id).ok
+		end,
+		drop = function(id: number, payload: unknown)
+			local dragged = CodeDrag.decode(payload)
+			if dragged then run("code.moveInto", { id = dragged.id, parent = id }) end
+		end,
+		menu = function(id: number, anchor: Instance)
+			local entries = CodeView.menu(registry, id)
+			if #entries > 2 then shell.showMenu(entries, anchor) end
+		end,
+		roleMenu = function(anchor: Instance?)
+			local status = get().status
+			if status then shell.showMenu(CodeView.roleMenu(registry, status), anchor) end
+		end,
+		modeLabel = function() return CodeView.modeLabel(get().status) end,
+		crumbs = function(id: number) return CodeView.crumbs(get().tree, id) end,
+		properties = function(id: number): CodeView.Subject?
+			local tree = get().tree
+			local item = CodeTree.find(tree, id)
+			if not item then return nil end
+			local source: DocumentHost.Script? = nil
+			if CodeRows.editable(item) then
+				local answer = deps.document.source(id)
+				if answer.ok then source = answer.value end
+			end
+			return CodeView.properties(tree, item, source)
+		end,
+		action = function(_name: string, action: string)
+			local item = chosen()
+			if item and (action == "code.open" or action == "code.showInFolder" or action == "code.newModule" or action == "code.showProblems") then
+				run(action, item.id)
+			end
+		end,
+		change = function(name: string, value: unknown)
+			local item = chosen()
+			if item and name == "Name" and type(value) == "string" and value ~= CodeView.row(item, 0).name then
+				run("code.renameTo", { id = item.id, name = value })
+			end
+		end,
+		target = function() return get().target end,
+		finishNew = function(name: string) finish(name, "module") end,
+		finishNewFolder = function(name: string) finish(name, "folder") end,
+		finishRename = function(name: string)
+			local target = get().target
+			if target and target.kind == "rename" then
+				state.target(nil)
+				run("code.renameTo", { id = target.id, name = name })
+			end
+		end,
+		confirmRename = function()
+			local target = get().target
+			if target and target.kind == "preview" then
+				state.target(nil)
+				task.spawn(function() report(operations.rename(target.id, target.name, true)) end)
+			end
+		end,
+		newFolder = function(id: number) run("code.newFolder", id) end,
+		insertModule = function(path: string?)
+			local picked = chosen()
+			if picked and registry.run("code.newModule", "view", picked.id) then return end
+			local root = string.match(path or "", "^([^%.]+)")
+			local side: CodeRows.Side = if root == "Server" then "server" elseif root == "Client" then "client" else "shared"
+			local parent = CodeTree.sideEntry(get().tree, side) or CodeRows.ROOT
+			shell.revealPanel("Explorer")
+			run("code.newModule", parent)
+		end,
+		moveTo = function(id: number, side: string)
+			if CodeRows.side(side) then run("code.move." .. side, id) end
+		end,
+		delete = function(id: number) run("code.delete", id) end,
+		rename = function(id: number) run("code.rename", id) end,
+		cut = function(id: number) return registry.run("code.cut", "shortcut", id) end,
+		paste = function() return registry.run("code.paste", "shortcut", nil) end,
+		trust = function() run("code.trust", nil) end,
+		install = function() run("code.install", nil) end,
+	}
+	return {
+		service = table.freeze(service),
+		start = function(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+			return operations.refresh() |> Result.mapError(function(problem: CodeError.Error): Runtime.StartError
+				return Runtime.Layer.startError("code", CodeError.message(problem), problem)
+			end)
+		end,
+	}
+end)
+
+return table.freeze(Code)

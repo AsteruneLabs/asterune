@@ -1,0 +1,105 @@
+--!strict
+
+local Assets = require("@studio-internal/features/assets/Assets")
+local AssetItem = require("@studio-internal/features/assets/AssetItem")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+
+local Result = Runtime.Result
+local notices: { Notice.Notice } = {}
+local modal: Dialogs.Modal? = nil
+local used, deleted: string? = nil, nil
+local path = "Images/Leaf.png"
+
+local listing: AssetsHost.Listing = {
+	root = "assets", assets = {
+		{ kind = "image", path = path, contentId = "asset://Images/Leaf.png", name = "Leaf.png",
+			stem = "Leaf", folder = "Images", bytes = 10, maps = {} },
+	}, folders = { "Images" }, styles = {}, skipped = {}, truncated = false,
+	partial = {}, conflicts = {}, materials = 0, maxMaterials = 32, bases = {}, entryProblems = {},
+}
+local transport: Transport.Transport = {
+	call = function(method, payload)
+		if method == "assets.list" then
+			return Result.ok(listing)
+		elseif method == "assets.references" then
+			return Result.ok({ count = 0, scripts = 0, otherScenes = false })
+		elseif method == "assets.move" then
+			return Result.err({ code = "failed", message = "destination exists", details = nil })
+		elseif method == "assets.delete" then
+			assert(type(payload) == "table" and type(payload.path) == "string")
+			deleted = payload.path
+			return Result.ok(nil)
+		elseif method == "document.command" then
+			local command = if type(payload) == "table" then payload.command else nil
+			assert(type(command) == "table" and command.command == "useAsset" and type(command.path) == "string")
+			used = command.path
+			return Result.ok({ kind = "created", created = { 7 }, changed = {} })
+		end
+		error(method)
+	end,
+	subscribe = function() end, pump = function() end, malformed = function() return 0 end,
+}
+local commands = Commands.registry()
+local scope = Runtime.Scope.new()
+local function close()
+	local previous = modal
+	modal = nil
+	if previous then previous.close() end
+end
+local noop = function() end
+local selected = 0
+local shown: { { id: string } } = {}
+local rowsAsked: string? = nil
+local assets = Assets.layer.build({
+	host = AssetsHost.client(transport), project = ProjectHost.client(transport), document = DocumentHost.client(transport), desktop = DesktopHost.client(transport),
+	commands = commands, region = Invalidate.coordinator().region("assets"), now = function() return 0 end,
+	stale = function(subject: string) return subject == "asset://Bakes/Old.bake" end,
+	notify = function(notice) table.insert(notices, notice) end,
+	showModal = function(next) close() modal = next end, closeModal = close,
+	shell = {
+		layer = "test", screen = Instance.new("Frame"), scenes = function() return nil end, openScene = noop, placeScene = noop, renameScenes = function() return nil end, whenSaved = function(run) run() end,
+		revision = function() return 0 end, revealPanel = noop,
+		show = function(entries) shown = entries end,
+		subjectRows = function(subject: string)
+			rowsAsked = subject
+			return { { id = "subject-open", label = "Open" } }
+		end,
+		import = noop, editPrefab = noop, unshare = noop, select = noop,
+		reveal = function(ids) selected = ids[1] end, saveView = noop, saveTile = noop, saveDetails = noop,
+	},
+}, scope).service
+assert(not commands.run("assets.use", "test", "absent"))
+assert(commands.run("assets.navigate", "test", "Images"))
+assert(assets.state.get().location.path == "Images")
+assert(commands.run("assets.select", "test", path))
+assert(assets.state.get().location.chosen == path)
+local panel = assets.panelProps()
+assert(panel.listing and #panel.listing.assets == 1 and panel.chosen == path)
+local onContext = panel.onContext
+assert(onContext)
+onContext(AssetItem.file(panel.listing.assets[1]), Instance.new("Frame"))
+assert(rowsAsked == panel.listing.assets[1].contentId, "a file's menu asks for its shared rows")
+assert(shown[1] and shown[1].id == "subject-open", "and they lead it")
+local search = panel.onSearch
+search("kind:image leaf")
+assert(assets.panelProps().query == "kind:image leaf", "the panel enters search through the command")
+assert(commands.run("assets.rename", "test", path) and modal ~= nil)
+assert(commands.run("assets.confirm", "test", { serial = 1, text = "Taken" }))
+assert(assets.state.get().location.chosen == path and #notices == 1 and modal ~= nil)
+assert(commands.run("assets.use", "test", path) and used == path and selected == 7)
+assert(commands.run("assets.delete", "test", path))
+assert(commands.run("assets.confirm", "test", { serial = 2 }))
+assert(deleted == path and assets.state.get().location.chosen == nil and modal == nil)
+scope:close()
+assert(not commands.has("assets.use"))
+
+print("assets_library cases passed")

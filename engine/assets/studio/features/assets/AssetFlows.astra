@@ -1,0 +1,267 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local AssetImportDialog = require("@studio-internal/features/import/AssetImportDialog")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Commands = require("@studio-internal/shell/Commands")
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local RenameDialog = require("@studio-internal/features/dialogs/RenameDialog")
+local Runtime = require("@asterune/runtime")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetCatalog = require("./AssetCatalog")
+local AssetFolderStyle = require("./AssetFolderStyle")
+local AssetItem = require("./AssetItem")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetsError = require("./AssetsError")
+local AssetsLibrary = require("./AssetsLibrary")
+local AssetsState = require("./AssetsState")
+
+local Result = Runtime.Result
+local mark, tr = I18n.mark, I18n.tr
+local AssetFlows = {}
+
+export type Requires = {
+	read host: AssetsHost.Client,
+	read commands: Commands.Registry,
+	read notify: (Notice.Notice) -> (),
+	read screen: Instance,
+	read layer: string,
+	read show: (Dialogs.Modal) -> (),
+	read close: () -> (),
+	read listing: () -> AssetsHost.Listing?,
+	read region: Invalidate.Region,
+}
+
+export type Request =
+	{ read kind: "Rename", read item: AssetItem.Library, read references: AssetsHost.References }
+	| { read kind: "Delete", read item: AssetItem.Library, read references: AssetsHost.References }
+	| { read kind: "Folder", read parent: string }
+	| { read kind: "Style", read path: string, read initial: AssetsHost.FolderStyle? }
+	| { read kind: "Tune", read item: AssetItem.File }
+
+type Draft = { read icon: string, read color: string, read base: string? }
+type Held = { read serial: number, read request: Request, read draft: Draft }
+type Target = { read serial: number, read text: string? }
+
+local function typed(screen: Instance, name: string): string?
+	local box = screen:FindFirstChild(name, true)
+	return if box and box:IsA("TextBox") then box.Text else nil
+end
+
+local function tuning(screen: Instance): { [string]: number }
+	local numbers: { [string]: number } = {}
+	for _, field in AssetImportDialog.tuning do
+		numbers[field.id] = tonumber(typed(screen, `AssetTune_{field.id}Box`) or "") or field.default
+	end
+	return numbers
+end
+
+local function decode(target: unknown): Runtime.Result<Target, Runtime.Unit>
+	if type(target) == "table" and type(target.serial) == "number" then
+		local text = target.text
+		if text == nil or type(text) == "string" then return Result.ok({ serial = target.serial, text = text }) end
+	end
+	return Result.err(Result.unit)
+end
+
+local function warning(item: AssetItem.Library, refs: AssetsHost.References, deleting: boolean): string
+	if deleting then
+		return I18n.sentences({
+			if item.kind == "Folder"
+				then tr("assets.messages.deletes_name_all_contents_project_files", { name = item.name })
+				else tr("assets.messages.deletes_name_project_files", { name = item.name }),
+			if refs.count > 0 then tr("assets.messages.property_references_place_unresolved_count", { count = refs.count }) else nil,
+			if refs.scripts > 0 then tr("assets.messages.scripts_contain_explicit_references_count", { count = refs.scripts }) else nil,
+			if refs.otherScenes then tr("assets.messages.other_places_game_may_reference_asset") else nil,
+			tr("assets.errors.cannot_undone"),
+		})
+	end
+	return I18n.sentences({
+		if refs.otherScenes then tr("assets.errors.references_place_update_automatically_references_other_game") else nil,
+		if refs.scripts > 0 then tr("assets.messages.scripts_contain_explicit_references_not_updated_count", { count = refs.scripts }) else nil,
+	})
+end
+
+function AssetFlows.create(deps: Requires, scope: Runtime.Scope, state: AssetsState.Slice, library: AssetsLibrary.Service): (Request) -> ()
+	local active: Held? = nil
+	local serial = 0
+
+	local function apply(held: Held, text: string?): AssetsLibrary.Outcome
+		local host, draft, request = deps.host, held.draft, held.request
+		if request.kind == "Rename" then
+			return library.rename(request.item, text or "")
+		elseif request.kind == "Delete" then
+			return library.delete(request.item.path)
+		elseif request.kind == "Tune" then
+			return host.tune(request.item.path, draft.base, tuning(deps.screen)) |> Result.mapError(AssetsError.host)
+		elseif request.kind == "Style" then
+			if not AssetCatalog.inLibrary(deps.listing(), request.path) then
+				try host.createFolder(request.path) |> Result.mapError(AssetsError.host)
+			end
+			try host.styleFolder(request.path, draft.icon, draft.color) |> Result.mapError(AssetsError.host)
+			state.changed()
+		elseif request.kind == "Folder" then
+			local name = typed(deps.screen, "AssetFolderNameBox") or ""
+			if name == "" then return Result.err({ kind = "InvalidName" }) end
+			local path = if request.parent == "" then name else `{request.parent}/{name}`
+			local made = try host.createFolder(path) |> Result.mapError(AssetsError.host)
+			state.navigate(made.folder, nil)
+			state.changed()
+			if draft.icon ~= "class/folder" or draft.color ~= "none" then
+				local styled = host.styleFolder(made.folder, draft.icon, draft.color)
+				if not styled.ok then deps.notify(Notice.make(AssetsError.message(AssetsError.host(styled.error)), "error")) end
+			end
+		else
+			return Runtime.absurd(request)
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function available(ctx: Commands.Context<Target>): Commands.Availability
+		return if active and active.serial == ctx.target.serial then Commands.ready
+			else Commands.blocked(mark("shell.reasons.not_this_target"))
+	end
+
+	local function register(id: string, title: string, icon: string, run: (Held, string?) -> ())
+		deps.commands.register(scope, {
+			id = id, title = title, icon = icon, available = available,
+			run = function(ctx: Commands.Context<Target>)
+				local held = active
+				if held then run(held, ctx.target.text) end
+			end,
+		}, decode)
+	end
+
+	register("assets.confirm", mark("common.actions.apply"), "check", function(held, text)
+		local answer = apply(held, text)
+		if not answer.ok then
+			deps.notify(Notice.make(AssetsError.message(answer.error), "error"))
+		elseif active and active.serial == held.serial then
+			deps.close()
+		end
+	end)
+	register("assets.dismiss", mark("common.actions.cancel"), "close", function() deps.close() end)
+
+	local function writeDraft(held: Held, draft: Draft)
+		active = table.freeze({ serial = held.serial, request = held.request, draft = table.freeze(draft) })
+		deps.region.mark()
+	end
+	register("assets.chooseIcon", mark("common.labels.icon"), "palette", function(held, text)
+		if text then writeDraft(held, { icon = text, color = held.draft.color, base = held.draft.base }) end
+	end)
+	register("assets.chooseColor", mark("common.labels.colour"), "palette", function(held, text)
+		if text then writeDraft(held, { icon = held.draft.icon, color = text, base = held.draft.base }) end
+	end)
+	register("assets.chooseBase", mark("common.labels.material"), "material", function(held, text)
+		writeDraft(held, { icon = held.draft.icon, color = held.draft.color, base = text })
+	end)
+
+	local function render(held: Held): Astrux.Element
+		local request, draft = held.request, held.draft
+		local function run(id: string, text: string?)
+			deps.commands.run(id, "view", { serial = held.serial, text = text })
+		end
+		local function close() run("assets.dismiss") end
+		local function confirm() run("assets.confirm") end
+		if request.kind == "Rename" then
+			local item = request.item
+			local note = warning(item, request.references, false)
+			return RenameDialog.RenameDialog({
+				name = if item.kind == "Folder" then item.name else item.asset.stem,
+				note = if note ~= "" then note else nil,
+				onRename = function(name: string) run("assets.confirm", name) end, onDismiss = close,
+			})
+		elseif request.kind == "Delete" then
+			return UI.Dialog({
+				Name = "AssetDeleteDialog",
+				title = if request.item.kind == "Folder" then tr("assets.actions.delete_folder") else tr("assets.actions.delete_asset"),
+				body = warning(request.item, request.references, true),
+				actions = {
+					{ label = tr("common.actions.delete"), name = "AssetDeleteConfirm", kind = "danger", onActivated = confirm },
+					{ label = tr("common.actions.cancel"), name = "AssetDeleteCancel", onActivated = close },
+				},
+			})
+		elseif request.kind == "Tune" then
+			local listing = deps.listing()
+			local asset = request.item.asset
+			local numbers: { [string]: number } = {}
+			local given = asset.tuning
+			if type(given) == "table" then
+				for key, value in given do
+					if type(key) == "string" and type(value) == "number" then numbers[key] = value end
+				end
+			end
+			return AssetImportDialog.AssetImportDialog({
+				subject = asset.stem, decision = { base = draft.base, tuning = numbers },
+				bases = if listing then listing.bases else {}, layer = deps.layer,
+				onDecision = function(field: string, value: unknown)
+					if field == "base" and type(value) == "string" then run("assets.chooseBase", value) end
+				end,
+				onImport = confirm, onDismiss = close,
+			})
+		end
+
+		local creating = request.kind == "Folder"
+		local path = if request.kind == "Folder" then request.parent else request.path
+		return UI.Dialog({
+			Name = if creating then "AssetFolderDialog" else "AssetStyleDialog",
+			title = if creating then tr("assets.actions.new_folder_label") else tr("assets.labels.icon_colour_label"),
+			body = if creating then tr("assets.messages.folder_folder_supports_all_asset_types", { folder = AssetCatalog.label(path) })
+				else tr("assets.messages.appearance_name_assets_panel", { name = AssetCatalog.leaf(path) }),
+			actions = {
+				{ label = if creating then tr("common.actions.create") else tr("common.actions.save"),
+					name = if creating then "AssetFolderConfirm" else "AssetStyleConfirm", kind = "primary", onActivated = confirm },
+				{ label = tr("common.actions.cancel"), name = if creating then "AssetFolderCancel" else "AssetStyleCancel", onActivated = close },
+			},
+			children = {
+				UI.Frame({
+					key = "body", Name = if creating then "AssetFolderBody" else "AssetStyleBody",
+					Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+					children = {
+						UI.stack({ flow = "column", gap = UI.tokens.space.md, align = "stretch" }),
+						UI.inset({ top = UI.tokens.space.md }),
+						if creating then UI.Field({
+							key = "name", Name = "AssetFolderName", boxProps = { Name = "AssetFolderNameBox" }, value = "",
+							placeholder = tr("assets.labels.folder_name"), LayoutOrder = 1,
+							Size = UDim2.new(1, 0, 0, UI.metrics.search.height), onSubmit = confirm,
+						}) else nil,
+						AssetFolderStyle.Picker({
+							key = "style", LayoutOrder = 2, name = if creating then "" else AssetCatalog.leaf(path),
+							icon = draft.icon, color = draft.color,
+							onIcon = function(icon: string) run("assets.chooseIcon", icon) end,
+							onColor = function(color: string) run("assets.chooseColor", color) end,
+						}),
+					},
+				}),
+			},
+		})
+	end
+
+	return function(request: Request)
+		serial += 1
+		local id = serial
+		local look = if request.kind == "Style" then AssetLooks.folder(AssetCatalog.leaf(request.path), request.initial) else nil
+		local held: Held = table.freeze({
+			serial = id, request = table.freeze(table.clone(request)),
+			draft = table.freeze({
+				icon = if look then look.icon else "class/folder",
+				color = if look then look.id or "none" else "none",
+				base = if request.kind == "Tune" then request.item.asset.base else nil,
+			}),
+		})
+		deps.show(table.freeze({
+			close = function() if active and active.serial == id then active = nil end end,
+			render = function()
+				local current = active
+				return if current and current.serial == id then render(current) else nil
+			end,
+			poll = function() end,
+		}))
+		active = held
+	end
+end
+
+return table.freeze(AssetFlows)

@@ -1,0 +1,248 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local UI = require("@studio-internal/ui/StudioUI")
+local Specs = require("./SettingsSpecs")
+local tr, mark = UI.tr, UI.mark
+
+local GameSettingsPage = {}
+
+type Look = {
+	read title: string,
+	read hint: string?,
+	read icon: string,
+	read unit: string?,
+	read words: string?,
+	read placeholder: string?,
+	read kind: Specs.PresentationKind?,
+	read decimals: number?,
+	read needs: string?,
+}
+
+local LOOKS: { [string]: Look } = {
+	["Physics.Gravity"] = { title = mark("settings.game.gravity"), hint = mark("settings.game.gravity_hint"), icon = "class/planet", unit = "m/s²", decimals = 2 },
+	["Physics.GravityDirection"] = { title = mark("settings.game.gravity_direction"), hint = mark("settings.game.gravity_direction_hint"), icon = "class/compass", kind = "vector" },
+	["Physics.AllowSleep"] = { title = mark("settings.game.allow_sleep"), hint = mark("settings.game.allow_sleep_hint"), icon = "class/moon-stars" },
+	["Physics.WaterViscosity"] = { title = mark("settings.game.water_viscosity"), hint = mark("settings.game.water_viscosity_hint"), icon = "class/drop", unit = "×" },
+	["Physics.GlobalWind"] = { title = mark("settings.game.wind"), hint = mark("settings.game.wind_hint"), icon = "class/wind", unit = "m/s", kind = "vector" },
+	["Physics.CollisionGroups"] = { title = mark("settings.game.collision_groups"), hint = mark("settings.game.collision_groups_hint"), icon = "class/stack", kind = "tags", placeholder = "Debris" },
+	["Physics.Apart"] = { title = mark("settings.game.apart"), hint = mark("settings.game.apart_hint"), icon = "class/arrows-out", kind = "tags", placeholder = "Player:Debris" },
+	["Physics.TouchesUseCollisionGroups"] = { title = mark("settings.game.touches_use_groups"), hint = mark("settings.game.touches_use_groups_hint"), icon = "class/hand-pointing" },
+	["Audio.DopplerScale"] = { title = mark("settings.game.doppler"), hint = mark("settings.game.doppler_hint"), icon = "class/waveform", unit = "×" },
+	["Audio.DistanceFactor"] = { title = mark("settings.game.distance_factor"), hint = mark("settings.game.distance_factor_hint"), icon = "class/ruler", unit = "×" },
+	["Audio.RolloffScale"] = { title = mark("settings.game.rolloff"), hint = mark("settings.game.rolloff_hint"), icon = "class/speaker-high", unit = "×" },
+	["Audio.AmbientReverb"] = { title = mark("settings.game.ambient_reverb"), hint = mark("settings.game.ambient_reverb_hint"), icon = "audio" },
+	["Players.MaxPlayers"] = { title = mark("settings.multiplayer.max_players"), hint = mark("settings.game.max_players_hint"), icon = "people", words = mark("settings.multiplayer.players"), decimals = 0 },
+	["Network.JoinInProgress"] = { title = mark("settings.game.join_in_progress"), hint = mark("settings.game.join_in_progress_hint"), icon = "class/door-open" },
+	["Network.Transport"] = { title = mark("settings.game.transport"), hint = mark("settings.game.transport_hint"), icon = "class/network", kind = "segmented" },
+	["Network.ReplicationRate"] = { title = mark("settings.game.replication_rate"), hint = mark("settings.game.replication_rate_hint"), icon = "sync", unit = "Hz", decimals = 0 },
+	["Network.BandwidthBudget"] = { title = mark("settings.game.bandwidth"), hint = mark("settings.game.bandwidth_hint"), icon = "class/gauge", unit = "B/s", decimals = 0 },
+	["Network.ConnectionTimeout"] = { title = mark("settings.game.timeout"), hint = mark("settings.game.timeout_hint"), icon = "clock", unit = "s" },
+	["Network.KeepaliveInterval"] = { title = mark("settings.game.keepalive"), hint = mark("settings.game.keepalive_hint"), icon = "class/heartbeat", unit = "s" },
+	["Streaming.Enabled"] = { title = mark("settings.game.streaming"), hint = mark("settings.game.streaming_hint"), icon = "class/broadcast" },
+	["Streaming.MinRadius"] = { title = mark("settings.game.min_radius"), hint = mark("settings.game.min_radius_hint"), icon = "class/circle-dashed", unit = "m", needs = "Streaming.Enabled" },
+	["Streaming.TargetRadius"] = { title = mark("settings.game.target_radius"), hint = mark("settings.game.target_radius_hint"), icon = "class/circle-half", unit = "m", needs = "Streaming.Enabled" },
+}
+
+local function words(name: string): string
+	local spaced = string.gsub(string.gsub(name, "(%l)(%u)", "%1 %2"), "(%u)(%u%l)", "%1 %2")
+	local first, rest = string.match(spaced, "^(%S+)(.*)$")
+	if not first or not rest then
+		return spaced
+	end
+	local tail = string.gsub(rest, " (%u)(%l)", function(upper: string, lower: string): string
+		return ` {string.lower(upper)}{lower}`
+	end)
+	return first .. tail
+end
+
+GameSettingsPage.words = words
+
+local function split(text: string): { string }
+	local list: { string } = {}
+	for piece in string.gmatch(text, "[^,]+") do
+		local name = string.match(piece, "^%s*(.-)%s*$") or ""
+		if name ~= "" then
+			list[#list + 1] = name
+		end
+	end
+	return list
+end
+
+local function row(context: Specs.Context, setting: SettingsHost.GameSetting, on: { [string]: boolean }): Specs.Spec
+	local stored = setting.stored
+	local look = LOOKS[setting.id]
+	local kind: Specs.PresentationKind
+	local value: unknown = stored.value
+	local options: { Specs.Option }? = nil
+	local send = function(next: unknown): unknown return next end
+	if stored.kind == "boolean" then
+		kind = "switch"
+	elseif stored.kind == "number" then
+		kind = "number"
+	elseif stored.kind == "choice" then
+		kind = if look and look.kind == "segmented" then "segmented" else "select"
+		local choices: { Specs.Option } = {}
+		for _, item in stored.choices do
+			choices[#choices + 1] = { id = item, label = words(item) }
+		end
+		options = choices
+	elseif stored.kind == "text" then
+		kind = if look and look.kind == "tags" then "tags" else "text"
+		if kind == "tags" then
+			value = split(stored.value)
+			send = function(next: unknown): unknown
+				return if type(next) == "table" then table.concat(Specs.strings(next), ", ") else next
+			end
+		end
+	elseif stored.kind == "vector2" or stored.kind == "vector3" then
+		kind = "vector"
+		value = table.clone(stored.value)
+		send = function(next: unknown): unknown
+			local axes: { string } = {}
+			for i, n in Specs.numbers(next) do
+				axes[i] = Specs.code(n, 3)
+			end
+			return table.concat(axes, ", ")
+		end
+	elseif stored.kind == "color" then
+		kind = "text"
+		local axes: { string } = {}
+		for i, n in stored.value do
+			axes[i] = Specs.code(math.round(n * 255), 0)
+		end
+		value = table.concat(axes, ", ")
+	elseif stored.kind == "readOnly" then
+		kind = "fact"
+	else
+		return Runtime.absurd(stored)
+	end
+	local needs = if look then look.needs else nil
+	return {
+		id = setting.id,
+		kind = kind,
+		title = if look then tr(look.title) else words(setting.member),
+		hint = if look and look.hint then tr(look.hint) elseif setting.docs ~= "" then setting.docs else nil,
+		icon = if look then look.icon else "gear",
+		unit = if look and look.words then tr(look.words) elseif look then look.unit else nil,
+		placeholder = if look then look.placeholder else nil,
+		decimals = if look then look.decimals else nil,
+		value = value,
+		options = options,
+		width = if kind == "select" then 200 elseif kind == "text" then 220 else nil,
+		disabled = needs ~= nil and on[needs] == false,
+		keywords = `{setting.id} {setting.service} {setting.member}`,
+		controlName = `Setting_{setting.id}`,
+		write = if kind == "fact" then nil else function(next: unknown)
+			context.act.setSetting(setting.id, send(next))
+		end,
+	}
+end
+
+type Layout = { { read id: string, read title: string, read ids: { string } } }
+
+local function sections(context: Specs.Context, categories: { string }, layout: Layout): { Specs.Section }
+	local groups: { SettingsHost.GameGroup } = context.settings.gameSettings or {}
+	local byId: { [string]: SettingsHost.GameSetting } = {}
+	local order: { SettingsHost.GameSetting } = {}
+	local on: { [string]: boolean } = {}
+	for _, group in groups do
+		if table.find(categories, group.service) then
+			for _, setting in group.settings or {} do
+				byId[setting.id] = setting
+				order[#order + 1] = setting
+				if setting.stored.kind == "boolean" then
+					on[setting.id] = setting.stored.value
+				end
+			end
+		end
+	end
+	if #order == 0 then
+		return {
+			{
+				id = "game.none",
+				rows = { { id = "game.empty", kind = "fact", title = tr("settings.game.no_place"), icon = "info" } },
+			},
+		}
+	end
+	local placed: { [string]: boolean } = {}
+	local out: { Specs.Section } = {}
+	for _, section in layout do
+		local rows: { Specs.Spec } = {}
+		for _, id in section.ids do
+			local setting = byId[id]
+			if setting then
+				placed[id] = true
+				rows[#rows + 1] = row(context, setting, on)
+			end
+		end
+		if #rows > 0 then
+			out[#out + 1] = { id = `game.{section.id}`, title = tr(section.title), rows = rows }
+		end
+	end
+	local rest: { Specs.Spec } = {}
+	for _, setting in order do
+		if not placed[setting.id] then
+			rest[#rest + 1] = row(context, setting, on)
+		end
+	end
+	if #rest > 0 then
+		out[#out + 1] = { id = "game.other", title = tr("settings.runtime.group_other"), rows = rest }
+	end
+	local first = byId[layout[1].ids[1]] or order[1]
+	out[#out].note = tr("settings.game.note", { example = `Settings.{first.service}.{first.member}` })
+	return out
+end
+
+local function page(info: { id: string, label: string, icon: string, caption: string }, categories: { string }, layout: Layout)
+	return {
+		PAGE = {
+			id = info.id,
+			label = info.label,
+			icon = info.icon,
+			group = if info.id == "physics" or info.id == "audio" then "world" else "online",
+			window = "project",
+			caption = info.caption,
+		},
+		sections = function(context: Specs.Context): { Specs.Section }
+			return sections(context, categories, layout)
+		end,
+	}
+end
+
+GameSettingsPage.physics = page({
+	id = "physics",
+	label = mark("settings.game.physics"),
+	icon = "class/atom",
+	caption = mark("settings.game.physics_caption"),
+}, { "Physics" }, {
+	{ id = "gravity", title = mark("settings.game.gravity_section"), ids = { "Physics.Gravity", "Physics.GravityDirection" } },
+	{ id = "simulation", title = mark("settings.game.simulation"), ids = { "Physics.AllowSleep", "Physics.WaterViscosity", "Physics.GlobalWind" } },
+	{ id = "collisions", title = mark("settings.game.collisions"), ids = { "Physics.CollisionGroups", "Physics.Apart", "Physics.TouchesUseCollisionGroups" } },
+})
+
+GameSettingsPage.audio = page({
+	id = "audio",
+	label = mark("settings.game.audio"),
+	icon = "audio",
+	caption = mark("settings.game.audio_caption"),
+}, { "Audio" }, {
+	{ id = "falloff", title = mark("settings.game.falloff"), ids = { "Audio.DistanceFactor", "Audio.RolloffScale", "Audio.DopplerScale" } },
+	{ id = "space", title = mark("settings.game.space"), ids = { "Audio.AmbientReverb" } },
+})
+
+GameSettingsPage.network = page({
+	id = "network",
+	label = mark("settings.game.network"),
+	icon = "class/network",
+	caption = mark("settings.game.network_caption"),
+}, { "Network", "Players", "Streaming" }, {
+	{ id = "sessions", title = mark("settings.game.sessions"), ids = { "Players.MaxPlayers", "Network.JoinInProgress" } },
+	{ id = "connection", title = mark("settings.game.connection"), ids = {
+		"Network.Transport", "Network.ReplicationRate", "Network.BandwidthBudget", "Network.ConnectionTimeout", "Network.KeepaliveInterval",
+	} },
+	{ id = "streaming", title = mark("settings.game.streaming_section"), ids = { "Streaming.Enabled", "Streaming.MinRadius", "Streaming.TargetRadius" } },
+})
+
+return table.freeze(GameSettingsPage)

@@ -1,0 +1,341 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateBranchHost = require("@studio-internal/host/generated/CollaborateBranchHost")
+local Transport = require("@studio-internal/host/Transport")
+local Collaborate = require("./Collaborate")
+local CollaboratePresence = require("./CollaboratePresence")
+
+local Layer = Runtime.Layer
+local mark, tr = I18n.mark, I18n.tr
+
+local CollaborateBranch = {}
+
+export type BranchesView = CollaborateBranchHost.BranchesView
+export type BranchRow = CollaborateBranchHost.BranchRow
+export type ReviewView = CollaborateBranchHost.ReviewView
+export type ChangeRow = CollaborateBranchHost.ChangeRow
+export type BranchPersonView = CollaborateBranchHost.BranchPersonView
+
+export type CollaboratePort = {
+	read state: () -> Collaborate.State?,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read show: (tab: string, person: number?) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+}
+
+export type Shell = {
+	read select: (ids: { number }) -> (),
+	read reopen: (path: string) -> (),
+	read outline: (outlines: { CollaboratePresence.Outline }) -> (),
+	read say: (Notice.Notice) -> (),
+}
+
+export type Requires = {
+	read host: CollaborateBranchHost.Client,
+	read collaborate: CollaboratePort,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read clock: (() -> number)?,
+}
+
+export type Service = {
+	read tick: (delta: number?) -> (),
+	read state: () -> BranchesView,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read naming: () -> string?,
+	read setNaming: (name: string?) -> (),
+	read make: (name: string) -> boolean,
+	read switch: (name: string) -> boolean,
+	read delete: (name: string) -> boolean,
+	read mergeIntoParent: () -> boolean,
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+	read review: (name: string) -> (),
+	read toggle: (key: string?, accepted: boolean) -> (),
+	read show: (after: boolean) -> (),
+	read merge: () -> boolean,
+	read close: () -> (),
+	read openReview: () -> (),
+	read openFlyout: () -> (),
+	read focus: (change: ChangeRow) -> (),
+}
+
+local ASK_EVERY = 0.1
+
+local TINTS: { [string]: { number } } = table.freeze({
+	added = table.freeze({ 80, 200, 120 }),
+	removed = table.freeze({ 230, 80, 80 }),
+	changed = table.freeze({ 240, 170, 60 }),
+})
+CollaborateBranch.TINTS = TINTS
+
+local EMPTY: BranchesView = table.freeze({
+	current = "",
+	branches = {},
+	canBranch = false,
+})
+
+function CollaborateBranch.outlines(review: ReviewView?): { CollaboratePresence.Outline }
+	if not review or review.state ~= "ready" then
+		return {}
+	end
+	local by: { [string]: { number } } = {}
+	local seen: { [number]: boolean } = {}
+	for _, change in review.changes do
+		local id = change.instance
+		if change.accepted and id and not seen[id] then
+			seen[id] = true
+			local list = by[change.tint] or {}
+			by[change.tint] = list
+			table.insert(list, id)
+		end
+	end
+	local outlines: { CollaboratePresence.Outline } = {}
+	for _, tint in { "added", "removed", "changed" } do
+		local ids = by[tint]
+		if ids then
+			table.insert(outlines, { colour = CollaborateBranch.TINTS[tint], ids = ids })
+		end
+	end
+	return outlines
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local host, shell = deps.host, deps.shell
+	local clock: () -> number = deps.clock or os.clock
+	local view: BranchesView = EMPTY
+	local dirty, askedAt = true, -math.huge
+	local listeners: { () -> () } = {}
+	local naming: string? = nil
+	local wasLive = false
+	local outlined = ""
+
+	local function changed()
+		deps.region.mark()
+		for _, listener in listeners do
+			listener()
+		end
+	end
+
+	local function live(): boolean
+		local state = deps.collaborate.state()
+		return state ~= nil and state.live ~= nil
+	end
+
+	local function failed<T>(result: Runtime.Result<T, CollaborateBranchHost.Failure>): boolean
+		if result.ok then
+			return false
+		end
+		shell.say(Notice.make(Transport.message(result.error), "warning"))
+		return true
+	end
+
+	local function outline()
+		local outlines = CollaborateBranch.outlines(view.review)
+		local parts = {}
+		for _, each in outlines do
+			table.insert(parts, table.concat(each.ids, ","))
+		end
+		local signature = table.concat(parts, "/")
+		if signature ~= outlined then
+			outlined = signature
+			shell.outline(outlines)
+		end
+	end
+
+	host.onChanged(scope, function()
+		dirty = true
+	end)
+	deps.collaborate.subscribe(scope, function()
+		dirty = true
+	end)
+
+	local function ask(now: number)
+		local isLive = live()
+		if isLive ~= wasLive then
+			wasLive, dirty = isLive, true
+		end
+		if not dirty or now - askedAt < ASK_EVERY then
+			return
+		end
+		dirty, askedAt = false, now
+		if not isLive then
+			if view ~= EMPTY then
+				view, naming = EMPTY, nil
+				outline()
+				changed()
+			end
+			return
+		end
+		local answer = host.state()
+		if answer.ok then
+			local was = view.review
+			view = answer.value
+			if was == nil and view.review ~= nil then
+				deps.collaborate.show("merge", nil)
+			end
+		end
+		outline()
+		changed()
+	end
+
+	local function again()
+		dirty, askedAt = true, -math.huge
+		ask(clock())
+	end
+
+	local service: Service
+	service = table.freeze({
+		tick = function(_: number?)
+			ask(clock())
+		end,
+		state = function(): BranchesView
+			return view
+		end,
+		subscribe = function(listenScope: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			listenScope:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		naming = function(): string?
+			return naming
+		end,
+		setNaming = function(name: string?)
+			if naming ~= name then
+				naming = name
+				changed()
+			end
+		end,
+		make = function(name: string): boolean
+			local trimmed = string.gsub(string.gsub(name, "^%s+", ""), "%s+$", "")
+			if trimmed == "" or failed(host.make(trimmed)) then
+				return false
+			end
+			naming = nil
+			again()
+			return true
+		end,
+		switch = function(name: string): boolean
+			local answer = host.switch(name)
+			if failed(answer) then
+				return false
+			end
+			if answer.ok then
+				shell.reopen(answer.value.path)
+			end
+			return true
+		end,
+		delete = function(name: string): boolean
+			if failed(host.delete(name)) then
+				return false
+			end
+			again()
+			return true
+		end,
+		mergeIntoParent = function(): boolean
+			local answer = host.mergeIntoParent()
+			if failed(answer) then
+				return false
+			end
+			if answer.ok then
+				shell.reopen(answer.value.path)
+			end
+			return true
+		end,
+		showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?)
+			deps.collaborate.showMenu(entries, anchor)
+		end,
+		openReview = function()
+			deps.collaborate.show("merge", nil)
+		end,
+		openFlyout = function()
+			deps.collaborate.show("branches", nil)
+		end,
+		review = function(name: string)
+			if not failed(host.review(name)) then
+				again()
+				deps.collaborate.show("merge", nil)
+			end
+		end,
+		toggle = function(key: string?, accepted: boolean)
+			if not failed(host.toggle(key, accepted)) then
+				again()
+			end
+		end,
+		show = function(after: boolean)
+			if not failed(host.show(after)) then
+				again()
+			end
+		end,
+		merge = function(): boolean
+			local answer = host.merge()
+			if failed(answer) then
+				return false
+			end
+			if answer.ok then
+				shell.say(Notice.make(tr("collaborate.branch.merged", { objects = answer.value.objects, others = answer.value.others }), "info"))
+			end
+			again()
+			return true
+		end,
+		close = function()
+			if not failed(host.close()) then
+				again()
+			end
+		end,
+		focus = function(change: ChangeRow)
+			if change.instance then
+				shell.select({ change.instance })
+			end
+		end,
+	})
+
+	local function whenLive(): Commands.Availability
+		if not live() then
+			return Commands.blocked(mark("collaborate.errors.not_shared"))
+		end
+		if not view.canBranch then
+			return Commands.blocked(mark("collaborate.branch.read_only"))
+		end
+		return Commands.ready
+	end
+	deps.commands.register(scope, {
+		id = "collaborate.branch",
+		title = mark("collaborate.branch.branch_command"),
+		icon = "branch",
+		available = whenLive,
+		run = function()
+			naming = naming or ""
+			deps.collaborate.show("branches", nil)
+			changed()
+		end,
+	}, Commands.nothing)
+	deps.commands.register(scope, {
+		id = "collaborate.branches",
+		title = mark("collaborate.branch.branches"),
+		icon = "branch",
+		available = function(): Commands.Availability
+			return if live() then Commands.ready else Commands.blocked(mark("collaborate.errors.not_shared"))
+		end,
+		run = function()
+			deps.collaborate.show("branches", nil)
+		end,
+	}, Commands.nothing)
+	return service
+end
+
+CollaborateBranch.layer = Layer.make("collaborateBranch", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(CollaborateBranch)

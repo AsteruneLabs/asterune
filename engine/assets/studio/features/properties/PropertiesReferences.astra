@@ -1,0 +1,484 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+local Document = require("@studio-internal/shell/Document")
+local Transport = require("@studio-internal/host/Transport")
+local AssetLibrary = require("@studio-internal/shell/AssetLibrary")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local ReferencePicker = require("@studio-internal/features/pickers/ReferencePicker")
+local SceneSearch = require("@studio-internal/features/explorer/SceneSearch")
+local AssetCatalog = require("@studio-internal/features/assets/AssetCatalog")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local I18n = require("@studio-internal/i18n/I18n")
+local PropertyModel = require("./PropertyModel")
+local PropertiesState = require("./PropertiesState")
+local tr = I18n.tr
+
+local PropertiesReferences = {}
+
+type Property = PropertyModel.Property
+export type PickRow = { read name: string, read label: string? }
+export type PickState = StudioEventsHost.PickState
+type Candidates = {
+	instances: { ReferencePicker.Instance_ }?,
+	assets: { ReferencePicker.Asset }?,
+	builtins: { ReferencePicker.Builtin }?,
+}
+
+local function createdId(outcome: DocumentHost.Outcome?): number?
+	return if outcome and outcome.kind == "created" then outcome.created[1] else nil
+end
+
+PropertiesReferences.createdId = createdId
+
+local KIND_LABELS: { [string]: string } = {
+	image = I18n.mark("properties.references.kinds.image"),
+	audio = I18n.mark("properties.references.kinds.audio"),
+	material = I18n.mark("properties.references.kinds.material"),
+	normalMap = I18n.mark("properties.references.kinds.normal_map"),
+	surfaceMap = I18n.mark("properties.references.kinds.surface_map"),
+	particle = I18n.mark("properties.references.kinds.particle"),
+	cookie = I18n.mark("properties.references.kinds.cookie"),
+	lightProfile = I18n.mark("properties.references.kinds.light_profile"),
+	colorGrade = I18n.mark("properties.references.kinds.color_grade"),
+	font = I18n.mark("properties.references.kinds.font"),
+	video = I18n.mark("properties.references.kinds.video"),
+	lutStrip = I18n.mark("properties.references.kinds.lut_strip"),
+	volumeTexture = I18n.mark("properties.references.kinds.volume_texture"),
+}
+
+export type Requires = {
+	read shell: {
+		read selected: () -> { number },
+		read layer: string,
+		read documentRevision: () -> number,
+		read currentTab: () -> string,
+		read viewportRect: () -> DocumentView.Rect,
+		read listAssets: () -> AssetsHost.Listing?,
+		read revealAsset: (string) -> (),
+		read menus: { read show: ({ MenuEntry.Entry }, Instance?, Vector2?) -> () },
+		read scripts: { read open: (number) -> (), read select: (string) -> () },
+		read selection: { read reveal: ({ number }) -> () },
+		read notify: (string) -> (),
+		read edit: { read command: (Document.Command) -> DocumentHost.Outcome? },
+	},
+	read state: PropertiesState.State,
+	read document: DocumentHost.Client,
+	read pickers: Pickers.Service,
+}
+
+export type References = {
+	read createReference: (Property) -> number?,
+	read pickReference: (Property, Instance?, boolean?) -> (),
+	read usedBy: () -> { Document.User },
+	read openUsedBy: (Instance?) -> (),
+	read armPick: (PickRow) -> (),
+	read pickAttributeReference: (Property, Instance?) -> (),
+	read armAttributePick: (Property) -> (),
+	read cancelPick: () -> boolean,
+	read pickClicked: (number) -> (),
+	read onReferencePick: (StudioEventsHost.PickState) -> (),
+	read goTo: (Property) -> (),
+}
+
+function PropertiesReferences.create(deps: Requires): References
+	local shell = deps.shell
+	local Result = Runtime.Result
+	local cancelPick: () -> boolean
+
+	local SHADERS: { [string]: boolean } = { SurfaceShader = true, ParticleOperator = true, ShaderEffect = true }
+	local builtins: { AssetLibrary.Builtin }? = nil
+
+	local function instanceCandidates(entry: Property): { ReferencePicker.Instance_ }
+		local classes = if entry.accepts then entry.accepts.classes or {} else {}
+		local wanted: { [string]: boolean } = {}
+		for _, class in classes do
+			wanted[class] = true
+		end
+		local allClasses = #classes == 0
+		local owner = shell.selected()[1]
+		local rows = SceneSearch.rows()
+		local here = if owner then SceneSearch.trail(owner) else {}
+		if owner then
+			local row = SceneSearch.row(owner)
+			if row then
+				here[#here + 1] = row.name
+			end
+		end
+		local found: { { item: ReferencePicker.Instance_, near: number } } = {}
+		for _, row in rows do
+			if row.id == owner or not (allClasses or wanted[row.class]) then
+				continue
+			end
+			local trail = SceneSearch.trail(row.id)
+			if trail[1] == "EngineUI" or row.class == "EngineUI" then
+				continue
+			end
+			local near = 0
+			for index, name in trail do
+				if here[index] ~= name then
+					break
+				end
+				near = index
+			end
+			local path = table.concat(trail, ".")
+			found[#found + 1] = {
+				item = {
+					id = row.id,
+					name = row.name,
+					class = row.class,
+					path = if path == "" then row.name else `{path}.{row.name}`,
+				},
+				near = near,
+			}
+		end
+		table.sort(found, function(a, b)
+			if a.near ~= b.near then
+				return a.near > b.near
+			end
+			return a.item.path < b.item.path
+		end)
+		local out: { ReferencePicker.Instance_ } = table.create(#found)
+		for index, entry_ in found do
+			out[index] = entry_.item
+		end
+		return out
+	end
+
+	local function contentCandidates(entry: Property): ({ ReferencePicker.Asset }, { ReferencePicker.Builtin })
+		local accepts: PropertyModel.Accepts = entry.accepts or {}
+		local assets: { ReferencePicker.Asset } = {}
+		local kinds: { string } = accepts.assets or {}
+		if #kinds > 0 then
+			local held = shell.listAssets()
+			for _, kind in kinds do
+				local strips = kind == "lutStrip"
+				for _, item in AssetCatalog.everything(held, "", if strips then "image" else kind) do
+					if item.problem or not item.contentId then
+						continue
+					end
+					if strips and not AssetCatalog.isLutStrip(item) then
+						continue
+					end
+					assets[#assets + 1] = {
+						contentId = item.contentId,
+						name = item.name,
+						kind = item.kind,
+						folder = item.folder or "",
+					}
+				end
+			end
+		end
+		local found: { ReferencePicker.Builtin } = {}
+		local wanted: { string } = accepts.builtin or {}
+		if #wanted > 0 then
+			if builtins == nil then
+				builtins = AssetLibrary.builtins()
+			end
+			for _, item in builtins or {} do
+				if table.find(wanted, item.kind) then
+					found[#found + 1] = item
+				end
+			end
+		end
+		return assets, found
+	end
+
+	local function takes(entry: Property): string
+		local accepts: PropertyModel.Accepts = entry.accepts or {}
+		if entry.kind == "ref" then
+			return tr("properties.references.takes", { kinds = accepts.class or "Instance" })
+		end
+		local names: { string } = {}
+		local function add(kind: string)
+			local id = KIND_LABELS[kind]
+			local name = if id then tr(id) else kind
+			if not table.find(names, name) then
+				names[#names + 1] = name
+			end
+		end
+		for _, kind in accepts.assets or {} do
+			add(kind)
+		end
+		for _, kind in accepts.builtin or {} do
+			add(kind)
+		end
+		return tr("properties.references.takes", { kinds = I18n.list(names) })
+	end
+
+	local function createReference(entry: Property): number?
+		local owner = shell.selected()[1]
+		local create = entry.create
+		if not owner or not create then
+			return nil
+		end
+		local answer = shell.edit.command({
+			command = "createReference",
+			id = owner,
+			name = entry.name,
+			class = create.class,
+		})
+		local made = createdId(answer)
+		if made and SHADERS[create.class] then
+			shell.scripts.open(made)
+		end
+		return made
+	end
+
+	local function pickReference(entry: Property, anchor: Instance?, attribute: boolean?)
+		if not anchor then
+			return
+		end
+		local candidates: Candidates = {}
+		if entry.kind == "ref" then
+			candidates.instances = instanceCandidates(entry)
+		else
+			candidates.assets, candidates.builtins = contentCandidates(entry)
+		end
+		local current = entry.target
+		local selected = table.clone(shell.selected())
+		local tried: ReferencePicker.Choice? = nil
+		local function valueOf(choice: ReferencePicker.Choice): unknown
+			return if choice.kind == "instance" then { id = choice.id }
+				elseif choice.kind == "content" then choice.contentId
+				else ""
+		end
+		local function untry(keep: boolean): boolean
+			if tried == nil then return false end
+			tried = nil
+			return deps.document.command({ command = "tryOff", keep = keep }).ok
+		end
+		local function tryOn(choice: ReferencePicker.Choice?)
+			if choice == nil or attribute or #selected == 0 or not Runtime.Equal.deep(selected, shell.selected()) then
+				local _ = untry(false)
+				return
+			end
+			if tried and Runtime.Equal.deep(tried, choice) then return end
+			local answer = deps.document.command({ command = "tryProperties", sets = { { name = entry.name, value = valueOf(choice) } } })
+			tried = if answer.ok then choice else nil
+		end
+		local session = deps.pickers.reference(function(choice: ReferencePicker.Choice): Runtime.Result<Runtime.Unit, Pickers.Error>
+			if #selected == 0 or not Runtime.Equal.deep(selected, shell.selected()) then
+				return Result.err({ kind = "TargetChanged" })
+			end
+			if tried and Runtime.Equal.deep(tried, choice) and untry(true) then
+				StudioUI.closePopover(shell.layer)
+				return Result.ok(Result.unit)
+			end
+			local _ = untry(false)
+			local answer: Runtime.Result<DocumentHost.Outcome, DocumentHost.Failure>
+			if choice.kind == "create" then
+				local create = entry.create
+				if not create then return Result.err({ kind = "TargetChanged" }) end
+				answer = deps.document.command({ command = "createReference", id = selected[1], name = entry.name, class = create.class })
+				if answer.ok then
+					local made = createdId(answer.value)
+					if made and SHADERS[create.class] then shell.scripts.open(made) end
+				end
+			else
+				local value = if choice.kind == "none" and attribute then { clear = true } else valueOf(choice)
+				if attribute then
+					answer = deps.document.command({ command = "setAttribute", ids = selected, name = entry.name, value = value })
+				elseif #selected == 1 then
+					answer = deps.document.command({ command = "setProperty", id = selected[1], name = entry.name, value = value })
+				else
+					answer = deps.document.command({ command = "setSelectionProperty", name = entry.name, value = value })
+				end
+			end
+			if not answer.ok then return Result.err({ kind = "Host", failure = answer.error }) end
+			StudioUI.closePopover(shell.layer)
+			return Result.ok(Result.unit)
+		end, tryOn)
+
+		StudioUI.openPopover(shell.layer, {
+			anchor = anchor,
+			size = ReferencePicker.size({
+				candidates = candidates,
+				clearable = true,
+				create = entry.create,
+			}),
+			placement = "below",
+			alignEnd = true,
+			onDismiss = session.close,
+			render = function()
+				return ReferencePicker.ReferencePicker({
+					kind = entry.kind,
+					title = entry.label or entry.name,
+					takes = takes(entry),
+					current = if entry.kind == "ref" then current else nil,
+					value = if entry.kind == "content" then entry.value else nil,
+					candidates = candidates,
+					clearable = true,
+					create = entry.create,
+					onPick = session.choose,
+					onTry = session.try,
+					onDismiss = function()
+						StudioUI.closePopover(shell.layer)
+					end,
+				})
+			end,
+		})
+	end
+
+
+	local usedByKey: string? = nil
+	local usedByList: { Document.User } = {}
+
+	local function usedBy(): { Document.User }
+		local id = shell.selected()[1]
+		if not id or #shell.selected() ~= 1 then
+			return {}
+		end
+		local key = `{id}:{shell.documentRevision()}`
+		if key ~= usedByKey then
+			usedByKey = key
+			usedByList = Document.usedBy(id)
+		end
+		return usedByList
+	end
+
+	local function openUsedBy(anchor: Instance?)
+		local entries = {}
+		for index, user in usedBy() do
+			entries[index] = {
+				id = `used-by-{index}`,
+				label = `{user.name} · {user.via}`,
+				icon = InsertCatalog.glyph(user.class),
+				tint = InsertCatalog.tint(user.class),
+				run = function()
+					shell.selection.reveal({ user.id })
+				end,
+			}
+		end
+		shell.menus.show(entries, anchor)
+	end
+
+	local function armPick(entry: PickRow)
+		local owner = shell.selected()[1]
+		local armed = deps.state.reader.get().referencePick
+		if armed and armed.owner == owner and armed.name == entry.name then
+			cancelPick()
+			return
+		end
+		if not owner then
+			return
+		end
+		local armed = Document.beginReferencePick(owner, entry.name)
+		if not armed.ok then
+			shell.notify(Transport.message(armed.error))
+			return
+		end
+		local answer = armed.value
+		StudioUI.closePopover(shell.layer)
+		if shell.currentTab() ~= "workspace" then
+			shell.scripts.select("workspace")
+		end
+		deps.state.setReferencePick({
+			owner = owner,
+			name = entry.name,
+			label = entry.label or entry.name,
+			class = answer.class or "Instance",
+			miss = false,
+		})
+	end
+
+	local function pickAttributeReference(entry: Property, anchor: Instance?)
+		pickReference(entry, anchor, true)
+	end
+
+	local function armAttributePick(entry: Property)
+		armPick({ name = `@{entry.name}`, label = entry.name })
+	end
+
+	cancelPick = function(): boolean
+		if not deps.state.reader.get().referencePick then
+			return false
+		end
+		Document.cancelReferencePick()
+		deps.state.setReferencePick(nil)
+		return true
+	end
+
+	local function pickClicked(id: number)
+		Document.pickReference(id)
+	end
+
+	local function onReferencePick(event: StudioEventsHost.PickState)
+		local armed = deps.state.reader.get().referencePick
+		if event.state == "done" or event.state == "gone" or event.state == "idle" then
+			deps.state.setReferencePick(nil)
+		elseif not armed then
+			return
+		elseif event.state == "miss" or event.state == "refused" then
+			local next: PropertiesState.ReferencePick = {
+				owner = armed.owner,
+				name = armed.name,
+				label = armed.label,
+				class = armed.class,
+				miss = true,
+				error = if event.state == "refused" then event.error else nil,
+			}
+			deps.state.setReferencePick(next)
+		elseif event.state == "choose" then
+			local entries: { MenuEntry.Entry } = {}
+			for _, candidate in event.candidates do
+				local id, name, class = candidate.id, candidate.name, candidate.class
+				entries[#entries + 1] = {
+					id = `pick-{id}`,
+					label = name,
+					icon = InsertCatalog.glyph(class),
+					tint = InsertCatalog.tint(class),
+					run = function()
+						Document.pickReference(id, true)
+					end,
+				}
+			end
+			local rect = shell.viewportRect()
+			local x, y = event.x, event.y
+			local at = if x and y
+				then Vector2.new(x, y)
+				else Vector2.new(rect.x + rect.width / 2, rect.y + rect.height / 2)
+			shell.menus.show(entries, nil, at)
+		end
+	end
+
+	local function goTo(entry: Property)
+		local target = entry.target
+		if not target then
+			return
+		end
+		if target.id then
+			shell.selection.reveal({ target.id })
+			return
+		end
+		if target.source == "project" and type(entry.value) == "string" then
+			local path = string.match(entry.value, "^asset://(.+)$")
+			if not path then
+				return
+			end
+			shell.revealAsset(path)
+		end
+	end
+
+	return table.freeze({
+		createReference = createReference,
+		pickReference = pickReference,
+		usedBy = usedBy,
+		openUsedBy = openUsedBy,
+		armPick = armPick,
+		pickAttributeReference = pickAttributeReference,
+		armAttributePick = armAttributePick,
+		cancelPick = cancelPick,
+		pickClicked = pickClicked,
+		onReferencePick = onReferencePick,
+		goTo = goTo,
+	})
+end
+
+return table.freeze(PropertiesReferences)

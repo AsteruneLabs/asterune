@@ -1,0 +1,111 @@
+name: Channel Manifest
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to add (e.g. v26.1.0)"
+        required: true
+        type: string
+      rollout:
+        description: "Initial rollout percentage (0-100; 100 = all installations)"
+        required: false
+        type: string
+        default: "100"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifest
+  cancel-in-progress: false
+
+jobs:
+  manifest:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-22.04
+    environment: release
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release tool
+        run: cargo build --release -p asterune-release
+      - name: Resolve release metadata
+        id: what
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body,url,targetCommitish,assets > "$RUNNER_TEMP/release.json"
+          jq -r .body "$RUNNER_TEMP/release.json" > "$RUNNER_TEMP/notes.md"
+          version=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[].name | select(startswith("files-")) | sub("^files-"; "") | sub("-(windows|linux|macos)-[a-z0-9_]+\\.json$"; "")' | head -1)
+          case "$version" in
+            *-nightly.*) channel=nightly ;;
+            *-beta.*)    channel=beta ;;
+            *)           channel=stable ;;
+          esac
+          {
+            echo "version=$version"
+            echo "channel=$channel"
+            echo "url=$(jq -r .url "$RUNNER_TEMP/release.json")"
+          } >> "$GITHUB_OUTPUT"
+      - name: Download release assets
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets \
+            --pattern 'Asterune-Studio-*' --pattern 'asterune-cli-*' --pattern 'asterune-*-template-*' \
+            --pattern 'files-*' --pattern 'delta-*'
+      - name: Sign in as AsteruneBot
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          repositories: asterune-updates
+          permission-contents: write
+      - uses: actions/checkout@v7
+        with:
+          repository: AsteruneLabs/asterune-updates
+          token: ${{ steps.bot.outputs.token }}
+          path: updates
+      - name: Update and sign channel manifest
+        env:
+          ASTERUNE_UPDATE_SECRET_KEY: ${{ secrets.UPDATE_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          target/release/asterune-release manifest add \
+            --manifest "updates/channels/${{ steps.what.outputs.channel }}.json" \
+            --assets assets \
+            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
+            --version "${{ steps.what.outputs.version }}" \
+            --commit "$(git rev-parse HEAD)" \
+            --notes "$RUNNER_TEMP/notes.md" --notes-url "${{ steps.what.outputs.url }}" \
+            --rollout "${{ inputs.rollout || '100' }}"
+          target/release/asterune-release manifest verify \
+            --manifest "updates/channels/${{ steps.what.outputs.channel }}.json" \
+            --key crates/version/updates.pub
+      - name: Commit and push manifest
+        working-directory: updates
+        run: |
+          set -euo pipefail
+          git config user.name "asterunebot[bot]"
+          git config user.email "376457438+asterunebot[bot]@users.noreply.github.com"
+          git add channels
+          git commit -m "${{ steps.what.outputs.channel }}: ${{ steps.what.outputs.version }}"
+          git push
+      - name: Refresh updates.asterune.com
+        env:
+          TOKEN: ${{ secrets.UPDATES_REFRESH_TOKEN }}
+        run: |
+          [ -n "$TOKEN" ] || exit 0
+          curl -fsS --retry 3 -X POST -H "Authorization: Bearer $TOKEN" https://updates.asterune.com/v1/refresh || true

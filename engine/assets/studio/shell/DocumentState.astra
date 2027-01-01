@@ -1,0 +1,195 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("./Invalidate")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+local PropertyModel = require("@studio-internal/features/properties/PropertyModel")
+
+local DocumentState = {}
+
+export type Snapshot = {
+	read name: string,
+	read place: string?,
+	read sceneName: string?,
+	read game: string?,
+	read revision: number,
+	read contentRevision: number,
+	read transformRevision: number,
+	read dirty: boolean,
+	read counts: StudioEventsHost.Counts,
+	read insertRefused: { [string]: string },
+	read canPaste: boolean,
+	read shared: boolean,
+	read linked: StudioEventsHost.Linked?,
+	read properties: { PropertyModel.Group },
+	read card: StudioEventsHost.SelectionCard?,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, (Snapshot) -> ()) -> (),
+}
+
+export type Opened = {
+	read name: string,
+	read place: string?,
+	read sceneName: string?,
+	read game: string?,
+}
+
+export type Slice = {
+	read reader: Reader,
+	read open: (Opened) -> (),
+	read apply: (StudioEventsHost.DocumentChanged, transformOnly: boolean, contentChanged: boolean) -> (),
+	read touch: () -> (),
+	read relabel: ({ unknown }, { [string]: string }) -> (),
+	read setCanPaste: (boolean) -> (),
+}
+
+export type Regions = {
+	read shell: Invalidate.Region,
+	read properties: Invalidate.Region,
+}
+
+local EMPTY_COUNTS: StudioEventsHost.Counts = table.freeze({ info = 0, warnings = 0, errors = 0 })
+
+local function kept<T>(before: T, sent: T): T
+	return if Runtime.Equal.deep(before, sent) then before else sent
+end
+
+type Fields = {
+	name: string,
+	place: string?,
+	sceneName: string?,
+	game: string?,
+	revision: number,
+	contentRevision: number,
+	transformRevision: number,
+	dirty: boolean,
+	counts: StudioEventsHost.Counts,
+	insertRefused: { [string]: string },
+	canPaste: boolean,
+	shared: boolean,
+	linked: StudioEventsHost.Linked?,
+	properties: { PropertyModel.Group },
+	card: StudioEventsHost.SelectionCard?,
+}
+
+local function shown(a: Snapshot, b: Snapshot): boolean
+	return a.name ~= b.name
+		or a.place ~= b.place
+		or a.sceneName ~= b.sceneName
+		or a.game ~= b.game
+		or a.contentRevision ~= b.contentRevision
+		or a.dirty ~= b.dirty
+		or a.counts ~= b.counts
+		or a.insertRefused ~= b.insertRefused
+		or a.canPaste ~= b.canPaste
+		or a.shared ~= b.shared
+		or a.linked ~= b.linked
+end
+
+function DocumentState.create(regions: Regions): Slice
+	local current: Snapshot = table.freeze({
+		name = "World",
+		revision = 0,
+		contentRevision = 0,
+		transformRevision = 0,
+		dirty = false,
+		counts = EMPTY_COUNTS,
+		insertRefused = table.freeze({}),
+		canPaste = false,
+		shared = false,
+		properties = table.freeze({}),
+	})
+
+	local function fields(): Fields
+		return {
+			name = current.name,
+			place = current.place,
+			sceneName = current.sceneName,
+			game = current.game,
+			revision = current.revision,
+			contentRevision = current.contentRevision,
+			transformRevision = current.transformRevision,
+			dirty = current.dirty,
+			counts = current.counts,
+			insertRefused = current.insertRefused,
+			canPaste = current.canPaste,
+			shared = current.shared,
+			linked = current.linked,
+			properties = current.properties,
+			card = current.card,
+		}
+	end
+
+	local function write(next: Fields)
+		local before = current
+		current = table.freeze(next)
+		if shown(before, current) then
+			regions.shell.mark()
+		end
+		if before.properties ~= current.properties or before.card ~= current.card then
+			regions.properties.mark()
+		end
+	end
+
+	local reader: Reader = table.freeze({
+		get = function(): Snapshot
+			return current
+		end,
+		subscribe = function(scope: Runtime.Scope, listener: (Snapshot) -> ())
+			regions.shell.subscribe(scope, function()
+				listener(current)
+			end)
+		end,
+	})
+
+	return table.freeze({
+		reader = reader,
+		open = function(opened: Opened)
+			local next = fields()
+			next.name, next.place, next.sceneName, next.game = opened.name, opened.place, opened.sceneName, opened.game
+			write(next)
+		end,
+		apply = function(event: StudioEventsHost.DocumentChanged, transformOnly: boolean, contentChanged: boolean)
+			local next = fields()
+			next.properties = kept(current.properties, PropertyModel.groups(event.properties or current.properties))
+			next.card = kept(current.card, event.card)
+			if transformOnly then
+				next.transformRevision += 1
+			else
+				next.name = event.name or current.name
+				next.place, next.sceneName, next.game = event.scene, event.sceneName, event.game
+				next.revision = current.revision + 1
+				next.contentRevision = current.contentRevision + (if contentChanged then 1 else 0)
+				next.dirty = event.dirty
+				next.counts = kept(current.counts, event.counts or current.counts)
+				next.insertRefused = kept(current.insertRefused, event.insertRefused or {})
+				next.canPaste = event.canPaste == true
+				next.shared = event.shared == true
+				next.linked = kept(current.linked, event.linked)
+			end
+			write(next)
+		end,
+		touch = function()
+			local next = fields()
+			next.revision += 1
+			next.contentRevision += 1
+			write(next)
+		end,
+		relabel = function(properties: { unknown }, insertRefused: { [string]: string })
+			local next = fields()
+			next.properties = kept(current.properties, PropertyModel.groups(properties))
+			next.insertRefused = kept(current.insertRefused, insertRefused)
+			write(next)
+		end,
+		setCanPaste = function(canPaste: boolean)
+			local next = fields()
+			next.canPaste = canPaste
+			write(next)
+		end,
+	})
+end
+
+return table.freeze(DocumentState)

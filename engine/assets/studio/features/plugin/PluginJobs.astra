@@ -1,0 +1,82 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local PluginError = require("./PluginError")
+local PluginState = require("./PluginState")
+
+local PluginJobs = {}
+local Result = Runtime.Result
+local tr = I18n.tr
+
+export type Requires = {
+	read host: {
+		read install: (string, string?) -> Runtime.Result<PluginsHost.StartedJob, PluginsHost.Failure>,
+		read checkUpdate: (string) -> Runtime.Result<PluginsHost.StartedJob, PluginsHost.Failure>,
+		read discardPreview: (number) -> Runtime.Result<Runtime.Unit, PluginsHost.Failure>,
+		read onJob: (Runtime.Scope, (PluginsHost.JobEvent) -> ()) -> (),
+	},
+	read state: PluginState.Slice,
+	read installed: (id: string, message: string) -> (),
+	read say: (message: string, severity: "info" | "error") -> (),
+}
+
+export type Service = {
+	read install: (url: string, reference: string?) -> PluginError.Outcome<number>,
+	read checkUpdate: (key: string) -> PluginError.Outcome<number>,
+	read discardUpdate: (id: string) -> PluginError.Outcome<Runtime.Unit>,
+}
+
+function PluginJobs.create(deps: Requires, scope: Runtime.Scope): Service
+	local host = deps.host
+	local state = deps.state
+
+	local function begin(job: number, message: string): number
+		state.recordJob(job, { stage = "cloning", message = message })
+		return job
+	end
+
+	host.onJob(scope, function(event: PluginsHost.JobEvent)
+		local stage = event.stage
+		local id = if event.stage == "done" or event.stage == "current" or event.stage == "preview" then event.id else nil
+		state.recordJob(event.job, { stage = stage, message = event.message, id = id })
+		if event.stage == "preview" then
+			state.setPreview(event.id, event.preview)
+		elseif event.stage == "current" then
+			state.setPreview(event.id, nil)
+			deps.say(event.message, "info")
+		elseif event.stage == "done" then
+			deps.installed(event.id, event.message)
+			deps.say(event.message, "info")
+		elseif event.stage == "failed" then
+			deps.say(tr("plugins.errors.failed_install_plugin_problem", { problem = event.message }), "error")
+		elseif event.stage == "cloning" or event.stage == "checking" then
+			return
+		else
+			Runtime.absurd(event)
+		end
+	end)
+
+	return table.freeze({
+		install = function(url: string, reference: string?): PluginError.Outcome<number>
+			local answer = try host.install(url, reference) |> Result.mapError(PluginError.host)
+			return Result.ok(begin(answer.job, tr("plugins.messages.cloning_url", { url = url })))
+		end,
+		checkUpdate = function(key: string): PluginError.Outcome<number>
+			local answer = try host.checkUpdate(key) |> Result.mapError(PluginError.host)
+			return Result.ok(begin(answer.job, tr("plugins.labels.checking_updates")))
+		end,
+		discardUpdate = function(id: string): PluginError.Outcome<Runtime.Unit>
+			local preview = state.reader.get().previews[id]
+			if not preview then
+				return Result.err(PluginError.missingPreview())
+			end
+			try host.discardPreview(preview.preview) |> Result.mapError(PluginError.host)
+			state.setPreview(id, nil)
+			return Result.ok(Result.unit)
+		end,
+	})
+end
+
+return table.freeze(PluginJobs)

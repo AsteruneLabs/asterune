@@ -1,0 +1,299 @@
+--!nocheck
+
+local Players = game:GetService("Players")
+local Scenes = game:GetService("Scenes")
+local Time = game:GetService("Time")
+local Scope = require("@asterune/runtime").Scope
+
+local GRAPH_SCENE = "@asterune/character:Animations"
+local MOVING = 0.2
+local STILL = 0.5
+local LANDING = 0.05
+local RESTING = 0.25
+local HEADED = 0.3
+local BACKWARDS = 100
+local SIDEWAYS = 10
+local MODE = { Standing = 0, Running = 0, Jumping = 1, FreeFall = 1, Swimming = 2, Climbing = 3, Seated = 5 }
+local TRIGGERS = { "Jump", "Wave", "Point", "Cheer", "Laugh", "Dance1", "Dance2", "Dance3" }
+local EMOTES = {
+	wave = "Wave",
+	point = "Point",
+	cheer = "Cheer",
+	laugh = "Laugh",
+	dance1 = "Dance1",
+	dance2 = "Dance2",
+	dance3 = "Dance3",
+}
+local DANCES = { "Dance1", "Dance2", "Dance3" }
+
+local library: AnimationGraph? = nil
+local function characterGraph(): AnimationGraph?
+	if library then
+		return library
+	end
+	local made = Scenes:Instantiate(GRAPH_SCENE)
+	if made and made:IsA("AnimationGraph") then
+		library = made
+		made.Destroying:Connect(function()
+			if library == made then
+				library = nil
+			end
+		end)
+		return made
+	end
+	return nil
+end
+
+local function graphFor(Figure: Object): AnimationGraph?
+	return Figure:FindFirstChildWhichIsA("AnimationGraph") or characterGraph()
+end
+
+local animate
+
+local function standBy(Figure: Object, player: Player?)
+	local animator = Figure:GetComponent(Animator)
+	local waiting
+	waiting = Time.Update:Connect(function()
+		if not Figure.Parent then
+			waiting:Disconnect()
+		elseif not animator:IsAnimatedElsewhere() then
+			waiting:Disconnect()
+			task.spawn(animate, Figure, player)
+		end
+	end)
+end
+
+function animate(Figure: Object, player: Player?)
+	local scope = Scope.new()
+	local Body = Figure:GetComponent(Movement)
+	local animator = Figure:GetComponent(Animator)
+	if animator:IsAnimatedElsewhere() then
+		standBy(Figure, player)
+		return
+	end
+	local source = graphFor(Figure)
+	if not source then
+		return
+	end
+	local graph = animator:LoadGraph(source)
+	scope:add(function()
+		graph:Destroy()
+	end)
+
+	local function restartIfChanged()
+		if not scope.closed() and graphFor(Figure) ~= source then
+			scope:close()
+			task.spawn(animate, Figure, player)
+		end
+	end
+	scope:connect(Figure.ChildAdded, restartIfChanged)
+	scope:connect(Figure.ChildRemoved, restartIfChanged)
+
+	local has = {}
+	for name in graph:GetParameters() do
+		has[name] = true
+	end
+	local values = {}
+	local fired = false
+	local function set(name: string, value: number)
+		if has[name] and values[name] ~= value then
+			values[name] = value
+			graph:Set(name, value)
+		end
+	end
+	local function fire(name: string)
+		if has[name] then
+			graph:Fire(name)
+			fired = true
+		end
+	end
+	local function letGo()
+		if fired then
+			fired = false
+			for _, trigger in TRIGGERS do
+				if has[trigger] then
+					graph:Set(trigger, false)
+				end
+			end
+		end
+	end
+
+	local pose = "Standing"
+	local function emote(name: string)
+		if pose ~= "Standing" then
+			return
+		end
+		local trigger = if name == "dance" then DANCES[math.random(1, #DANCES)] else EMOTES[name]
+		if trigger then
+			fire(trigger)
+		end
+	end
+
+	local cycles = { Base = { state = "", count = 0 }, Emote = { state = "", count = 0 } }
+	local function renewed(layerName: string): string?
+		local ok, layer = pcall(graph.GetLayer, graph, layerName)
+		if not ok or not layer then
+			return nil
+		end
+		local seen = cycles[layerName]
+		local state = layer.State or ""
+		local count = math.floor(layer.Progress)
+		local fresh = seen.state ~= state or count > seen.count
+		seen.state, seen.count = state, count
+		return if fresh then state else nil
+	end
+	local function vary()
+		if has.IdleVariant and renewed("Base") == "Idle" then
+			set("IdleVariant", if math.random() < 0.1 then 1 else 0)
+		end
+		local dancing = if has.DanceVariant then renewed("Emote") else nil
+		if dancing and string.sub(dancing, 1, 5) == "Dance" then
+			set("DanceVariant", math.random(0, 2))
+		end
+	end
+
+	local lastRoot: Vector3? = nil
+	local seenSpeed, seenRise = 0, 0
+	local fell, still = false, 0
+	local going = Vector3.zero
+	local backwards = false
+
+	local function heading(facing: Transform): number
+		local moving = facing:VectorToObjectSpace(going)
+		if Vector3.new(moving.X, 0, moving.Z).Magnitude < HEADED then
+			backwards = false
+			return 0
+		end
+		local angle = math.deg(math.atan2(-moving.X, -moving.Z))
+		backwards = math.abs(angle) > if backwards then BACKWARDS - 2 * SIDEWAYS else BACKWARDS
+		return math.round(if backwards then angle - 180 * math.sign(angle) else angle)
+	end
+
+	local function observe(dt: number)
+		local root = Body.Root
+		if not root then
+			return
+		end
+		local position = root.Position
+		local vertical = 0
+		local across = Vector3.zero
+		if lastRoot then
+			local moved = position - lastRoot
+			local speed = Vector3.new(moved.X, 0, moved.Z).Magnitude / dt
+			if speed < 200 then
+				across = Vector3.new(moved.X, 0, moved.Z) / dt
+				vertical = moved.Y / dt
+				seenSpeed += (speed - seenSpeed) * math.min(dt * 20, 1)
+				seenRise += (vertical - seenRise) * math.min(dt * 10, 1)
+			end
+		end
+		lastRoot = position
+		local grounded = Body.Grounded
+		if grounded then
+			local velocity = Body.Velocity
+			across = Vector3.new(velocity.X, 0, velocity.Z)
+			seenSpeed = across.Magnitude
+		end
+		going = going:Lerp(across, math.min(dt * 24, 1))
+		local moving = seenSpeed > MOVING
+		local ground = if moving then "Running" else "Standing"
+		local mode = Body.Mode
+		if mode == "Seated" then
+			pose = "Seated"
+		elseif mode == "Swim" then
+			pose = "Swimming"
+		elseif mode == "Climb" then
+			pose = "Climbing"
+		elseif pose == "Jumping" or pose == "FreeFall" then
+			fell = fell or vertical < -STILL
+			still = if math.abs(vertical) < STILL then still + dt else 0
+			if grounded or (fell and still >= LANDING) or still >= RESTING then
+				pose = ground
+				seenRise = 0
+			elseif seenRise < -3 then
+				pose = "FreeFall"
+			end
+		elseif not grounded and seenRise > 2 then
+			pose = "Jumping"
+			fell, still = false, 0
+			fire("Jump")
+		elseif not grounded and seenRise < -3 then
+			pose = "FreeFall"
+			fell, still = true, 0
+		else
+			pose = ground
+		end
+		local scale = Figure:GetScale()
+		if scale <= 0 then
+			scale = 1
+		end
+		set("Mode", MODE[pose])
+		set("Speed", if moving then seenSpeed / scale else 0)
+		local turned = 0
+		if pose == "Running" and (Body.FaceCamera or not Body.AutoRotate) then
+			turned = heading(root.Transform)
+		else
+			backwards = false
+		end
+		set("Heading", turned)
+		set("Backwards", if backwards then 1 else 0)
+		set("ClimbSpeed", if pose == "Climbing" then math.abs(seenRise) / scale else 0)
+	end
+
+	scope:connect(Time.Update, function(dt)
+		if dt <= 0 or scope.closed() or not Figure.Parent then
+			return
+		end
+		if animator:IsAnimatedElsewhere() then
+			scope:close()
+			standBy(Figure, player)
+			return
+		end
+		letGo()
+		observe(dt)
+		vary()
+	end)
+
+	if player then
+		scope:connect(player.Chatted, function(message)
+			local name = if string.sub(message, 1, 3) == "/e "
+				then string.sub(message, 4)
+				elseif string.sub(message, 1, 7) == "/emote " then string.sub(message, 8)
+				else nil
+			if name then
+				emote(name)
+			end
+		end)
+		scope:connect(player.EmoteRequested, emote)
+	end
+	scope:connect(Figure.Destroying, function()
+		scope:close()
+	end)
+end
+
+local started = setmetatable({}, { __mode = "k" })
+
+local function animatesItself(model: Instance): boolean
+	local own = model:FindFirstChild("Animate")
+	return (own ~= nil and own:IsA("LuaSourceContainer")) or model:GetAttribute("NoDefaultAnimate") == true
+end
+
+local function adopt(model: Instance)
+	if not model:IsA("Object") or started[model] or not model:IsDescendantOf(world) then
+		return
+	end
+	if not model:HasComponent(Movement) or not model:HasComponent(Animator) or animatesItself(model) then
+		return
+	end
+	started[model] = true
+	local userId = model:GetAttribute("CharacterOf")
+	local player = if type(userId) == "number" then Players:GetPlayerByUserId(userId) else nil
+	task.spawn(animate, model, player)
+end
+
+world.DescendantAdded:Connect(adopt)
+Movement.Added:Connect(adopt)
+Animator.Added:Connect(adopt)
+for _, descendant in world:GetDescendants() do
+	adopt(descendant)
+end

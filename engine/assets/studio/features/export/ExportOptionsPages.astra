@@ -1,0 +1,696 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local SettingsSpecs = require("@studio-internal/features/settings/SettingsSpecs")
+local Kit = require("@studio-internal/features/settings/SettingsKit")
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local Model = require("./ExportDialogModel")
+local ExportViewParts = require("./ExportViewParts")
+local ExportChecks = require("./ExportChecks")
+
+local t = UI.tokens
+local tr = UI.tr
+
+local frame = ExportViewParts.frame
+local text = ExportViewParts.text
+local severityIcon = ExportViewParts.severityIcon
+local CONFIGURATIONS = ExportViewParts.CONFIGURATIONS
+local configurationLabel = ExportViewParts.configurationLabel
+local line = ExportViewParts.line
+local tool = ExportViewParts.tool
+local custom = ExportViewParts.custom
+local sections = ExportViewParts.sections
+local order = ExportViewParts.order
+
+local readiness = ExportChecks.readiness
+local chosenKeys = ExportChecks.chosenKeys
+
+export type Props = Model.Props
+
+export type ConfigurationTileProps = {
+	key: string, order: number, entry: { id: string, label: string, detail: string, icon: string },
+	selected: boolean, onActivated: () -> (),
+}
+
+local TILE_HEIGHT = 96
+
+local ConfigurationTile = Astrux.component<<ConfigurationTileProps>>("ExportOptionsPages.ConfigurationTile", function(self)
+	local ringRef = Astrux.ref<<Stroke>>()
+
+	return function(props)
+		local selected = props.selected == true
+		local entry = props.entry
+		return UI.Pressable({
+			Name = `ExportConfiguration_{entry.id}`,
+			LayoutOrder = props.order,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, TILE_HEIGHT),
+			BackgroundColor = if selected then t.color.accentSoft else t.color.surfaceRaised,
+			BackgroundTransparency = if selected then 0.6 else 0,
+			CornerRadius = t.radius.soft + 2,
+			onActivated = props.onActivated,
+			onState = function(state: { read hovered: boolean })
+				local ring = ringRef.current
+				if ring then
+					ring.Color = if selected then t.color.accent else UI.controlEdge({ hovered = state.hovered })
+				end
+			end,
+			deps = { selected },
+			children = {
+				UI.stroke({
+					key = "ring",
+					color = if selected then t.color.accent else t.color.controlEdge,
+					thickness = if selected then 2 else 1,
+					align = "inside",
+					[Astrux.Ref] = ringRef,
+				}),
+				frame({ key = "body", Size = UDim2.fromScale(1, 1), CatchesPointer = false }, {
+					UI.stack({ flow = "column", gap = 6, align = "stretch" }),
+					UI.inset({ x = 14, y = 12 }),
+					frame({ key = "head", LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 20) }, {
+						UI.stack({ gap = 8, align = "center" }),
+						UI.Icon({
+							key = "icon",
+							LayoutOrder = 1,
+							name = entry.icon,
+							color = if selected then t.color.accentText else t.color.textMuted,
+							Size = UDim2.fromOffset(16, 16),
+						}),
+						text({
+							key = "label",
+							LayoutOrder = 2,
+							Grow = 1,
+							Size = UDim2.new(0, 0, 1, 0),
+							Text = tr(entry.label),
+							TextSize = t.type.bodyStrong,
+							FontWeight = t.font.semibold,
+							TextColor = t.color.text,
+						}),
+						if selected
+							then UI.Icon({
+								key = "check",
+								LayoutOrder = 3,
+								name = "check",
+								color = t.color.accentText,
+								Size = UDim2.fromOffset(14, 14),
+							})
+							else nil,
+					}),
+					text({
+						key = "detail",
+						LayoutOrder = 2,
+						Size = UDim2.new(1, 0, 1, -26),
+						Text = tr(entry.detail),
+						TextColor = t.color.textSubtle,
+						TextWrapped = true,
+						TextYAlignment = Enum.TextYAlignment.Top,
+					}),
+				}),
+			},
+		})
+	end
+end)
+
+local function option(props: Props, change: Model.OptionChange)
+	local onOptions = props.onOptions
+	if onOptions then
+		onOptions(change)
+	end
+end
+
+local CHANGED_LABELS = {
+	{ "configuration", UI.mark("export.labels.configuration") },
+	{ "encrypt", UI.mark("export.labels.encrypt_content") },
+	{ "network", UI.mark("export.labels.multiplayer") },
+	{ "layout", UI.mark("export.labels.layout") },
+	{ "embed", UI.mark("export.labels.single_executable") },
+	{ "textures", UI.mark("export.labels.compress_textures") },
+	{ "audio", UI.mark("export.labels.compress_audio") },
+	{ "materials", UI.mark("export.labels.baked_materials") },
+	{ "cooking", UI.mark("export.labels.assets") },
+	{ "package", UI.mark("export.labels.archive") },
+}
+
+local function changedLabels(state: { [string]: Astrux.Element }): { string }
+	local changes = state.changed
+	local labels = {}
+	if type(changes) ~= "table" then
+		return labels
+	end
+	for _, entry in CHANGED_LABELS do
+		if changes[entry[1]] ~= nil then
+			labels[#labels + 1] = tr(entry[2])
+		end
+	end
+	return labels
+end
+
+local function checksBanner(props: Props, at: number): Astrux.Element?
+	local _, errors, warnings = readiness(props)
+	if errors + warnings == 0 then
+		return nil
+	end
+	local parts: { string } = {}
+	if errors > 0 then
+		parts[#parts + 1] = tr("export.labels.must_fix_count", { count = errors })
+	end
+	if warnings > 0 then
+		parts[#parts + 1] = tr("export.counts.warnings", { count = warnings })
+	end
+	local icon, colour = severityIcon(if errors > 0 then "error" else "warning")
+	return Kit.card("checks", at, {
+		line("summary", 1, UI.I18n.list(parts), if errors > 0 then tr("export.messages.checks_block_export") else tr("export.messages.checks_warn_export"), {
+			tool("ExportReviewChecks", tr("export.actions.review"), "chevron", function()
+				local onPage = props.onPage
+				if onPage then
+					onPage("checks")
+				end
+			end),
+		}, {
+			Name = "ExportChecksBanner",
+			icon = icon,
+			iconColor = colour,
+		}),
+	}, { Name = "ExportChecksBanner" })
+end
+
+local function buildPage(props: Props): { Astrux.Element? }
+	local state = props.state
+	local options = state.options
+	local build = state.build
+	local body, push = sections()
+	local ticked = chosenKeys(props)
+
+	push(Kit.hero({
+		key = "game",
+		name = "ExportGame",
+		icon = "export",
+		title = state.name or "",
+		detail = tr("export.messages.build_summary", {
+			configuration = configurationLabel(options.configuration),
+			count = #ticked,
+			version = state.version or "",
+		}),
+		trailing = {
+			tool("ExportAppSettings", tr("export.actions.app_settings"), "gear", props.onAppSettings),
+		},
+	}, order(body)))
+
+	push(checksBanner(props, order(body)))
+
+	local builds = {}
+	for _, entry in state.builds or {} do
+		builds[#builds + 1] = { id = entry.id, label = entry.label }
+	end
+	local changedHere = changedLabels(state)
+	push(custom("configuration", order(body), tr("export.labels.configuration"), nil, function()
+		local tiles: { Astrux.Element? } = { UI.stack({ gap = 10, align = "stretch" }) }
+		for index, entry in CONFIGURATIONS do
+			tiles[#tiles + 1] = ConfigurationTile({
+				key = entry.id,
+				order = index,
+				entry = entry,
+				selected = options.configuration == entry.id,
+				onActivated = function()
+					option(props, { field = "configuration", value = entry.id })
+				end,
+			})
+		end
+		return frame({ key = "stack", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, {
+			UI.stack({ flow = "column", gap = 10, align = "stretch" }),
+			Kit.card("profile", 1, {
+				Kit.row({
+					id = "profile",
+					kind = "select",
+					title = tr("common.labels.profile"),
+					hint = if #changedHere > 0
+						then tr("export.messages.changed_here", { fields = UI.I18n.list(changedHere) })
+						elseif state.profilesWritten then tr("export.messages.profiles_from_file", { file = state.profilesFile or "" })
+						else tr("export.messages.profiles_built_in"),
+					value = build.id,
+					options = builds,
+					controlName = "ExportBuildSelect",
+					write = function(id: unknown)
+						if type(id) ~= "string" then
+							return
+						end
+						local onBuild = props.onBuild
+						if onBuild then
+							onBuild(id)
+						end
+					end,
+				}, 1, { layer = props.layer }),
+			}),
+			frame({
+				key = "tiles",
+				Name = "ExportConfigurations",
+				LayoutOrder = 2,
+				Size = UDim2.new(1, 0, 0, TILE_HEIGHT),
+			}, tiles),
+		})
+	end))
+
+	local rows: { SettingsSpecs.Spec } = {}
+	local missing = 0
+	for _, target in state.targets or {} do
+		local hint: string? = nil
+		if target.problem then
+			hint = target.problem
+		elseif not target.available then
+			missing += 1
+			hint = tr("export.messages.no_template_short")
+		end
+		rows[#rows + 1] = {
+			id = `target.{target.key}`,
+			kind = "switch",
+			title = target.label,
+			hint = hint,
+			value = target.available and (props.chosen)[target.key] == true,
+			disabled = not target.available,
+			badge = if target.host then tr("export.labels.this_machine") else nil,
+			badgeTone = "accent",
+			controlName = `ExportTarget_{target.key}`,
+			write = function(on: unknown)
+				if type(on) ~= "boolean" then
+					return
+				end
+				local onChoose = props.onChoose
+				if onChoose then
+					onChoose(target.key, on)
+				end
+			end,
+		}
+	end
+	push(Kit.section({
+		id = "platforms",
+		title = tr("export.labels.platforms"),
+		detail = tr("export.labels.platforms_chosen", { count = #ticked, total = #(state.targets or {}) }),
+		rows = rows,
+		note = if missing > 0 then tr("export.messages.template_not_installed_hint", { variable = state.templatesEnv or "" }) else nil,
+	}, order(body), {})[1])
+
+	local folder = props.directory or state.directory or ""
+	push(custom("output", order(body), if state.downloads then tr("common.actions.download") else tr("export.labels.destination"), nil, function()
+		return Kit.card("output", 1, {
+			if state.downloads then nil else UI.SettingRow({
+				key = "folder",
+				Name = "Setting_folder",
+				order = 1,
+				fit = true,
+				inset = Kit.PAD,
+				title = tr("common.labels.folder"),
+				hint = tr("export.messages.folder_layout_hint"),
+				controlWidth = 380,
+				control = frame({ key = "pick", Size = UDim2.fromScale(1, 1) }, {
+					UI.stack({ gap = 6, align = "center" }),
+					UI.Field({
+						key = `field-{folder}`,
+						Name = "Field_folder",
+						boxProps = { Name = "Field_folderBox" },
+						value = folder,
+						placeholder = tr("export.actions.export_folder"),
+						LayoutOrder = 1,
+						Grow = 1,
+						Size = UDim2.new(0, 0, 0, 28),
+						onSubmit = function(value: string)
+							local onFolder = props.onFolder
+							if onFolder then
+								onFolder(value)
+							end
+						end,
+					}),
+					tool("ExportChoose", tr("export.actions.choose_folder"), "folder", props.onChooseFolder),
+				}),
+			}),
+			Kit.row({
+				id = "name",
+				kind = "text",
+				title = tr("export.labels.game_name"),
+				hint = tr("export.messages.name_hint"),
+				value = props.name or state.name or "",
+				placeholder = state.name,
+				width = 380,
+				write = function(value: unknown)
+					if type(value) ~= "string" then
+						return
+					end
+					local onName = props.onName
+					if onName then
+						onName(value)
+					end
+				end,
+			}, 2, {}),
+			if state.downloads then nil else Kit.row({
+				id = "openFolder",
+				kind = "switch",
+				title = tr("export.actions.open_folder_when_done"),
+				value = props.openFolder == true,
+				controlName = "ExportOpenFolderSwitch",
+				write = function(on: unknown)
+					if type(on) ~= "boolean" then
+						return
+					end
+					local onOpenFolder = props.onOpenFolder
+					if onOpenFolder then
+						onOpenFolder(on)
+					end
+				end,
+			}, 3, {}),
+		}, { Name = "ExportOutput" })
+	end))
+	return body
+end
+
+local function packagingPage(props: Props): { Astrux.Element? }
+	local state = props.state
+	local options = state.options
+	local build = state.build
+	local body, push = sections()
+
+	local templates: { SettingsSpecs.Spec } = {}
+	local missing = 0
+	for _, target in state.targets or {} do
+		if target.available then
+			templates[#templates + 1] = {
+				id = `template.{target.key}`,
+				kind = if state.downloads then "fact" else "action",
+				title = target.label,
+				hint = tr("export.messages.template_ready", { version = target.engine or "", profile = target.profile or "" }),
+				action = if state.downloads then nil else { label = tr("common.actions.show"), icon = "folder", run = function()
+					local onReveal = props.onReveal
+					if onReveal and target.template then
+						onReveal(target.template)
+					end
+				end },
+			}
+		else
+			missing += 1
+			templates[#templates + 1] = {
+				id = `template.{target.key}`,
+				kind = "fact",
+				title = target.label,
+				hint = target.problem,
+				detail = if target.problem then tr("export.labels.invalid") else tr("export.states.not_installed"),
+			}
+		end
+	end
+	push(Kit.section({
+		id = "templates",
+		title = tr("export.labels.player_templates"),
+		rows = templates,
+		note = if missing > 0 then tr("export.messages.template_not_installed_hint", { variable = state.templatesEnv or "" }) else nil,
+	}, order(body), {})[1])
+
+	if state.downloads then
+		return body
+	end
+	local package: { string } = options.package
+	local packageValue = if #package == 0 then "none" elseif #package == 2 then "both" else package[1]
+	push(Kit.section({
+		id = "archives",
+		title = tr("export.labels.archives"),
+		rows = {
+			{
+				id = "package",
+				kind = "select",
+				title = tr("export.labels.archive"),
+				hint = tr("export.messages.archive_hint"),
+				value = packageValue,
+				options = {
+					{ id = "none", label = tr("export.labels.archive_none") },
+					{ id = "zip", label = "zip" },
+					{ id = "tar.zst", label = "tar.zst" },
+					{ id = "both", label = "zip + tar.zst" },
+				},
+				write = function(id: unknown)
+					if type(id) ~= "string" then
+						return
+					end
+					local formats = if id == "none" then {} elseif id == "both" then { "zip", "tar.zst" } else { id }
+					option(props, { field = "package", value = formats })
+				end,
+			},
+			{
+				id = "embed",
+				kind = "switch",
+				title = tr("export.labels.single_executable"),
+				hint = if options.layout == "loose" then tr("export.messages.single_executable_needs_volume") else tr("export.messages.single_executable_hint"),
+				value = options.embed == true and options.layout ~= "loose",
+				disabled = options.layout == "loose",
+				write = function(on: unknown)
+					if type(on) ~= "boolean" then
+						return
+					end
+					option(props, { field = "embed", value = on })
+				end,
+			},
+		},
+	}, order(body), {})[1])
+
+	local signing = build.signing
+	local signingDetail, signingHint
+	if not signing then
+		signingDetail, signingHint = tr("export.labels.unsigned"), tr("export.messages.not_signed_detail")
+	elseif not signing.defined then
+		signingDetail = tr("export.labels.missing")
+		signingHint = tr("export.messages.signing_configuration_name_not_defined_file", { name = signing.name, file = state.profilesFile })
+	else
+		signingDetail = tr("export.labels.signed_with", { name = signing.name })
+		signingHint = tr("export.counts.steps", { count = signing.steps })
+	end
+	push(Kit.section({
+		id = "signing",
+		title = tr("export.labels.page_signing"),
+		rows = {
+			{
+				id = "signing",
+				kind = "fact",
+				title = tr("export.labels.signing_run"),
+				hint = signingHint,
+				detail = signingDetail,
+			},
+			{
+				id = "file",
+				kind = "action",
+				title = tr("export.labels.save_profiles"),
+				hint = if state.profilesWritten
+					then tr("export.messages.profiles_from_file", { file = state.profilesFile or "" })
+					else tr("export.messages.save_profiles_hint", { file = state.profilesFile or "" }),
+				action = if state.profilesWritten
+					then { label = tr("common.actions.show"), icon = "folder", run = function()
+						local onReveal = props.onReveal
+						if onReveal and state.profilesPath then
+							onReveal(state.profilesPath)
+						end
+					end }
+					else { label = tr("export.actions.save_to_project"), icon = "save", run = props.onWriteProfiles or function() end },
+			},
+		},
+		note = tr("export.messages.macos_ad_hoc_note"),
+	}, order(body), {})[1])
+	return body
+end
+
+local function protectionPage(props: Props): { Astrux.Element? }
+	local state = props.state
+	local options = state.options
+	local key = state.key
+	local body, push = sections()
+	local sealed = options.sealed == true
+	push(Kit.hero({
+		key = "protection",
+		name = "ExportProtection",
+		icon = "lock",
+		title = if sealed then tr("export.labels.sealed_title") else tr("export.labels.open_title"),
+		detail = if sealed then tr("export.messages.sealed_detail") else tr("export.messages.open_detail"),
+	}, order(body)))
+	local scripts = if not options.compiles
+		then tr("export.labels.source")
+		elseif options.keepsNames then tr("export.labels.bytecode_with_names")
+		else tr("export.labels.bytecode")
+	local keyDetail = if key.source == "environment"
+		then tr("export.labels.key_from_environment")
+		elseif key.fingerprint then key.fingerprint
+		else tr("export.labels.key_made_on_first_build")
+	push(Kit.section({
+		id = "content",
+		title = tr("export.labels.game_content"),
+		rows = {
+			{
+				id = "scripts",
+				kind = "fact",
+				title = tr("export.labels.compiled_scripts"),
+				hint = if options.compiles then tr("export.messages.compiled_scripts_hint") else tr("export.messages.source_scripts_hint"),
+				detail = scripts,
+			},
+			{
+				id = "encrypt",
+				kind = "switch",
+				title = tr("export.labels.encrypt_content"),
+				hint = if options.layout == "loose" then tr("export.messages.loose_build_is_not_sealed") else tr("export.messages.encrypt_hint"),
+				value = options.encrypt == true and options.layout ~= "loose",
+				disabled = options.layout == "loose",
+				controlName = "ExportEncrypt",
+				write = function(on: unknown)
+					if type(on) ~= "boolean" then
+						return
+					end
+					option(props, { field = "encrypt", value = on })
+				end,
+			},
+			{
+				id = "key",
+				kind = "fact",
+				title = tr("export.labels.project_key"),
+				hint = tr("export.messages.project_key_hint"),
+				detail = keyDetail,
+				mono = key.fingerprint ~= nil and key.source ~= "environment",
+			},
+			{
+				id = "locked",
+				kind = "fact",
+				title = tr("export.labels.player_lock"),
+				hint = tr("export.messages.player_lock_hint"),
+				detail = if options.locked then tr("export.labels.only_this_game") else tr("export.labels.any_game"),
+			},
+		},
+		note = tr("export.messages.protection_honesty"),
+	}, order(body), {})[1])
+	push(Kit.section({
+		id = "network",
+		title = tr("export.labels.multiplayer"),
+		rows = {
+			{
+				id = "network",
+				kind = "segmented",
+				title = tr("export.labels.how_it_plays"),
+				hint = if options.network == "online-client" then tr("export.messages.online_client_hint") else tr("export.messages.standalone_hint"),
+				value = options.network or "standalone",
+				options = {
+					{ id = "standalone", label = tr("export.labels.standalone") },
+					{ id = "online-client", label = tr("export.labels.online_client") },
+				},
+				width = 260,
+				write = function(value: unknown)
+					if type(value) ~= "string" then
+						return
+					end
+					option(props, { field = "network", value = value })
+				end,
+			},
+		},
+	}, order(body), {})[1])
+	return body
+end
+
+local function contentPage(props: Props): { Astrux.Element? }
+	local state = props.state
+	local options = state.options
+	local body, push = sections()
+	push(Kit.section({
+		id = "assets",
+		title = tr("export.labels.assets"),
+		rows = {
+			{
+				id = "cooking",
+				kind = "select",
+				title = tr("export.labels.which_assets"),
+				hint = if options.cooking == "used" then tr("export.errors.excluded_assets_listed_build_report_dynamically_constructed") else tr("export.messages.all_assets_hint"),
+				value = options.cooking or "all",
+				options = {
+					{ id = "all", label = tr("export.labels.all_assets") },
+					{ id = "used", label = tr("export.labels.referenced_assets_only") },
+				},
+				write = function(id: unknown)
+					if type(id) ~= "string" then
+						return
+					end
+					option(props, { field = "cooking", value = id })
+				end,
+			},
+		},
+	}, order(body), {})[1])
+	push(Kit.section({
+		id = "compression",
+		title = tr("export.labels.compression"),
+		rows = {
+			{
+				id = "textures",
+				kind = "switch",
+				title = tr("export.labels.compress_textures"),
+				hint = tr("export.messages.compress_textures_hint"),
+				value = options.textures == "auto",
+				write = function(on: unknown)
+					if type(on) ~= "boolean" then
+						return
+					end
+					option(props, { field = "textures", value = if on then "auto" else "off" })
+				end,
+			},
+			{
+				id = "audio",
+				kind = "switch",
+				title = tr("export.labels.compress_audio"),
+				hint = tr("export.messages.compress_audio_hint"),
+				value = options.audio == "auto",
+				write = function(on: unknown)
+					if type(on) ~= "boolean" then
+						return
+					end
+					option(props, { field = "audio", value = if on then "auto" else "off" })
+				end,
+			},
+			{
+				id = "materials",
+				kind = "switch",
+				title = tr("export.labels.baked_materials"),
+				hint = tr("export.messages.baked_materials_hint"),
+				value = options.materials == "baked",
+				write = function(on: unknown)
+					if type(on) ~= "boolean" then
+						return
+					end
+					option(props, { field = "materials", value = if on then "baked" else "full" })
+				end,
+			},
+		},
+		note = tr("export.messages.cook_cache_note"),
+	}, order(body), {})[1])
+	push(Kit.section({
+		id = "layout",
+		title = tr("export.labels.layout"),
+		rows = {
+			{
+				id = "layout",
+				kind = "segmented",
+				title = tr("export.labels.how_content_ships"),
+				hint = if options.configuration == "shipping"
+					then tr("export.messages.shipping_always_volume")
+					elseif options.layout == "loose" then tr("export.messages.loose_hint")
+					else tr("export.messages.volume_hint"),
+				value = options.layout or "volume",
+				disabled = options.configuration == "shipping",
+				options = {
+					{ id = "volume", label = tr("export.labels.volume") },
+					{ id = "loose", label = tr("export.labels.loose_files") },
+				},
+				width = 260,
+				write = function(value: unknown)
+					if type(value) ~= "string" then
+						return
+					end
+					option(props, { field = "layout", value = value })
+				end,
+			},
+		},
+	}, order(body), {})[1])
+	return body
+end
+
+return table.freeze({
+	buildPage = buildPage,
+	packagingPage = packagingPage,
+	protectionPage = protectionPage,
+	contentPage = contentPage,
+})

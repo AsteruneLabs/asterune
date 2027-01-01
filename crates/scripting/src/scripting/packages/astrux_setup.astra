@@ -1,0 +1,172 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local h = Astrux.h
+
+type CounterProps = { read key: string, read title: string, read revision: number }
+type FlagProps = { read key: string, read shown: boolean }
+
+local parent = Instance.new("ScreenGui")
+local root = Astrux.createRoot(parent, "Setup", { localState = true })
+local label = Astrux.ref<<TextLabel>>()
+local flag = Astrux.ref<<Frame>>()
+
+local setups, counterDraws, flagDraws = 0, 0, 0
+local counter: Astrux.Cell<number>? = nil
+local revision: (() -> number)? = nil
+local mountScope: Runtime.Scope? = nil
+local order: { string } = {}
+local watches: { string } = {}
+local watchScopes: { Runtime.Scope } = {}
+
+local store = Runtime.Store.create(10)
+local active = 0
+local observed: Runtime.Store<number> = {
+	get = store.get,
+	set = store.set,
+	update = store.update,
+	batch = store.batch,
+	destroy = store.destroy,
+	subscribe = function(listener: (number) -> ()): () -> ()
+		active += 1
+		local remove = store.subscribe(listener)
+		return function()
+			remove()
+			active -= 1
+		end
+	end,
+}
+
+local Counter = Astrux.component<<CounterProps>>("Counter", function(self)
+	setups += 1
+	mountScope = self.scope
+	local count = self.state(0)
+	counter = count
+	revision = function()
+		return self.props().revision
+	end
+	local total = self.use(observed)
+
+	self.afterDraw(function()
+		local current = label.current
+		assert(current and current.Parent, "afterDraw sees the committed host node")
+		table.insert(order, "counter after")
+	end)
+	self.watch(function(props)
+		return props.title
+	end, function(title, scope)
+		table.insert(watchScopes, scope)
+		table.insert(watches, "open " .. title)
+		scope:add(function()
+			table.insert(watches, "close " .. title)
+		end)
+	end)
+
+	return function(props)
+		counterDraws += 1
+		table.insert(order, "counter draw")
+		return h("TextLabel", { [Astrux.Ref] = label, Text = `{props.title}:{count.get()}:{total()}` })
+	end
+end, {
+	equal = function(before, after)
+		return before.title == after.title
+	end,
+})
+
+local Flag = Astrux.view<<FlagProps>>("Flag", function(props)
+	flagDraws += 1
+	table.insert(order, "flag draw")
+	return h("Frame", { [Astrux.Ref] = flag, Visible = props.shown })
+end)
+
+local function screen(title: string, version: number, reversed: boolean): Astrux.Element
+	local left = Counter({ key = "counter", title = title, revision = version })
+	local right = Flag({ key = "flag", shown = true })
+	local children: { Astrux.Child } = if reversed then { right, left } else { left, right }
+	return h("Frame", nil, children)
+end
+
+root:render(screen("A", 1, false))
+assert(table.concat(order, ",") == "counter draw,flag draw,counter after")
+assert(setups == 1 and counterDraws == 1 and flagDraws == 1 and active == 1)
+local cell = assert(counter)
+local getRevision = assert(revision)
+local scope = assert(mountScope)
+local firstWatch = watchScopes[1]
+assert(not scope.closed() and not firstWatch.closed())
+local mountedLabel = assert(label.current)
+local mountedFlag = assert(flag.current)
+
+cell.set(0)
+assert(counterDraws == 1)
+cell.update(function(value) return value + 1 end)
+assert(counterDraws == 2 and flagDraws == 1 and mountedLabel.Text == "A:1:10")
+assert(#watches == 1, "a state change leaves the watched props alone")
+
+root:render(screen("A", 2, true))
+assert(counterDraws == 2 and flagDraws == 2, "equal props skip the counter")
+assert(getRevision() == 2, "a handler reads the latest props even after a skipped draw")
+assert(label.current == mountedLabel and flag.current == mountedFlag)
+assert(setups == 1 and cell.get() == 1, "reordering retains the original mount and cell")
+
+root:render(screen("B", 3, true))
+assert(counterDraws == 3 and flagDraws == 3)
+assert(table.concat(watches, ",") == "open A,close A,open B")
+assert(firstWatch.closed() and not watchScopes[2].closed())
+
+store.set(20)
+assert(mountedLabel.Text == "B:1:20" and counterDraws == 4 and flagDraws == 3)
+root:unmount()
+root:unmount()
+assert(scope.closed() and watchScopes[2].closed() and root.scope.closed())
+assert(table.concat(watches, ",") == "open A,close A,open B,close B")
+assert(label.current == nil and flag.current == nil and active == 0)
+store.set(30)
+cell.set(3)
+assert(counterDraws == 4, "detached stores and cells cannot schedule a draw")
+
+local draws, changes = 0, 0
+local Empty = Astrux.component<<nil>>("Empty", function(self)
+	assert(self.props() == nil)
+	self.watch(function(props) return props end, function(value)
+		assert(value == nil)
+		changes += 1
+	end)
+	return function()
+		draws += 1
+		return nil
+	end
+end)
+local another = Astrux.mount(Empty(nil), parent)
+another:render(Empty(nil))
+assert(draws == 2 and changes == 1)
+another:unmount()
+
+local failedScope: Runtime.Scope? = nil
+local Fails = Astrux.component<<nil>>("Fails", function(self): (nil) -> Astrux.Child
+	failedScope = self.scope
+	error("setup failed")
+end)
+local mounted, problem: unknown = pcall(function()
+	Astrux.mount(Fails(nil), parent)
+end)
+assert(not mounted and string.find(tostring(problem), "setup failed", 1, true))
+assert(assert(failedScope).closed())
+
+local closingRoot = Astrux.createRoot(parent)
+local closingRef = Astrux.ref<<Frame>>()
+local Closing = Astrux.component<<nil>>("Closing", function(self)
+	self.afterDraw(function()
+		assert(closingRef.current)
+		closingRoot:unmount()
+	end)
+	self.afterDraw(function()
+		error("a closed root still ran a callback")
+	end)
+	return function()
+		return h("Frame", { [Astrux.Ref] = closingRef })
+	end
+end)
+closingRoot:render(Closing(nil))
+assert(closingRoot.scope.closed() and closingRef.current == nil)

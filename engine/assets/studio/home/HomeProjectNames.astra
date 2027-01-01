@@ -1,0 +1,148 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local HomeCommands = require("./HomeCommands")
+local HomeDestination = require("./HomeDestination")
+local HomeError = require("./HomeError")
+local HomeNotices = require("./HomeNotices")
+local HomeProjects = require("./HomeProjects")
+local HomeState = require("./HomeState")
+
+export type Requires = {
+	read host: HomeHost.Client,
+	read state: HomeState.Slice,
+	read commands: Commands.Registry,
+	read notices: HomeNotices.Service,
+	read projects: HomeProjects.Service,
+}
+
+export type Service = { read dismiss: () -> () }
+
+local HomeProjectNames = {}
+local Result = Runtime.Result
+local couldNotRename = HomeError.host(I18n.mark("home.errors.could_not_rename"))
+local couldNotDuplicate = HomeError.host(I18n.mark("home.errors.could_not_duplicate"))
+
+HomeProjectNames.layer = Runtime.Layer.make("home.projectNames", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state, host = deps.state, deps.host
+
+	local function dismiss()
+		state.setDialog(nil)
+	end
+
+	local function destination(path: string, name: string): HomeDestination.Destination
+		return host.duplicateDestination(path, name)
+			|> Result.unwrapOr(HomeDestination.unknown)
+	end
+
+	local function edit(dialog: HomeState.Dialog, name: string, issue: HomeError.HomeError?)
+		if dialog.kind == "rename" then
+			state.setDialog(table.freeze({ kind = "rename", path = dialog.path, project = dialog.project, name = name, issue = issue }))
+		elseif dialog.kind == "duplicate" then
+			state.setDialog(table.freeze({
+				kind = "duplicate", path = dialog.path, project = dialog.project, name = name,
+				destination = if name == dialog.name then dialog.destination else destination(dialog.path, name),
+				issue = issue,
+			}))
+		else
+			Runtime.absurd(dialog)
+		end
+	end
+
+	local function askDuplicate(project: HomeHost.RecentProject)
+		if state.reader.get().job then
+			deps.notices.failure({ kind = "duplicateBusy" })
+			return
+		end
+		local base = I18n.tr("home.labels.copy_name", { name = project.name })
+		for number = 1, 99 do
+			local name = if number == 1 then base else `{base} {number}`
+			local folder = destination(project.path, name)
+			if folder.kind ~= "taken" or number == 99 then
+				state.setDialog(table.freeze({
+					kind = "duplicate", path = project.path, project = project.name, name = name, destination = folder,
+				}))
+				return
+			end
+		end
+	end
+
+	local function submit(dialog: HomeState.Dialog): HomeError.Attempt<Runtime.Unit>
+		local name = string.match(dialog.name, "^%s*(.-)%s*$") or ""
+		if name == "" then
+			return Result.err({ kind = "nameNeeded" })
+		end
+		if dialog.kind == "rename" then
+			local answer = try host.rename(dialog.path, name) |> Result.mapError(couldNotRename)
+			state.setDetails(dialog.path, nil)
+			deps.projects.adopt(answer)
+		elseif dialog.kind == "duplicate" then
+			local folder = dialog.destination
+			if folder.kind == "taken" then
+				return Result.err({ kind = "folderTaken", path = folder.path })
+			end
+			local _ = try host.duplicate(dialog.path, name) |> Result.mapError(couldNotDuplicate)
+			state.setJob(table.freeze({ kind = "duplicating", name = name, from = dialog.project }))
+		else
+			return Runtime.absurd(dialog)
+		end
+		dismiss()
+		return Result.ok(Runtime.unit)
+	end
+
+	host.onJob(scope, function(event: HomeHost.Job)
+		state.setJob(nil)
+		if event.outcome == "duplicateFailed" then
+			deps.notices.failure({ kind = "duplicateFailed", detail = event.error })
+		elseif event.outcome == "duplicated" then
+			deps.projects.refresh()
+			deps.projects.select(event.path)
+			deps.notices.toast(I18n.mark("home.messages.duplicated"), { name = event.name }, "success")
+		else
+			Runtime.absurd(event)
+		end
+	end)
+
+	local function available(project: HomeHost.RecentProject): Commands.Availability
+		return if project.available then Commands.ready else Commands.blocked(I18n.mark("home.labels.missing"))
+	end
+
+	local register = HomeCommands.inScope(scope, deps.commands, state.reader)
+	local projectTarget = HomeCommands.project(state.reader)
+	register("home.rename", I18n.mark("home.actions.rename"), projectTarget, function(project: HomeHost.RecentProject)
+		state.setDialog(table.freeze({ kind = "rename", path = project.path, project = project.name, name = project.name }))
+	end, function(project: HomeHost.RecentProject): Commands.Availability
+		local details = state.reader.get().details[project.path]
+		if details and not details.renamable then
+			return Commands.blocked(I18n.mark("home.errors.could_not_rename"))
+		end
+		return available(project)
+	end)
+	register("home.duplicate", I18n.mark("home.actions.duplicate"), projectTarget, askDuplicate, available)
+	register("home.name.dismiss", I18n.mark("common.actions.cancel"), Commands.nothing, dismiss)
+	register("home.name.edit", I18n.mark("common.labels.name"), HomeCommands.text, function(name)
+		local dialog = state.reader.get().dialog
+		if dialog and dialog.name ~= name then
+			edit(dialog, name, nil)
+		end
+	end)
+	register("home.name.confirm", I18n.mark("common.labels.name"), Commands.nothing, function()
+		local dialog = state.reader.get().dialog
+		if dialog then
+			local answer = submit(dialog)
+			if not answer.ok then
+				edit(dialog, dialog.name, answer.error)
+				deps.notices.failure(answer.error)
+			end
+		end
+	end, function(): Commands.Availability
+		return if state.reader.get().dialog then Commands.ready else Commands.blocked(I18n.mark("common.labels.name"))
+	end)
+
+	return { service = table.freeze({ dismiss = dismiss }) }
+end)
+
+return table.freeze(HomeProjectNames)

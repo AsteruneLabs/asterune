@@ -1,0 +1,191 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local OutputError = require("./OutputError")
+local OutputState = require("./OutputState")
+
+local OutputCommands = {}
+local Result = Runtime.Result
+local mark = I18n.mark
+
+export type Selection = { read box: TextBox, read last: number }
+
+export type Location = { read chunk: string, read line: number, read column: number? }
+
+type Operation<T> = (T) -> Runtime.Result<Runtime.Unit, OutputError.Error>
+export type Requires = {
+	read state: OutputState.Slice,
+	read toggle: (string) -> (),
+	read copy: Operation<string>,
+	read go: Operation<Location>,
+	read notify: (Notice.Notice) -> (),
+}
+export type Actions = {
+	read clear: () -> (),
+	read selectAll: (Selection) -> (),
+	read copy: (string) -> (),
+	read go: (Location) -> (),
+	read toggle: (string) -> (),
+	read query: (string) -> (),
+	read scroll: (OutputState.Window) -> (),
+}
+
+local function text(value: unknown): Runtime.Result<string, Runtime.Unit>
+	return if type(value) == "string" then Result.ok(value) else Result.err(Result.unit)
+end
+
+local function location(value: unknown): Runtime.Result<Location, Runtime.Unit>
+	if type(value) == "table" then
+		local chunk, line, column = value.chunk, value.line, value.column
+		if type(chunk) == "string" and type(line) == "number" and (column == nil or type(column) == "number") then
+			return Result.ok(table.freeze({ chunk = chunk, line = line, column = column }))
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+local function window(value: unknown): Runtime.Result<OutputState.Window, Runtime.Unit>
+	if type(value) == "table" then
+		local kind, x, y = value.kind, value.x, value.y
+		if type(x) == "number" then
+			if kind == "Tail" then
+				return Result.ok(table.freeze({ kind = "Tail", x = x }))
+			elseif kind == "Scrolled" and type(y) == "number" then
+				return Result.ok(table.freeze({ kind = "Scrolled", x = x, y = y }))
+			end
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+local function selection(value: unknown): Runtime.Result<Selection, Runtime.Unit>
+	if type(value) == "table" then
+		local box, last = value.box, value.last
+		if typeof(box) == "Instance" and box:IsA("TextBox") and type(last) == "number" then
+			return Result.ok(table.freeze({ box = box, last = last }))
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+function OutputCommands.register(registry: Commands.Registry, scope: Runtime.Scope, deps: Requires): Actions
+	local function report(answer: Runtime.Result<Runtime.Unit, OutputError.Error>)
+		if not answer.ok then
+			local issue = answer.error
+			local severity: Notice.Severity = if issue.kind == "MissingSource" then "warning" else "error"
+			deps.notify(Notice.make(OutputError.message(issue), severity))
+		end
+	end
+
+	registry.register(scope, {
+		id = "output.clear",
+		title = mark("common.actions.clear"),
+		icon = "broom",
+		shortcut = "Ctrl+Alt+K",
+		available = function(): Commands.Availability
+			return Commands.ready
+		end,
+		run = deps.state.clear,
+	}, Commands.nothing)
+	registry.register(scope, {
+		id = "output.copy",
+		title = mark("common.actions.copy"),
+		icon = "copy",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			return if ctx.target == "" then Commands.blocked(mark("common.labels.no_output")) else Commands.ready
+		end,
+		run = function(ctx: Commands.Context<string>)
+			report(deps.copy(ctx.target))
+		end,
+	}, text)
+	registry.register(scope, {
+		id = "output.go",
+		title = mark("shell.actions.go_line"),
+		icon = "code",
+		available = function(): Commands.Availability
+			return Commands.ready
+		end,
+		run = function(ctx: Commands.Context<Location>)
+			report(deps.go(ctx.target))
+		end,
+	}, location)
+	registry.register(scope, {
+		id = "output.query",
+		title = mark("common.actions.search"),
+		icon = "search",
+		available = function(): Commands.Availability
+			return Commands.ready
+		end,
+		run = function(ctx: Commands.Context<string>)
+			deps.state.setQuery(ctx.target)
+		end,
+	}, text)
+	registry.register(scope, {
+		id = "output.toggle",
+		title = mark("console.actions.show_all_types"),
+		icon = "filter",
+		available = function(ctx: Commands.Context<string>): Commands.Availability
+			local option = ctx.target
+			if option == "collapse" or option == "timestamps" or option == "output"
+				or option == "error" or option == "warning" or option == "studio"
+			then
+				return Commands.ready
+			end
+			return Commands.blocked(mark("shell.reasons.not_this_target"))
+		end,
+		run = function(ctx: Commands.Context<string>)
+			deps.toggle(ctx.target)
+		end,
+	}, text)
+
+	registry.register(scope, {
+		id = "output.scroll",
+		title = mark("console.labels.latest"),
+		icon = "arrow-down",
+		available = function(): Commands.Availability
+			return Commands.ready
+		end,
+		run = function(ctx: Commands.Context<OutputState.Window>)
+			deps.state.setWindow(ctx.target)
+		end,
+	}, window)
+
+	local selectAll = Commands.bind(registry, scope, {
+		id = "output.selectAll",
+		title = mark("common.actions.select_all"),
+		icon = "class/text-aa",
+		shortcut = "Ctrl+A",
+	}, selection, function(target: Selection)
+		local box = target.box
+		box.SelectionStart = 1
+		box.CursorPosition = target.last
+		box:CaptureFocus()
+	end)
+
+	return table.freeze({
+		selectAll = selectAll,
+		clear = function()
+			registry.run("output.clear", "view", nil)
+		end,
+		copy = function(value: string)
+			registry.run("output.copy", "view", value)
+		end,
+		go = function(target: Location)
+			registry.run("output.go", "view", target)
+		end,
+		query = function(value: string)
+			registry.run("output.query", "view", value)
+		end,
+		scroll = function(target: OutputState.Window)
+			registry.run("output.scroll", "view", target)
+		end,
+		toggle = function(which: string)
+			registry.run("output.toggle", "view", which)
+		end,
+	})
+end
+
+return table.freeze(OutputCommands)

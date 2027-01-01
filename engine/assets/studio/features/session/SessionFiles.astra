@@ -1,0 +1,197 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local State = require("./SessionState")
+local SessionHost = require("@studio-internal/host/generated/SessionHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local Ports = require("./SessionPorts")
+local SessionError = require("./SessionError")
+
+local SessionFiles = {}
+local Result = Runtime.Result
+local tr = I18n.tr
+
+export type Service = {
+	read snapshot: (string?) -> Runtime.Result<{ string }, SessionError.Error>,
+	read snapshotInBackground: (string?) -> (),
+	read onRecovery: (unknown) -> (),
+	read restoreRecovery: () -> (),
+	read discardRecovery: () -> (),
+	read onDiskChanged: (unknown) -> (),
+	read toggleDiskFile: (string) -> (),
+	read applyDiskChoices: () -> (),
+	read reloadFromDisk: () -> (),
+	read keepMine: () -> (),
+	read openHistory: () -> (),
+	read chooseVersion: (string) -> (),
+	read restoreVersion: () -> (),
+}
+
+function SessionFiles.create(
+	shell: Ports.Shell,
+	dialogs: Ports.Dialogs,
+	closing: () -> State.CloseReason?,
+	report: Ports.Report
+): Service
+	local state, show, answered = dialogs.state, dialogs.show, dialogs.answer
+
+	local function snapshot(reason: string?): Runtime.Result<{ string }, SessionError.Error>
+		local written = try shell.safety.snapshot(shell.scripts.unsavedBuffers(), reason, false) |> Result.mapError(SessionError.host)
+		return Result.ok(written.written)
+	end
+
+	local function snapshotInBackground(reason: string?)
+		if not closing() then
+			report(shell.safety.snapshot(shell.scripts.unsavedBuffers(), reason, true) |> Result.mapError(SessionError.host))
+		end
+	end
+
+	local function onRecovery(event: unknown)
+		if type(event) ~= "table" then
+			return
+		end
+		local place, name, savedAt = event.place, event.name, event.savedAt
+		local ago, reason, scripts = event.ago, event.reason, event.scripts
+		if type(place) == "string" and type(name) == "string" and type(savedAt) == "number"
+			and type(ago) == "number" and type(reason) == "string" and type(scripts) == "number"
+		then
+			show({
+				kind = "recovery",
+				offer = table.freeze({ place = place, name = name, savedAt = savedAt, ago = ago, reason = reason, scripts = scripts }),
+			})
+		end
+	end
+
+	local function restoreRecovery()
+		answered()
+		report(shell.safety.restoreRecovery() |> Result.mapError(SessionError.host))
+	end
+
+	local function discardRecovery()
+		answered()
+		local discarded = shell.safety.discardRecovery() |> Result.mapError(SessionError.host)
+		if discarded.ok then
+			shell.output.say({ text = tr("session.messages.recovery_discarded"), source = "Studio" })
+		else
+			report(discarded)
+		end
+	end
+
+	local function onDiskChanged(event: unknown)
+		if type(event) ~= "table" or type(event.files) ~= "table" then
+			return
+		end
+		local files: { string } = {}
+		for _, file in event.files do
+			if type(file) == "string" then
+				files[#files + 1] = file
+			end
+		end
+		local current = state.reader.get()
+		local dialog: State.DiskPrompt = {
+			kind = "diskChanged",
+			files = table.freeze(files),
+			choices = if current and current.kind == "diskChanged" then current.choices else table.freeze({}),
+		}
+		if current and current.kind == "diskChanged" then
+			state.show(dialog)
+		else
+			show(dialog)
+		end
+	end
+
+	local function toggleDiskFile(file: string)
+		local dialog = state.reader.get()
+		if not dialog or dialog.kind ~= "diskChanged" then
+			return
+		end
+		local choices = table.clone(dialog.choices)
+		choices[file] = if choices[file] == "theirs" then "mine" else "theirs"
+		state.show({ kind = "diskChanged", files = dialog.files, choices = table.freeze(choices) })
+	end
+
+	local function pullWith(choose: (string) -> SessionHost.PullChoice)
+		local dialog = state.reader.get()
+		if not dialog or dialog.kind ~= "diskChanged" then
+			return
+		end
+		local choices: { [string]: SessionHost.PullChoice } = {}
+		for _, file in dialog.files do
+			choices[file] = choose(file)
+		end
+		answered()
+		report(shell.safety.pull(choices) |> Result.mapError(SessionError.host))
+	end
+
+	local function applyDiskChoices()
+		local dialog = state.reader.get()
+		if dialog and dialog.kind == "diskChanged" then
+			pullWith(function(file: string): SessionHost.PullChoice
+				return dialog.choices[file] or "mine"
+			end)
+		end
+	end
+
+	local function reloadFromDisk()
+		pullWith(function(_file: string): SessionHost.PullChoice
+			return "theirs"
+		end)
+	end
+
+	local function keepMine()
+		pullWith(function(_file: string): SessionHost.PullChoice
+			return "mine"
+		end)
+	end
+
+	local function openHistory()
+		local asked = shell.safety.versions()
+		local versions = if asked.ok then asked.value.versions else {}
+		local dirty = asked.ok and asked.value.dirty
+		show({ kind = "versionHistory", versions = versions, dirty = dirty, chosen = if versions[1] then versions[1].id else nil })
+	end
+
+	local function chooseVersion(id: string)
+		local dialog = state.reader.get()
+		if dialog and dialog.kind == "versionHistory" then
+			state.show({ kind = "versionHistory", versions = dialog.versions, dirty = dialog.dirty, chosen = id })
+		end
+	end
+
+	local function restoreVersion()
+		local dialog = state.reader.get()
+		if not dialog or dialog.kind ~= "versionHistory" or not dialog.chosen then
+			return
+		end
+		local restored = shell.safety.restoreVersion(dialog.chosen)
+		if restored.ok then
+			answered()
+		else
+			state.show({
+				kind = "versionHistory",
+				versions = dialog.versions,
+				dirty = dialog.dirty,
+				chosen = dialog.chosen,
+				problem = SessionError.message(SessionError.host(restored.error)),
+			})
+		end
+	end
+
+	return table.freeze({
+		snapshot = snapshot,
+		snapshotInBackground = snapshotInBackground,
+		onRecovery = onRecovery,
+		restoreRecovery = restoreRecovery,
+		discardRecovery = discardRecovery,
+		onDiskChanged = onDiskChanged,
+		toggleDiskFile = toggleDiskFile,
+		applyDiskChoices = applyDiskChoices,
+		reloadFromDisk = reloadFromDisk,
+		keepMine = keepMine,
+		openHistory = openHistory,
+		chooseVersion = chooseVersion,
+		restoreVersion = restoreVersion,
+	})
+end
+
+return table.freeze(SessionFiles)

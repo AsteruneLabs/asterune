@@ -1,0 +1,172 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DockModel = require("@studio-internal/features/layout/DockModel")
+local PreferenceStore = require("@studio-internal/features/preferences/PreferenceStore")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local Transport = require("@studio-internal/host/Transport")
+
+local PluginPanels = {}
+
+export type Dock = {
+	read id: string,
+	read panel: string,
+	read title: string,
+	read icon: string?,
+	read side: DockModel.Side,
+	read open: boolean?,
+}
+
+export type Requires = {
+	read layout: {
+		read close: (string) -> (),
+		read isOpen: (string) -> boolean,
+		read refresh: () -> (),
+		read reveal: (string) -> (),
+		read toggle: (string) -> (),
+	},
+	read defer: (() -> ()) -> (),
+	read report: (string) -> (),
+	read reloading: (string) -> boolean,
+	read now: () -> number,
+}
+
+export type Service = {
+	read open: (string) -> (),
+	read close: (string) -> (),
+	read toggle: (string) -> (),
+	read isOpen: (string) -> boolean,
+	read seed: () -> (),
+	read sync: ({ Dock }) -> (),
+	read tick: () -> (),
+}
+
+local KEY: "plugins.panels" = "plugins.panels"
+
+function PluginPanels.create(deps: Requires, scope: Runtime.Scope): Service
+	local layout = deps.layout
+	local known: { [string]: true? } = {}
+	local registered: { [string]: true? } = {}
+	local dormant: { [string]: number? } = {}
+	local persist = false
+	local last: { Dock } = {}
+
+	local function open(panel: string)
+		if DockModel.panel(panel) then
+			layout.reveal(panel)
+		end
+	end
+
+	local function close(panel: string)
+		if layout.isOpen(panel) then
+			layout.close(panel)
+		end
+	end
+
+	local function seed()
+		local preference = PreferenceStore.read(KEY)
+		if preference.ok then
+			local value = preference.value
+			if type(value) == "table" and type(value.seen) == "table" then
+				for _, panel in value.seen do
+					if type(panel) == "string" then
+						known[panel] = true
+					end
+				end
+			end
+		else
+			deps.report(Transport.message(preference.error))
+		end
+	end
+
+	local function sync(docks: { Dock })
+		last = docks
+		local wanted: { [string]: true } = {}
+		local changed = false
+		for _, dock in docks do
+			local panel = dock.panel
+			wanted[panel] = true
+			if DockModel.register({ id = panel, label = dock.title, icon = Kit.icon(dock.icon), side = dock.side }) then
+				changed = true
+			end
+			registered[panel] = true
+			dormant[panel] = nil
+			if not known[panel] then
+				known[panel] = true
+				persist = true
+				if dock.open then
+					deps.defer(function()
+						open(panel)
+					end)
+				end
+			end
+		end
+		local now = deps.now()
+		for panel in registered do
+			if wanted[panel] then
+				continue
+			end
+			local since = dormant[panel]
+			if since then
+				if now - since < 2 then
+					continue
+				end
+			else
+				local pluginId = string.match(panel, "^plugin:(@[^/]+/[^/]+)/")
+				if pluginId and deps.reloading(pluginId) then
+					dormant[panel] = now
+					continue
+				end
+			end
+			dormant[panel] = nil
+			registered[panel] = nil
+			close(panel)
+			DockModel.unregister(panel)
+			changed = true
+		end
+		if changed then
+			layout.refresh()
+		end
+	end
+
+	local function tick()
+		if next(dormant) then
+			sync(last)
+		end
+		if persist then
+			persist = false
+			local seen: { string } = {}
+			for panel in known do
+				seen[#seen + 1] = panel
+			end
+			table.sort(seen)
+			local saved = PreferenceStore.write(KEY, { seen = seen })
+			if not saved.ok then
+				deps.report(Transport.message(saved.error))
+			end
+		end
+	end
+
+	scope:add(function()
+		for panel in registered do
+			DockModel.unregister(panel)
+		end
+		table.clear(registered)
+	end)
+
+	return table.freeze({
+		open = open,
+		close = close,
+		toggle = function(panel: string)
+			if DockModel.panel(panel) then
+				layout.toggle(panel)
+			end
+		end,
+		isOpen = layout.isOpen,
+		seed = seed,
+		sync = sync,
+		tick = tick,
+	})
+end
+
+return table.freeze(PluginPanels)

@@ -1,0 +1,793 @@
+--!strict
+
+local MessageFormat = {}
+
+export type Symbols = {
+	read decimal: string?,
+	read group: string?,
+	read minus: string?,
+	read percent: string?,
+	read grouping: { number }?,
+	read minimumGrouping: number?,
+	read digits: string?,
+}
+
+export type Style = {
+	read minFraction: number,
+	read maxFraction: number,
+	read grouping: boolean,
+	read percent: boolean,
+}
+
+export type Operand = "n" | "i" | "v" | "w" | "f" | "t" | "e"
+export type Operands = {
+	read n: number,
+	read i: number,
+	read v: number,
+	read w: number,
+	read f: number,
+	read t: number,
+	read e: number,
+}
+
+export type Category = "zero" | "one" | "two" | "few" | "many" | "other"
+
+type Relation = {
+	read operand: Operand,
+	read modulo: number?,
+	read negated: boolean,
+	read ranges: { { number } },
+}
+type Condition = { { Relation } }
+export type Rules = { { read category: Category, read condition: Condition } }
+
+export type Grammar = {
+	read cardinal: Rules,
+	read ordinal: Rules,
+	read number: Symbols,
+}
+
+export type Exact = { read value: number, read body: { Node } }
+export type Node =
+	string
+	| { read kind: "pound" }
+	| { read kind: "arg", read name: string }
+	| { read kind: "number", read name: string, read style: Style }
+	| {
+		read kind: "plural",
+		read name: string,
+		read ordinal: boolean,
+		read offset: number,
+		read exact: { Exact },
+		read cases: { [Category]: { Node } },
+	}
+	| { read kind: "select", read name: string, read cases: { [string]: { Node } } }
+
+export type Args = { [string]: unknown }
+
+export type Parsed = { read ok: true, read value: { Node } } | { read ok: false, read error: string }
+
+local CATEGORY_ORDER: { [Category]: number } = { zero = 1, one = 2, two = 3, few = 4, many = 5, other = 6 }
+local CATEGORY_NAMED: { [string]: Category } =
+	{ zero = "zero", one = "one", two = "two", few = "few", many = "many", other = "other" }
+local OPERAND_NAMED: { [string]: Operand } = { n = "n", i = "i", v = "v", w = "w", f = "f", t = "t", e = "e", c = "e" }
+local CATEGORIES: { Category } = { "zero", "one", "two", "few", "many", "other" }
+MessageFormat.CATEGORIES = table.freeze(CATEGORIES)
+
+function MessageFormat.category(word: string): Category?
+	return CATEGORY_NAMED[word]
+end
+
+local function trimText(text: string): string
+	return (string.gsub(text, "^%s*(.-)%s*$", "%1"))
+end
+
+local function plainDecimal(value: number): string
+	value = math.abs(value)
+	if value == math.floor(value) and value < 2 ^ 53 then
+		return string.format("%.0f", value)
+	end
+	local text = tostring(value)
+	if string.find(text, "[eE]") then
+		text = string.format("%.15f", value)
+		text = string.gsub(text, "0+$", "")
+		text = string.gsub(text, "%.$", "")
+	end
+	return text
+end
+MessageFormat.plainDecimal = plainDecimal
+
+local function tail(digits: string): number
+	if #digits > 18 then
+		digits = string.sub(digits, -18)
+	end
+	if digits == "" then
+		return 0
+	end
+	return tonumber(digits) or 0
+end
+
+function MessageFormat.operandsFromText(text: string): Operands?
+	text = trimText(text)
+	text = string.gsub(text, "^[%-+]", "")
+	local whole, fraction = string.match(text, "^(%d*)%.(%d*)$")
+	if not whole or not fraction then
+		whole, fraction = string.match(text, "^(%d+)$"), ""
+	end
+	if not whole or (whole == "" and fraction == "") then
+		return nil
+	end
+	local trimmed = string.gsub(fraction, "0+$", "")
+	local n = tonumber(text)
+	if not n then
+		return nil
+	end
+	return {
+		n = math.abs(n),
+		i = tail(if whole == "" then "0" else whole),
+		v = #fraction,
+		w = #trimmed,
+		f = tail(fraction),
+		t = tail(trimmed),
+		e = 0,
+	}
+end
+
+function MessageFormat.operandsFromNumber(value: number): Operands
+	if value ~= value or value == math.huge or value == -math.huge then
+		return { n = math.abs(value), i = 0, v = 0, w = 0, f = 0, t = 0, e = 0 }
+	end
+	return MessageFormat.operandsFromText(plainDecimal(value))
+		or { n = math.abs(value), i = math.floor(math.abs(value)), v = 0, w = 0, f = 0, t = 0, e = 0 }
+end
+
+local function splitWords(source: string, word: string): { string }
+	local parts = { "" }
+	for token in string.gmatch(source, "%S+") do
+		if token == word then
+			table.insert(parts, "")
+		else
+			local last = parts[#parts]
+			parts[#parts] = if last == "" then token else last .. " " .. token
+		end
+	end
+	return parts
+end
+
+local function parseRelation(text: string): Relation
+	local compact = string.gsub(text, "%s", "")
+	local left, right, negated
+	left, right = string.match(compact, "^(.-)!=(.*)$")
+	if left then
+		negated = true
+	else
+		left, right = string.match(compact, "^(.-)=(.*)$")
+		negated = false
+	end
+	if not left then
+		error(`no = or != in {text}`)
+	end
+	local name, modulo = string.match(left, "^(%a)%%(%d+)$")
+	local operand = OPERAND_NAMED[name or left]
+	if not operand then
+		error(`unknown operand {name or left}`)
+	end
+	local ranges: { { number } } = {}
+	for item in string.gmatch(right or "", "[^,]+") do
+		local low, high = string.match(item, "^(%d+)%.%.(%d+)$")
+		local from, to = tonumber(low), tonumber(high)
+		if from and to then
+			table.insert(ranges, { from, to })
+		else
+			local value = tonumber(item)
+			if not value then
+				error(`bad number {item}`)
+			end
+			table.insert(ranges, { value, value })
+		end
+	end
+	return {
+		operand = operand,
+		modulo = if modulo then tonumber(modulo) else nil,
+		negated = negated,
+		ranges = ranges,
+	}
+end
+
+function MessageFormat.parseCondition(source: string): Condition
+	source = trimText(string.match(source, "^([^@]*)") or "")
+	local alternatives = {}
+	if source == "" then
+		return alternatives
+	end
+	for _, alternative in splitWords(source, "or") do
+		local relations = {}
+		for _, relation in splitWords(alternative, "and") do
+			table.insert(relations, parseRelation(relation))
+		end
+		table.insert(alternatives, relations)
+	end
+	return alternatives
+end
+
+function MessageFormat.compileRules(source: { [string]: string }?): Rules
+	local rules: Rules = {}
+	for category, rule in source or {} do
+		local named = CATEGORY_NAMED[category]
+		if named and named ~= "other" then
+			table.insert(rules, { category = named, condition = MessageFormat.parseCondition(rule) })
+		end
+	end
+	table.sort(rules, function(a, b)
+		return CATEGORY_ORDER[a.category] < CATEGORY_ORDER[b.category]
+	end)
+	return rules
+end
+
+local function operandOf(operands: Operands, operand: Operand): number
+	if operand == "n" then
+		return operands.n
+	elseif operand == "i" then
+		return operands.i
+	elseif operand == "v" then
+		return operands.v
+	elseif operand == "w" then
+		return operands.w
+	elseif operand == "f" then
+		return operands.f
+	elseif operand == "t" then
+		return operands.t
+	else
+		return operands.e
+	end
+end
+
+local function relationHolds(relation: Relation, operands: Operands): boolean
+	local value = operandOf(operands, relation.operand)
+	if relation.modulo then
+		value = math.fmod(value, relation.modulo)
+	end
+	local inside = false
+	if value == math.floor(value) then
+		for _, range in relation.ranges do
+			if value >= range[1] and value <= range[2] then
+				inside = true
+				break
+			end
+		end
+	end
+	return inside ~= relation.negated
+end
+
+function MessageFormat.select(rules: Rules, operands: Operands): Category
+	for _, rule in rules do
+		for _, relations in rule.condition do
+			local all = true
+			for _, relation in relations do
+				if not relationHolds(relation, operands) then
+					all = false
+					break
+				end
+			end
+			if all then
+				return rule.category
+			end
+		end
+	end
+	return "other"
+end
+
+local DEFAULT_STYLE: Style = table.freeze({ minFraction = 0, maxFraction = 3, grouping = true, percent = false })
+local PLAIN_STYLE: Style = table.freeze({ minFraction = 0, maxFraction = 6, grouping = false, percent = false })
+MessageFormat.DEFAULT_STYLE = DEFAULT_STYLE
+MessageFormat.PLAIN_STYLE = PLAIN_STYLE
+
+function MessageFormat.parseStyle(text: string): Style
+	text = trimText(text)
+	if text == "" then
+		return DEFAULT_STYLE
+	end
+	local minFraction, maxFraction = DEFAULT_STYLE.minFraction, DEFAULT_STYLE.maxFraction
+	local grouping, percent = DEFAULT_STYLE.grouping, false
+	local tokens: { string } = {}
+	local skeleton = string.match(text, "^::(.*)$")
+	if skeleton then
+		for token in string.gmatch(skeleton, "%S+") do
+			table.insert(tokens, token)
+		end
+	elseif text == "integer" then
+		tokens = { "precision-integer" }
+	elseif text == "percent" then
+		tokens = { "percent" }
+	else
+		error(`unknown number style "{text}"`)
+	end
+	for _, token in tokens do
+		if token == "percent" then
+			percent = true
+			if maxFraction == 3 then
+				maxFraction = 0
+			end
+		elseif token == "precision-integer" then
+			minFraction, maxFraction = 0, 0
+		elseif token == "group-off" then
+			grouping = false
+		elseif token == "group-auto" or token == "group-min2" then
+			grouping = true
+		elseif string.sub(token, 1, 1) == "." then
+			local zeros = string.match(token, "^%.(0*)") or ""
+			local rest = string.sub(token, 2 + #zeros)
+			if rest == "+" then
+				minFraction, maxFraction = #zeros, 15
+			elseif string.match(rest, "^#*$") then
+				minFraction, maxFraction = #zeros, #zeros + #rest
+			else
+				error(`unknown precision "{token}"`)
+			end
+		else
+			error(`unknown number skeleton token "{token}"`)
+		end
+	end
+	return table.freeze({ minFraction = minFraction, maxFraction = maxFraction, grouping = grouping, percent = percent })
+end
+
+local function asciiDigits(value: number, style: Style): string
+	if style.percent then
+		value *= 100
+	end
+	local text = string.format(`%.{style.maxFraction}f`, math.abs(value))
+	local point = string.find(text, ".", 1, true)
+	if point then
+		local keep = point + style.minFraction
+		while #text > keep and string.sub(text, -1) == "0" do
+			text = string.sub(text, 1, -2)
+		end
+		if string.sub(text, -1) == "." then
+			text = string.sub(text, 1, -2)
+		end
+	end
+	return text
+end
+
+local digitCache: { [string]: { string } } = {}
+
+local function digitsOf(symbols: Symbols): { string }?
+	local digits = symbols.digits
+	if not digits then
+		return nil
+	end
+	local cached = digitCache[digits]
+	if not cached then
+		cached = {}
+		for _, code in utf8.codes(digits) do
+			table.insert(cached, utf8.char(code))
+		end
+		digitCache[digits] = cached
+	end
+	return if #cached == 10 then cached else nil
+end
+
+local function group(whole: string, symbols: Symbols): string
+	local grouping = symbols.grouping or { 3 }
+	local primary = math.max(grouping[1] or 3, 1)
+	local secondary = math.max(grouping[2] or primary, 1)
+	if #whole < primary + math.max(symbols.minimumGrouping or 1, 1) then
+		return whole
+	end
+	local groups = {}
+	local stop = #whole
+	local size = primary
+	while stop > size do
+		table.insert(groups, 1, string.sub(whole, stop - size + 1, stop))
+		stop -= size
+		size = secondary
+	end
+	table.insert(groups, 1, string.sub(whole, 1, stop))
+	return table.concat(groups, symbols.group or ",")
+end
+
+function MessageFormat.localize(ascii: string, grouping: boolean, symbols: Symbols): string
+	local whole, fraction = string.match(ascii, "^([^%.]*)%.(.*)$")
+	if not whole or not fraction then
+		whole, fraction = ascii, ""
+	end
+	local out = if grouping then group(whole, symbols) else whole
+	if fraction ~= "" then
+		out ..= (symbols.decimal or ".") .. fraction
+	end
+	local digits = digitsOf(symbols)
+	if digits then
+		out = string.gsub(out, "%d", function(digit: string): string
+			return digits[(tonumber(digit) or 0) + 1]
+		end)
+	end
+	return out
+end
+
+function MessageFormat.number(value: number, style: Style?, symbols: Symbols?): string
+	local chosen = style or DEFAULT_STYLE
+	local marks = symbols or {}
+	if value ~= value then
+		return "NaN"
+	end
+	if value == math.huge or value == -math.huge then
+		return (if value < 0 then marks.minus or "-" else "") .. "∞"
+	end
+	local digits = asciiDigits(value, chosen)
+	local negative = value < 0 and string.find(digits, "[1-9]") ~= nil
+	local written = MessageFormat.localize(digits, chosen.grouping, marks)
+	if negative then
+		written = (marks.minus or "-") .. written
+	end
+	if chosen.percent then
+		local pattern = marks.percent or "#%"
+		local at = string.find(pattern, "#", 1, true)
+		if at then
+			return string.sub(pattern, 1, at - 1) .. written .. string.sub(pattern, at + 1)
+		end
+	end
+	return written
+end
+
+type Parser = { source: string, at: number }
+
+local function peek(parser: Parser): string
+	return string.sub(parser.source, parser.at, parser.at)
+end
+
+local function skipSpace(parser: Parser)
+	local _, stop = string.find(parser.source, "^%s*", parser.at)
+	parser.at = (stop or parser.at - 1) + 1
+end
+
+local function word(parser: Parser): string
+	local text = string.match(parser.source, "^[%w_%-=%.:]*", parser.at) or ""
+	if string.find(text, ":", 1, true) and not string.match(text, "^offset:") then
+		text = string.match(text, "^[^:]*") or ""
+	end
+	parser.at += #text
+	return text
+end
+
+local function expect(parser: Parser, wanted: string)
+	skipSpace(parser)
+	if peek(parser) == wanted then
+		parser.at += 1
+		return
+	end
+	if parser.at > #parser.source then
+		error(`expected '{wanted}' but the message ended`)
+	end
+	error(`expected '{wanted}' at character {parser.at} but found '{peek(parser)}'`)
+end
+
+local parseMessage: (parser: Parser, depth: number) -> { Node }
+
+local function quoted(parser: Parser, out: { string })
+	local source = parser.source
+	while parser.at <= #source do
+		local c = string.sub(source, parser.at, parser.at)
+		parser.at += 1
+		if c == "'" then
+			if string.sub(source, parser.at, parser.at) == "'" then
+				table.insert(out, "'")
+				parser.at += 1
+			else
+				return
+			end
+		else
+			table.insert(out, c)
+		end
+	end
+end
+
+local function parseArgument(parser: Parser, depth: number): Node
+	skipSpace(parser)
+	local name = word(parser)
+	if name == "" or not string.match(name, "^[%w_]+$") then
+		error(`an argument needs a name at character {parser.at} (write '\{' in quotes for a brace)`)
+	end
+	skipSpace(parser)
+	local c = peek(parser)
+	if c == "}" then
+		parser.at += 1
+		return { kind = "arg", name = name }
+	elseif c ~= "," then
+		error(`expected ',' or '}' after \{{name}`)
+	end
+	parser.at += 1
+	skipSpace(parser)
+	local kind = word(parser)
+	skipSpace(parser)
+	if kind == "number" then
+		local style = DEFAULT_STYLE
+		if peek(parser) == "," then
+			parser.at += 1
+			local stop = string.find(parser.source, "}", parser.at, true) or (#parser.source + 1)
+			style = MessageFormat.parseStyle(string.sub(parser.source, parser.at, stop - 1))
+			parser.at = stop
+		end
+		expect(parser, "}")
+		return { kind = "number", name = name, style = style }
+	elseif kind == "plural" or kind == "selectordinal" then
+		expect(parser, ",")
+		local offsetBy = 0
+		local exacts: { Exact } = {}
+		local cases: { [Category]: { Node } } = {}
+		while true do
+			skipSpace(parser)
+			if peek(parser) == "}" then
+				parser.at += 1
+				break
+			end
+			local key = word(parser)
+			local offset = string.match(key, "^offset:(.*)$")
+			if offset then
+				if offset == "" then
+					skipSpace(parser)
+					offset = word(parser)
+				end
+				offsetBy = tonumber(offset) or error(`bad plural offset "{offset}"`)
+				continue
+			end
+			if key == "offset" then
+				expect(parser, ":")
+				skipSpace(parser)
+				local value = word(parser)
+				offsetBy = tonumber(value) or error(`bad plural offset "{value}"`)
+				continue
+			end
+			if key == "" then
+				error(`expected a plural case at character {parser.at}`)
+			end
+			expect(parser, "{")
+			local body = parseMessage(parser, depth + 1)
+			expect(parser, "}")
+			local exact = string.match(key, "^=(.*)$")
+			if exact then
+				local value = tonumber(exact) or error(`bad exact case "{key}"`)
+				table.insert(exacts, { value = value, body = body })
+			else
+				local category = CATEGORY_NAMED[key]
+				if not category then
+					error(`"{key}" is not a plural category`)
+				end
+				if cases[category] then
+					error(`the plural case "{key}" is there twice`)
+				end
+				cases[category] = body
+			end
+		end
+		if not cases.other then
+			error(`the plural of \{{name}} has no 'other' case`)
+		end
+		return {
+			kind = "plural",
+			name = name,
+			ordinal = kind == "selectordinal",
+			offset = offsetBy,
+			exact = exacts,
+			cases = cases,
+		}
+	elseif kind == "select" then
+		expect(parser, ",")
+		local cases: { [string]: { Node } } = {}
+		while true do
+			skipSpace(parser)
+			if peek(parser) == "}" then
+				parser.at += 1
+				break
+			end
+			local key = word(parser)
+			if key == "" then
+				error(`expected a select case at character {parser.at}`)
+			end
+			expect(parser, "{")
+			local body = parseMessage(parser, depth)
+			expect(parser, "}")
+			if cases[key] then
+				error(`the select case "{key}" is there twice`)
+			end
+			cases[key] = body
+		end
+		if not cases.other then
+			error(`the select of \{{name}} has no 'other' case`)
+		end
+		return { kind = "select", name = name, cases = cases }
+	elseif kind == "" then
+		error(`expected an argument type after \{{name},`)
+	end
+	error(`"{kind}" is not an argument type (number, plural, selectordinal, select)`)
+end
+
+parseMessage = function(parser: Parser, depth: number): { Node }
+	local nodes: { Node } = {}
+	local text: { string } = {}
+	local source = parser.source
+	local function flush()
+		if #text > 0 then
+			table.insert(nodes, table.concat(text))
+			table.clear(text)
+		end
+	end
+	while parser.at <= #source do
+		local run = string.match(source, "^[^'{}#]+", parser.at)
+		if run then
+			table.insert(text, run)
+			parser.at += #run
+			continue
+		end
+		local c = string.sub(source, parser.at, parser.at)
+		if c == "'" then
+			parser.at += 1
+			local after = string.sub(source, parser.at, parser.at)
+			if after == "'" then
+				table.insert(text, "'")
+				parser.at += 1
+			elseif after == "{" or after == "}" or (after == "#" and depth > 0) then
+				quoted(parser, text)
+			else
+				table.insert(text, "'")
+			end
+		elseif c == "{" then
+			flush()
+			parser.at += 1
+			table.insert(nodes, parseArgument(parser, depth))
+		elseif c == "}" then
+			break
+		elseif c == "#" then
+			if depth > 0 then
+				flush()
+				parser.at += 1
+				table.insert(nodes, { kind = "pound" })
+			else
+				table.insert(text, "#")
+				parser.at += 1
+			end
+		end
+	end
+	flush()
+	return nodes
+end
+
+function MessageFormat.parse(source: string): Parsed
+	local parser = { source = source, at = 1 }
+	local ok, result = pcall(parseMessage, parser, 0)
+	if not ok then
+		return { ok = false, error = (string.gsub(tostring(result), "^.-:%d+: ", "")) }
+	end
+	if parser.at <= #source then
+		return { ok = false, error = `an unmatched '}' at character {parser.at} (write '}' in quotes)` }
+	end
+	return { ok = true, value = result }
+end
+
+type Counted = { value: number, operands: Operands, written: string? }
+
+local function counted(value: unknown): Counted?
+	if type(value) == "number" then
+		return { value = value, operands = MessageFormat.operandsFromNumber(value), written = nil }
+	elseif type(value) == "string" then
+		local operands = MessageFormat.operandsFromText(value)
+		local number = tonumber(trimText(value))
+		if operands and number then
+			return { value = number, operands = operands, written = trimText(value) }
+		end
+	end
+	return nil
+end
+
+local function textOf(value: unknown): string
+	if type(value) == "boolean" then
+		return if value then "true" else "false"
+	end
+	return tostring(value)
+end
+
+local writeNodes: (nodes: { Node }, args: Args, grammar: Grammar, pound: string?, out: { string }) -> ()
+
+writeNodes = function(nodes: { Node }, args: Args, grammar: Grammar, pound: string?, out: { string })
+	for _, node in nodes do
+		if type(node) == "string" then
+			table.insert(out, node)
+			continue
+		end
+		if node.kind == "pound" then
+			table.insert(out, pound or "#")
+		elseif node.kind == "arg" then
+			local value = args[node.name]
+			if value == nil then
+				table.insert(out, "{" .. node.name .. "}")
+			elseif type(value) == "number" then
+				table.insert(out, MessageFormat.number(value, PLAIN_STYLE, grammar.number))
+			else
+				table.insert(out, textOf(value))
+			end
+		elseif node.kind == "number" then
+			local value = args[node.name]
+			local number = if type(value) == "number" then value elseif type(value) == "string" then tonumber(value) else nil
+			if number then
+				table.insert(out, MessageFormat.number(number, node.style, grammar.number))
+			elseif value ~= nil then
+				table.insert(out, textOf(value))
+			else
+				table.insert(out, "{" .. node.name .. "}")
+			end
+		elseif node.kind == "plural" then
+			local count = counted(args[node.name])
+			if not count then
+				writeNodes(node.cases.other or {}, args, grammar, "{" .. node.name .. "}", out)
+				continue
+			end
+			local body: { Node }? = nil
+			for _, exact in node.exact do
+				if exact.value == count.value then
+					body = exact.body
+					break
+				end
+			end
+			local shown = count.value - node.offset
+			local operands, written
+			if node.offset == 0 then
+				operands, written = count.operands, count.written
+			else
+				operands = MessageFormat.operandsFromNumber(shown)
+			end
+			local number
+			if written then
+				local negative = string.sub(written, 1, 1) == "-"
+				local digits = string.gsub(written, "^[%-+]", "")
+				number = MessageFormat.localize(digits, true, grammar.number)
+				if negative then
+					number = (grammar.number.minus or "-") .. number
+				end
+			else
+				number = MessageFormat.number(shown, DEFAULT_STYLE, grammar.number)
+			end
+			local chosen = body
+			if not chosen then
+				local rules = if node.ordinal then grammar.ordinal else grammar.cardinal
+				chosen = node.cases[MessageFormat.select(rules, operands)] or node.cases.other
+			end
+			writeNodes(chosen or {}, args, grammar, number, out)
+		elseif node.kind == "select" then
+			local value = args[node.name]
+			local key = if value == nil then "" elseif type(value) == "number" then plainDecimal(value) else textOf(value)
+			writeNodes(node.cases[key] or node.cases.other or {}, args, grammar, pound, out)
+		end
+	end
+end
+
+function MessageFormat.format(nodes: { Node }, args: Args?, grammar: Grammar): string
+	local out: { string } = {}
+	writeNodes(nodes, args or {}, grammar, nil, out)
+	return table.concat(out)
+end
+
+function MessageFormat.arguments(nodes: { Node }, into: { [string]: boolean }?): { [string]: boolean }
+	local names = into or {}
+	for _, node in nodes do
+		if type(node) == "string" then
+			continue
+		end
+		if node.kind == "arg" or node.kind == "number" then
+			names[node.name] = true
+		elseif node.kind == "plural" then
+			names[node.name] = true
+			for _, exact in node.exact do
+				MessageFormat.arguments(exact.body, names)
+			end
+			for _, body in node.cases do
+				MessageFormat.arguments(body, names)
+			end
+		elseif node.kind == "select" then
+			names[node.name] = true
+			for _, body in node.cases do
+				MessageFormat.arguments(body, names)
+			end
+		end
+	end
+	return names
+end
+
+return table.freeze(MessageFormat)

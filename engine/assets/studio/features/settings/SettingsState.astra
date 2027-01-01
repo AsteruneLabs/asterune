@@ -1,0 +1,173 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local Specs = require("./SettingsSpecs")
+
+local SettingsState = {}
+
+export type Recording = Specs.Recording
+export type Window = "studio" | "project"
+
+export type Notice = {
+	read text: string,
+	read tone: string?,
+	read action: { read label: string, read run: () -> () }?,
+	read at: number,
+}
+
+export type AgentFeedback =
+	{ read kind: "installed" }
+	| { read kind: "copied" }
+	| { read kind: "failed", read cause: AgentsHost.Failure }
+
+type Fields = {
+	page: string,
+	lastPage: { [Window]: string },
+	query: string?,
+	scroll: Specs.Scroll?,
+	keys: Specs.KeyView,
+	recording: Specs.Recording?,
+	notice: Notice?,
+	agents: AgentsHost.AgentsStatus?,
+	agentFeedback: AgentFeedback?,
+	telemetry: SettingsHost.TelemetryStatus?,
+}
+
+export type Snapshot = {
+	read page: string,
+	read lastPage: { [Window]: string },
+	read query: string?,
+	read scroll: Specs.Scroll?,
+	read keys: Specs.KeyView,
+	read recording: Specs.Recording?,
+	read notice: Notice?,
+	read agents: AgentsHost.AgentsStatus?,
+	read agentFeedback: AgentFeedback?,
+	read telemetry: SettingsHost.TelemetryStatus?,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, (Snapshot) -> ()) -> (),
+}
+
+export type Slice = {
+	read reader: Reader,
+	read open: (string?) -> (),
+	read close: () -> (),
+	read selectPage: (string) -> (),
+	read switchWindow: (Window, Window, string, boolean) -> (),
+	read search: (string) -> (),
+	read scrollTo: (Specs.Scroll) -> (),
+	read filterKeys: (Specs.KeyView) -> (),
+	read record: (Specs.Recording?) -> (),
+	read notify: (Notice?) -> (),
+	read seeAgents: (AgentsHost.AgentsStatus) -> (),
+	read agentFeedback: (AgentFeedback?) -> (),
+	read seeTelemetry: (SettingsHost.TelemetryStatus) -> (),
+}
+
+function SettingsState.create(defaultPage: string, scope: Runtime.Scope): Slice
+	local initial: Snapshot = table.freeze({ page = defaultPage, keys = table.freeze({}), lastPage = table.freeze({}) })
+	local store = Runtime.Store.create(initial)
+	scope:add(store.destroy)
+
+	local function change(apply: (Fields) -> ())
+		local held = store.get()
+		local next: Fields = {
+			page = held.page, lastPage = held.lastPage, query = held.query, scroll = held.scroll, keys = held.keys,
+			recording = held.recording, notice = held.notice, agents = held.agents,
+			agentFeedback = held.agentFeedback, telemetry = held.telemetry,
+		}
+		apply(next)
+		store.set(table.freeze(next))
+	end
+
+	local reader: Reader = table.freeze({
+		get = function(): Snapshot return store.get() end,
+		subscribe = function(lifetime: Runtime.Scope, listener: (Snapshot) -> ())
+			lifetime:add(store.subscribe(listener))
+		end,
+	})
+
+	return table.freeze({
+		reader = reader,
+		open = function(page: string?)
+			change(function(next)
+				next.page = page or next.page
+				next.query = nil
+				next.recording = nil
+				next.notice = nil
+				next.agentFeedback = nil
+			end)
+		end,
+		close = function()
+			change(function(next)
+				next.query = nil
+				next.recording = nil
+			end)
+		end,
+		selectPage = function(page: string)
+			change(function(next)
+				next.page = page
+				next.query = nil
+				next.recording = nil
+				next.notice = nil
+				next.scroll = nil
+			end)
+		end,
+		switchWindow = function(previous: Window, window: Window, page: string, remember: boolean)
+			change(function(next)
+				if remember then
+					local lastPage = table.clone(next.lastPage)
+					lastPage[previous] = next.page
+					next.lastPage = table.freeze(lastPage)
+				end
+				next.page = page
+				next.recording = nil
+				next.notice = nil
+				next.scroll = nil
+			end)
+		end,
+		search = function(text: string)
+			change(function(next)
+				next.query = if text == "" then nil else text
+				next.scroll = nil
+			end)
+		end,
+		scrollTo = function(position: Specs.Scroll)
+			change(function(next) next.scroll = table.freeze(position) end)
+		end,
+		filterKeys = function(fields: Specs.KeyView)
+			change(function(next)
+				local previous = next.keys
+				next.keys = table.freeze({
+					scope = fields.scope or previous.scope,
+					filter = fields.filter or previous.filter,
+					query = fields.query or previous.query,
+				})
+				next.recording = nil
+				next.scroll = nil
+			end)
+		end,
+		record = function(recording: Specs.Recording?)
+			change(function(next) next.recording = if recording then table.freeze(recording) else nil end)
+		end,
+		notify = function(notice: Notice?)
+			change(function(next) next.notice = if notice then table.freeze(notice) else nil end)
+		end,
+		seeAgents = function(status: AgentsHost.AgentsStatus)
+			change(function(next) next.agents = status end)
+		end,
+		agentFeedback = function(feedback: AgentFeedback?)
+			change(function(next) next.agentFeedback = if feedback then table.freeze(feedback) else nil end)
+		end,
+		seeTelemetry = function(status: SettingsHost.TelemetryStatus)
+			change(function(next) next.telemetry = status end)
+		end,
+	})
+end
+
+return table.freeze(SettingsState)

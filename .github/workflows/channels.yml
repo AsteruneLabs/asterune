@@ -1,0 +1,104 @@
+name: Channels
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [stable, beta, nightly]
+        required: true
+      action:
+        type: choice
+        options: [yank, rollout, refresh]
+        required: true
+      version:
+        description: "Target release version (yank, rollout)"
+        required: false
+        type: string
+      percent:
+        description: "Rollout percentage, 0-100 (rollout)"
+        required: false
+        type: string
+      reason:
+        description: "Reason for yanking, shown to affected users (yank)"
+        required: false
+        type: string
+      offer:
+        description: "Replacement release version (yank; defaults to latest unyanked)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifest
+  cancel-in-progress: false
+
+jobs:
+  change:
+    runs-on: ubuntu-22.04
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release tool
+        run: cargo build --release -p asterune-release
+      - name: Sign in as AsteruneBot
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
+          repositories: asterune-updates
+          permission-contents: write
+      - uses: actions/checkout@v7
+        with:
+          repository: AsteruneLabs/asterune-updates
+          token: ${{ steps.bot.outputs.token }}
+          path: updates
+      - name: Update and sign channel manifests
+        env:
+          ASTERUNE_UPDATE_SECRET_KEY: ${{ secrets.UPDATE_SECRET_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          ACTION: ${{ inputs.action || 'refresh' }}
+          VERSION: ${{ inputs.version }}
+          PERCENT: ${{ inputs.percent }}
+          REASON: ${{ inputs.reason }}
+          OFFER: ${{ inputs.offer }}
+        run: |
+          set -euo pipefail
+          tool=target/release/asterune-release
+          if [ -z "$CHANNEL" ]; then channels="stable beta nightly"; else channels="$CHANNEL"; fi
+          for channel in $channels; do
+            manifest="updates/channels/$channel.json"
+            [ -f "$manifest" ] || continue
+            case "$ACTION" in
+              yank)
+                $tool manifest yank --manifest "$manifest" --version "$VERSION" --reason "$REASON" \
+                  ${OFFER:+--offer "$OFFER"} ;;
+              rollout)
+                $tool manifest rollout --manifest "$manifest" --version "$VERSION" --percent "$PERCENT" ;;
+              refresh)
+                $tool manifest refresh --manifest "$manifest" ;;
+            esac
+            $tool manifest verify --manifest "$manifest" --key crates/version/updates.pub
+          done
+      - name: Commit and push manifest changes
+        working-directory: updates
+        run: |
+          set -euo pipefail
+          git config user.name "asterunebot[bot]"
+          git config user.email "376457438+asterunebot[bot]@users.noreply.github.com"
+          git add channels
+          git diff --cached --quiet && exit 0
+          git commit -m "${{ inputs.channel || 'all' }}: ${{ inputs.action || 'refresh' }} ${{ inputs.version }}"
+          git push
+      - name: Refresh updates.asterune.com
+        env:
+          TOKEN: ${{ secrets.UPDATES_REFRESH_TOKEN }}
+        run: |
+          [ -n "$TOKEN" ] || exit 0
+          curl -fsS --retry 3 -X POST -H "Authorization: Bearer $TOKEN" https://updates.asterune.com/v1/refresh || true

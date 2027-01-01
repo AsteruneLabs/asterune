@@ -1,0 +1,319 @@
+--!strict
+
+local Transport = require("@studio-internal/host/Transport")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local PluginError = require("./PluginError")
+local PluginCatalog = require("./PluginCatalog")
+local PluginState = require("./PluginState")
+local PluginPackages = require("./PluginPackages")
+local PluginDiagnostics = require("./PluginDiagnostics")
+local PluginGenerations = require("./PluginGenerations")
+local PluginExecution = require("./PluginExecution")
+local TestProtocol = require("@studio-internal/plugins/PluginTestProtocol")
+local PluginPanelModel = require("./PluginPanelModel")
+local I18n = require("@studio-internal/i18n/I18n")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local GenerationContext = require("@studio-internal/plugins/PluginGenerationContext")
+local Commands = require("@studio-internal/shell/Commands")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local PluginPanels = require("./PluginPanels")
+local Runtime = require("@asterune/runtime")
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+
+local PluginLifecycle = {}
+
+type Generation = PluginExecution.Generation
+
+export type Requires = {
+	read host: PluginsHost.Client,
+	read state: PluginState.Slice,
+	read panels: PluginPanels.Service,
+	read diagnostics: PluginDiagnostics.Service,
+	read commands: Commands.Registry,
+	read changed: () -> (),
+	read revision: () -> number,
+	read defer: (() -> ()) -> (),
+	read studio: () -> GenerationContext.Studio,
+	read submit: (Generation, TestProtocol.Request) -> unknown,
+	read seedTests: (PluginsHost.TestPlan?) -> (),
+	read notify: ({ read name: string, read icon: string? }, string, GenerationContext.Notification, GenerationContext.NotificationAction?) -> (),
+	read toast: (Inbox.Spec) -> (),
+	read say: (OutputHost.Message) -> (),
+	read drop: (Generation) -> (),
+	read report: (PluginError.Error) -> (),
+}
+
+function PluginLifecycle.create(deps: Requires, scope: Runtime.Scope)
+	local tr = I18n.tr
+	local Result, Layer = Runtime.Result, Runtime.Layer
+	local host, changed, commands = deps.host, deps.changed, deps.commands
+	local pluginState, reader = deps.state, deps.state.reader
+	local started = false
+	local reloads: { [string]: boolean } = {}
+	local generations: PluginGenerations.Service<Generation>
+
+	local function running(): { [string]: Generation? }
+		return generations.values()
+	end
+
+	local function openSettings()
+		commands.run("plugins.settings", "toast", nil)
+	end
+	local function syncPanels()
+		local docks: { PluginPanels.Dock } = {}
+		for _, runtime in running() do
+			if not runtime then continue end
+			for _, dock in runtime.registry.docks do
+				if not dock then continue end
+				docks[#docks + 1] = dock
+			end
+		end
+		deps.panels.sync(docks)
+	end
+
+	local entryFor = reader.winner
+
+	local function prepare(id: string, loaded: PluginsHost.Loaded, generation: Runtime.Scope): PluginGenerations.Program<Generation>
+		return PluginExecution.prepare({
+			diagnostics = deps.diagnostics,
+			changed = changed,
+			defer = deps.defer,
+			studio = deps.studio(),
+			output = function(text: string)
+				local sent = host.testReport({ kind = "output", text = text })
+				if not sent.ok then deps.report(PluginError.host(sent.error)) end
+			end,
+			submit = function(owner: Generation, request: TestProtocol.Request): unknown
+				local active = running()[owner.id]
+				if not active or active ~= owner then
+					error("the test generation is no longer running", 2)
+				end
+				return deps.submit(active, request)
+			end,
+		}, id, loaded, generation)
+	end
+
+	local function markStale(runtime: Generation, message: string)
+		runtime.stale = { message = message, at = os.time() }
+		deps.diagnostics.log(runtime.id, "warning", tr("plugins.messages.previous_working_version_retained_problem", { problem = message }))
+		deps.notify(
+			runtime,
+			tr("plugins.errors.failed_apply_changes_name_previous_working_version", { name = runtime.name }),
+			"warning",
+			nil
+		)
+		changed()
+	end
+
+	local packages: PluginPackages.Service
+
+	local function refreshCatalog()
+		local refreshed = packages.refresh()
+		if refreshed.ok then
+			changed()
+		else
+			deps.report(refreshed.error)
+		end
+	end
+
+	local announced: { [string]: boolean } = {}
+
+	local function announceWaiting()
+		for _, entry in reader.get().catalog.plugins do
+			if entry.activation.kind == "waiting" and not announced[entry.key] then
+				announced[entry.key] = true
+				deps.toast({
+					key = `plugin-waiting-{entry.key}`,
+					source = { kind = "plugin", label = entry.name, icon = Kit.icon(entry.icon) },
+					tone = "warning",
+					text = tr("plugins.messages.waiting_for_permissions", { name = entry.name }),
+					actions = {
+						{
+							label = tr("plugins.actions.review"),
+							name = "PluginReview",
+							primary = true,
+							run = openSettings,
+						},
+					},
+				})
+			end
+		end
+	end
+
+	generations = PluginGenerations.create<<Generation>>({
+		host = host,
+		catalog = function(): PluginsHost.Catalog
+			return reader.get().catalog
+		end,
+		available = Sandbox.available,
+		prepare = prepare,
+		changed = changed,
+		stopped = function(runtime: Generation, reason: PluginGenerations.Retirement)
+			deps.drop(runtime)
+			if reason == "reload" then
+				reloads[runtime.id] = true
+			end
+		end,
+		started = function(runtime: Generation)
+			reloads[runtime.id] = nil
+			deps.diagnostics.log(runtime.id, "info", `Started {runtime.name} {runtime.version}`)
+		end,
+		stale = function(runtime: Generation, failure: PluginError.Error)
+			if failure.kind == "compile" then
+				deps.say({ text = failure.text, severity = "error", source = runtime.name })
+			end
+			markStale(runtime, PluginError.message(failure))
+		end,
+		didNotStart = function(runtime: Generation, entry: PluginsHost.Entry?)
+			local previous = if entry then PluginCatalog.previous(entry) else nil
+			if entry and previous then
+				local key = entry.key
+				local label = if type(previous) == "table" then previous.version else string.sub(previous, 1, 7)
+				deps.notify(runtime, tr("plugins.errors.name_version_failed_start", { name = runtime.name, version = runtime.version }), "error", {
+					label = tr("plugins.messages.roll_back_version", { version = label }),
+					run = function()
+						commands.run("plugins.rollback", "toast", key)
+					end,
+				})
+			end
+		end,
+		report = function(problem: PluginError.Error)
+			deps.report(problem)
+		end,
+	}, scope)
+
+	local function reconcile()
+		generations.reconcile()
+		syncPanels()
+		announceWaiting()
+	end
+
+	packages = PluginPackages.create({
+		host = host,
+		state = pluginState,
+		catalogChanged = function(change: PluginPackages.CatalogChange)
+			if change.kind == "restart" then
+				generations.stop(change.id, "reload")
+				generations.retry(change.id)
+			elseif change.kind == "retry" then
+				generations.retry(change.id)
+			end
+			changed()
+			reconcile()
+		end,
+	})
+
+	local function reload(id: string)
+		refreshCatalog()
+		generations.reload(id)
+		syncPanels()
+	end
+
+	local function reloadAll()
+		refreshCatalog()
+		generations.restart()
+		syncPanels()
+		announceWaiting()
+	end
+
+	local function start(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+		if started or not Sandbox.available() then
+			return Result.ok(Result.unit)
+		end
+		started = true
+		local result = host.testPlan()
+		if not result.ok then
+			return Result.err(Layer.startError("plugins", Transport.message(result.error), result.error))
+		end
+		deps.seedTests(result.value)
+		deps.panels.seed()
+		local refreshed = packages.refresh()
+		if not refreshed.ok then
+			return Result.err(Layer.startError("plugins", PluginError.message(refreshed.error), refreshed.error))
+		end
+		changed()
+		reconcile()
+		return Result.ok(Result.unit)
+	end
+
+	local function onFiles(event: PluginsHost.FilesChanged)
+		if event.catalog then
+			refreshCatalog()
+			reconcile()
+		end
+		for _, id in event.changed do
+			if generations.known(id) then
+				deps.diagnostics.log(id, "info", "Reloaded after a change on disk")
+				reload(id)
+			end
+		end
+	end
+
+	local function installed(id: string, message: string)
+		refreshCatalog()
+		local entry = entryFor(id)
+		if entry and entry.source.kind == "package" then
+			generations.stop(id, "reload")
+			generations.retry(id)
+		end
+		reconcile()
+		if running()[id] then
+			deps.diagnostics.log(id, "info", message)
+		end
+	end
+
+	host.onFilesChanged(scope, onFiles)
+
+	local function retry(id: string)
+		generations.retry(id)
+		refreshCatalog()
+		reconcile()
+	end
+	local function refresh()
+		refreshCatalog()
+		reconcile()
+	end
+	local function stale(id: string): PluginPanelModel.Stale?
+		local owner = running()[id]
+		return if owner then owner.stale else nil
+	end
+	local function reloading(id: string): boolean
+		return reloads[id] == true
+	end
+
+	local orderedAt = -1
+	local orderedRuntimes: { Generation } = {}
+	local function ordered(): { Generation }
+		local revision = deps.revision()
+		if orderedAt ~= revision then
+			local list: { Generation } = {}
+			for _, owner in running() do
+				if owner then table.insert(list, owner) end
+			end
+			table.sort(list, function(a: Generation, b: Generation): boolean
+				return a.name < b.name or (a.name == b.name and a.id < b.id)
+			end)
+			orderedAt, orderedRuntimes = revision, table.freeze(list)
+		end
+		return orderedRuntimes
+	end
+
+	return table.freeze({
+		ordered = ordered,
+		running = running,
+		start = start,
+		packages = packages,
+		installed = installed,
+		reload = reload,
+		reloadAll = reloadAll,
+		refresh = refresh,
+		retry = retry,
+		stale = stale,
+		reloading = reloading,
+		syncPanels = syncPanels,
+		phase = generations.phase,
+	})
+end
+
+return table.freeze(PluginLifecycle)

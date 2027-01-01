@@ -1,0 +1,140 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Commands = require("@studio-internal/shell/Commands")
+local Preferences = require("@studio-internal/features/preferences/Preferences")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+
+local Result = Runtime.Result
+local function unavailable(): Runtime.Err<SettingsHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+
+local function stored(studio: { [string]: unknown }): SettingsHost.State
+	return {
+		studio = studio,
+		client = {},
+		studioDefaults = {},
+		clientDefaults = {},
+		project = {
+			name = "Harbor", path = "/projects/harbor", writable = true,
+			sources = {}, instances = 0, dirty = false,
+		},
+		multiplayer = { game = false, file = "", written = false, places = {}, profiles = {} },
+		vr = { mode = "off", file = "", runtime = { found = false } },
+		application = {
+			file = "", written = false, suggestedId = "harbor",
+			localProfile = false, localStorage = false, verboseLog = false, rememberWindow = true, trusted = true,
+			capabilities = {}, allowedHosts = {}, fileQuota = 1024,
+		},
+		runtime = { kind = "broken", problem = "not read in this spec" },
+		rendering = { passes = {}, overrides = {}, builtins = {} },
+		gameSettings = {},
+		packages = { packages = {}, available = {} },
+		stats = { scripts = 0, shapes = 0, groups = 0, lights = 0, sounds = 0, guis = 0, places = 1 },
+		about = { studio = "0", engine = "0", project = "Harbor", projectPath = "/projects/harbor" },
+	}
+end
+
+local refuseWrites = false
+local writes: { SettingsHost.Edit } = {}
+local host: SettingsHost.Client = table.freeze({
+	state = function(): Runtime.Result<SettingsHost.State, SettingsHost.Failure>
+		return Result.ok(stored({ ["editor.grid"] = false }))
+	end,
+	descriptors = function(): Runtime.Result<{ SettingsHost.Descriptor }, SettingsHost.Failure>
+		return Result.ok({
+			{
+				scope = "studio",
+				key = { kind = "boolean", name = "editor.grid" },
+				stored = { kind = "boolean", default = true },
+			},
+		})
+	end,
+	write = function(edit: SettingsHost.Edit): Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>
+		if refuseWrites then
+			return Result.err({ kind = "Rejected", code = "failed", message = "the disk is full", details = nil })
+		end
+		table.insert(writes, edit)
+		local values: { [string]: unknown } = {}
+		if edit.kind == "boolean" then
+			values[edit.key] = edit.value
+		end
+		return Result.ok({ scope = "studio", values = values })
+	end,
+	openLogs = unavailable,
+	setProject = unavailable,
+	setApplication = unavailable,
+	setCapabilities = unavailable,
+	setTrusted = unavailable,
+	setRuntime = unavailable,
+	setSetting = unavailable,
+	chooseIcon = unavailable,
+	iconChosen = unavailable,
+	setServerProfiles = unavailable,
+	setVr = unavailable,
+	shader = unavailable,
+	package = unavailable,
+	telemetry = unavailable,
+	revealReports = unavailable,
+	command = unavailable,
+	resetTelemetry = unavailable,
+})
+
+local coordinator = Invalidate.coordinator()
+local function nothing() end
+local function ignore(_: unknown) end
+local preferences = Preferences.layer.build({
+	host = host,
+	commands = Commands.registry(),
+	regions = {
+		shell = coordinator.region("shell"),
+		settings = coordinator.region("settings"),
+		output = coordinator.region("output"),
+	},
+	shell = {
+		touchDocument = nothing,
+		commands = { rebind = nothing },
+		console = { restoreProblems = ignore },
+		editor = { redraw = nothing },
+		layout = { restore = ignore, restoreSaved = ignore },
+		output = { applyLimit = nothing },
+		profiler = { restore = ignore },
+		search = { restore = ignore },
+		tools = { restore = ignore },
+		viewport = { restore = ignore },
+		terrain = { restore = ignore },
+		relocalize = nothing,
+		repaint = nothing,
+	},
+}, Runtime.Scope.new("preferences spec")).service
+
+local state = preferences.state
+assert(state.get().scriptFontSize == PreferencesState.SCRIPT_FONT_SIZE, "the editor's text starts at Preferences' own size")
+assert(state.get().grid == true, "the grid shows until the settings are read")
+
+local seeded = preferences.seed()
+assert(seeded.ok, "seeding reads the stored settings")
+assert(state.get().grid == false, "a stored setting applies")
+assert(state.get().settings ~= nil)
+coordinator.flush()
+
+preferences.setGrid(true)
+assert(state.get().grid == true)
+assert(#writes == 1 and writes[1].kind == "boolean" and writes[1].key == "editor.grid" and writes[1].value == true)
+assert(coordinator.flush() >= 1, "the change redraws what shows it")
+
+refuseWrites = true
+preferences.setGrid(false)
+assert(state.get().grid == false, "the view follows even when the write is refused")
+assert(state.get().settingsProblem == "the disk is full", "the refusal is kept")
+
+preferences.adopt(stored({ ["editor.grid"] = true }))
+local now = state.get()
+assert(now.settingsProblem == nil and now.settings and now.settings.studio["editor.grid"] == true)
+preferences.refuse("the host is busy")
+assert(state.get().settingsProblem == "the host is busy")
+
+print("preferences feature: cases passed")

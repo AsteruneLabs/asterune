@@ -1,0 +1,163 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local EditorBuffer = require("@studio-internal/features/editor/EditorBuffer")
+local EditorSessions = require("@studio-internal/features/editor/EditorSessions")
+local EditorCollaborate = require("@studio-internal/features/editor/EditorCollaborate")
+local CollaborateTextHost = require("@studio-internal/host/generated/CollaborateTextHost")
+local Notice = require("@studio-internal/shell/Notice")
+
+local Result = Runtime.Result
+
+type Patch = CollaborateTextHost.Patch
+
+local function apply(text: string, patches: { Patch }): string
+	for _, patch in patches do
+		text = string.sub(text, 1, patch.at) .. patch.inserted .. string.sub(text, patch.at + patch.removed + 1)
+	end
+	return text
+end
+
+local shared = "local a = 1\nlocal b = 2\n"
+local sent: { { Patch } } = {}
+local pending: { Patch } = {}
+local waitingHandler: ((CollaborateTextHost.Script) -> ())? = nil
+
+local live = true
+local function gone(): Runtime.Result<CollaborateTextHost.Patches, CollaborateTextHost.Failure>
+	return Result.err({ kind = "Rejected", code = "failed", message = "not shown as a Collaborate script", details = nil })
+end
+
+local text: CollaborateTextHost.Client = {
+	open = function(_script: number, shown: string)
+		if not live then
+			return Result.ok({ collaborate = false, patches = {} })
+		end
+		return Result.ok({ collaborate = true, patches = { { at = 0, removed = #shown, inserted = shared } } })
+	end,
+	edit = function(_script: number, edits: { Patch }): Runtime.Result<CollaborateTextHost.Patches, CollaborateTextHost.Failure>
+		if not live then
+			return gone()
+		end
+		if #edits > 0 then
+			table.insert(sent, edits)
+			shared = apply(shared, edits)
+		end
+		local patches = pending
+		pending = {}
+		shared = apply(shared, patches)
+		return Result.ok({ collaborate = true, patches = patches })
+	end,
+	undo = function(_script: number, _redo: boolean?): Runtime.Result<CollaborateTextHost.Patches, CollaborateTextHost.Failure>
+		if not live then
+			return gone()
+		end
+		local found = string.find(shared, "b = 20", 1, true)
+		assert(found, "nothing to undo")
+		local patch = { at = found + 4, removed = 1, inserted = "" }
+		shared = apply(shared, { patch })
+		return Result.ok({ collaborate = true, patches = { patch } })
+	end,
+	close = function(_script: number)
+		return Result.ok(Result.unit)
+	end,
+	onWaiting = function(_scope: Runtime.Scope, handler: (CollaborateTextHost.Script) -> ())
+		waitingHandler = handler
+	end,
+}
+
+local said: { string } = {}
+local function say(notice: Notice.Notice)
+	table.insert(said, notice.text)
+end
+
+local scope = Runtime.Scope.new("editor collaborate spec")
+local collaborateChanged: (() -> ())? = nil
+local service = EditorCollaborate.create(say, text, function(_scope: Runtime.Scope, handler: () -> ())
+	collaborateChanged = handler
+end, function() end, scope)
+local function changed()
+	local handler = collaborateChanged
+	assert(handler, "the editor hears Collaborate change")
+	handler()
+end
+local session = EditorSessions.create("script-7", 7, "Rules", "ModuleScript", "stale", false, nil, EditorBuffer.defaultOptions(), "astra")
+local buffer = session.buffer
+
+service.attach(session)
+assert(service.isCollaborate("script-7"), "a Collaborate script")
+assert(EditorBuffer.text(buffer) == "local a = 1\nlocal b = 2\n", "the editor shows the shared text")
+
+EditorBuffer.placeCaret(buffer, 2, 12)
+assert(EditorBuffer.type(buffer, "0"))
+service.tick()
+assert(#sent == 1 and #sent[1] == 1, "one patch sent")
+assert(sent[1][1].at == 23 and sent[1][1].removed == 0 and sent[1][1].inserted == "0", "the insertion, where it was typed")
+assert(not EditorBuffer.isDirty(buffer), "a Collaborate script is never unsaved")
+
+pending = { { at = 5, removed = 0, inserted = "x" } }
+local handler = waitingHandler
+assert(handler, "the host can say something waits")
+handler({ script = 7 })
+service.tick()
+assert(EditorBuffer.text(buffer) == "localx a = 1\nlocal b = 20\n", EditorBuffer.text(buffer))
+local caret = EditorBuffer.primary(buffer)
+assert(caret.line == 2 and caret.col == 13, `the caret stays: {caret.line}:{caret.col}`)
+assert(#sent == 1, "nothing sent back for their typing")
+
+pending = { { at = 13, removed = 0, inserted = "  " } }
+handler({ script = 7 })
+service.tick()
+assert(EditorBuffer.text(buffer) == "localx a = 1\n  local b = 20\n", EditorBuffer.text(buffer))
+caret = EditorBuffer.primary(buffer)
+assert(caret.line == 2 and caret.col == 15, `the caret moves with its line: {caret.line}:{caret.col}`)
+
+assert(service.undo(session, false))
+assert(EditorBuffer.text(buffer) == "localx a = 1\n  local b = 2\n", EditorBuffer.text(buffer))
+service.tick()
+assert(#sent == 1, "an undo is not sent again as typing")
+
+local diff = EditorBuffer.diff("é", "è")
+assert(#diff == 1 and diff[1].at == 0 and diff[1].removed == 2 and diff[1].inserted == "è", "a whole character")
+
+service.detach(session)
+assert(not service.isCollaborate("script-7"))
+assert(#said == 0, table.concat(said, "\n"))
+
+shared = "local a = 1\n"
+local idle = EditorSessions.create("script-8", 8, "Idle", "ModuleScript", "", false, nil, EditorBuffer.defaultOptions(), "astra")
+service.attach(idle)
+assert(service.isCollaborate("script-8"))
+live = false
+changed()
+assert(not service.isCollaborate("script-8"), "no longer a Collaborate script")
+assert(not EditorBuffer.isDirty(idle.buffer), "its text is the place's")
+assert(EditorBuffer.type(idle.buffer, "x"))
+assert(EditorBuffer.isDirty(idle.buffer), "typing now is unsaved")
+assert(not service.undo(idle, false), "undo is the editor's own")
+assert(#said == 0, table.concat(said, "\n"))
+service.detach(idle)
+
+local dirty = EditorSessions.create("script-9", 9, "Dirty", "ModuleScript", "local a = 1\nlocal b = 2\n", false, nil, EditorBuffer.defaultOptions(), "astra")
+service.attach(dirty)
+assert(not service.isCollaborate("script-9"))
+EditorBuffer.placeCaret(dirty.buffer, 2, 12)
+assert(EditorBuffer.type(dirty.buffer, "0"))
+assert(EditorBuffer.isDirty(dirty.buffer))
+shared = "-- theirs\nlocal a = 1\nlocal b = 2\n"
+sent = {}
+live = true
+changed()
+assert(service.isCollaborate("script-9"))
+assert(EditorBuffer.text(dirty.buffer) == "-- theirs\nlocal a = 1\nlocal b = 20\n", EditorBuffer.text(dirty.buffer))
+assert(shared == EditorBuffer.text(dirty.buffer), shared)
+assert(#sent == 1 and sent[1][1].inserted == "0", "the typing went out")
+assert(not EditorBuffer.isDirty(dirty.buffer))
+
+local a = EditorCollaborate.rebase("x = 1\n", "x = 2\n", "x = 3\n")
+assert(apply("x = 3\n", a) == "x = 2\n")
+local b = EditorCollaborate.rebase("a\nb\nc\n", "a\nb\nc!\n", "A\nb\nc\n")
+assert(apply("A\nb\nc\n", b) == "A\nb\nc!\n")
+assert(#said == 0, table.concat(said, "\n"))
+scope:close()
+print("editor collaborate feature: cases passed")

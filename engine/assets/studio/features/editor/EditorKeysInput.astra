@@ -1,0 +1,143 @@
+--!strict
+
+local EditorBuffer = require("./EditorBuffer")
+local EditorSessions = require("./EditorSessions")
+local EditorInput = require("./EditorInput")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorCompletion = require("./EditorCompletion")
+local EditorSignature = require("./EditorSignature")
+local EditorFind = require("./EditorFind")
+local EditorRename = require("./EditorRename")
+local EditorBreakpoints = require("./EditorBreakpoints")
+local EditorCommands = require("./EditorCommands")
+local EditorActions = require("./EditorActions")
+local EditorNavigationRequests = require("./EditorNavigationRequests")
+
+type Session = EditorSessions.Session
+
+local EditorKeysInput = {}
+
+export type Service = {
+	read onKey: (EditorInput.KeyEvent) -> boolean,
+}
+
+function EditorKeysInput.create(
+	shell: EditorPorts.Shell,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	actions: EditorActions.Service,
+	completion: EditorCompletion.Service,
+	signature: EditorSignature.Service,
+	find: EditorFind.Service,
+	breakpoints: EditorBreakpoints.Service,
+	rename: EditorRename.Service,
+	navigation: EditorNavigationRequests.Service,
+	commands: EditorCommands.Registry
+): Service
+	local current = viewport.current
+	local edited = focus.edited
+	local writable = actions.writable
+	local complete = completion.open
+	local filterCompletion = completion.filter
+
+	local AUTO_COMPLETE_AFTER = { ["."] = true, [":"] = true }
+
+	local function typed(session: Session, text: string)
+		if not writable(session) then
+			return
+		end
+		EditorBuffer.type(session.buffer, text)
+		edited(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local line = session.buffer.lines[caret.line]
+		local wasOpen = completion.card() ~= nil
+		if completion.card() then
+			filterCompletion()
+		end
+		local suggest = not (shell.preferences().editorSettings.autoComplete == false)
+		if completion.card() or not suggest then
+		elseif AUTO_COMPLETE_AFTER[text] then
+			complete(true)
+		elseif wasOpen and #text == 1 and EditorBuffer.isWordByte(string.byte(text)) then
+			complete(true)
+		elseif wasOpen then
+		elseif #text == 1 and EditorBuffer.isWordByte(string.byte(text)) then
+			local from = EditorBuffer.wordAt(session.buffer, caret.line, caret.col - 1)
+			if from and caret.col - from == 1 and not string.match(text, "%d") then
+				complete(true)
+			end
+		elseif text == '"' or text == "'" then
+			local before = string.sub(line, 1, caret.col - 2)
+			if string.find(before, "[%w_]%($") or string.find(before, "[%w_]%(%s*$") then
+				complete(true)
+			end
+		end
+		if text == "(" or text == "," then
+			signature.show(true)
+		elseif text == ")" then
+			signature.clear()
+		elseif signature.card() then
+			signature.showSoon()
+		end
+	end
+
+	local function onKey(event: EditorInput.KeyEvent): boolean
+		if event.consumed and focus.claimed(event.key) then
+			event = {
+				key = event.key,
+				text = event.text,
+				ctrl = event.ctrl,
+				alt = event.alt,
+				shift = event.shift,
+				meta = event.meta,
+				consumed = false,
+			}
+		end
+		local session = current()
+		if not session then
+			return false
+		end
+		if find.isOpen() and not focus.hasFocus() and find.fieldActive() then
+			if event.key == "Escape" then
+				commands.run("findClose", "shortcut")
+				return true
+			elseif event.key == "F3" then
+				commands.run(if event.shift then "findPrevious" else "findNext", "shortcut")
+				return true
+			end
+		end
+		if not focus.focused() then
+			return false
+		end
+		if breakpoints.card() then
+			if event.key == "Escape" then
+				commands.run("cancelBreakpoint", "shortcut")
+				return true
+			end
+			return event.consumed == true
+		end
+		local renameCard = rename.card()
+		if renameCard then
+			if event.key == "Escape" then
+				return commands.runFor(session, "renameCancel", "shortcut")
+			end
+			if renameCard.preview and not event.consumed and (event.key == "Enter" or event.key == "NumpadEnter") then
+				return commands.runFor(session, "renameConfirm", "shortcut")
+			end
+			return event.consumed == true
+		end
+		if event.consumed then
+			return false
+		end
+		return completion.key(event) or signature.key(event) or navigation.key(event)
+			or EditorInput.dispatch(event, session, commands.run, typed)
+	end
+
+	return table.freeze({
+		onKey = onKey,
+	})
+end
+
+return table.freeze(EditorKeysInput)

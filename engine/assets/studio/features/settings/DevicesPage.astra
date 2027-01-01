@@ -1,0 +1,505 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local DevicesHost = require("@studio-internal/host/generated/DevicesHost")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("@studio-internal/features/devices/DevicesLooks")
+local Kit = require("./SettingsKit")
+local Specs = require("./SettingsSpecs")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local DevicesPage = {}
+
+DevicesPage.PAGE = {
+	id = "devices",
+	desktop = true,
+	label = UI.mark("settings.devices.devices"),
+	icon = "devices",
+	group = "connect",
+	window = "studio",
+	tint = UI.classTint.network,
+	caption = UI.mark("settings.devices.caption"),
+}
+
+local DIGIT_W = 46
+local DIGIT_H = 58
+
+local function model(context: Specs.Context): Specs.DeviceModel
+	return context.devices.model
+end
+
+local function act(context: Specs.Context): Specs.DeviceActions
+	return context.devices.act
+end
+
+local function reach(now: DevicesHost.State): (string, string, UI.BadgeTone)
+	local listening = now.listening
+	local network = listening ~= nil and listening.network == true
+	local where: string
+	if now.problem then
+		where = now.problem
+	elseif listening == nil then
+		where = tr("settings.devices.starting_listen")
+	elseif network then
+		local first = listening.addresses[1]
+		where = if first
+			then tr("settings.devices.studio_available_address_port_via_usb_emulators", {
+				address = first,
+				port = listening.port,
+			})
+			else tr("settings.devices.listening_port_port_network_devices_usb_devices", { port = listening.port })
+	else
+		where = tr("settings.devices.listening_port_port_usb_devices_emulators", { port = listening.port })
+	end
+	if now.problem then
+		return where, tr("settings.devices.not_listening"), "error"
+	elseif network then
+		return where, tr("settings.devices.wi_fi_enabled"), "success"
+	end
+	return where, tr("common.labels.usb"), "neutral"
+end
+
+function DevicesPage.describe(context: Specs.Context): Specs.Summary
+	local now = model(context).state
+	if not now then return {} end
+	local devices = act(context)
+	local where, status, tone = reach(now)
+	local summary: Specs.Summary = {
+		caption = where,
+		status = status,
+		statusTone = tone,
+		actions = {
+			if now.pairing
+				then { name = "DevicesPairing", label = tr("settings.devices.pairing_label"), disabled = true, run = function() end }
+				else { name = "DevicesPair", label = tr("common.labels.pair_device"), kind = "primary", run = devices.pair },
+		},
+	}
+	if now.pairing then
+		summary.badge, summary.badgeTone = tr("settings.devices.pairing"), "brand"
+		return summary
+	end
+	local on = 0
+	for _, view in now.devices or {} do
+		if view.connected then
+			on += 1
+		end
+	end
+	if on > 0 then
+		summary.badge, summary.badgeTone = tr("settings.devices.count_enabled", { count = on }), "success"
+	end
+	return summary
+end
+
+local function usbState(usb: DevicesHost.AdbDevice): (string, string?)
+	if usb.busy then
+		return usb.busy, "accent"
+	elseif usb.problem then
+		return usb.problem, "danger"
+	elseif usb.state == "unauthorized" then
+		return tr("settings.devices.waiting_usb_debugging_approval"), "warning"
+	elseif usb.state ~= "device" then
+		return usb.state, nil
+	elseif usb.bridge == false then
+		return tr("settings.devices.asterune_bridge_not_installed"), nil
+	elseif usb.reversed then
+		return tr("settings.devices.ready_open_asterune_bridge_device"), "success"
+	end
+	return tr("settings.devices.connected_adb"), nil
+end
+
+local function pairingCard(context: Specs.Context): Astrux.Element
+	local now = model(context).state
+	local devices = act(context)
+	local pairing = if now then now.pairing else nil
+	local code: string = (pairing and pairing.code) or "------"
+	local left: number = (pairing and pairing.secondsLeft) or 0
+	local network = now and now.listening and now.listening.network
+	local digits: { Astrux.Element? } = { UI.stack({ gap = 8, align = "center", justify = "center" }) }
+	for index = 1, #code do
+		digits[#digits + 1] = UI.Frame({
+			key = `digit-{index}`,
+			Name = `PairDigit_{index}`,
+			LayoutOrder = index * 2,
+			Size = UDim2.fromOffset(DIGIT_W, DIGIT_H),
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.soft,
+			children = {
+				UI.stroke({ key = "edge", color = t.color.accent, opacity = 0.45, thickness = 1, align = "inside" }),
+				Kit.text({
+					key = "digit",
+					Size = UDim2.fromScale(1, 1),
+					Text = string.sub(code, index, index),
+					TextSize = 30,
+					FontWeight = t.font.semibold,
+					FontMono = true,
+					TextColor = t.color.text,
+					TextXAlignment = Enum.TextXAlignment.Center,
+				}),
+			},
+		})
+		if index == 3 then
+			digits[#digits + 1] = UI.Frame({ key = "split", LayoutOrder = index * 2 + 1, Size = UDim2.fromOffset(10, 1) })
+		end
+	end
+	local function step(order: number, title: string, detail: string): Astrux.Element
+		return UI.Frame({
+			key = `step-{order}`,
+			Name = "PairStep",
+			LayoutOrder = order,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, 58),
+			BackgroundColor = UI.cardColor(),
+			BackgroundTransparency = 0,
+			CornerRadius = UI.cardRadius(),
+			children = {
+				UI.Frame({
+					key = "number",
+					Position = UDim2.fromOffset(12, 11),
+					Size = UDim2.fromOffset(22, 22),
+					BackgroundColor = t.color.accentSoft,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.pill,
+					children = {
+						Kit.text({
+							key = "n",
+							Size = UDim2.fromScale(1, 1),
+							Text = UI.I18n.number(order, 0),
+							TextSize = t.type.micro,
+							FontWeight = t.font.bold,
+							TextColor = t.color.accentText,
+							TextXAlignment = Enum.TextXAlignment.Center,
+						}),
+					},
+				}),
+				Kit.text({
+					key = "title",
+					Position = UDim2.fromOffset(44, 9),
+					Size = UDim2.new(1, -52, 0, 18),
+					Text = title,
+					FontWeight = t.font.semibold,
+					TextColor = t.color.text,
+				}),
+				Kit.text({
+					key = "detail",
+					Position = UDim2.fromOffset(44, 27),
+					Size = UDim2.new(1, -52, 0, 28),
+					Text = detail,
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					TextWrapped = true,
+					TextYAlignment = Enum.TextYAlignment.Top,
+				}),
+			},
+		})
+	end
+	local minutes = math.floor(left / 60)
+	return Kit.card("pairing", 1, {
+		UI.Frame({
+			key = "body",
+			Name = "PairingCard",
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = {
+				UI.stack({ flow = "column", gap = 12, align = "stretch" }),
+				UI.inset({ x = Kit.PAD, top = 16, bottom = 16 }),
+				Kit.text({
+					key = "title",
+					Name = "PairingTitle",
+					LayoutOrder = 1,
+					Size = UDim2.new(1, 0, 0, 20),
+					Text = tr("settings.devices.enter_pairing_code_asterune_bridge"),
+					TextSize = t.type.bodyStrong,
+					FontWeight = t.font.semibold,
+					TextColor = t.color.text,
+					TextXAlignment = Enum.TextXAlignment.Center,
+				}),
+				UI.Frame({ key = "digits", Name = "PairingCode", LayoutOrder = 2, Size = UDim2.new(1, 0, 0, DIGIT_H), children = { digits } }),
+				UI.Frame({
+					key = "timer", LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 20),
+					children = {
+						UI.Frame({
+							key = "inner",
+							AnchorPoint = Vector2.new(0.5, 0),
+							Position = UDim2.fromScale(0.5, 0),
+							Size = UDim2.fromOffset(330, 20),
+							children = {
+								Kit.text({
+									key = "left",
+									Name = "PairingExpires",
+									Size = UDim2.new(1, 0, 0, 12),
+									Text = tr("settings.devices.valid_time_revoked_after_five_failed_attempts", {
+										time = string.format("%d:%02d", minutes, left % 60),
+									}),
+									TextSize = t.type.micro,
+									TextColor = t.color.textSubtle,
+									TextXAlignment = Enum.TextXAlignment.Center,
+								}),
+								UI.Frame({
+									key = "bar", Position = UDim2.fromOffset(0, 16), Size = UDim2.new(1, 0, 0, 3),
+									children = {
+										UI.Progress({ key = "left", state = { kind = "determinate", value = left / 600 }, thickness = 3, tone = "accent" }),
+									},
+								}),
+							},
+						}),
+					},
+				}),
+				UI.Frame({
+					key = "steps", Name = "PairingSteps", LayoutOrder = 4, Size = UDim2.new(1, 0, 0, 58),
+					children = {
+						UI.stack({ gap = 8, align = "center" }),
+						step(
+							1,
+							tr("settings.devices.install_asterune_bridge"),
+							if now and now.bridgeApk
+								then tr("settings.devices.configure_usb_devices_below")
+								else tr("settings.devices.build_node_engine_scripts_build_android_mjs")
+						),
+						step(
+							2,
+							tr("settings.devices.open_asterune_bridge_device"),
+							if network
+								then tr("settings.devices.detects_studio_instances_over_network_usb_emulator")
+								else tr("settings.devices.usb_emulator_access_enabled_enable_local_network")
+						),
+						step(3, tr("settings.devices.type_code"), tr("settings.devices.pairing_persists_device_approval_required_only_once")),
+					},
+				}),
+				UI.Frame({
+					key = "buttons", LayoutOrder = 5, Size = UDim2.new(1, 0, 0, 30),
+					children = {
+						UI.stack({ gap = 8, align = "center", justify = "center" }),
+						Kit.button("PairingFresh", { label = tr("settings.devices.new_code"), run = devices.pair }, 1),
+						Kit.button("PairingCancel", { label = tr("common.labels.done"), run = devices.cancelPairing }, 2),
+					},
+				}),
+			},
+		}),
+	}, { Name = "Card_pairing" })
+end
+
+function DevicesPage.sections(context: Specs.Context): { Specs.Section }
+	local m = model(context)
+	local devices = act(context)
+	local now = m.state
+	if not now then return {} end
+	local list = now.devices or {}
+	local adb = now.adb
+	local listening = now.listening
+	local network = listening ~= nil and listening.network == true
+	local about = context.settings.about
+	local connected = 0
+	for _, view in list do
+		if view.connected then
+			connected += 1
+		end
+	end
+
+	local sections: { Specs.Section } = {}
+
+	if now.pairing then
+		sections[#sections + 1] = {
+			id = "pairing",
+			title = tr("settings.devices.pairing"),
+			render = pairingCard,
+		}
+	end
+
+	local deviceRows: { Specs.Spec } = {}
+	for _, view in list do
+		local info = view.info
+		local status = Looks.status(view)
+		local via = if view.connected then Looks.viaLabel(view.via) else nil
+		local battery = view.stats and view.stats.battery
+		local parts = { Looks.subtitle(info) }
+		if via then
+			table.insert(parts, via)
+		end
+		if type(battery) == "number" then
+			table.insert(parts, tr("settings.devices.share_battery", { share = battery / 100 }))
+		end
+		local resolution = Looks.resolution(info)
+		if resolution then
+			table.insert(parts, resolution)
+		end
+		local id = view.id
+		local name = info.name or tr("common.labels.device")
+		local actions = {}
+		if view.connected then
+			table.insert(actions, { label = tr("settings.devices.test_device"), run = function()
+				devices.test(id)
+			end })
+		end
+		table.insert(actions, { label = tr("settings.devices.forget"), kind = "danger", run = function()
+			devices.forget(id, name)
+		end })
+		deviceRows[#deviceRows + 1] = {
+			id = `device.{id}`,
+			kind = "action",
+			title = name,
+			hint = table.concat(parts, " · "),
+			icon = Looks.glyph(info),
+			badge = status.label,
+			badgeTone = if status.kind == "running" or status.kind == "online" then "success" elseif status.kind == "busy" then "brand" else nil,
+			actions = actions,
+			keywords = `device phone tablet paired {info.model or ""} {info.os or ""}`,
+		}
+	end
+	local usbRows: { Specs.Spec } = {}
+	for _, usb in adb.devices or {} do
+		local detail, tone = usbState(usb)
+		local ready = usb.state == "device"
+		local explanation = if usb.state == "unauthorized"
+			then tr("settings.devices.usb_authorization_required_tap_allow_device_trust")
+			elseif not ready then tr("settings.devices.device_detected_adb_but_unavailable")
+			elseif usb.bridge == false then tr("settings.devices.installs_asterune_bridge_configures_studio_address_opens")
+			else tr("settings.devices.opens_asterune_bridge_device_pairing_code")
+		local serial = usb.serial
+		usbRows[#usbRows + 1] = {
+			id = `usb.{serial}`,
+			kind = "action",
+			title = if usb.model and usb.model ~= "" then usb.model else serial,
+			hint = tr("settings.devices.detail_explanation", { detail = detail, explanation = explanation }),
+			icon = if usb.emulator then "class/monitor" else "usb",
+			badge = if usb.emulator then tr("common.labels.emulator") else tr("common.labels.usb"),
+			badgeTone = tone,
+			action = {
+				label = if usb.busy then tr("common.labels.working") else tr("settings.agents.set_up"),
+				kind = "primary",
+				disabled = not ready or usb.busy ~= nil,
+				run = function()
+					devices.setUpUsb(serial)
+				end,
+			},
+			keywords = UI.I18n.keywords("settings.devices.usb_adb_emulator_android_set_up_install"),
+		}
+	end
+	local yours: { Specs.Spec } = table.clone(deviceRows)
+	for _, row in usbRows do
+		yours[#yours + 1] = row
+	end
+	sections[#sections + 1] = {
+		id = "devices",
+		title = tr("settings.devices.your_devices"),
+		detail = if #list > 0 then tr("settings.devices.connected_paired_connected", { connected = connected, paired = #list }) else nil,
+		rows = yours,
+		render = if #yours == 0
+			then function(): Astrux.Element
+				return Kit.empty("devices", tr("settings.devices.none_yet"), tr("settings.devices.none_yet_hint"))
+			end
+			else nil,
+		note = if adb.available == false then tr("settings.devices.install_android_platform_tools_adb_detect_usb") else nil,
+	}
+
+	local folder: string? = if about and about.preferences then string.match(about.preferences, "^(.*)[/\\]") else nil
+	sections[#sections + 1] = {
+		id = "connection",
+		title = tr("settings.devices.connection"),
+		rows = {
+			{
+				id = "devices.network",
+				kind = "switch",
+				title = tr("settings.devices.reachable_local_network"),
+				hint = tr("settings.devices.listens_all_network_interfaces_enables_local_discovery"),
+				icon = "wifi",
+				keywords = UI.I18n.keywords("settings.devices.wifi_lan_network_discovery_beacon"),
+				value = network,
+				default = false,
+				write = function(value: unknown)
+					devices.setNetwork(value == true)
+				end,
+			},
+			{
+				id = "devices.bridgeApk",
+				kind = if now.bridgeApk then "action" else "fact",
+				title = tr("settings.devices.asterune_bridge_android"),
+				hint = if now.bridgeApk
+					then now.bridgeApk
+					else tr("settings.devices.bridge_not_built_run_node_engine_scripts"),
+				icon = "class/rocket",
+				detail = if now.bridgeApk then nil else tr("settings.devices.not_built"),
+				action = if now.bridgeApk
+					then { label = tr("settings.devices.show_apk"), run = function()
+						context.act.reveal(now.bridgeApk)
+					end }
+					else nil,
+				keywords = UI.I18n.keywords("settings.devices.apk_android_app_install"),
+			},
+			{
+				id = "devices.files",
+				kind = "action",
+				title = tr("settings.devices.pairings_screenshots"),
+				hint = tr("settings.devices.stored_bridge_beside_studio_settings_pairings_json"),
+				icon = "folder",
+				action = {
+					label = tr("settings.devices.show_folder"),
+					disabled = folder == nil,
+					run = function()
+						if folder then
+							context.act.reveal(`{folder}/bridge`)
+						end
+					end,
+				},
+				keywords = UI.I18n.keywords("settings.devices.pairings_screenshots_folder"),
+			},
+		},
+	}
+
+	sections[#sections + 1] = {
+		id = "running",
+		title = tr("settings.devices.playing_device"),
+		rows = {
+			{
+				id = "devices.orientation",
+				kind = "segmented",
+				title = tr("settings.devices.screen_orientation"),
+				icon = "device-tablet",
+				options = { { id = "landscape", label = tr("common.labels.landscape") }, { id = "portrait", label = tr("common.labels.portrait") } },
+				value = m.orientation or "landscape",
+				default = "landscape",
+				write = function(value: unknown)
+					devices.setOrientation(tostring(value))
+				end,
+				keywords = UI.I18n.keywords("settings.devices.orientation_portrait_landscape_rotate"),
+			},
+			{
+				id = "devices.debug",
+				kind = "switch",
+				title = tr("settings.devices.start_under_debugger"),
+				hint = tr("settings.devices.breakpoints_pause_execution_device_display_current_location"),
+				icon = "class/bug",
+				value = m.debug ~= false,
+				default = true,
+				write = function(value: unknown)
+					devices.setDebug(value == true)
+				end,
+				keywords = UI.I18n.keywords("settings.devices.debug_breakpoints"),
+			},
+		},
+	}
+
+	local connection: Specs.Section? = nil
+	for _, section in sections do
+		if section.id == "connection" then
+			connection = section
+		end
+	end
+	if listening and connection then
+		local address: Specs.Spec = {
+			id = "devices.listening",
+			kind = "fact",
+			title = tr("settings.devices.studio_address"),
+			icon = "class/network",
+			detail = listening.address or tr("settings.devices.port_port", { port = listening.port }),
+			mono = true,
+			copy = true,
+		}
+		if connection.rows then table.insert(connection.rows, 2, address) end
+	end
+	return sections
+end
+
+return DevicesPage

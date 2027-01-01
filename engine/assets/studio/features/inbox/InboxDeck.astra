@@ -1,0 +1,217 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Toast = require("@studio-internal/ui/Toast")
+local Inbox = require("./Inbox")
+local InboxLook = require("./InboxLook")
+
+local InboxDeck = {}
+
+export type Props = {
+	read key: string?,
+	read view: Inbox.View,
+	read anchor: () -> GuiObject?,
+	read ZIndex: number?,
+}
+
+type Measured = { shown: Toast.Shown, layout: Toast.Layout }
+
+type CardProps = {
+	read key: string,
+	read entry: Inbox.Entry,
+	read shown: Toast.Shown,
+	read layout: Toast.Layout,
+	read view: Inbox.View,
+	read lasts: number?,
+	read since: number,
+	read held: boolean,
+	read top: number,
+	read leaving: boolean,
+	read ZIndex: number,
+	read enter: () -> (),
+	read leave: () -> (),
+}
+
+local GAP = 8
+local WIDTH = Toast.WIDTH
+local BELOW = 8
+local MARGIN = 12
+local TUCKED = -(BELOW + 24)
+
+local Card = Astrux.component<<CardProps>>("InboxDeck.Card", function(self)
+	local plate = Astrux.ref<<Frame>>()
+	local first = true
+	self.watch(function(props: CardProps): number
+		return if props.leaving then math.huge else props.top
+	end, function(top)
+		if top == math.huge then
+			UI.Motion.to(plate.current, { Position = UDim2.new(1, 0, 0, TUCKED), Opacity = 0 }, UI.Motion.preset.exit)
+		elseif first then
+			UI.Motion.from(
+				plate.current,
+				{ Position = UDim2.new(1, 0, 0, TUCKED), Opacity = 0 },
+				{ Position = UDim2.new(1, 0, 0, top), Opacity = 1 },
+				UI.Motion.preset.slideIn
+			)
+		else
+			UI.Motion.to(plate.current, { Position = UDim2.new(1, 0, 0, top), Opacity = 1 }, UI.Motion.preset.responsive)
+		end
+		first = false
+	end)
+
+	return function(props: CardProps)
+		local entry = props.entry
+		local view = props.view
+		local key = entry.key
+		local own = InboxLook.offered(entry)
+		return UI.Frame({
+			Name = "ToastHolder",
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, 0, 0, TUCKED),
+			Size = UDim2.fromOffset(props.layout.width, props.layout.height),
+			ZIndex = props.ZIndex,
+			CatchesPointer = false,
+			[Astrux.Ref] = plate,
+			children = {
+				Toast.Toast({
+					key = "toast",
+					shown = props.shown,
+					layout = props.layout,
+					lasts = props.lasts,
+					since = props.since,
+					held = props.held,
+					controller = {
+						dismiss = function()
+							view.dismissToast(key)
+						end,
+						open = function()
+							view.run({ kind = "open", key = key })
+						end,
+						offer = function(index: number)
+							local action = own[index]
+							if action then
+								view.act(key, action)
+							else
+								view.run({ kind = "open", key = key })
+							end
+						end,
+					},
+					ZIndex = props.ZIndex,
+					enter = props.enter,
+					leave = props.leave,
+				}),
+			},
+		})
+	end
+end)
+
+InboxDeck.InboxDeck = Astrux.component<<Props>>("InboxDeck", function(self)
+	local root = Astrux.ref<<GuiObject>>()
+	local hovered, part = UI.hoverTracking(self)
+	local revision = self.state(0)
+	local placed = self.state({ right = MARGIN, top = 44 + BELOW, room = WIDTH })
+	local measured: { [Inbox.Entry]: Measured } = {}
+	setmetatable(measured, { __mode = "k" })
+	local measuredAt = 0
+	self.watch(function(props: Props)
+		return props.view
+	end, function(view, scope)
+		view.listen(scope, function()
+			revision.set(revision.get() + 1)
+		end)
+		scope:add(function()
+			view.holdAll(false)
+		end)
+	end)
+
+	self.afterDraw(function()
+		local props = self.props()
+		props.view.holdAll(hovered())
+		local frame = root.current
+		local parent = if frame then frame.Parent else nil
+		local button = props.anchor()
+		if not (parent and parent:IsA("GuiObject") and button) then
+			return
+		end
+		local edge = button.AbsolutePosition.X + button.AbsoluteSize.X
+		local right = math.floor(parent.AbsolutePosition.X + parent.AbsoluteSize.X - edge)
+		local top = math.floor(button.AbsolutePosition.Y + button.AbsoluteSize.Y - parent.AbsolutePosition.Y + BELOW)
+		local room = math.floor(edge - parent.AbsolutePosition.X - MARGIN)
+		local now = placed.get()
+		if now.right ~= right or now.top ~= top or now.room ~= room then
+			placed.set({ right = right, top = top, room = room })
+		end
+	end)
+
+	return function(props: Props)
+		local view = props.view
+		local at = placed.get()
+		local width = math.max(240, math.min(WIDTH, at.room))
+		local held = hovered()
+		if width ~= measuredAt then
+			measuredAt = width
+			table.clear(measured)
+		end
+		local deck = view.deck()
+		local tops: { [string]: number } = {}
+		local cards: { [string]: Measured } = {}
+		local below = 0
+		for index = #deck, 1, -1 do
+			local toast = deck[index]
+			local entry = view.find(toast.key)
+			if entry then
+				local card = measured[entry]
+				if card == nil then
+					local shown = InboxLook.toast(entry)
+					card = { shown = shown, layout = Toast.layout(shown, width) }
+					measured[entry] = card
+				end
+				cards[toast.key] = card
+				if toast.leaving == nil then
+					tops[toast.key] = below
+					below += card.layout.height + GAP
+				end
+			end
+		end
+		local children: { Astrux.Element } = {}
+		for index, toast in deck do
+			local entry = view.find(toast.key)
+			local card = cards[toast.key]
+			if entry and card then
+				local leaving = toast.leaving ~= nil
+				local key = "toast-" .. toast.key
+				local enter, leave = part(key)
+				children[#children + 1] = Card({
+					key = key,
+					entry = entry,
+					shown = card.shown,
+					layout = card.layout,
+					view = view,
+					lasts = toast.lasts,
+					since = toast.at,
+					held = held,
+					top = tops[toast.key] or 0,
+					leaving = leaving,
+					ZIndex = if leaving then 5 else 10 + index,
+					enter = enter,
+					leave = leave,
+				})
+			end
+		end
+		return UI.Frame({
+			Name = "ToastDeck",
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -at.right, 0, at.top),
+			ZIndex = props.ZIndex,
+			Size = UDim2.fromOffset(width, math.max(0, below - GAP)),
+			[Astrux.Ref] = root,
+			Layout = Enum.Layout.Free,
+			CatchesPointer = false,
+			Visible = #children > 0,
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(InboxDeck)

@@ -1,0 +1,153 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local HomeCommands = require("./HomeCommands")
+local HomeError = require("./HomeError")
+local HomeNotices = require("./HomeNotices")
+local HomeSetupEffects = require("./HomeSetupEffects")
+local HomeState = require("./HomeState")
+local UI = require("@studio-internal/ui/StudioUI")
+
+export type Requires = {
+	read host: HomeHost.Client,
+	read state: HomeState.Slice,
+	read commands: Commands.Registry,
+	read notices: HomeNotices.Service,
+	read adopt: (HomeHost.State) -> (),
+	read relocalize: () -> (),
+}
+
+export type Service = {
+	read begin: (HomeHost.State) -> (),
+	read isOpen: () -> boolean,
+}
+
+local HomeSetup = {}
+local Result = Runtime.Result
+
+local STEPS: { HomeState.SetupStep } = { "welcome", "workflow", "privacy" }
+HomeSetup.STEPS = table.freeze(STEPS)
+
+local couldNotSave = HomeError.host(I18n.mark("home.setup.could_not_save"))
+
+local function decodeEdit(target: unknown): Runtime.Result<HomeHost.SetupEdit, Runtime.Unit>
+	return HomeHost.schema.SetupEdit.decode(target, "edit")
+		|> Result.mapError(function(_: unknown): Runtime.Unit
+			return Runtime.unit
+		end)
+end
+
+local function decodeStep(target: unknown): Runtime.Result<HomeState.SetupStep, Runtime.Unit>
+	for _, step in STEPS do
+		if target == step then
+			return Result.ok(step)
+		end
+	end
+	return Result.err(Runtime.unit)
+end
+
+function HomeSetup.index(step: HomeState.SetupStep): number
+	return table.find(HomeSetup.STEPS, step) or 1
+end
+
+HomeSetup.layer = Runtime.Layer.make("home.setup", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state, host = deps.state, deps.host
+
+	local function step(): HomeState.SetupStep?
+		local setup = state.reader.get().setup
+		return if setup.kind == "open" then setup.step else nil
+	end
+
+	local function show(next: HomeState.SetupStep)
+		HomeSetupEffects.prepare()
+		state.setSetup(table.freeze({ kind = "open", step = next }))
+	end
+
+	local function move(by: number)
+		local current = step()
+		if not current then
+			return
+		end
+		local target = HomeSetup.STEPS[HomeSetup.index(current) + by]
+		if target then
+			show(target)
+		end
+	end
+
+	local function choose(edit: HomeHost.SetupEdit)
+		local answer = host.setPreference(edit) |> Result.mapError(couldNotSave)
+		if not answer.ok then
+			deps.notices.failure(answer.error)
+			return
+		end
+		if edit.key == "language" then
+			deps.relocalize()
+		end
+		deps.adopt(answer.value)
+	end
+
+	local function close(celebrate: boolean)
+		local at = step()
+		if not at then
+			return
+		end
+		local answer = host.finishSetup() |> Result.mapError(couldNotSave)
+		if not answer.ok then
+			deps.notices.failure(answer.error)
+		else
+			deps.adopt(answer.value)
+		end
+		if not celebrate or UI.Motion.isReduced() then
+			state.setSetup(table.freeze({ kind = "closed" }))
+			return
+		end
+		local finale: HomeState.Setup = table.freeze({ kind = "celebrating", step = at })
+		state.setSetup(finale)
+		scope:delay(HomeSetupEffects.FINALE, function()
+			if state.reader.get().setup == finale then
+				state.setSetup(table.freeze({ kind = "closed" }))
+			end
+		end)
+	end
+
+	local register = HomeCommands.inScope(scope, deps.commands, state.reader)
+	register("home.setup.open", I18n.mark("home.setup.title"), Commands.nothing, function()
+		show("welcome")
+	end)
+	register("home.setup.next", I18n.mark("home.setup.next"), Commands.nothing, function()
+		move(1)
+	end)
+	register("home.setup.back", I18n.mark("home.setup.back"), Commands.nothing, function()
+		move(-1)
+	end)
+	register("home.setup.go", I18n.mark("home.setup.title"), decodeStep, function(target: HomeState.SetupStep)
+		if step() then
+			show(target)
+		end
+	end)
+	register("home.setup.choose", I18n.mark("home.setup.title"), decodeEdit, choose)
+	register("home.setup.finish", I18n.mark("home.setup.finish"), Commands.nothing, function()
+		close(true)
+	end)
+	register("home.setup.skip", I18n.mark("home.setup.skip"), Commands.nothing, function()
+		close(false)
+	end)
+
+	return {
+		service = table.freeze({
+			begin = function(data: HomeHost.State)
+				if data.setup.needed then
+					show("welcome")
+				end
+			end,
+			isOpen = function(): boolean
+				return step() ~= nil
+			end,
+		}),
+	}
+end)
+
+return table.freeze(HomeSetup)

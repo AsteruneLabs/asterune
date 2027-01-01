@@ -1,0 +1,290 @@
+--!strict
+
+local Document = require("@studio-internal/shell/Document")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local StudioRibbon = require("@studio-internal/catalogs/ribbon/StudioRibbon")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Subject = require("@studio-internal/shell/Subject")
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+local Plugin = require("@studio-internal/features/plugin/Plugin")
+local SelectionMenus = require("./SelectionMenus")
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+
+local ComponentMenuCommands = require("./ComponentMenuCommands")
+local SelectionMenuCommands = require("./SelectionMenuCommands")
+local MenuState = require("./MenuState")
+local MenuPopover = require("./MenuPopover")
+local MenuError = require("./MenuError")
+local MenuOperations = require("./MenuOperations")
+local MenuInsert = require("./MenuInsert")
+local tr = StudioUI.tr
+local Menus = {}
+
+export type Shell = {
+	read layer: string,
+	read screen: Instance,
+	read selected: () -> { number },
+	read hasScenes: () -> boolean,
+	read canPaste: () -> boolean,
+	read componentFocused: (number, string) -> boolean,
+	read openDialog: (Dialogs.Name) -> (),
+	read openImport: () -> (),
+	read insertEntry: (InsertCatalog.Entry) -> (),
+	read codeChosen: () -> boolean,
+	read dropToFloor: () -> (),
+	read resetRotation: () -> (),
+	read snapToGrid: () -> (),
+	read edit: (Document.Command) -> (),
+	read say: (OutputHost.Message) -> (),
+	read contextItems: ("explorer" | "viewport", Plugin.HitTarget?) -> { MenuEntry.Entry },
+	read subjectRows: (subject: string) -> { MenuEntry.Entry },
+	read hitAt: (number, number) -> Plugin.HitTarget?,
+	read openScene: (string) -> (),
+	read unlink: () -> (),
+	read openSelected: () -> (),
+	read selectChildren: () -> (),
+	read selectComponent: (number, string) -> (),
+	read select: ({ number }) -> (),
+	read ribbonContext: () -> StudioRibbon.Context,
+	read collaborateRows: ((surface: "viewport" | "explorer", ids: { number }, hit: boolean) -> { MenuEntry.Entry })?,
+	read peopleAt: ((x: number, y: number) -> { number }?)?,
+	read openPeopleMenu: ((ids: { number }, at: Vector2) -> ())?,
+}
+
+export type Requires = {
+	read shell: Shell,
+	read pickers: Pickers.Service,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read document: MenuOperations.Document,
+	read project: MenuOperations.Project,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read lastAnchor: () -> (Instance?, Vector2?),
+	read close: () -> (),
+	read show: ({ MenuEntry.Entry }, Instance?, Vector2?) -> (),
+	read openInsert: (Instance?, Vector2?) -> (),
+	read insertAnchor: () -> Instance?,
+	read openInsertHere: () -> (),
+	read ribbonContext: () -> StudioRibbon.Context,
+	read openRibbonMenu: (string, Instance?) -> (),
+	read openSelectionMenu: (number, Instance) -> (),
+	read openComponentMenu: (number, string, Instance) -> (),
+	read openViewportMenu: (number, number, boolean) -> (),
+}
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell = deps.shell
+	local layer: string = shell.layer
+	local operations = MenuOperations.create(deps.document, deps.project)
+
+	ComponentMenuCommands.register(deps.commands, scope, { focused = shell.componentFocused, edit = shell.edit })
+	local menus = {}
+	local state = MenuState.create(deps.region)
+
+	local popover = MenuPopover.create(layer, deps.commands, state)
+	menus.lastAnchor = popover.lastAnchor
+	menus.close = popover.close
+	menus.show = popover.show
+
+	local insert = MenuInsert.create({
+		layer = layer,
+		screen = shell.screen,
+		selected = shell.selected,
+		insertEntry = shell.insertEntry,
+		pickers = deps.pickers,
+		codeChosen = shell.codeChosen,
+	})
+	menus.openInsert = insert.open
+	menus.insertAnchor = insert.anchor
+	menus.openInsertHere = insert.openHere
+
+	menus.ribbonContext = shell.ribbonContext
+
+	function menus.openRibbonMenu(name: string, anchor: Instance?)
+		menus.show(StudioRibbon.menu(name, shell.ribbonContext()), anchor)
+	end
+
+	local function report<T>(result: Runtime.Result<T, MenuError.Error>)
+		if not result.ok then
+			deps.notify(Notice.make(MenuError.message(result.error), "warning"))
+		end
+	end
+
+	local function compareCoreDefault()
+		local id = shell.selected()[1]
+		if not id then
+			return
+		end
+		local answer = operations.coreDiff(id)
+		if not answer.ok then
+			report(answer)
+			return
+		end
+		local diff = answer.value
+		if not diff then
+			return
+		end
+		local say = shell.say
+		if diff.diff == "" then
+			say({ source = "Core", text = tr("shell.messages.name_engine_default", { name = diff.name }) })
+			return
+		end
+		local heading = tr("shell.messages.name_local_version_compared_engine_default", { name = diff.name })
+		say({ source = "Core", text = `{heading}\n{diff.diff}` })
+		if diff.engineMoved then
+			local moved = tr("shell.messages.engine_name_changed_since_place_created_local", { name = diff.name })
+			say({ source = "Core", severity = "warning", text = `{moved}\n{diff.engineMoved}` })
+		end
+	end
+
+	local function restoreCoreItems(): { MenuEntry.Entry }
+		local items: { MenuEntry.Entry } = {}
+		for _, entry in Document.deletedCoreDefaults() do
+			items[#items + 1] = {
+				id = `restore-{entry.id}`,
+				label = entry.name,
+				icon = "plus",
+				command = SelectionMenuCommands.invocation("restoreCoreDefault", entry.id),
+			}
+		end
+		return items
+	end
+
+	SelectionMenuCommands.register(deps.commands, scope, {
+		selected = shell.selected,
+		canPaste = shell.canPaste,
+		subject = Document.subject,
+		openInsert = function(anchor: MenuState.Anchor)
+			if anchor.kind == "Instance" then
+				menus.openInsert(anchor.anchor, anchor.at)
+			else
+				menus.openInsert(nil, anchor.at)
+			end
+		end,
+		openDialog = shell.openDialog,
+		openImport = shell.openImport,
+		openSelected = shell.openSelected,
+		edit = function(command: Document.Command) report(operations.edit(command)) end,
+		compare = compareCoreDefault,
+		restore = function(id: string) report(operations.edit({ command = "core.restore", id = id })) end,
+		openScene = shell.openScene,
+		unlink = shell.unlink,
+		storeAs = function(how: "folder" | "file") report(operations.storeAs(how)) end,
+		editInContext = function()
+			local id = deps.shell.selected()[1]
+			if id then report(operations.editInContext(id)) end
+		end,
+		finishInContext = function(apply: boolean) report(operations.finishInContext(apply)) end,
+		select = shell.select,
+		dropToFloor = shell.dropToFloor,
+		resetRotation = shell.resetRotation,
+		snapToGrid = shell.snapToGrid,
+		selectChildren = shell.selectChildren,
+		frameSelection = function() DocumentView.frameSelection() end,
+		frameAll = function() DocumentView.frameAll() end,
+	})
+
+	local function selectionContext(hit: boolean?, anchor: MenuState.Anchor): SelectionMenus.Context
+		return {
+			anchor = anchor,
+			selection = #shell.selected(),
+			subject = Document.subject(),
+			canPaste = shell.canPaste(),
+			hit = hit,
+			hasScenes = shell.hasScenes(),
+			restoreItems = restoreCoreItems(),
+		}
+	end
+
+	local function withPlugins(entries: { MenuEntry.Entry }, surface: "explorer" | "viewport", hit: Plugin.HitTarget?): { MenuEntry.Entry }
+		for _, entry in shell.contextItems(surface, hit) do
+			entries[#entries + 1] = entry
+		end
+		return entries
+	end
+
+	local function withCollaborate(entries: { MenuEntry.Entry }, surface: "viewport" | "explorer", hit: boolean): { MenuEntry.Entry }
+		local rows = shell.collaborateRows
+		if not rows then
+			return entries
+		end
+		for _, entry in rows(surface, shell.selected(), hit) do
+			entries[#entries + 1] = entry
+		end
+		return entries
+	end
+
+	local function withSubject(entries: { MenuEntry.Entry }): { MenuEntry.Entry }
+		local chosen = shell.selected()
+		if #chosen ~= 1 then
+			return entries
+		end
+		local list = shell.subjectRows(Subject.instance(chosen[1]))
+		if #list > 0 and #entries > 0 then
+			table.insert(list, MenuEntry.separator("subject-rows"))
+		end
+		for _, entry in entries do
+			table.insert(list, entry)
+		end
+		return list
+	end
+
+	function menus.openSelectionMenu(_id: number, anchor: Instance)
+		menus.show(
+			withPlugins(
+				withCollaborate(withSubject(SelectionMenus.context(selectionContext(nil, { kind = "Instance", anchor = anchor }))), "explorer", true),
+				"explorer"
+			),
+			anchor
+		)
+	end
+
+	function menus.openComponentMenu(owner: number, name: string, anchor: Instance)
+		if not shell.componentFocused(owner, name) then
+			shell.selectComponent(owner, name)
+		end
+		local target: ComponentMenuCommands.Target = table.freeze({ owner = owner, name = name })
+		menus.show(ComponentMenuCommands.entries(deps.commands, target), anchor)
+	end
+
+	function menus.openViewportMenu(x: number, y: number, hit: boolean)
+		local at = Vector2.new(x, y)
+		local peopleAt, openPeople = shell.peopleAt, shell.openPeopleMenu
+		local people = if peopleAt then peopleAt(x, y) else nil
+		if people and openPeople then
+			openPeople(people, at)
+			return
+		end
+		local entries = if hit
+			then withSubject(SelectionMenus.viewport(selectionContext(hit, { kind = "Point", at = at })))
+			else SelectionMenus.viewport(selectionContext(hit, { kind = "Point", at = at }))
+		menus.show(
+			withPlugins(
+				withCollaborate(entries, "viewport", hit),
+				"viewport",
+				shell.hitAt(x, y)
+			),
+			nil,
+			at
+		)
+	end
+
+	scope:add(menus.close)
+	return table.freeze(menus)
+end
+
+Menus.layer = Runtime.Layer.make("menus", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Menus)

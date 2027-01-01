@@ -1,0 +1,689 @@
+--!strict
+
+-- Generated from crates/studio/src/host/rig.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Inspects skeletons, configures retargeting and previews procedural rig controls.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local InstanceId = require("../ids/InstanceId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type InstanceId = InstanceId.InstanceId
+export type Code = "malformed" | "refused" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", refused = "refused", failed = "failed" })
+
+-- Source skeleton used by the retarget profile.
+export type Source =
+	{ read kind: "template", read name: string }
+	| { read kind: "rig", read id: InstanceId }
+
+-- A change to a retarget profile.
+export type Edit =
+	{ read op: "map", read target: string, read source: string }
+	| { read op: "autoMap" }
+	| { read op: "facing", read yaw: number }
+	| { read op: "detectFacing" }
+	| { read op: "fitScale" }
+	| { read op: "set", read scale: number?, read matchRest: boolean?, read translation: boolean? }
+	| { read op: "recapture", read source: Source }
+
+-- Available rigs, the requested rig and built-in source rigs for retargeting.
+export type State = {
+	read rigs: { RigSummary },
+	-- The stock rigs (the character package's `Body`) a profile can retarget from.
+	read templates: { string },
+	-- The rig whose controls are previewed live.
+	read preview: InstanceId?,
+	read rig: RigDetail?,
+}
+
+-- A model in the place that reads as a rig.
+export type RigSummary = {
+	read id: InstanceId,
+	read name: string,
+	read path: string,
+	-- Number of animated joints.
+	read joints: number,
+	-- Retargeting requires at least four recognized humanoid bones.
+	read human: boolean,
+}
+
+-- One rig, in full.
+export type RigDetail = {
+	read id: InstanceId,
+	read name: string,
+	read path: string,
+	-- The part every joint hangs from.
+	read root: string,
+	-- True if the skeleton supports humanoid retargeting.
+	read human: boolean,
+	-- Played by an Animator, or the Character it is.
+	read animated: boolean,
+	read joints: { Joint },
+	read controls: { Control },
+	read profile: Profile?,
+}
+
+-- One joint of a rig, for masks and the Rig pane.
+export type Joint = {
+	-- Zero-based joint index in the rig.
+	read index: number,
+	-- The part it moves (`Right Arm`): the name a clip track uses.
+	read name: string,
+	-- The motor's own name (`Right Shoulder`).
+	read motor: string,
+	read motorId: InstanceId,
+	read part: InstanceId,
+	-- The part it hangs from.
+	read parent: string,
+	-- The joint that places its parent part (none: the rig's root).
+	read up: number?,
+	-- Joint depth relative to the root.
+	read depth: number,
+	-- The human bone it reads as.
+	read bone: string?,
+}
+
+-- A procedural control of the rig.
+export type Control = {
+	read id: InstanceId,
+	read name: string,
+	read class: string,
+	read kind: ControlKind,
+	read enabled: boolean,
+	read weight: number,
+	read priority: number,
+	read smoothTime: number,
+	-- Short description of the control.
+	read detail: string,
+	-- Reason the operation is unavailable.
+	read problem: string?,
+	-- The ball it follows.
+	read target: InstanceId?,
+}
+
+-- Procedural control definition.
+export type ControlKind = "ik" | "lookAt" | "feet" | "spring"
+
+-- A rig's retarget profile: how another rig's joints map onto it.
+export type Profile = {
+	read id: InstanceId,
+	read name: string,
+	read source: SourceRig,
+	-- One per joint of the rig, in its order.
+	read entries: { ProfileEntry },
+	read mapped: number,
+	read unmapped: number,
+	-- Degrees the source turns to face as the rig does.
+	read facingYaw: number,
+	read scale: number,
+	read matchRest: boolean,
+	read translation: boolean,
+}
+
+-- Source rig captured for the retarget profile.
+export type SourceRig = {
+	read name: string,
+	read joints: { SourceJoint },
+	read height: number,
+}
+
+export type SourceJoint = {
+	read name: string,
+	read bone: string?,
+}
+
+-- Retarget settings for a rig joint.
+export type ProfileEntry = {
+	-- The rig's joint (the part it moves).
+	read target: string,
+	read depth: number,
+	read bone: string?,
+	-- The source joint it follows.
+	read source: string?,
+	read sourceBone: string?,
+	read enabled: boolean,
+}
+
+export type Client = {
+	-- Every rig, and the one `id` is inside.
+	read state: (id: InstanceId?) -> Runtime.Result<State, Failure>,
+	-- The rig an instance is inside.
+	read of: (id: InstanceId) -> Runtime.Result<InstanceId?, Failure>,
+	-- Adds a control from a preset: the control.
+	read addControl: (rig: InstanceId, preset: string) -> Runtime.Result<InstanceId, Failure>,
+	-- Turns a control on or off, or changes its weight or order.
+	read setControl: (id: InstanceId, enabled: boolean?, weight: number?, priority: number?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Creates and returns a retarget profile for the rig using `source`.
+	read createProfile: (rig: InstanceId, source: Source) -> Runtime.Result<InstanceId, Failure>,
+	-- Changes a retarget profile, as one undo step.
+	read retarget: (id: InstanceId, edit: Edit) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Previews a rig's controls live, or stops: the rig previewed.
+	read preview: (rig: InstanceId?, on: boolean) -> Runtime.Result<InstanceId?, Failure>,
+	-- Steps the live preview by `dt` seconds.
+	read tick: (dt: number) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Every human bone's name.
+	read bones: () -> Runtime.Result<{ string }, Failure>,
+}
+
+local RigHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeSource: (value: unknown) -> Decoded<Source>
+local decodeEdit: (value: unknown) -> Decoded<Edit>
+local decodeState: (value: unknown) -> Decoded<State>
+local decodeRigSummary: (value: unknown) -> Decoded<RigSummary>
+local decodeRigDetail: (value: unknown) -> Decoded<RigDetail>
+local decodeJoint: (value: unknown) -> Decoded<Joint>
+local decodeControl: (value: unknown) -> Decoded<Control>
+local decodeControlKind: (value: unknown) -> Decoded<ControlKind>
+local decodeProfile: (value: unknown) -> Decoded<Profile>
+local decodeSourceRig: (value: unknown) -> Decoded<SourceRig>
+local decodeSourceJoint: (value: unknown) -> Decoded<SourceJoint>
+local decodeProfileEntry: (value: unknown) -> Decoded<ProfileEntry>
+
+decodeSource = function(value: unknown): Decoded<Source>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "template" then
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		return Result.ok(table.freeze({ kind = "template", name = f_name }))
+	elseif value.kind == "rig" then
+		local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+		return Result.ok(table.freeze({ kind = "rig", id = f_id }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodeEdit = function(value: unknown): Decoded<Edit>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.op == "map" then
+		local f_target = value.target
+		if type(f_target) ~= "string" then
+			return invalid(".target", "expected a string")
+		end
+		local f_source = value.source
+		if type(f_source) ~= "string" then
+			return invalid(".source", "expected a string")
+		end
+		return Result.ok(table.freeze({ op = "map", target = f_target, source = f_source }))
+	elseif value.op == "autoMap" then
+		return Result.ok(table.freeze({ op = "autoMap" }))
+	elseif value.op == "facing" then
+		local f_yaw = value.yaw
+		if type(f_yaw) ~= "number" then
+			return invalid(".yaw", "expected a number")
+		end
+		return Result.ok(table.freeze({ op = "facing", yaw = f_yaw }))
+	elseif value.op == "detectFacing" then
+		return Result.ok(table.freeze({ op = "detectFacing" }))
+	elseif value.op == "fitScale" then
+		return Result.ok(table.freeze({ op = "fitScale" }))
+	elseif value.op == "set" then
+		local f_scale = value.scale
+		if f_scale ~= nil and type(f_scale) ~= "number" then
+			return invalid(".scale", "expected a number")
+		end
+		local f_matchRest = value.matchRest
+		if f_matchRest ~= nil and type(f_matchRest) ~= "boolean" then
+			return invalid(".matchRest", "expected a boolean")
+		end
+		local f_translation = value.translation
+		if f_translation ~= nil and type(f_translation) ~= "boolean" then
+			return invalid(".translation", "expected a boolean")
+		end
+		return Result.ok(table.freeze({ op = "set", scale = f_scale, matchRest = f_matchRest, translation = f_translation }))
+	elseif value.op == "recapture" then
+		local f_source = try within(decodeSource(value.source), ".source")
+		return Result.ok(table.freeze({ op = "recapture", source = f_source }))
+	end
+	return invalid(".op", "expected one of its kinds")
+end
+
+decodeState = function(value: unknown): Decoded<State>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_rigs = try within(list(value.rigs, decodeRigSummary), ".rigs")
+	local f_templates = try within(texts(value.templates), ".templates")
+	local f_preview = if value.preview == nil then nil else try within(InstanceId.decode(value.preview, ""), ".preview")
+	local f_rig = if value.rig == nil then nil else try within(decodeRigDetail(value.rig), ".rig")
+	return Result.ok(table.freeze({ rigs = f_rigs, templates = f_templates, preview = f_preview, rig = f_rig }))
+end
+
+decodeRigSummary = function(value: unknown): Decoded<RigSummary>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_joints = value.joints
+	if type(f_joints) ~= "number" then
+		return invalid(".joints", "expected a number")
+	end
+	local f_human = value.human
+	if type(f_human) ~= "boolean" then
+		return invalid(".human", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name, path = f_path, joints = f_joints, human = f_human }))
+end
+
+decodeRigDetail = function(value: unknown): Decoded<RigDetail>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_root = value.root
+	if type(f_root) ~= "string" then
+		return invalid(".root", "expected a string")
+	end
+	local f_human = value.human
+	if type(f_human) ~= "boolean" then
+		return invalid(".human", "expected a boolean")
+	end
+	local f_animated = value.animated
+	if type(f_animated) ~= "boolean" then
+		return invalid(".animated", "expected a boolean")
+	end
+	local f_joints = try within(list(value.joints, decodeJoint), ".joints")
+	local f_controls = try within(list(value.controls, decodeControl), ".controls")
+	local f_profile = if value.profile == nil then nil else try within(decodeProfile(value.profile), ".profile")
+	return Result.ok(table.freeze({ id = f_id, name = f_name, path = f_path, root = f_root, human = f_human, animated = f_animated, joints = f_joints, controls = f_controls, profile = f_profile }))
+end
+
+decodeJoint = function(value: unknown): Decoded<Joint>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_motor = value.motor
+	if type(f_motor) ~= "string" then
+		return invalid(".motor", "expected a string")
+	end
+	local f_motorId = try within(InstanceId.decode(value.motorId, ""), ".motorId")
+	local f_part = try within(InstanceId.decode(value.part, ""), ".part")
+	local f_parent = value.parent
+	if type(f_parent) ~= "string" then
+		return invalid(".parent", "expected a string")
+	end
+	local f_up = value.up
+	if f_up ~= nil and type(f_up) ~= "number" then
+		return invalid(".up", "expected a number")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	local f_bone = value.bone
+	if f_bone ~= nil and type(f_bone) ~= "string" then
+		return invalid(".bone", "expected a string")
+	end
+	return Result.ok(table.freeze({ index = f_index, name = f_name, motor = f_motor, motorId = f_motorId, part = f_part, parent = f_parent, up = f_up, depth = f_depth, bone = f_bone }))
+end
+
+decodeControl = function(value: unknown): Decoded<Control>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_class = value.class
+	if type(f_class) ~= "string" then
+		return invalid(".class", "expected a string")
+	end
+	local f_kind = try within(decodeControlKind(value.kind), ".kind")
+	local f_enabled = value.enabled
+	if type(f_enabled) ~= "boolean" then
+		return invalid(".enabled", "expected a boolean")
+	end
+	local f_weight = value.weight
+	if type(f_weight) ~= "number" then
+		return invalid(".weight", "expected a number")
+	end
+	local f_priority = value.priority
+	if type(f_priority) ~= "number" then
+		return invalid(".priority", "expected a number")
+	end
+	local f_smoothTime = value.smoothTime
+	if type(f_smoothTime) ~= "number" then
+		return invalid(".smoothTime", "expected a number")
+	end
+	local f_detail = value.detail
+	if type(f_detail) ~= "string" then
+		return invalid(".detail", "expected a string")
+	end
+	local f_problem = value.problem
+	if f_problem ~= nil and type(f_problem) ~= "string" then
+		return invalid(".problem", "expected a string")
+	end
+	local f_target = if value.target == nil then nil else try within(InstanceId.decode(value.target, ""), ".target")
+	return Result.ok(table.freeze({ id = f_id, name = f_name, class = f_class, kind = f_kind, enabled = f_enabled, weight = f_weight, priority = f_priority, smoothTime = f_smoothTime, detail = f_detail, problem = f_problem, target = f_target }))
+end
+
+local ControlKindValues: { [string]: ControlKind } = table.freeze({ ["ik"] = "ik", ["lookAt"] = "lookAt", ["feet"] = "feet", ["spring"] = "spring" })
+decodeControlKind = function(value: unknown): Decoded<ControlKind>
+	local found = if type(value) == "string" then ControlKindValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeProfile = function(value: unknown): Decoded<Profile>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_source = try within(decodeSourceRig(value.source), ".source")
+	local f_entries = try within(list(value.entries, decodeProfileEntry), ".entries")
+	local f_mapped = value.mapped
+	if type(f_mapped) ~= "number" then
+		return invalid(".mapped", "expected a number")
+	end
+	local f_unmapped = value.unmapped
+	if type(f_unmapped) ~= "number" then
+		return invalid(".unmapped", "expected a number")
+	end
+	local f_facingYaw = value.facingYaw
+	if type(f_facingYaw) ~= "number" then
+		return invalid(".facingYaw", "expected a number")
+	end
+	local f_scale = value.scale
+	if type(f_scale) ~= "number" then
+		return invalid(".scale", "expected a number")
+	end
+	local f_matchRest = value.matchRest
+	if type(f_matchRest) ~= "boolean" then
+		return invalid(".matchRest", "expected a boolean")
+	end
+	local f_translation = value.translation
+	if type(f_translation) ~= "boolean" then
+		return invalid(".translation", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name, source = f_source, entries = f_entries, mapped = f_mapped, unmapped = f_unmapped, facingYaw = f_facingYaw, scale = f_scale, matchRest = f_matchRest, translation = f_translation }))
+end
+
+decodeSourceRig = function(value: unknown): Decoded<SourceRig>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_joints = try within(list(value.joints, decodeSourceJoint), ".joints")
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, joints = f_joints, height = f_height }))
+end
+
+decodeSourceJoint = function(value: unknown): Decoded<SourceJoint>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_bone = value.bone
+	if f_bone ~= nil and type(f_bone) ~= "string" then
+		return invalid(".bone", "expected a string")
+	end
+	return Result.ok(table.freeze({ name = f_name, bone = f_bone }))
+end
+
+decodeProfileEntry = function(value: unknown): Decoded<ProfileEntry>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_target = value.target
+	if type(f_target) ~= "string" then
+		return invalid(".target", "expected a string")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	local f_bone = value.bone
+	if f_bone ~= nil and type(f_bone) ~= "string" then
+		return invalid(".bone", "expected a string")
+	end
+	local f_source = value.source
+	if f_source ~= nil and type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_sourceBone = value.sourceBone
+	if f_sourceBone ~= nil and type(f_sourceBone) ~= "string" then
+		return invalid(".sourceBone", "expected a string")
+	end
+	local f_enabled = value.enabled
+	if type(f_enabled) ~= "boolean" then
+		return invalid(".enabled", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ target = f_target, depth = f_depth, bone = f_bone, source = f_source, sourceBone = f_sourceBone, enabled = f_enabled }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+RigHost.schema = table.freeze({
+	Source = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Source>
+		return within(decodeSource(value), at)
+	end),
+	Edit = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Edit>
+		return within(decodeEdit(value), at)
+	end),
+	State = Runtime.Schema.make(function(value: unknown, at: string): Decoded<State>
+		return within(decodeState(value), at)
+	end),
+	RigSummary = Runtime.Schema.make(function(value: unknown, at: string): Decoded<RigSummary>
+		return within(decodeRigSummary(value), at)
+	end),
+	RigDetail = Runtime.Schema.make(function(value: unknown, at: string): Decoded<RigDetail>
+		return within(decodeRigDetail(value), at)
+	end),
+	Joint = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Joint>
+		return within(decodeJoint(value), at)
+	end),
+	Control = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Control>
+		return within(decodeControl(value), at)
+	end),
+	ControlKind = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ControlKind>
+		return within(decodeControlKind(value), at)
+	end),
+	Profile = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Profile>
+		return within(decodeProfile(value), at)
+	end),
+	SourceRig = Runtime.Schema.make(function(value: unknown, at: string): Decoded<SourceRig>
+		return within(decodeSourceRig(value), at)
+	end),
+	SourceJoint = Runtime.Schema.make(function(value: unknown, at: string): Decoded<SourceJoint>
+		return within(decodeSourceJoint(value), at)
+	end),
+	ProfileEntry = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ProfileEntry>
+		return within(decodeProfileEntry(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function RigHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(id: InstanceId?): Runtime.Result<State, Failure>
+			local answer = transport.call("rig.state", { id = if id == nil then nil else InstanceId.encode(id) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "rig.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		of = function(id: InstanceId): Runtime.Result<InstanceId?, Failure>
+			local answer = transport.call("rig.of", { id = InstanceId.encode(id) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<InstanceId?> = within(optional(answer.value, function(item: unknown): Decoded<InstanceId> return InstanceId.decode(item, "") end), "rig.of")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		addControl = function(rig: InstanceId, preset: string): Runtime.Result<InstanceId, Failure>
+			local answer = transport.call("rig.addControl", { rig = InstanceId.encode(rig), preset = preset })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<InstanceId> = within(InstanceId.decode(answer.value, ""), "rig.addControl")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setControl = function(id: InstanceId, enabled: boolean?, weight: number?, priority: number?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("rig.setControl", { id = InstanceId.encode(id), enabled = enabled, weight = weight, priority = priority })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "rig.setControl")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		createProfile = function(rig: InstanceId, source: Source): Runtime.Result<InstanceId, Failure>
+			local answer = transport.call("rig.createProfile", { rig = InstanceId.encode(rig), source = source })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<InstanceId> = within(InstanceId.decode(answer.value, ""), "rig.createProfile")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		retarget = function(id: InstanceId, edit: Edit): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("rig.retarget", { id = InstanceId.encode(id), edit = edit })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "rig.retarget")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		preview = function(rig: InstanceId?, on: boolean): Runtime.Result<InstanceId?, Failure>
+			local answer = transport.call("rig.preview", { rig = if rig == nil then nil else InstanceId.encode(rig), on = on })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<InstanceId?> = within(optional(answer.value, function(item: unknown): Decoded<InstanceId> return InstanceId.decode(item, "") end), "rig.preview")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		tick = function(dt: number): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("rig.tick", { dt = dt })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "rig.tick")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		bones = function(): Runtime.Result<{ string }, Failure>
+			local answer = transport.call("rig.bones", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ string }> = within(texts(answer.value), "rig.bones")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(RigHost)

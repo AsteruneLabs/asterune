@@ -1,0 +1,252 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local Notice = require("@studio-internal/shell/Notice")
+local I18n = require("@studio-internal/i18n/I18n")
+local CodeRows = require("./CodeRows")
+local CodeTree = require("./CodeTree")
+local CodeState = require("./CodeState")
+local CodeDrag = require("./CodeDrag")
+local CodeError = require("./CodeError")
+local CodeOperations = require("./CodeOperations")
+
+local CodeCommands = {}
+local Result = Runtime.Result
+local mark, tr = I18n.mark, I18n.tr
+
+type Answer = Runtime.Result<Runtime.Unit, CodeError.Error>
+type Row = CodeRows.Row
+type Move = { read id: number, read parent: number }
+type Tests = { read filter: string?, read roles: { string }? }
+type Name = { read id: number, read name: string }
+
+local BLOCKED = Commands.blocked(mark("shell.reasons.not_this_target"))
+local SIDES: { CodeRows.Side } = table.freeze({ "server", "client", "shared" })
+CodeCommands.sides = SIDES
+
+function CodeCommands.report<T>(notify: (Notice.Notice) -> (), answer: Runtime.Result<T, CodeError.Error>)
+	if not answer.ok then
+		notify(Notice.make(CodeError.message(answer.error), "error"))
+	end
+end
+
+function CodeCommands.register(
+	registry: Commands.Registry, scope: Runtime.Scope, state: CodeState.Slice,
+	host: CodeHost.Client, instancePath: (number) -> string?, ops: CodeOperations.Service, shell: CodeOperations.Shell
+)
+	local function report(answer: Answer)
+		CodeCommands.report(shell.notify, answer)
+	end
+
+	local function find(id: number): Row?
+		return CodeTree.find(state.reader.get().tree, id)
+	end
+
+	local function acceptRow(target: unknown): Runtime.Result<Row, Runtime.Unit>
+		if type(target) == "number" then
+			local row = find(target)
+			if row then
+				return Result.ok(row)
+			end
+		end
+		return Result.err(Result.unit)
+	end
+
+	local function rowAction(id: string, title: string, icon: string, available: (Row) -> boolean, run: (Row) -> ())
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(ctx: Commands.Context<Row>): Commands.Availability
+				return if available(ctx.target) then Commands.ready else BLOCKED
+			end,
+			run = function(ctx: Commands.Context<Row>) run(ctx.target) end,
+		}, acceptRow)
+	end
+
+	local function container(row: Row): boolean return CodeRows.container(row) ~= nil end
+	local function always(_row: Row): boolean return true end
+	local function expandable(row: Row): boolean return CodeRows.expanded(row) ~= nil end
+
+	rowAction("code.open", mark("common.actions.open"), "code", CodeRows.editable, function(row) report(ops.open(row.id)) end)
+	rowAction("code.select", mark("editor.labels.code"), "code", always, function(row) report(ops.select(row.id, nil)) end)
+	rowAction("code.expand", mark("editor.labels.code"), "chevron", expandable, function(row) report(ops.expand(row.id)) end)
+	rowAction("code.delete", mark("common.actions.delete"), "trash", CodeRows.mutable, function(row) report(ops.delete(row.id)) end)
+	rowAction("code.cut", mark("common.actions.cut"), "cut", CodeRows.movable, function(row) state.cut(row.id) end)
+	rowAction("code.rename", mark("common.actions.rename"), "rename", CodeRows.mutable, function(row)
+		if row.kind ~= "root" then
+			state.target({ kind = "rename", id = row.id, name = row.file.name })
+			shell.showDialog("renameCodeFile")
+		end
+	end)
+	rowAction("code.newModule", mark("editor.actions.new_module"), "plus", container, function(row)
+		local parent = CodeRows.container(row)
+		if parent then
+			state.target({ kind = "module", id = parent })
+			shell.showDialog("newCodeModule")
+		end
+	end)
+	rowAction("code.newFolder", mark("editor.actions.new_folder"), "class/folder", container, function(row)
+		local parent = CodeRows.container(row)
+		if parent then
+			state.target({ kind = "folder", id = parent })
+			shell.showDialog("newCodeFolder")
+		end
+	end)
+	rowAction("code.showInFolder", mark("editor.actions.show_in_folder"), "folder", function(row)
+		return CodeRows.file(row) ~= nil
+	end, function(row)
+		local file = CodeRows.file(row)
+		if file then report(host.reveal(file.id) |> Result.mapError(CodeError.host)) end
+	end)
+	rowAction("code.showProblems", mark("editor.actions.show_problems"), "warning", CodeRows.editable, function()
+		shell.revealPanel("Problems")
+	end)
+	rowAction("code.testRow", mark("editor.actions.run_tests"), "class/test-tube", function(row)
+		return container(row) and row.kind ~= "folder"
+	end, function(row)
+		report(ops.runTests(CodeRows.testFilter(row), nil))
+	end)
+
+	for _, side in SIDES do
+		rowAction("code.move." .. side, mark("editor.actions.move_to_side"), "class/" .. side, function(row)
+			return CodeRows.movable(row) and row.kind == "module" and row.side ~= side
+		end, function(row) report(ops.moveTo(row.id, side)) end)
+	end
+
+	registry.register(scope, {
+		id = "code.moveInto", title = mark("editor.actions.move_to_side"), icon = "folder",
+		available = function(ctx: Commands.Context<Move>): Commands.Availability
+			local target = ctx.target
+			local answer = CodeDrag.resolve(state.reader.get().tree, target.id, target.parent)
+			return if answer.ok then Commands.ready else BLOCKED
+		end,
+		run = function(ctx: Commands.Context<Move>) report(ops.moveInto(ctx.target.id, ctx.target.parent)) end,
+	}, function(target: unknown): Runtime.Result<Move, Runtime.Unit>
+		if type(target) == "table" and type(target.id) == "number" and type(target.parent) == "number" then
+			return Result.ok({ id = target.id, parent = target.parent })
+		end
+		return Result.err(Result.unit)
+	end)
+
+	registry.register(scope, {
+		id = "code.reveal", title = mark("editor.actions.reveal"), icon = "target",
+		available = function(): Commands.Availability
+			return if state.reader.get().status then Commands.ready else BLOCKED
+		end,
+		run = function(ctx: Commands.Context<number>) report(ops.reveal(ctx.target)) end,
+	}, function(target: unknown): Runtime.Result<number, Runtime.Unit>
+		if type(target) == "number" then return Result.ok(target) end
+		return Result.err(Result.unit)
+	end)
+
+	registry.register(scope, {
+		id = "code.runTests", title = mark("editor.actions.run_tests"), icon = "class/test-tube",
+		available = function(): Commands.Availability return Commands.ready end,
+		run = function(ctx: Commands.Context<Tests>) report(ops.runTests(ctx.target.filter, ctx.target.roles)) end,
+	}, function(target: unknown): Runtime.Result<Tests, Runtime.Unit>
+		if type(target) ~= "table" then return Result.err(Result.unit) end
+		local filter, rawRoles = target.filter, target.roles
+		if filter ~= nil and type(filter) ~= "string" then return Result.err(Result.unit) end
+		local roles: { string }? = nil
+		if type(rawRoles) == "table" then
+			local decoded: { string } = {}
+			for _, role in rawRoles do
+				if type(role) ~= "string" then return Result.err(Result.unit) end
+				table.insert(decoded, role)
+			end
+			roles = decoded
+		elseif rawRoles ~= nil then
+			return Result.err(Result.unit)
+		end
+		return Result.ok({ filter = filter, roles = roles })
+	end)
+
+	registry.register(scope, {
+		id = "code.renameTo", title = mark("common.actions.rename"), icon = "rename",
+		available = function(ctx: Commands.Context<Name>): Commands.Availability
+			local row = find(ctx.target.id)
+			return if row and CodeRows.mutable(row) then Commands.ready else BLOCKED
+		end,
+		run = function(ctx: Commands.Context<Name>)
+			task.spawn(function() report(ops.rename(ctx.target.id, ctx.target.name)) end)
+		end,
+	}, function(target: unknown): Runtime.Result<Name, Runtime.Unit>
+		if type(target) == "table" and type(target.id) == "number" and type(target.name) == "string" then
+			return Result.ok({ id = target.id, name = target.name })
+		end
+		return Result.err(Result.unit)
+	end)
+
+	local function projectAction(id: string, title: string, icon: string, allowed: (CodeHost.State) -> boolean, run: () -> Answer)
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(): Commands.Availability
+				local status = state.reader.get().status
+				return if status and allowed(status) then Commands.ready else BLOCKED
+			end,
+			run = function() report(run()) end,
+		}, Commands.nothing)
+	end
+
+	projectAction("code.trust", mark("editor.actions.trust"), "check", function(status)
+		return not status.trusted
+	end, function(): Answer
+		try host.trust() |> Result.mapError(CodeError.host)
+		return ops.refresh()
+	end)
+	projectAction("code.install", mark("editor.actions.install"), "download", function(status)
+		return status.installing == nil
+	end, function(): Answer
+		try host.install() |> Result.mapError(CodeError.host)
+		return ops.refresh()
+	end)
+	projectAction("code.checkRoles", mark("editor.actions.check_every_role"), "class/hammer", function(status)
+		return not status.checkingRoles
+	end, function(): Answer
+		try host.checkRoles() |> Result.mapError(CodeError.host)
+		return ops.refresh()
+	end)
+	local roles = { offline = mark("editor.labels.analyse_as_offline"), client = mark("editor.labels.analyse_as_client"), server = mark("editor.labels.analyse_as_server") }
+	for role, title in roles do
+		projectAction("code.role." .. role, title, "check", function(status)
+			return (status.analysisRole or "offline") ~= role
+		end, function(): Answer
+			try host.setRole(role) |> Result.mapError(CodeError.host)
+			return ops.refresh()
+		end)
+	end
+
+	registry.register(scope, {
+		id = "code.paste", title = mark("common.actions.paste"), icon = "clipboard",
+		available = function(): Commands.Availability
+			return if state.reader.get().cut then Commands.ready else BLOCKED
+		end,
+		run = function()
+			local view = state.reader.get()
+			local id = view.cut
+			if not id then return end
+			state.cut(nil)
+			local selected = shell.selection()
+			local instance = selected[1]
+			local chosen = view.selected
+			if #selected == 0 and chosen then
+				registry.run("code.moveInto", "view", { id = id, parent = chosen })
+			elseif instance and #selected == 1 then
+				local path = string.match(instancePath(instance) or "", "^([^%.]+)")
+				local side = if path == "Server" then "server"
+					elseif path == "Client" then "client"
+					elseif path == "Shared" then "shared" else nil
+				if side then
+					registry.run("code.move." .. side, "view", id)
+				else
+					shell.notify(Notice.make(tr("editor.messages.paste_module_into_side"), "info"))
+				end
+			else
+				shell.notify(Notice.make(tr("editor.messages.paste_module_into_side"), "info"))
+			end
+		end,
+	}, Commands.nothing)
+end
+
+return table.freeze(CodeCommands)

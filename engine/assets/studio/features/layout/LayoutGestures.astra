@@ -1,0 +1,532 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local DocModel = require("@studio-internal/shell/DocModel")
+local Notice = require("@studio-internal/shell/Notice")
+local DockModel = require("./DockModel")
+local LayoutSession = require("./LayoutSession")
+local LayoutState = require("./LayoutState")
+
+local LayoutGestures = {}
+
+export type Shell = {
+	read documents: () -> DocModel.Docs,
+	read currentTab: () -> string,
+	read focusEditor: () -> (),
+	read commitDocs: (DocModel.Docs) -> (),
+	read focusGroup: (string) -> (),
+}
+
+export type Service = {
+	read bindTab: (string) -> (Instance?) -> (),
+	read pressTab: (string, string, number, number) -> (),
+	read pressDocTab: (string, string, number, number, string?, string?) -> (),
+	read pressDocWindow: (string, number, number) -> (),
+	read pressDocGrip: (string, { [string]: boolean }, number, number) -> (),
+	read pressHeader: (string, number, number) -> (),
+	read pressWindow: (string, number, number) -> (),
+	read pressGrip: (string, { [string]: boolean }, number, number) -> (),
+	read pointer: (number, number) -> (),
+	read release: () -> boolean,
+	read dragging: () -> boolean,
+	read cancelDrag: () -> boolean,
+	read dockDocWindow: (string) -> (),
+	read resizeDocs: (string, number) -> (),
+	read splitDoc: (string, DocModel.Side) -> (),
+	read floatDoc: (string) -> (),
+}
+
+local DRAG_THRESHOLD = 5
+
+type Point = { read source: string, read x: number, read y: number }
+type PanelPress = { read mode: "panel", read point: Point, read panel: string }
+type StackPress = { read mode: "stack" | "window", read point: Point }
+type DocPress = { read mode: "doc", read point: Point, read tab: string, read label: string?, read icon: string? }
+type DocWindowPress = { read mode: "docwindow", read point: Point }
+type GripPress = {
+	read mode: "grip" | "docgrip",
+	read point: Point,
+	read edges: { [string]: boolean },
+	read window: DocModel.Rect?,
+}
+type Press = PanelPress | StackPress | DocPress | DocWindowPress | GripPress
+
+type Capture =
+	{ read kind: "Idle" }
+	| { read kind: "Pressed", read intent: Press }
+	| { read kind: "Dragging", read point: Point, read drag: LayoutState.Drag }
+
+function LayoutGestures.create(
+	scope: Runtime.Scope,
+	shell: Shell,
+	session: LayoutSession.Service,
+	state: LayoutState.Slice,
+	notify: (Notice.Notice) -> ()
+): Service
+	local layout = {}
+	local read = state.reader.get
+	local tabs: { [string]: GuiObject } = {}
+	local idle: Capture = table.freeze({ kind = "Idle" })
+	local capture: Capture = idle
+	local function take(): Capture
+		local current = capture
+		capture = idle
+		return current
+	end
+
+	local function press(intent: Press)
+		capture = { kind = "Pressed", intent = intent }
+	end
+
+	local function carry(point: Point, drag: LayoutState.Drag)
+		capture = { kind = "Dragging", point = point, drag = drag }
+		state.setDrag(drag)
+	end
+
+	scope:add(function()
+		capture = idle
+		table.clear(tabs)
+	end)
+
+	local function windowRect(id: string): DockModel.Rect?
+		local view = session.measured().stacks[id]
+		return if view then view.rect else nil
+	end
+
+	local binders: { [string]: (Instance?) -> () } = {}
+
+	function layout.bindTab(panel: string): (Instance?) -> ()
+		local binder = binders[panel]
+		if not binder then
+			binder = function(instance: Instance?)
+				if instance and instance:IsA("GuiObject") then
+					tabs[panel] = instance
+				end
+			end
+			binders[panel] = binder
+		end
+		return binder
+	end
+
+	local function toLocal(x: number, y: number): (number, number)
+		local at = session.origin()
+		return x - at.X, y - at.Y
+	end
+
+	local function tabRects(): { [string]: { { panel: string, x: number, w: number } } }
+		local rects: { [string]: { { panel: string, x: number, w: number } } } = {}
+		local at = session.origin()
+		for id, view in session.measured().stacks do
+			local row = {}
+			for _, panel in view.panels do
+				local tab = tabs[panel]
+				if tab and tab.Parent and tab.AbsoluteSize.X > 0 then
+					local position, size = tab.AbsolutePosition, tab.AbsoluteSize
+					row[#row + 1] = { panel = panel, x = position.X - at.X, w = size.X }
+				end
+			end
+			table.sort(row, function(a, b)
+				return a.x < b.x
+			end)
+			rects[id] = row
+		end
+		return rects
+	end
+
+	local function docTabRects(): { [string]: { DocModel.TabRect } }
+		local rects: { [string]: { DocModel.TabRect } } = {}
+		local at = session.origin()
+		for id, view in session.documents().groups do
+			local row = {}
+			for _, tab in view.tabs do
+				local instance = tabs[tab]
+				if instance and instance.Parent and instance.AbsoluteSize.X > 0 then
+					local position, size = instance.AbsolutePosition, instance.AbsoluteSize
+					row[#row + 1] = { panel = tab, x = position.X - at.X, w = size.X }
+				end
+			end
+			table.sort(row, function(a, b)
+				return a.x < b.x
+			end)
+			rects[id] = row
+		end
+		return rects
+	end
+
+	local function commitDocs(next: DocModel.Docs, motion: LayoutState.Motion?, origins: LayoutState.Origins?)
+		if next ~= shell.documents() then
+			state.setMotion(motion or "glide", origins)
+			shell.commitDocs(next)
+		end
+	end
+
+	local function documentChange(result: Runtime.Result<DocModel.Docs, DocModel.Error>): DocModel.Docs?
+		if result.ok then
+			return result.value
+		end
+		notify(Notice.make(DocModel.errorMessage(result.error), "warning"))
+		return nil
+	end
+
+	local function placeDocWindow(id: string, rect: DocModel.Rect)
+		local next = documentChange(DocModel.placeWindow(shell.documents(), id, rect))
+		if next then
+			commitDocs(next, "snap")
+		end
+	end
+
+	
+	local function begin(current: Press, x: number, y: number)
+		local lx, ly = toLocal(current.point.x, current.point.y)
+		local source = current.point.source
+		if current.mode == "doc" or current.mode == "docwindow" then
+			local view = session.documents().groups[source]
+			if not view then
+				return
+			end
+			local rect = view.rect
+			if current.mode == "docwindow" then
+				carry(current.point, { kind = "docwindow", source = source, x = lx, y = ly, start = rect })
+			else
+				local size = { w = math.clamp(rect.w * 0.6, 480, 760), h = math.clamp(rect.h * 0.7, 340, 560) }
+				carry(current.point, {
+					kind = "doc",
+					tab = current.tab,
+					source = source,
+					x = lx,
+					y = ly,
+					grab = {
+						x = math.clamp(lx - rect.x, 24, size.w - 24),
+						y = DockModel.FLOAT_BAR + StudioUI.metrics.tabStrip / 2,
+					},
+					size = size,
+					label = current.label or "",
+					icon = current.icon or "code",
+				})
+			end
+		elseif current.mode == "panel" or current.mode == "stack" or current.mode == "window" then
+			local view = session.measured().stacks[source]
+			if not view then
+				return
+			end
+			local rect = view.rect
+			local size = { w = rect.w, h = rect.h }
+			local grab = { x = lx - rect.x, y = ly - rect.y }
+			if current.mode == "panel" or (current.mode == "stack" and not view.floating) then
+				size = { w = math.clamp(rect.w, 280, 460), h = math.clamp(rect.h, 260, 480) }
+				grab = {
+					x = math.clamp(lx - rect.x, 24, size.w - 24),
+					y = DockModel.FLOAT_BAR + DockModel.HEADER / 2,
+				}
+			end
+			local panel = if current.mode == "panel" then current.panel else nil
+			local catalog = DockModel.panel(panel or view.active) or DockModel.PANELS[1]
+			carry(current.point, {
+				kind = "dock",
+				mode = current.mode,
+				panel = panel,
+				source = source,
+				x = lx,
+				y = ly,
+				grab = grab,
+				size = size,
+				start = rect,
+				label = catalog.label,
+				icon = catalog.icon,
+				extra = if current.mode == "panel" then 0 else #view.panels - 1,
+			})
+		end
+		layout.pointer(x, y)
+	end
+
+	function layout.pressTab(panel: string, stack: string, x: number, y: number)
+		local intent: PanelPress = { mode = "panel", panel = panel, point = { source = stack, x = x, y = y } }
+		press(intent)
+	end
+
+	function layout.pressDocTab(tab: string, group: string, x: number, y: number, title: string?, icon: string?)
+		local intent: DocPress = { mode = "doc", tab = tab, point = { source = group, x = x, y = y }, label = title, icon = icon }
+		press(intent)
+		if DocModel.isFloating(shell.documents(), group) then
+			commitDocs(DocModel.raise(shell.documents(), group), "snap")
+		end
+	end
+
+	function layout.pressDocWindow(group: string, x: number, y: number)
+		local intent: DocWindowPress = { mode = "docwindow", point = { source = group, x = x, y = y } }
+		press(intent)
+		commitDocs(DocModel.raise(shell.documents(), group), "snap")
+		shell.focusGroup(group)
+	end
+
+	function layout.pressDocGrip(group: string, edges: { [string]: boolean }, x: number, y: number)
+		local view = session.documents().groups[group]
+		local intent: GripPress = { mode = "docgrip", point = { source = group, x = x, y = y }, edges = edges, window = if view then view.rect else nil }
+		press(intent)
+		commitDocs(DocModel.raise(shell.documents(), group), "snap")
+	end
+
+	function layout.dockDocWindow(group: string)
+		local from = session.documents().groups[group]
+		local next = documentChange(DocModel.dock(shell.documents(), group))
+		if not next then
+			return
+		end
+		local home = DocModel.group(next, next.focus)
+		commitDocs(next, nil, if from and home then { [`dhost:{home.id}`] = from.content } else nil)
+	end
+
+	function layout.resizeDocs(id: string, delta: number)
+		for _, splitter in session.documents().splitters do
+			if splitter.id == id then
+				local next = documentChange(DocModel.resize(shell.documents(), splitter, delta))
+				if next then
+					commitDocs(next, "snap")
+				end
+				return
+			end
+		end
+	end
+
+	function layout.splitDoc(tab: string, side: DocModel.Side)
+		local group = DocModel.groupOf(shell.documents(), tab)
+		if not group then
+			return
+		end
+		local view = session.documents().groups[group.id]
+		local next = documentChange(DocModel.split(shell.documents(), tab, group.id, side))
+		if not next then
+			return
+		end
+		local made = DocModel.groupOf(next, tab)
+		commitDocs(next, nil, if made and view then { [`dcard:{made.id}`] = view.content } else nil)
+	end
+
+	function layout.floatDoc(tab: string)
+		local group = DocModel.groupOf(shell.documents(), tab)
+		if not group then
+			return
+		end
+		local documents = session.documents()
+		local view = documents.groups[group.id]
+		local w = if view then math.clamp(view.rect.w * 0.6, 420, 760) else 560
+		local h = if view then math.clamp(view.rect.h * 0.7, 300, 560) else 420
+		local at = if view
+			then { x = view.rect.x + 48, y = view.rect.y + 48 }
+			else { x = (documents.area.w - w) / 2, y = (documents.area.h - h) / 2 }
+		local rect = DocModel.clampWindow({ x = at.x, y = at.y, w = w, h = h }, documents.area, documents.metrics)
+		local next = documentChange(DocModel.float(shell.documents(), tab, rect))
+		if not next then
+			return
+		end
+		local made = DocModel.groupOf(next, tab)
+		commitDocs(next, nil, if made and view then { [`dcard:{made.id}`] = view.content } else nil)
+	end
+
+	function layout.pressHeader(stack: string, x: number, y: number)
+		local floating = DockModel.isFloating(read().dock, stack)
+		local intent: StackPress = { mode = if floating then "window" else "stack", point = { source = stack, x = x, y = y } }
+		press(intent)
+		if floating then
+			session.raise(stack)
+		end
+	end
+
+	function layout.pressWindow(stack: string, x: number, y: number)
+		local intent: StackPress = { mode = "window", point = { source = stack, x = x, y = y } }
+		press(intent)
+		session.raise(stack)
+	end
+
+	function layout.pressGrip(stack: string, edges: { [string]: boolean }, x: number, y: number)
+		local intent: GripPress = { mode = "grip", point = { source = stack, x = x, y = y }, edges = edges, window = windowRect(stack) }
+		press(intent)
+		session.raise(stack)
+	end
+
+	local function resizeWindow(current: GripPress, x: number, y: number)
+		local start = current.window
+		if not start then
+			return
+		end
+		local edges = current.edges
+		local dx, dy = x - current.point.x, y - current.point.y
+		local min = if current.mode == "docgrip" then DocModel.FLOAT_MIN else DockModel.FLOAT_MIN
+		local rect = { x = start.x, y = start.y, w = start.w, h = start.h }
+		if edges.right then
+			rect.w = math.max(start.w + dx, min.w)
+		end
+		if edges.bottom then
+			rect.h = math.max(start.h + dy, min.h)
+		end
+		if edges.left then
+			rect.w = math.max(start.w - dx, min.w)
+			rect.x = start.x + start.w - rect.w
+		end
+		if edges.top then
+			rect.h = math.max(start.h - dy, min.h)
+			rect.y = start.y + start.h - rect.h
+		end
+		if current.mode == "docgrip" then
+			placeDocWindow(current.point.source, rect)
+		else
+			session.commit(DockModel.placeWindow(read().dock, current.point.source, rect), { motion = "snap", persist = false })
+		end
+	end
+
+	function layout.pointer(x: number, y: number)
+		local current = capture
+		if current.kind == "Idle" then
+			return
+		end
+		if current.kind == "Pressed" then
+			local intent = current.intent
+			if intent.mode == "docgrip" or intent.mode == "grip" then
+				resizeWindow(intent, x, y)
+			elseif math.abs(x - intent.point.x) >= DRAG_THRESHOLD or math.abs(y - intent.point.y) >= DRAG_THRESHOLD then
+				begin(intent, x, y)
+			end
+			return
+		end
+		local drag = current.drag
+		local lx, ly = toLocal(x, y)
+		if drag.kind == "docwindow" then
+			local start = drag.start
+			local ox, oy = toLocal(current.point.x, current.point.y)
+			placeDocWindow(drag.source, {
+				x = start.x + lx - ox,
+				y = start.y + ly - oy,
+				w = start.w,
+				h = start.h,
+			})
+			carry(current.point, { kind = "docwindow", source = drag.source, x = lx, y = ly, start = start })
+			return
+		end
+		if drag.kind == "doc" then
+			local point: DocModel.Drag = { tab = drag.tab, source = drag.source, x = lx, y = ly, grab = drag.grab, size = drag.size }
+			local target, hover = DocModel.target(session.documents(), point, docTabRects())
+			carry(current.point, {
+				kind = "doc", tab = drag.tab, source = drag.source, x = lx, y = ly,
+				grab = drag.grab, size = drag.size, target = target, hover = hover, label = drag.label, icon = drag.icon,
+			})
+			return
+		end
+		if drag.mode == "window" then
+			local start = drag.start
+			local ox, oy = toLocal(current.point.x, current.point.y)
+			session.commit(DockModel.placeWindow(read().dock, drag.source, {
+				x = start.x + lx - ox,
+				y = start.y + ly - oy,
+				w = start.w,
+				h = start.h,
+			}), { motion = "snap", persist = false })
+		end
+		local point: DockModel.Drag = {
+			mode = drag.mode, panel = drag.panel, source = drag.source,
+			x = lx, y = ly, grab = drag.grab, size = drag.size,
+		}
+		local target, hover = DockModel.target(session.measured(), point, tabRects())
+		carry(current.point, {
+			kind = "dock", mode = point.mode, panel = point.panel, source = point.source,
+			x = lx, y = ly, grab = point.grab, size = point.size, hover = hover,
+			target = if target == nil and hover == nil and drag.mode ~= "window" then drag.target else target,
+			start = drag.start, label = drag.label, icon = drag.icon, extra = drag.extra,
+		})
+	end
+
+	function layout.release(): boolean
+		local current = take()
+		if current.kind == "Idle" then
+			return false
+		elseif current.kind == "Pressed" then
+			local mode = current.intent.mode
+			if mode == "grip" then
+				session.persist(nil)
+			end
+			return mode == "grip" or mode == "docgrip"
+		end
+		local drag = current.drag
+		state.setDrag(nil)
+		if drag.kind == "docwindow" then
+			return true
+		end
+		if drag.kind == "doc" then
+			local target = drag.target
+			if target then
+				local before = session.documents()
+				local next = documentChange(DocModel.drop(shell.documents(), drag.tab, target))
+				if not next then
+					return true
+				end
+				local made = DocModel.groupOf(next, drag.tab)
+				local origins = if made and not before.groups[made.id] then { [`dcard:{made.id}`] = target.rect } else nil
+				commitDocs(next, nil, origins)
+				if shell.currentTab() ~= "workspace" then
+					shell.focusEditor()
+				end
+			end
+			return true
+		end
+		local target = drag.target
+		if target then
+			local measured = session.measured()
+			local next, made = DockModel.drop(read().dock, drag, target, measured)
+			if next.ok and next.value.focus and target.kind ~= "float" then
+				next = DockModel.setFocus(next.value, false)
+			end
+			local origins: LayoutState.Origins = {}
+			local landing = target.rect
+			if made then
+				origins[`card:{made}`] = landing
+			end
+			local content = if target.kind == "float"
+				then {
+					x = landing.x,
+					y = landing.y + DockModel.FLOAT_BAR,
+					w = landing.w,
+					h = math.max(landing.h - DockModel.FLOAT_BAR, 0),
+				}
+				else landing
+			local carried: { string } = {}
+			if drag.mode == "panel" and drag.panel then
+				carried = { drag.panel }
+			else
+				local view = measured.stacks[drag.source]
+				carried = if view then view.panels else {}
+			end
+			for _, panel in carried do
+				origins[`host:{panel}`] = content
+			end
+			session.commit(next, { origins = origins })
+		elseif drag.mode == "window" then
+			session.persist(nil)
+		end
+		return true
+	end
+
+	function layout.dragging(): boolean
+		return capture.kind == "Dragging"
+	end
+
+	function layout.cancelDrag(): boolean
+		local current = take()
+		if current.kind ~= "Dragging" then
+			return false
+		end
+		local drag = current.drag
+		state.setDrag(nil)
+		if drag.kind == "dock" and drag.mode == "window" then
+			session.commit(DockModel.placeWindow(read().dock, drag.source, drag.start), { persist = false })
+		end
+		if drag.kind == "docwindow" then
+			placeDocWindow(drag.source, drag.start)
+		end
+		return true
+	end
+
+
+	return table.freeze(layout)
+end
+
+return table.freeze(LayoutGestures)

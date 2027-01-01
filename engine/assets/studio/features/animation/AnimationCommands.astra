@@ -1,0 +1,430 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local AnimationState = require("./AnimationState")
+local AnimationError = require("./AnimationError")
+local AnimationSession = require("./AnimationSession")
+local AnimationPlayback = require("./AnimationPlayback")
+local AnimationKeys = require("./AnimationKeys")
+local AnimationEvents = require("./AnimationEvents")
+local AnimationMenus = require("./AnimationMenus")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Result = Runtime.Result
+
+local AnimationCommands = {}
+
+export type Session = AnimationSession.Session
+export type Playback = AnimationPlayback.Playback
+export type Keys = AnimationKeys.Keys
+export type Events = AnimationEvents.Events
+
+export type Panel = {
+	read state: AnimationState.Reader,
+	read plays: () -> { AnimationHost.Play },
+	read goToPlay: (play: AnimationHost.Play) -> (),
+	read facts: () -> AnimationKeys.Facts,
+	read trackCount: () -> number,
+	read keyCount: () -> number,
+	read easingValue: () -> string?,
+	read selectedEvent: () -> number?,
+	read selectEvent: (id: number?) -> (),
+	read eventEditing: () -> AnimationState.EventEditing?,
+	read commitEvent: (name: string, value: string) -> (),
+	read moveEvent: (id: number, to: number) -> (),
+	read renameCue: (text: string) -> (),
+	read setCueWeight: (text: string) -> (),
+	read setMaskWeight: (text: string) -> (),
+	read clearKeySelection: () -> (),
+	read setFilter: (text: string) -> (),
+	read selectTrack: (track: string) -> (),
+	read zoomAt: (on: number, factor: number) -> (),
+	read pan: (start: number) -> (),
+	read select: (id: number?) -> (),
+	read selectMany: (ids: { number }) -> (),
+	read moveKeys: (id: number, to: number) -> (),
+	read open: (sequence: number) -> (),
+	read createClip: () -> (),
+	read close: () -> (),
+	read scrub: (at: number) -> (),
+	read togglePlay: () -> (),
+	read toStart: () -> (),
+	read toEnd: () -> (),
+	read stepBack: () -> (),
+	read stepForward: () -> (),
+	read capture: () -> (),
+	read toggleAuto: () -> (),
+	read toggleLoop: () -> (),
+	read toggleSnap: () -> (),
+	read toggleChainSolve: () -> (),
+	read toggleOnionSkin: () -> (),
+	read zoomIn: () -> (),
+	read zoomOut: () -> (),
+	read fit: () -> (),
+	read duplicate: () -> (),
+	read removeSelectedKeys: () -> (),
+	read selectAllKeys: () -> (),
+	read command: (request: AnimationHost.Command) -> (),
+	read muteTrack: (track: string, value: boolean) -> (),
+	read lockTrack: (track: string, value: boolean) -> (),
+	read soloTrack: (track: string) -> (),
+	read editEvent: (id: number) -> (),
+	read addEvent: (at: number?) -> (),
+	read playsMenu: (anchor: Instance?) -> (),
+	read clipMenu: (anchor: Instance?) -> (),
+	read rigMenu: (anchor: Instance?) -> (),
+	read priorityMenu: (anchor: Instance?) -> (),
+	read rateMenu: (anchor: Instance?) -> (),
+	read easingMenu: (anchor: Instance?) -> (),
+	read moreMenu: (anchor: Instance?) -> (),
+	read buildRigFrom: (anchor: Instance?) -> (),
+	read trackContext: (track: string, at: Vector2) -> (),
+	read rulerContext: (when: number, at: Vector2) -> (),
+	read laneContext: (info: AnimationMenus.LaneHit, at: Vector2) -> (),
+	read clipContext: (at: Vector2) -> (),
+	read eventContext: (info: AnimationMenus.EventHit, at: Vector2) -> (),
+	read renameDialog: () -> (),
+}
+
+function AnimationCommands.register(
+	scope: Runtime.Scope, registry: Commands.Registry, slice: AnimationState.Slice,
+	shell: AnimationSession.Shell, session: Session, playback: Playback, keys: Keys, events: Events
+): Panel
+	local state = slice.reader
+	local source: Commands.Source = "view"
+	local panel = {
+		state = state,
+		plays = session.plays,
+		goToPlay = session.goToPlay,
+		facts = keys.facts,
+		trackCount = keys.trackCount,
+		keyCount = keys.count,
+		easingValue = keys.easing,
+		selectedEvent = events.selectedEvent,
+		selectEvent = events.selectEvent,
+		eventEditing = events.eventEditing,
+		commitEvent = events.commitEvent,
+		moveEvent = events.moveEvent,
+		renameCue = keys.renameCue,
+		setCueWeight = function(text: string) keys.setWeight("weight", text) end,
+		setMaskWeight = function(text: string) keys.setWeight("maskWeight", text) end,
+		clearKeySelection = keys.clearKeySelection,
+		setFilter = slice.setFilter,
+		selectTrack = keys.selectTrack,
+		zoomAt = playback.zoomAt,
+		pan = playback.pan,
+		select = keys.select,
+		selectMany = keys.selectMany,
+		moveKeys = keys.move,
+	}
+
+	local function report<T>(answer: AnimationError.Outcome<T>)
+		if not answer.ok then
+			shell.notify(answer.error)
+		end
+	end
+
+	local function edit(request: AnimationHost.Command)
+		report(session.edit(request, state.time()))
+	end
+
+	local function hold(request: AnimationHost.Command)
+		local answer = session.edit(request, nil)
+		report(answer)
+		if answer.ok then
+			report(session.pose(state.time()))
+		end
+	end
+
+	local function setOnion(frames: number)
+		hold({ name = "onion", frames = frames, step = 1 / math.max(state.get().fps, 1) })
+	end
+
+	local function define<T>(id: string, title: string, icon: string, accepts: Commands.Accepts<T>,
+		check: () -> boolean, action: (T) -> ())
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(_: Commands.Context<T>): Commands.Availability
+				return if check() then Commands.ready else Commands.blocked(I18n.mark("animation.actions.new_clip"))
+			end,
+			run = function(ctx: Commands.Context<T>) action(ctx.target) end,
+		}, accepts)
+	end
+
+	local function always(): boolean return true end
+	local function bound(): boolean return state.get().clip.bound and not shell.animgraph.showing() end
+	local function focused(): boolean return bound() and session.showing() end
+	local function nothing(id: string, title: string, icon: string, check: () -> boolean, run: () -> ())
+		define(id, title, icon, Commands.nothing, check, function(_: nil) run() end)
+	end
+
+	local function numberTarget(target: unknown): Runtime.Result<number, Runtime.Unit>
+		return if type(target) == "number" then Result.ok(target) else Result.err(Result.unit)
+	end
+	local function stringTarget(target: unknown): Runtime.Result<string, Runtime.Unit>
+		return if type(target) == "string" then Result.ok(target) else Result.err(Result.unit)
+	end
+
+	local function createClip(): AnimationError.Outcome<Runtime.Unit>
+		local answer = try session.edit({ name = "create", label = "Animation" }, nil)
+		if answer.kind == "created" then
+			return session.open(answer.sequence)
+		end
+		return Result.ok(Result.unit)
+	end
+
+	nothing("animation.showClip", I18n.mark("animation.labels.timeline"), "timeline", always, function()
+		session.setView("clip")
+	end)
+	nothing("animation.createClip", I18n.mark("animation.actions.new_clip"), "key-add", always, function()
+		report(createClip())
+	end)
+	nothing("animation.close", I18n.mark("animation.actions.close_clip"), "close", bound, function()
+		report(session.close())
+	end)
+	nothing("playAnimation", I18n.mark("shortcuts.actions.play_pause_animation"), "play",
+		function() return shell.animgraph.showing() or bound() end, function()
+		if shell.animgraph.showing() then shell.animgraph.playPause() else playback.togglePlay() end
+	end)
+	nothing("keyPose", I18n.mark("shortcuts.labels.key_pose_animation"), "key-add", bound, function()
+		edit({ name = "capture", time = state.time() })
+	end)
+	nothing("keyWholePose", I18n.mark("shortcuts.messages.key_every_joint_rig"), "key-add", bound, function()
+		edit({ name = "capture", time = state.time(), all = true })
+	end)
+	nothing("previousFrame", I18n.mark("shortcuts.actions.step_back_one_frame"), "step-back", bound, playback.stepBack)
+	nothing("nextFrame", I18n.mark("shortcuts.actions.step_forward_one_frame"), "step-forward", bound, playback.stepForward)
+	nothing("clipStart", I18n.mark("shortcuts.actions.go_start_clip"), "skip-start", bound, playback.toStart)
+	nothing("clipEnd", I18n.mark("shortcuts.actions.go_end_clip"), "skip-end", bound, playback.toEnd)
+	nothing("previousKeyframe", I18n.mark("shortcuts.actions.go_previous_keyframe"), "chevron-left", bound, function() playback.stepToKey(-1) end)
+	nothing("nextKeyframe", I18n.mark("shortcuts.actions.go_next_keyframe"), "chevron", bound, function() playback.stepToKey(1) end)
+	nothing("autoKey", I18n.mark("shortcuts.actions.toggle_auto_key"), "autokey", bound, function()
+		slice.setAutoKey(if state.get().autoKey == "auto" then "manual" else "auto")
+	end)
+	nothing("animation.snap", I18n.mark("animation.labels.snap_frames"), "magnet", bound, function()
+		slice.setSnap(if state.get().snap == "frame" then "free" else "frame")
+	end)
+	nothing("animation.loop", I18n.mark("animation.labels.loop"), "loop", bound, function()
+		edit({ name = "loop", value = not state.get().clip.looped })
+	end)
+	nothing("animation.ik", I18n.mark("animation.labels.chain_solve"), "ik", bound, function()
+		report(session.edit({ name = "ik", enabled = not state.get().clip.tools.ik }, nil))
+	end)
+	nothing("animation.onion", I18n.mark("animation.labels.onion_skin"), "onion", bound, function()
+		setOnion(if state.get().clip.tools.onion > 0 then 0 else 1)
+	end)
+	nothing("animation.motionPaths", I18n.mark("animation.labels.motion_paths"), "class/path", bound, function()
+		hold({ name = "paths", shown = not state.get().clip.tools.paths })
+	end)
+	nothing("animation.pathToCurve", I18n.mark("animation.labels.path_to_curve"), "class/scribble",
+		function() return bound() and state.get().clip.tools.paths end, function()
+			local answer = session.edit({ name = "pathToCurve" }, nil)
+			report(answer)
+			if answer.ok and answer.value.kind == "curve" then
+				shell.select({ answer.value.curve })
+			end
+		end)
+	nothing("animation.zoomIn", I18n.mark("common.actions.zoom_in"), "plus", bound, playback.zoomIn)
+	nothing("animation.zoomOut", I18n.mark("common.actions.zoom_out"), "minus", bound, playback.zoomOut)
+	nothing("animation.fit", I18n.mark("common.actions.fit"), "fullscreen", bound, playback.fit)
+	nothing("animation.copyPose", I18n.mark("animation.actions.copy_pose"), "copy", focused, keys.copy)
+	nothing("animation.pastePose", I18n.mark("animation.actions.paste_pose"), "clipboard",
+		function() return focused() and #state.get().clipboard > 0 end, keys.paste)
+	nothing("animation.duplicate", I18n.mark("common.actions.duplicate"), "copy",
+		function() return focused() and keys.count() > 0 end, keys.duplicate)
+	nothing("animation.delete", I18n.mark("common.actions.delete"), "trash",
+		function() return focused() and (keys.count() > 0 or events.selectedEvent() ~= nil) end, keys.removeSelectedKeys)
+	nothing("animation.selectAll", I18n.mark("common.actions.select_all"), "select-all", focused, keys.selectAllKeys)
+	define("animation.bindRig", I18n.mark("animation.actions.bind_rig"), "rig", numberTarget, bound,
+		function(rig: number) report(session.bindRig(rig)) end)
+	define("animation.open", I18n.mark("animation.actions.open_clip"), "timeline", numberTarget, always,
+		function(sequence: number) report(session.open(sequence)) end)
+	define("animation.buildRig", I18n.mark("animation.actions.build_rig_label"), "rig", stringTarget, always,
+		function(template: string) report(session.buildRig(template)) end)
+	define("animation.rate", I18n.mark("animation.labels.frame_rate"), "clock", numberTarget, bound, function(rate: number)
+		slice.setRate(rate)
+		local frames = state.get().clip.tools.onion
+		if frames > 0 then setOnion(frames) end
+	end)
+
+	local Schema = Runtime.Schema
+	local commandTarget = Commands.decoded(AnimationHost.schema.Command)
+	local playTarget = Commands.decoded(AnimationHost.schema.Play)
+	local eventAt = Commands.decoded(Schema.map(Schema.field("at", Schema.optional(Schema.number())), function(at: number?): { read at: number? }
+		return table.freeze({ at = at })
+	end))
+	local keyAt = Commands.decoded(Schema.map2(
+		Schema.field("time", Schema.number()),
+		Schema.field("track", Schema.optional(Schema.string())),
+		function(time: number, track: string?): { read time: number, read track: string? }
+			return table.freeze({ time = time, track = track })
+		end
+	))
+	local easingTarget = Commands.decoded(Schema.map2(
+		Schema.field("style", Schema.string()),
+		Schema.field("direction", Schema.string()),
+		function(style: string, direction: string): { read style: string, read direction: string }
+			return table.freeze({ style = style, direction = direction })
+		end
+	))
+	local function selectedKeys(): boolean return focused() and keys.count() > 0 end
+
+	define("animation.edit", I18n.mark("animation.actions.edit_clip"), "timeline", commandTarget, bound, edit)
+	define("animation.hold", I18n.mark("animation.actions.hold_limb"), "lock", commandTarget, bound, hold)
+	define("animation.scrub", I18n.mark("animation.actions.go_to_time"), "timeline", numberTarget, bound, playback.scrub)
+	define("animation.chainSolve", I18n.mark("animation.labels.chain_solve"), "ik", numberTarget, bound, function(length: number)
+		report(session.edit({ name = "ik", enabled = true, length = length }, nil))
+	end)
+	define("animation.onionSkin", I18n.mark("animation.labels.onion_skin"), "onion", numberTarget, bound, setOnion)
+	define("animation.easing", I18n.mark("animation.labels.easing"), "timeline", easingTarget, selectedKeys,
+		function(target: { read style: string, read direction: string }) keys.applyEasing(target.style, target.direction) end)
+	nothing("animation.renameClip", I18n.mark("common.actions.rename_label"), "rename", bound, function()
+		shell.openDialog("renameAnimation")
+	end)
+	nothing("animation.renameKey", I18n.mark("animation.labels.name_keyframe"), "rename",
+		function() return focused() and keys.count() == 1 end, function() shell.openDialog("renameKeyframe") end)
+	define("animation.addEvent", I18n.mark("animation.actions.add_event_playhead"), "plus", eventAt, bound,
+		function(target: { read at: number? }) events.addEvent(target.at) end)
+	define("animation.editEvent", I18n.mark("animation.actions.edit_event"), "rename", numberTarget, bound, events.editEvent)
+	define("animation.removeEvent", I18n.mark("animation.actions.delete_event"), "trash", numberTarget, bound, events.removeEvent)
+	define("animation.keyAt", I18n.mark("animation.labels.key_pose_selected_time"), "key-add", keyAt, bound,
+		function(target: { read time: number, read track: string? })
+			playback.scrub(target.time)
+			edit({ name = "capture", time = target.time, track = target.track })
+		end)
+	define("animation.pasteAt", I18n.mark("animation.actions.paste_pose_selected_time"), "clipboard", numberTarget,
+		function() return bound() and #state.get().clipboard > 0 end, function(at: number)
+			playback.scrub(at)
+			edit({ name = "keyMany", keys = state.get().clipboard, time = at })
+		end)
+	define("animation.duplicateAt", I18n.mark("animation.actions.duplicate_keys_at_time"), "duplicate", numberTarget, selectedKeys,
+		function(at: number)
+			playback.scrub(at)
+			keys.duplicate()
+		end)
+	define("animation.goToPlay", I18n.mark("animation.actions.go_to_play"), "class/tree-structure", playTarget, always, session.goToPlay)
+
+	local function run(id: string): () -> ()
+		return function() registry.run(id, source, nil) end
+	end
+
+	panel.open = function(sequence: number) registry.run("animation.open", source, sequence) end
+	panel.createClip = run("animation.createClip")
+	panel.close = run("animation.close")
+	panel.scrub = playback.scrub
+	panel.togglePlay = run("playAnimation")
+	panel.toStart = run("clipStart")
+	panel.toEnd = run("clipEnd")
+	panel.stepBack = run("previousFrame")
+	panel.stepForward = run("nextFrame")
+	panel.capture = run("keyPose")
+	panel.toggleAuto = run("autoKey")
+	panel.toggleLoop = run("animation.loop")
+	panel.toggleSnap = run("animation.snap")
+	panel.toggleChainSolve = run("animation.ik")
+	panel.toggleOnionSkin = run("animation.onion")
+	panel.zoomIn = run("animation.zoomIn")
+	panel.zoomOut = run("animation.zoomOut")
+	panel.fit = run("animation.fit")
+	panel.duplicate = run("animation.duplicate")
+	panel.removeSelectedKeys = run("animation.delete")
+	panel.selectAllKeys = run("animation.selectAll")
+	panel.command = edit
+	panel.muteTrack = function(track: string, value: boolean) hold({ name = "mute", track = track, value = value }) end
+	panel.lockTrack = function(track: string, value: boolean) hold({ name = "lock", track = track, value = value }) end
+	panel.soloTrack = function(track: string) hold({ name = "solo", track = track }) end
+	panel.editEvent = function(id: number) registry.run("animation.editEvent", source, id) end
+	panel.addEvent = function(at: number?) registry.run("animation.addEvent", source, { at = at }) end
+
+	local function menuState(): AnimationMenus.State
+		local snapshot = state.get()
+		return {
+			clip = snapshot.clip, time = state.time(), fps = snapshot.fps,
+			keys = snapshot.keys, track = snapshot.track,
+			clipboard = snapshot.clipboard,
+			selected = keys.count(),
+			easing = keys.easing(),
+		}
+	end
+
+	local function showMenu(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?)
+		shell.showMenu(entries, anchor, at)
+	end
+
+	function panel.playsMenu(anchor: Instance?)
+		showMenu(AnimationMenus.plays(registry, panel.plays(), state.get().origin), anchor)
+	end
+
+	function panel.clipMenu(anchor: Instance?)
+		showMenu(AnimationMenus.clip(registry, menuState()), anchor)
+	end
+
+	function panel.rigMenu(anchor: Instance?)
+		showMenu(AnimationMenus.rig(registry, menuState()), anchor)
+	end
+
+	function panel.priorityMenu(anchor: Instance?)
+		showMenu(AnimationMenus.priority(registry, menuState()), anchor)
+	end
+
+	function panel.rateMenu(anchor: Instance?)
+		showMenu(AnimationMenus.rate(registry, menuState()), anchor)
+	end
+
+	function panel.easingMenu(anchor: Instance?)
+		showMenu(AnimationMenus.easing(registry, menuState()), anchor)
+	end
+
+	function panel.moreMenu(anchor: Instance?)
+		showMenu(AnimationMenus.more(registry, menuState()), anchor)
+	end
+
+	function panel.buildRigFrom(anchor: Instance?)
+		local tools = state.get().clip.tools
+		local templates = if tools then tools.templates else {}
+		if #templates <= 1 then
+			registry.run("animation.buildRig", source, if templates[1] then templates[1].name else "Body")
+			return
+		end
+		showMenu(AnimationMenus.buildRig(registry, templates), anchor)
+	end
+
+	function panel.trackContext(track: string, at: Vector2)
+		keys.selectTrack(track)
+		showMenu(AnimationMenus.track(registry, menuState(), track), nil, at)
+	end
+
+	function panel.rulerContext(when: number, at: Vector2)
+		showMenu(AnimationMenus.ruler(registry, menuState(), playback.snappedTime(when)), nil, at)
+	end
+
+	function panel.laneContext(info: AnimationMenus.LaneHit, at: Vector2)
+		if info.key and not state.get().keys[info.key] then
+			keys.select(info.key)
+		end
+		showMenu(AnimationMenus.lane(registry, menuState(), info, playback.snappedTime(info.time)), nil, at)
+	end
+
+	function panel.clipContext(at: Vector2)
+		showMenu(AnimationMenus.clipContext(registry), nil, at)
+	end
+
+	function panel.eventContext(info: AnimationMenus.EventHit, at: Vector2)
+		if info.event then
+			slice.setEvent(info.event)
+			slice.setKeys({})
+		end
+		showMenu(AnimationMenus.events(registry, menuState(), info, playback.snappedTime(info.time)), nil, at)
+	end
+
+	function panel.renameDialog()
+		registry.run("animation.renameClip", source, nil)
+	end
+
+	return table.freeze(panel)
+end
+
+return table.freeze(AnimationCommands)

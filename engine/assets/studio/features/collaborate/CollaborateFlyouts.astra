@@ -1,0 +1,495 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local UI = require("@studio-internal/ui/StudioUI")
+local Collaborate = require("./Collaborate")
+local CollaborateBranch = require("./CollaborateBranch")
+local CollaborateBranches = require("./CollaborateBranches")
+local CollaborateLook = require("./CollaborateLook")
+local CollaborateHistory = require("./CollaborateHistory")
+local CollaboratePresence = require("./CollaboratePresence")
+local CollaborateSocial = require("./CollaborateSocial")
+local CollaborateTalk = require("./CollaborateTalk")
+local CollaborateTimeline = require("./CollaborateTimeline")
+local CollaborateViews = require("./CollaborateViews")
+
+local t = UI.tokens
+local tr = UI.tr
+
+local CollaborateFlyouts = {}
+
+type Element = Astrux.Element
+
+export type Parts = {
+	read collaborate: () -> Collaborate.Service,
+	read presence: () -> CollaboratePresence.Service,
+	read social: () -> CollaborateSocial.Service,
+	read branch: () -> CollaborateBranch.Service,
+	read history: () -> CollaborateHistory.Service,
+}
+
+export type Flyouts = {
+	read show: (kind: Collaborate.Flyout?, anchor: Instance?) -> (),
+	read toggle: (kind: Collaborate.Flyout, anchor: Instance?) -> (),
+	read shown: () -> Collaborate.Flyout?,
+}
+
+local HEADER = 48
+
+local RIBBON: { [string]: { string } } = {
+	collaborate = { "Ribbon_collaborate-people", "Ribbon_collaborate-share" },
+	invite = { "Ribbon_collaborate-invite" },
+	chat = { "Ribbon_collaborate-chat" },
+	comments = { "Ribbon_collaborate-comments" },
+	branch = { "Ribbon_collaborate-branch" },
+	history = { "Ribbon_collaborate-history" },
+}
+local BUTTONS: { [string]: string } = {
+	collaborate = "CollaboratePeopleButton",
+	invite = "CollaboratePeopleButton",
+	chat = "CollaborateChatButton",
+	comments = "CollaborateChatButton",
+	branch = "CollaborateBranchButton",
+	history = "CollaboratePeopleButton",
+}
+
+local WIDTH: { [string]: number } = { collaborate = 344, invite = 344, chat = 380, comments = 380, branch = 330, history = 380 }
+local MOST: { [string]: number } = { collaborate = 600, invite = 360, chat = 540, comments = 540, branch = 460, history = 540 }
+local PAGE: { [string]: string } = { collaborate = "FlyoutCollaborate", invite = "FlyoutInvite", branch = "Branches" }
+
+local function header(title: string, detail: Element?, actions: { Element? }): Element
+	local line: { Element? } = {
+		UI.stack({ flow = "row", gap = 6, align = "center" }),
+		UI.inset({ left = CollaborateLook.PAD + 2, right = CollaborateLook.PAD - 4 }),
+		CollaborateLook.column("words", 1, {
+			CollaborateLook.text("title", 1, title, "name", { name = "FlyoutTitle" }),
+			detail,
+		}, { gap = 1, grow = true }),
+	}
+	for index, action in actions do
+		line[#line + 1] = UI.Frame({
+			key = `action{index}`,
+			LayoutOrder = 10 + index,
+			Size = UDim2.fromOffset(0, 26),
+			AutomaticSize = Enum.AutomaticSize.X,
+			children = { UI.stack({ flow = "row", align = "center" }), action },
+		})
+	end
+	return UI.Frame({
+		key = "header",
+		Name = "FlyoutHeader",
+		Size = UDim2.new(1, 0, 0, HEADER),
+		children = {
+			UI.Frame({ key = "line", Size = UDim2.fromScale(1, 1), children = line }),
+			UI.Frame({
+				key = "seam",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.fromScale(0, 1),
+				Size = UDim2.new(1, 0, 0, t.size.hairline),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0.4,
+			}),
+		},
+	})
+end
+
+local function surface(name: string, head: Element, body: Element): Element
+	return UI.MenuPanel({
+		Name = name,
+		Size = UDim2.fromScale(1, 1),
+		children = {
+			head,
+			UI.Frame({
+				key = "body",
+				Name = "FlyoutBody",
+				Position = UDim2.fromOffset(0, HEADER),
+				Size = UDim2.new(1, 0, 1, -HEADER),
+				children = { body },
+			}),
+		},
+	})
+end
+
+local function status(live: Collaborate.Live): Element
+	local tone = CollaborateLook.linkTone(live)
+	return CollaborateLook.row("status", 2, {
+		UI.Frame({
+			key = "dot",
+			Name = "FlyoutStatusDot",
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(7, 7),
+			BackgroundColor = tone,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.pill,
+		}),
+		CollaborateLook.label("words", 2, `{Collaborate.pill(live)} · {live.server}`, "meta", { name = "FlyoutStatus" }),
+	}, { gap = 6, height = 14 })
+end
+
+local function personRow(collaborate: Collaborate.Service, presence: CollaboratePresence.Service, order: number, who: Collaborate.Person): Element
+	local anchor = Astrux.ref<<GuiObject>>()
+	local person: CollaboratePresence.Person? = nil
+	for _, other in presence.people() do
+		if other.id == who.id then
+			person = other
+		end
+	end
+	local away = person ~= nil and person.away
+	local followed = presence.following()
+	local following = followed ~= nil and followed.id == who.id
+	return CollaborateLook.item(`person-{who.id}`, order, who.name, {
+		name = `FlyoutPerson_{who.id}`,
+		lead = CollaborateLook.face("face", 1, who.name, who.colour, 26, { dot = if away then "away" else "here", away = away }),
+		tags = if who.agent then { CollaborateLook.badge("agent", 1, tr("collaborate.labels.agent"), "info") } else nil,
+		detail = CollaborateViews.doing(person) or tr("collaborate.presence.here"),
+		lit = following,
+		tail = {
+			CollaborateLook.glyph(`FlyoutFollow_{who.id}`, 1, if following then "eye-slash" else "eye", if following then tr("collaborate.presence.stop_following") else tr("collaborate.actions.follow"), function()
+				presence.follow(if following then nil else who.id)
+			end, { active = following }),
+			CollaborateLook.glyph(`FlyoutPersonMenu_{who.id}`, 2, "more", who.name, function()
+				collaborate.openPersonMenu(who.id, anchor.current)
+			end, { ref = anchor }),
+		},
+	})
+end
+
+local function choice(name: string, order: number, icon: string, label: string, detail: string?, on: boolean, change: (boolean) -> ()): Element
+	return CollaborateLook.item(name, order, label, {
+		name = name,
+		lead = CollaborateLook.well("glyph", 1, icon, if on then t.color.accentText else nil, 24),
+		detail = detail,
+		tail = {
+			UI.Switch({
+				key = "switch",
+				Name = `{name}Switch`,
+				AccessibleName = label,
+				on = on,
+				onChange = change,
+			}),
+		},
+	})
+end
+
+local function collaborateLive(parts: Parts, state: Collaborate.State, live: Collaborate.Live): Element
+	local collaborate, presence = parts.collaborate(), parts.presence()
+	local rows: { Element? } = {}
+	rows[#rows + 1] = CollaborateViews.linkNotice(collaborate, live, 1)
+	if #live.clashes > 0 then
+		rows[#rows + 1] = CollaborateLook.notice("clashes", 2, tr("collaborate.clashes.count", { count = #live.clashes }), "warning", {
+			name = "FlyoutClashes",
+			actions = {
+				CollaborateLook.button("FlyoutReviewClashes", 1, tr("collaborate.clashes.review"), function()
+					collaborate.show("people", nil)
+				end, { kind = "secondary" }),
+			},
+		})
+	end
+	local people: { Element? } = {}
+	for _, who in live.people do
+		if not who.me then
+			people[#people + 1] = personRow(collaborate, presence, #people + 1, who)
+		end
+	end
+	if #people == 0 then
+		people[1] = CollaborateLook.item("alone", 1, tr("collaborate.presence.alone"), {
+			name = "FlyoutAlone",
+			lead = CollaborateLook.well("glyph", 1, "people", nil, 24),
+			detail = tr("collaborate.presence.alone_how"),
+			titleInk = t.color.textMuted,
+		})
+	end
+	rows[#rows + 1] = CollaborateLook.section("people", 10, tr("collaborate.labels.here_now"), {
+		CollaborateLook.list("list", 1, people, { name = "FlyoutPeople" }),
+	}, { tail = if #live.people > 1 then tostring(#live.people - 1) else nil })
+	rows[#rows + 1] = CollaborateLook.section("invite", 20, tr("collaborate.actions.invite"), {
+		CollaborateViews.invite(collaborate, state, 1),
+	})
+	local privacy = presence.privacy()
+	rows[#rows + 1] = CollaborateLook.section("you", 30, tr("collaborate.labels.you_section"), {
+		CollaborateLook.list("list", 1, {
+			choice("FlyoutSpotlight", 1, "broadcast", tr("collaborate.presence.spotlight"), tr("collaborate.presence.spotlight_how"), presence.spotlighting(), function(on: boolean)
+				presence.spotlight(on)
+			end),
+			choice("FlyoutHideCamera", 2, "camera", tr("collaborate.actions.hide_camera"), nil, privacy.hideCamera, function(on: boolean)
+				presence.setPrivacy({ hideCamera = on, hidePointer = privacy.hidePointer })
+			end),
+			choice("FlyoutHidePointer", 3, "cursor", tr("collaborate.actions.hide_pointer"), nil, privacy.hidePointer, function(on: boolean)
+				presence.setPrivacy({ hideCamera = privacy.hideCamera, hidePointer = on })
+			end),
+		}, { name = "FlyoutYou" }),
+	})
+	return CollaborateLook.page("collaborate", rows, {
+		name = "FlyoutCollaborate",
+		gap = t.space.md,
+		clear = true,
+		foot = {
+			CollaborateLook.row("links", 1, {
+				CollaborateLook.button("FlyoutOpenPeople", 1, tr("collaborate.ribbon.people_panel"), function()
+					collaborate.show("people", nil)
+				end, { kind = "ghost", icon = "people" }),
+				CollaborateLook.button("FlyoutOpenHistory", 2, tr("collaborate.history.history"), function()
+					collaborate.show("history", nil)
+				end, { kind = "ghost", icon = "class/clock-counter-clockwise" }),
+			}, { gap = 4, justify = "between" }),
+		},
+		footHeight = CollaborateLook.BUTTON + CollaborateLook.PAD * 2 - 4,
+	})
+end
+
+local function collaborateSetup(parts: Parts, state: Collaborate.State?): Element
+	local collaborate = parts.collaborate()
+	local rows: { Element } = CollaborateViews.flyoutSections({ collaborate = collaborate, state = state })
+	return CollaborateLook.page("setup", rows, { name = "FlyoutCollaborate", gap = t.space.md, clear = true })
+end
+
+CollaborateFlyouts.Collaborate = Astrux.view<<{ read parts: Parts, read revision: number }>>("CollaborateFlyouts.Collaborate", function(props)
+	local parts = props.parts
+	local collaborate = parts.collaborate()
+	local state = collaborate.state()
+	local live = if state then state.live else nil
+	local settings = CollaborateLook.glyph("FlyoutSettings", 1, "gear", tr("collaborate.labels.collaborate_settings"), function()
+		collaborate.flyout(nil)
+		collaborate.openSettings()
+	end)
+	if state and live then
+		return surface("CollaborateFlyout", header(live.project, status(live), { settings }), collaborateLive(parts, state, live))
+	end
+	return surface("CollaborateFlyout", header(tr("collaborate.labels.collaborate"), CollaborateLook.text("detail", 2, tr("collaborate.labels.collaborate_how"), "meta"), { settings }), collaborateSetup(parts, state))
+end)
+
+CollaborateFlyouts.Chat = Astrux.view<<{ read parts: Parts, read revision: number }>>("CollaborateFlyouts.Chat", function(props)
+	local parts = props.parts
+	local collaborate, social = parts.collaborate(), parts.social()
+	return UI.MenuPanel({
+		Name = "ChatFlyout",
+		Size = UDim2.fromScale(1, 1),
+		children = {
+			CollaborateTalk.Panel({
+				key = "talk",
+				collaborate = collaborate,
+				social = social,
+				popOut = function()
+					collaborate.openPanel(if collaborate.chatTab() == "comments" then "comments" else "chat")
+				end,
+			}),
+		},
+	})
+end)
+
+CollaborateFlyouts.Invite = Astrux.view<<{ read parts: Parts, read revision: number }>>("CollaborateFlyouts.Invite", function(props)
+	local collaborate = props.parts.collaborate()
+	local state = collaborate.state()
+	local live = if state then state.live else nil
+	local body: Element
+	if state and live then
+		body = CollaborateLook.page("invite", { CollaborateViews.invite(collaborate, state, 1) }, { name = "FlyoutInvite", gap = t.space.md, clear = true })
+	else
+		body = CollaborateLook.page("invite", CollaborateViews.flyoutSections({ collaborate = collaborate, state = state }), { name = "FlyoutInvite", gap = t.space.md, clear = true })
+	end
+	local detail = if live then CollaborateLook.text("detail", 2, tr("collaborate.ribbon.invite_how", { project = live.project }), "meta") else nil
+	return surface("InviteFlyout", header(tr("collaborate.actions.invite"), detail, {}), body)
+end)
+
+CollaborateFlyouts.History = Astrux.view<<{ read parts: Parts, read revision: number }>>("CollaborateFlyouts.History", function(props)
+	local parts = props.parts
+	local collaborate = parts.collaborate()
+	return surface("HistoryFlyout", header(tr("collaborate.history.history"), nil, {
+		CollaborateLook.glyph("FlyoutHistoryPanel", 1, "open-external", tr("collaborate.ribbon.open_panel"), function()
+			collaborate.openPanel("history")
+		end),
+	}), CollaborateTimeline.Timeline({ key = "history", history = parts.history(), top = 0 }))
+end)
+
+CollaborateFlyouts.Branch = Astrux.view<<{ read parts: Parts, read revision: number }>>("CollaborateFlyouts.Branch", function(props)
+	local parts = props.parts
+	local branch = parts.branch()
+	local view = branch.state()
+	local detail = if view.parent
+		then tr("collaborate.branch.on_branch", { name = view.current, parent = view.parent })
+		else tr("collaborate.branch.on", { name = view.current })
+	return surface("BranchFlyout", header(tr("collaborate.branch.branches"), CollaborateLook.text("detail", 2, detail, "meta"), {}), CollaborateBranches.Flyout({ key = "branches", branch = branch }))
+end)
+
+type Showing = {
+	kind: Collaborate.Flyout,
+	config: {
+		anchor: Instance?,
+		size: Vector2,
+		placement: "below",
+		alignEnd: boolean,
+		render: () -> Element,
+		onDismiss: () -> (),
+	},
+}
+
+local function family(kind: Collaborate.Flyout): string
+	return if kind == "comments" then "chat" else kind
+end
+
+function CollaborateFlyouts.create(screen: Instance, layer: string, parts: Parts, scope: Runtime.Scope): Flyouts
+	local showing: Showing? = nil
+	local listening = false
+	local pending = false
+	local fitted: { [string]: number } = {}
+	local revision = 0
+
+	local function shown(name: string): GuiObject?
+		local found = screen:FindFirstChild(name, true)
+		if found and found:IsA("GuiObject") and found.Visible and found.AbsoluteSize.X > 0 then
+			return found
+		end
+		return nil
+	end
+
+	local function anchorOf(kind: Collaborate.Flyout): GuiObject?
+		for _, name in RIBBON[kind] do
+			local found = shown(name)
+			if found then
+				return found
+			end
+		end
+		local found = shown(BUTTONS[kind])
+		if found then
+			return found
+		end
+		local chips = screen:FindFirstChild("TitleChips", true)
+		if chips and chips:IsA("GuiObject") then
+			return chips
+		end
+		local settings = screen:FindFirstChild("SettingsButton", true)
+		return if settings and settings:IsA("GuiObject") then settings else nil
+	end
+
+	local function hide()
+		if showing then
+			showing = nil
+			UI.closePopover(layer)
+		end
+	end
+	scope:add(hide)
+
+	local function draw()
+		local now = showing
+		if now then
+			UI.openPopover(layer, now.config)
+		end
+	end
+
+	local function fit()
+		local now = showing
+		local page = if now then PAGE[now.kind] else nil
+		if not now or not page then
+			return
+		end
+		local rows = screen:FindFirstChild(`{page}Rows`, true)
+		local foot = screen:FindFirstChild(`{page}Foot`, true)
+		if not rows or not rows:IsA("GuiObject") then
+			return
+		end
+		local want = HEADER + rows.AbsoluteSize.Y + (if foot and foot:IsA("GuiObject") then foot.AbsoluteSize.Y else 0)
+		want = math.clamp(math.ceil(want), 160, MOST[now.kind])
+		if math.abs(want - (fitted[now.kind] or 0)) > 1 then
+			fitted[now.kind] = want
+			now.config.size = Vector2.new(WIDTH[now.kind], want)
+			draw()
+		end
+	end
+
+	local function redraw()
+		if pending or not showing then
+			return
+		end
+		pending = true
+		task.defer(function()
+			pending = false
+			draw()
+			task.delay(0.05, fit)
+		end)
+	end
+
+	local function listen()
+		if listening then
+			return
+		end
+		listening = true
+		parts.collaborate().subscribe(scope, redraw)
+		parts.presence().subscribe(scope, redraw)
+		parts.social().subscribe(scope, redraw)
+		parts.branch().subscribe(scope, redraw)
+		parts.history().subscribe(scope, redraw)
+	end
+
+	local function show(kind: Collaborate.Flyout?, under: Instance?)
+		if kind == nil then
+			hide()
+			return
+		end
+		local now = showing
+		if now and family(now.kind) == family(kind) and (under == nil or under == now.config.anchor) then
+			if kind == "chat" or kind == "comments" then
+				parts.collaborate().setChatTab(kind)
+			end
+			redraw()
+			return
+		end
+		local anchor = under or anchorOf(kind)
+		if not anchor then
+			return
+		end
+		if kind == "chat" or kind == "comments" then
+			parts.collaborate().setChatTab(kind)
+		end
+		listen()
+		local made: Showing
+		made = {
+			kind = kind,
+			config = {
+				anchor = anchor,
+				size = Vector2.new(WIDTH[kind], fitted[kind] or MOST[kind]),
+				placement = "below",
+				alignEnd = string.sub(anchor.Name, 1, 7) ~= "Ribbon_",
+				render = function(): Element
+					revision += 1
+					if kind == "chat" or kind == "comments" then
+						return CollaborateFlyouts.Chat({ parts = parts, revision = revision })
+					elseif kind == "branch" then
+						return CollaborateFlyouts.Branch({ parts = parts, revision = revision })
+					elseif kind == "invite" then
+						return CollaborateFlyouts.Invite({ parts = parts, revision = revision })
+					elseif kind == "history" then
+						return CollaborateFlyouts.History({ parts = parts, revision = revision })
+					end
+					return CollaborateFlyouts.Collaborate({ parts = parts, revision = revision })
+				end,
+				onDismiss = function()
+					if showing == made then
+						showing = nil
+					end
+				end,
+			},
+		}
+		showing = made
+		draw()
+		task.delay(0.05, fit)
+	end
+
+	return table.freeze({
+		show = show,
+		toggle = function(kind: Collaborate.Flyout, under: Instance?)
+			local now = showing
+			if now and family(now.kind) == family(kind) and (under == nil or under == now.config.anchor) then
+				hide()
+			else
+				show(kind, under)
+			end
+		end,
+		shown = function(): Collaborate.Flyout?
+			local now = showing
+			return if now then now.kind else nil
+		end,
+	})
+end
+
+return table.freeze(CollaborateFlyouts)

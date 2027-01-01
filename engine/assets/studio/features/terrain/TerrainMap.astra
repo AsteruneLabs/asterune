@@ -1,0 +1,333 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = UI.tr
+
+local Types = require("./TerrainTypes")
+local Canvas = require("@studio-internal/ui/Canvas")
+
+type Element = Astrux.Element
+export type Overlay = { kind: "box", min: { number }, max: { number }, color: Color }
+	| { kind: "ring", at: { number }, radius: number?, name: string?, color: Color, fill: number?, edge: Color? }
+export type Props = {
+	key: string?, map: Types.Picture, width: number, height: number, overlays: { Overlay }?,
+	under: string?, Position: UDim2?, order: number?, onFrame: ((number, number) -> ())?,
+}
+
+local h = Astrux.h
+local t = UI.tokens
+
+local TerrainMap = {}
+
+local INSET = 8
+local SCALES = { 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096 }
+
+export type Frame = {
+	x: number,
+	y: number,
+	px: number,
+	width: number,
+	height: number,
+}
+
+function TerrainMap.fit(map: Types.Picture, width: number, height: number): Frame
+	local cols: number, rows: number = map.cols, map.rows
+	local room = math.max(width - INSET * 2, 1)
+	local tall = math.max(height - INSET * 2, 1)
+	local px = math.min(room / cols, tall / rows)
+	local w, hgt = cols * px, rows * px
+	return {
+		x = math.floor((width - w) / 2),
+		y = math.floor((height - hgt) / 2),
+		px = px,
+		width = w,
+		height = hgt,
+	}
+end
+
+local function toMap(map: Types.Picture, frame: Frame, x: number, z: number): (number, number)
+	local metres = map.pixel
+	return frame.x + (x - map.min[1]) / metres * frame.px, frame.y + (z - map.min[2]) / metres * frame.px
+end
+
+local function toWorld(map: Types.Picture, frame: Frame, u: number, v: number): (number, number)
+	local metres = map.pixel
+	return map.min[1] + (u - frame.x) / frame.px * metres, map.min[2] + (v - frame.y) / frame.px * metres
+end
+
+local function overlayElement(index: number, overlay: Overlay, map: Types.Picture, frame: Frame): Element
+	if overlay.kind == "box" then
+		local x0, y0 = toMap(map, frame, overlay.min[1], overlay.min[3])
+		local x1, y1 = toMap(map, frame, overlay.max[1], overlay.max[3])
+		return UI.Frame({
+			key = `overlay-{index}`,
+			Name = "MapBox",
+			Position = UDim2.fromOffset(math.floor(x0), math.floor(y0)),
+			Size = UDim2.fromOffset(math.max(math.floor(x1 - x0), 2), math.max(math.floor(y1 - y0), 2)),
+			BackgroundColor = overlay.color,
+			BackgroundTransparency = 0.82,
+			CornerRadius = 2,
+			CatchesPointer = false,
+			children = {
+				UI.stroke({ key = "edge", color = overlay.color, opacity = 1, thickness = 1.5, align = "inside" }),
+			},
+		})
+	end
+	local cx, cy = toMap(map, frame, overlay.at[1], overlay.at[3])
+	local radius = math.max((overlay.radius or 0) / map.pixel * frame.px, 3)
+	local size = math.floor(radius * 2 + 0.5)
+	return UI.Frame({
+		key = `overlay-{index}`,
+		Name = overlay.name or "MapRing",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(math.floor(cx + 0.5), math.floor(cy + 0.5)),
+		Size = UDim2.fromOffset(size, size),
+		BackgroundColor = overlay.color,
+		BackgroundTransparency = overlay.fill or 0.7,
+		CornerRadius = t.radius.pill,
+		CatchesPointer = false,
+		children = {
+			UI.stroke({ key = "edge", color = overlay.edge or overlay.color, opacity = 1, thickness = 1.5, align = "outside" }),
+		},
+	})
+end
+
+local function scaleFor(map: Types.Picture, frame: Frame): (number, number)
+	local across = frame.width / frame.px * map.pixel
+	local want = across / 4
+	local chosen = SCALES[1]
+	for _, metres in SCALES do
+		if metres <= want then
+			chosen = metres
+		end
+	end
+	return chosen, chosen / map.pixel * frame.px
+end
+
+local function metresText(value: number): string
+	return `{math.floor(value + 0.5)}`
+end
+
+TerrainMap.Map = Astrux.component<<Props>>("TerrainMap.Map", function(self)
+	local hoverState = self.state<<{ number }?>>(nil)
+	local hostRef = Astrux.ref<<Instance>>()
+
+	return function(props: Props)
+		local map = props.map
+		local width: number = props.width
+		local height: number = props.height
+		local hover = hoverState.get()
+		local frame = TerrainMap.fit(map, width, height)
+
+		local function local_(x: number, y: number): (number, number)
+			local host = hostRef.current
+			if not host or not host:IsA("GuiObject") then
+				return x, y
+			end
+			local at = host.AbsolutePosition
+			return x - at.X, y - at.Y
+		end
+
+		local function landAt(x: number, y: number): { number }?
+			local u, v = local_(x, y)
+			if u < frame.x or v < frame.y or u > frame.x + frame.width or v > frame.y + frame.height then
+				return nil
+			end
+			return { toWorld(map, frame, u, v) }
+		end
+
+		local marks: { Element } = {}
+		for index, overlay in props.overlays or {} do
+			marks[#marks + 1] = overlayElement(index, overlay, map, frame)
+		end
+		local scale, scaleWidth = scaleFor(map, frame)
+
+		local reading: string? = nil
+		if hover then
+			reading = tr("terrain.messages.x_x_z_z", { x = metresText(hover[1]), z = metresText(hover[2]) })
+		end
+
+		local function picture(key: string, image: string?): Element?
+			if not image then
+				return nil
+			end
+			return h("ImageLabel", {
+				key = key,
+				Name = if key == "picture" then "TerrainMapPicture" else "TerrainMapUnder",
+				Image = image,
+				BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+				Position = UDim2.fromOffset(frame.x, frame.y),
+				Size = UDim2.fromOffset(math.max(1, math.floor(frame.width + 0.5)), math.max(1, math.floor(frame.height + 0.5))),
+				CatchesPointer = false,
+			})
+		end
+
+		return UI.Well({
+			Name = "TerrainMap",
+			Size = UDim2.fromOffset(width, height),
+			Position = props.Position,
+			LayoutOrder = props.order,
+			CornerRadius = t.radius.soft,
+			ClipsDescendants = true,
+			children = {
+				UI.Canvas({
+					key = "survey",
+					Name = "TerrainMapSurvey",
+					Size = UDim2.fromScale(1, 1),
+					width = width,
+					height = height,
+					paint = function(brush: Canvas.Brush)
+						local step = math.max(scaleWidth, 12)
+						local gx = frame.x % step
+						while gx < width do
+							brush:rect(gx, 0, 1, height, t.color.border, 0.7)
+							gx += step
+						end
+						local gy = frame.y % step
+						while gy < height do
+							brush:rect(0, gy, width, 1, t.color.border, 0.7)
+							gy += step
+						end
+					end,
+				}),
+				picture("under", props.under),
+				picture("picture", map.image),
+				UI.Canvas({
+					key = "canvas",
+					Name = "TerrainMapCanvas",
+					Size = UDim2.fromScale(1, 1),
+					width = width,
+					height = height,
+					CatchesPointer = true,
+					[Astrux.Ref] = hostRef,
+					paint = function() end,
+					[Astrux.Event.PointerMoved] = function(x: number, y: number)
+						local land = landAt(x, y)
+						if land or hover then
+							hoverState.set(land)
+						end
+					end,
+					[Astrux.Event.PointerExited] = function()
+						hoverState.set(nil)
+					end,
+					[Astrux.Event.Released] = function(x: number, y: number)
+						local land = landAt(x, y)
+						if land and props.onFrame then
+							props.onFrame(land[1], land[2])
+						end
+					end,
+					children = { marks },
+				}),
+				UI.Frame({
+					key = "scale",
+					Name = "MapScale",
+					AnchorPoint = Vector2.new(0, 1),
+					Position = UDim2.new(0, INSET - 2, 1, -INSET + 2),
+					Size = UDim2.fromOffset(math.max(scaleWidth, 44) + 12, 24),
+					BackgroundColor = t.color.black,
+					BackgroundTransparency = 0.45,
+					CornerRadius = 4,
+					CatchesPointer = false,
+					children = {
+						UI.Text({
+							key = "label",
+							Name = "MapScaleLabel",
+							Text = tr("terrain.messages.scale_metres", { scale = scale }),
+							TextSize = 10,
+							FontWeight = t.font.medium,
+							TextColor = t.color.white,
+							Position = UDim2.fromOffset(6, 2),
+							Size = UDim2.new(1, -8, 0, 12),
+							TextYAlignment = Enum.TextYAlignment.Center,
+							CatchesPointer = false,
+						}),
+						UI.Frame({
+							key = "bar",
+							Name = "MapScaleBar",
+							Position = UDim2.fromOffset(6, 17),
+							Size = UDim2.fromOffset(scaleWidth, 2),
+							BackgroundColor = t.color.white,
+							BackgroundTransparency = 0.1,
+							CatchesPointer = false,
+							children = {
+								UI.Frame({
+									key = "left",
+									Position = UDim2.fromOffset(0, -3),
+									Size = UDim2.fromOffset(1.5, 5),
+									BackgroundColor = t.color.white,
+									BackgroundTransparency = 0.1,
+									CatchesPointer = false,
+								}),
+								UI.Frame({
+									key = "right",
+									AnchorPoint = Vector2.new(1, 0),
+									Position = UDim2.new(1, 0, 0, -3),
+									Size = UDim2.fromOffset(1.5, 5),
+									BackgroundColor = t.color.white,
+									BackgroundTransparency = 0.1,
+									CatchesPointer = false,
+								}),
+							},
+						}),
+					},
+				}),
+				UI.Frame({
+					key = "north",
+					Name = "MapNorth",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -INSET, 0, INSET),
+					Size = UDim2.fromOffset(18, 18),
+					BackgroundColor = t.color.black,
+					BackgroundTransparency = 0.45,
+					CornerRadius = t.radius.pill,
+					CatchesPointer = false,
+					children = {
+						UI.Text({
+							key = "n",
+							Text = tr("terrain.labels.n"),
+							TextSize = 10,
+							FontWeight = t.font.semibold,
+							TextColor = t.color.white,
+							Size = UDim2.fromScale(1, 1),
+							TextXAlignment = Enum.TextXAlignment.Center,
+							TextYAlignment = Enum.TextYAlignment.Center,
+							CatchesPointer = false,
+						}),
+					},
+				}),
+				if reading
+					then UI.Frame({
+						key = "reading",
+						Name = "MapReading",
+						AnchorPoint = Vector2.new(1, 1),
+						Position = UDim2.new(1, -INSET, 1, -INSET),
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.fromOffset(0, 20),
+						BackgroundColor = t.color.black,
+						BackgroundTransparency = 0.45,
+						CornerRadius = 4,
+						CatchesPointer = false,
+						children = {
+							UI.inset({ left = 7, right = 7 }),
+							UI.Text({
+								key = "text",
+								Name = "MapReadingText",
+								Text = reading,
+								TextSize = 10,
+								TextColor = t.color.white,
+								AutomaticSize = Enum.AutomaticSize.X,
+								Size = UDim2.new(0, 0, 1, 0),
+								TextYAlignment = Enum.TextYAlignment.Center,
+								CatchesPointer = false,
+							}),
+						},
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+return table.freeze(TerrainMap)

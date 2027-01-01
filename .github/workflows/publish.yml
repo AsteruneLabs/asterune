@@ -1,0 +1,120 @@
+name: Publish Release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      channel:
+        description: "Release channel (stable, beta, or nightly)"
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      since:
+        description: "Base commit SHA for generating nightly changelog entries"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release tool
+        run: cargo build --release -p asterune-release
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - name: Check out update manifests
+        uses: actions/checkout@v7
+        with:
+          repository: AsteruneLabs/asterune-updates
+          path: updates
+      - name: Generate delta packs from recent channel builds
+        run: |
+          target/release/asterune-release deltas --assets assets --version "${{ inputs.version }}" \
+            --manifest "updates/channels/${{ inputs.channel }}.json" --count 3 --work "$RUNNER_TEMP/deltas"
+      - name: Generate checksums and sign release
+        env:
+          ASTERUNE_UPDATE_SECRET_KEY: ${{ secrets.UPDATE_SECRET_KEY }}
+        run: target/release/asterune-release sums assets
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: assets/*
+      - name: Upload debug symbols to telemetry
+        env:
+          TOKEN: ${{ secrets.TELEMETRY_SYMBOLS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::TELEMETRY_SYMBOLS_TOKEN is not set; crash stack traces for this release will lack symbolicated files and line numbers"
+            exit 0
+          fi
+          # The server cannot read the Windows .zip archives.
+          for archive in assets/asterune-symbols-*.tar.zst; do
+            echo "Uploading $archive"
+            curl -fsS --retry 3 -X PUT -H "Authorization: Bearer $TOKEN" \
+              -H "Content-Type: application/zstd" --data-binary "@$archive" \
+              https://telemetry.asterune.com/v1/symbols ||
+              echo "::warning::$(basename "$archive") was not uploaded; upload it from the release assets to symbolicate this build's crash reports"
+            echo
+          done
+      - name: Prepare release notes
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          if [ "${{ inputs.channel }}" = "nightly" ]; then
+            {
+              echo "Automated nightly build from \`${{ inputs.commit }}\`. Nightly builds are untested; back up your projects before using them."
+              echo
+              if [ -n "${{ inputs.since }}" ]; then
+                echo "## Changes since previous nightly"
+                echo
+                git log --no-merges --max-count=200 --format='- %s (%h)' "${{ inputs.since }}..${{ inputs.commit }}"
+              fi
+            } > "$RUNNER_TEMP/notes.md"
+          else
+            cp "releases/notes/$version.md" "$RUNNER_TEMP/notes.md"
+          fi
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          case "${{ inputs.channel }}" in
+            stable)  kind=--draft;      title="Asterune $version" ;;
+            beta)    kind=--prerelease; title="Asterune $version" ;;
+            nightly) kind=--prerelease; title="Asterune Nightly $(date -u +%Y-%m-%d)" ;;
+          esac
+          gh release create "${{ inputs.tag }}" assets/* --target "${{ inputs.commit }}" \
+            --title "$title" --notes-file "$RUNNER_TEMP/notes.md" $kind
+
+  manifest:
+    needs: release
+    if: inputs.channel != 'stable'
+    uses: ./.github/workflows/manifest.yml
+    with:
+      tag: ${{ inputs.tag }}
+    secrets: inherit

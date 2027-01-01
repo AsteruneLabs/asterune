@@ -1,0 +1,242 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local Transport = require("@studio-internal/host/Transport")
+local Api = require("@studio-internal/plugins/PluginApi")
+local GenerationContext = require("@studio-internal/plugins/PluginGenerationContext")
+local DocumentError = require("@studio-internal/plugins/PluginDocumentError")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local PluginSettingsSchema = require("@studio-internal/plugins/PluginSettingsSchema")
+local PluginSignal = require("@studio-internal/plugins/PluginSignal")
+local PluginTest = require("@studio-internal/plugins/PluginTest")
+local TestProtocol = require("@studio-internal/plugins/PluginTestProtocol")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local PluginDiagnostics = require("./PluginDiagnostics")
+local PluginError = require("./PluginError")
+local PluginGenerations = require("./PluginGenerations")
+local PluginHandover = require("./PluginHandover")
+local PluginPanelModel = require("./PluginPanelModel")
+
+type Testing = {
+	read errors: { string },
+	read output: { string },
+	read specs: { string },
+	deadline: number?,
+	runAll: (({ string }, string?) -> ())?,
+}
+
+export type Generation = Api.Runtime & {
+	read icon: string?,
+	read diagnostics: PluginDiagnostics.Generation,
+	drive: Api.Drive?,
+	kit: Kit.Internal?,
+	testing: Testing?,
+	plugin: unknown,
+	stale: PluginPanelModel.Stale?,
+}
+
+export type Requires = {
+	read diagnostics: PluginDiagnostics.Service,
+	read changed: () -> (),
+	read defer: (() -> ()) -> (),
+	read studio: GenerationContext.Studio,
+	read output: (string) -> (),
+	read submit: (Generation, TestProtocol.Request) -> unknown,
+}
+
+local PluginExecution = {}
+local Result = Runtime.Result
+
+local API_VERSION = 2
+
+local STUDIO_MODULE = table.freeze({
+	version = API_VERSION,
+	documentErrorMessage = DocumentError.message,
+	editErrorMessage = DocumentError.message,
+	isIcon = function(name: string): boolean
+		return Kit.icon(name) == name
+	end,
+})
+
+function PluginExecution.prepare(
+	deps: Requires,
+	id: string,
+	loaded: PluginsHost.Loaded,
+	generation: Runtime.Scope
+): PluginGenerations.Program<Generation>
+	local manifest = loaded.manifest
+	local raw = assert(Transport.sandbox(), "a plugin generation needs its sandbox")
+	local runtime: Generation
+	local diagnosticsForGeneration = deps.diagnostics.generation(id, manifest.name, function(head: string, frames: { string })
+		local testing = runtime.testing
+		if not testing then
+			return
+		end
+		local own = string.gsub(id, "%p", "%%%0") .. "/"
+		local described = string.gsub(head, own, "")
+		for _, frame in frames do
+			local at = string.match(string.gsub(frame, "^" .. own, ""), "^(.-:%d+)")
+			if at and not string.find(described, at, 1, true) then
+				described ..= "\n  at " .. at
+			end
+		end
+		table.insert(testing.errors, described)
+	end)
+	local function didChange()
+		if not runtime.disposed then
+			deps.changed()
+		end
+	end
+	local function deferWhileRunning(action: () -> ())
+		if runtime.disposed then
+			return
+		end
+		deps.defer(function()
+			if not runtime.disposed then
+				action()
+			end
+		end)
+	end
+	local function printOutput(severity: string, text: string)
+		if runtime.disposed then
+			return
+		end
+		local level: PluginDiagnostics.Severity = if severity == "error" then "error"
+			elseif severity == "warning" then "warning" else "info"
+		deps.diagnostics.log(id, level, text)
+		runtime.channel.call("output", { text = text, severity = severity })
+		local testing = runtime.testing
+		if testing then
+			table.insert(testing.output, text)
+			deps.defer(function()
+				deps.output(if severity == "info" then text else `[{severity}] {text}`)
+			end)
+		end
+	end
+	runtime = {
+		id = id,
+		name = manifest.name,
+		version = manifest.version,
+		icon = manifest.icon,
+		permissions = {
+			document = manifest.permissions.document.kind,
+			assets = manifest.permissions.assets.kind,
+			files = manifest.permissions.files,
+			scripts = manifest.permissions.scripts,
+		},
+		registry = Api.registry(),
+		scope = generation,
+		channel = raw.bridge(id),
+		subscriptions = PluginSignal.scopes(generation),
+		changed = didChange,
+		defer = deferWhileRunning,
+		studio = deps.studio,
+		cleanups = {},
+		threads = setmetatable({}, { __mode = "k" }),
+		disposed = false,
+		reloadHandlers = {},
+		diagnostics = diagnosticsForGeneration,
+		report = diagnosticsForGeneration.report,
+		time = diagnosticsForGeneration.time,
+		print = printOutput,
+	}
+	local plugin, drive = Api.create(runtime)
+	runtime.plugin = plugin
+	runtime.drive = drive
+	local handoverRefs: PluginHandover.References = {
+		isRef = drive.refs.isRef,
+		current = drive.refs.current,
+		restore = function(ref: number): unknown
+			if manifest.permissions.document.kind == "none" then
+				return nil
+			end
+			local ok, found = runtime.channel.call("document.nodes", { ids = { ref } })
+			return drive.refs.make(if ok and type(found) == "table" then found[1] else nil)
+		end,
+	}
+	local kit, kitInternal = Kit.create(runtime, {
+		scope = function(label: string?): PluginSignal.ScopeHandle
+			return plugin:scope(label)
+		end,
+		selection = plugin.selection,
+		document = plugin.document,
+		settings = plugin.settings,
+		isRef = drive.refs.isRef,
+		schema = function(): PluginSettingsSchema.Schema?
+			local schema = runtime.settingsSchema
+			return if schema then schema() else nil
+		end,
+	})
+	runtime.kit = kitInternal
+	local builtins: { [string]: unknown } = {
+		["@studio"] = STUDIO_MODULE,
+		["@studio/ui"] = kit,
+	}
+	local testContext: PluginTest.Context? = nil
+	local specs = loaded.testing
+	if specs then
+		local testing: Testing = { errors = {}, output = {}, specs = specs.specs }
+		runtime.testing = testing
+		local context: PluginTest.Context = {
+			runtime = runtime,
+			refs = drive.refs,
+			state = testing,
+			perform = function(request: TestProtocol.Request): unknown
+				return deps.submit(runtime, request)
+			end,
+		}
+		testContext = context
+		local facade, runAll = PluginTest.create(context)
+		builtins["@studio/test"] = facade
+		testing.runAll = runAll
+	end
+	local code = Sandbox.prepare(runtime, loaded.sources, loaded.main, builtins)
+	if testContext then
+		testContext.execute = code.execute
+	end
+	local function activate(handover: unknown): PluginError.Outcome<Runtime.Unit>
+		runtime.handover = PluginHandover.restore(handoverRefs, handover)
+		local ok, entry = code.run()
+		if not ok then
+			local text = Sandbox.describe(id, tostring(entry))
+			return Result.err({ kind = "execution", text = text })
+		elseif type(entry) ~= "function" then
+			local invalid: PluginError.Error = { kind = "entry", file = loaded.main }
+			runtime.diagnostics.report(PluginError.message(invalid))
+			return Result.err(invalid)
+		end
+		local activated, problem = Sandbox.call(runtime, entry, plugin)
+		if not activated then
+			local text = Sandbox.describe(id, tostring(problem))
+			return Result.err({ kind = "execution", text = text })
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function close()
+		for index = #runtime.cleanups, 1, -1 do
+			Sandbox.call(runtime, runtime.cleanups[index])
+		end
+		runtime.disposed = true
+		local threads = runtime.threads
+		if threads then
+			for thread in threads do
+				pcall(task.cancel, thread)
+			end
+			table.clear(threads)
+		end
+	end
+
+	return {
+		runtime = runtime,
+		code = code,
+		start = activate,
+		keep = function(): unknown
+			return PluginHandover.capture(runtime, handoverRefs, runtime.reloadHandlers)
+		end,
+		close = close,
+	}
+end
+
+return table.freeze(PluginExecution)

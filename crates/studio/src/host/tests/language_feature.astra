@@ -1,0 +1,121 @@
+--!strict
+
+local Language = require("@studio-internal/shell/Language")
+
+local language = Language.studio
+assert(language.highlights(1, 3, 3).kind == "pending")
+
+local current = true
+
+task.spawn(function()
+	local answer = language.complete(1, 3, 7, function()
+		return current
+	end)
+	assert(answer.kind == "failed" and answer.error.kind == "Cancelled")
+	assert(language.sync(1, "cancelled").ok)
+end)
+
+task.spawn(function()
+	local answer = language.complete(2, 3, 7)
+	assert(answer.kind == "done" and answer.value and answer.value.items[1].label == "print")
+	local edits = answer.value.items[1].edits
+	assert(edits and edits[1].line == 1 and edits[1].text == "-- import\n")
+	assert(language.sync(2, "completed").ok)
+end)
+
+current = false
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local EditorBuffer = require("@studio-internal/features/editor/EditorBuffer")
+local EditorCommands = require("@studio-internal/features/editor/EditorCommands")
+local EditorLanguage = require("@studio-internal/features/editor/EditorLanguage")
+local EditorSessions = require("@studio-internal/features/editor/EditorSessions")
+local EditorState = require("@studio-internal/features/editor/EditorState")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+
+local Result = Runtime.Result
+local synced: { string } = {}
+local closed: { number } = {}
+local failSync = true
+local fake: Language.Analysis = {
+	sync = function(_, source)
+		if failSync then
+			return Result.err({ kind = "Unavailable" })
+		end
+		synced[#synced + 1] = source or ""
+		return Result.ok(Result.unit)
+	end,
+	close = function(id)
+		closed[#closed + 1] = id
+		return Result.ok(Result.unit)
+	end,
+	diagnostics = function()
+		return Result.ok({
+			mode = "strict",
+			diagnostics = {
+				{ line = 1, column = 1, endLine = 1, endColumn = 5, severity = "error", code = "wrong-type", message = "a mismatch" },
+				{ line = 1, column = 8, endLine = 1, endColumn = 9, severity = "hint", code = "unused", message = "unused" },
+			},
+		})
+	end,
+	highlights = function()
+		return { kind = "pending" }
+	end,
+	folds = function()
+		return { kind = "done", value = {} }
+	end,
+	symbols = function()
+		return { kind = "done", value = {} }
+	end,
+	inlays = function()
+		return { kind = "done", value = {} }
+	end,
+}
+
+local scope = Runtime.Scope.new("editor spec")
+local regions = Invalidate.coordinator()
+local tabs = EditorState.create(scope, regions.region("editor"), fake.close, function()
+	error("closing a source does not fail here")
+end)
+local analysis = EditorLanguage.create(fake)
+local session = EditorSessions.create("script-3", 3, "Example", "Script", "local a = 1", false, nil, EditorBuffer.defaultOptions())
+local sample: { number } = {}
+tabs.reader.subscribe(scope, function(snapshot)
+	sample[#sample + 1] = if snapshot.open["script-3"] then 1 else 0
+end)
+tabs.insert(session)
+regions.flush()
+assert(sample[1] == 1 and tabs.reader.get().open[session.tab] == session)
+EditorBuffer.setText(session.buffer, "local a = 2")
+analysis.sync(session)
+assert(session.analysis.syncedVersion ~= session.buffer.version)
+failSync = false
+analysis.sync(session)
+analysis.sync(session)
+assert(#synced == 1 and synced[1] == "local a = 2")
+local notified = 0
+analysis.refreshDiagnostics(session, function()
+	notified += 1
+end)
+assert(notified == 1 and session.analysis.mode == "strict")
+assert(session.analysis.counts.errors == 1 and session.analysis.counts.warnings == 0)
+
+local commands = Commands.registry()
+local formats = 0
+local actions: EditorCommands.Actions = {
+	format = function(_)
+		formats += 1
+	end,
+}
+EditorCommands.create(scope, commands, function()
+	return tabs.find(session.tab)
+end).registerKeys(actions)
+assert(commands.run("editor.format", "menu", session.tab) and formats == 1)
+assert(not commands.run("editor.format", "menu", "other-tab"))
+tabs.close(session.tab)
+regions.flush()
+assert(closed[1] == 3 and sample[2] == 0)
+assert(not commands.run("editor.format", "menu", session.tab))
+scope:close()
+assert(not commands.has("editor.format"))

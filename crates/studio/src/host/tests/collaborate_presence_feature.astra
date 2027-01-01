@@ -1,0 +1,435 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Notice = require("@studio-internal/shell/Notice")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local CollaboratePresenceHost = require("@studio-internal/host/generated/CollaboratePresenceHost")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local CollaboratePresence = require("@studio-internal/features/collaborate/CollaboratePresence")
+local PeopleOverlay = require("@studio-internal/features/viewport/PeopleOverlay")
+local Island = require("@studio-internal/ui/Island")
+
+local Result = Runtime.Result
+
+local now = 1000
+local pointerMoved = 999
+local function clock(): number
+	return now
+end
+
+type Camera = DocumentView.Camera
+local camera: Camera = {
+	eye = { 0, 0, 0 },
+	focus = { 0, 0, -10 },
+	right = { 1, 0, 0 },
+	up = { 0, 1, 0 },
+	forward = { 0, 0, -1 },
+	fieldOfView = 70,
+	orthographic = false,
+	distance = 10,
+	size = { 800, 600 },
+}
+local navigating = false
+local sky = false
+local drawnPeople: { { DocumentView.PersonMark } } = {}
+local looked = 0
+
+local function setEye(eye: { number }, focus: { number })
+	local forward = { focus[1] - eye[1], focus[2] - eye[2], focus[3] - eye[3] }
+	local length = math.sqrt(forward[1] ^ 2 + forward[2] ^ 2 + forward[3] ^ 2)
+	camera = {
+		eye = eye,
+		focus = focus,
+		right = camera.right,
+		up = camera.up,
+		forward = { forward[1] / length, forward[2] / length, forward[3] / length },
+		fieldOfView = camera.fieldOfView,
+		orthographic = false,
+		distance = length,
+		size = camera.size,
+	}
+end
+
+local view: CollaboratePresence.View = {
+	state = function()
+		return { occupied = true, x = 0, y = 0, width = 800, height = 600, navigating = navigating }
+	end,
+	camera = function(): Camera?
+		return camera
+	end,
+	ray = function(_x: number, _y: number): DocumentView.Ray?
+		return { origin = camera.eye, direction = { 0, 0, -1 } }
+	end,
+	raycast = function(origin: { number }, direction: { number }, _ignore: { number }?, _terrain: boolean?): DocumentView.RayHit?
+		if sky or math.sqrt(direction[1] ^ 2 + direction[2] ^ 2 + direction[3] ^ 2) < 5 then
+			return nil
+		end
+		return { id = 41, point = { origin[1], origin[2], origin[3] - 5 }, normal = { 0, 0, 1 }, distance = 5, terrain = false }
+	end,
+	project = function(points: { { number } }): { { number }? }
+		local out: { { number }? } = {}
+		for index, point in points do
+			out[index] = { 400 + point[1] * 10, 300 - point[2] * 10 }
+		end
+		return out
+	end,
+	lookAt = function(eye: { number }, focus: { number }, _now: boolean)
+		looked += 1
+		setEye(eye, focus)
+	end,
+	setPeople = function(people: { DocumentView.PersonMark })
+		table.insert(drawnPeople, people)
+	end,
+}
+
+local presented: { { camera: CollaboratePresenceHost.CameraPose?, pointer: CollaboratePresenceHost.PointerAt?, away: boolean, follow: number?, spotlight: boolean, caret: CollaboratePresenceHost.CaretAt? } } = {}
+local people: { CollaboratePresenceHost.Person } = {}
+local changedHandler: ((Runtime.Unit) -> ())? = nil
+
+type Change = { idle: number?, away: boolean?, spotlight: boolean?, at: { number }?, turn: { number }?, pointerX: number? }
+
+local function person(id: number, name: string, change: Change?): CollaboratePresenceHost.Person
+	local given: Change = change or {}
+	return {
+		id = id,
+		account = id,
+		name = name,
+		initials = string.sub(name, 1, 2),
+		colour = { 229, 72, 77 },
+		scene = "Lobby",
+		here = true,
+		camera = { position = given.at or { 10, 0, 0 }, rotation = given.turn or { 0, 0, 0, 1 }, fieldOfView = 60 },
+		pointer = { point = { given.pointerX or 3, 1, -4 }, normal = { 0, 1, 0 }, id = 42 },
+		selection = { 41, 42 },
+		selectionTotal = 2,
+		dragging = {},
+		caret = { script = 7, anchor = 4, head = 9 },
+		spotlight = given.spotlight == true,
+		away = given.away == true,
+		idle = given.idle or 0.5,
+	}
+end
+
+local host: CollaboratePresenceHost.Client = {
+	present = function(camera: CollaboratePresenceHost.CameraPose?, pointer: CollaboratePresenceHost.PointerAt?, _tool: string?, _subject: string?, caret: CollaboratePresenceHost.CaretAt?, away: boolean, _bubble: string?, _activity: string?, follow: number?, spotlight: boolean)
+		table.insert(presented, { camera = camera, pointer = pointer, away = away, follow = follow, spotlight = spotlight, caret = caret })
+		return Result.ok(Runtime.unit)
+	end,
+	people = function()
+		return Result.ok({ me = 1, people = people })
+	end,
+	onChanged = function(_scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+		changedHandler = handler
+	end,
+}
+
+local function heard()
+	local handler = changedHandler
+	assert(handler, "the presence host can say it changed")
+	handler(Runtime.unit)
+end
+
+local liveState: CollaborateHost.CollaborateState = {
+	revision = 1,
+	servers = {},
+	busy = {},
+	canShare = false,
+	live = {
+		server = "http://collaborate",
+		workspace = "main",
+		project = "castle",
+		status = "live",
+		waiting = 0,
+		people = {},
+		clashes = {},
+		refused = {},
+	},
+}
+local flags: (() -> Collaborate.PresenceFlags)? = nil
+local collaborate: CollaboratePresence.CollaboratePort = {
+	state = function(): Collaborate.State?
+		return liveState
+	end,
+	subscribe = function(_scope: Runtime.Scope, _listener: () -> ()) end,
+	bindPresence = function(given: () -> Collaborate.PresenceFlags)
+		flags = given
+	end,
+	show = function(_tab: string, _person: number?) end,
+}
+
+local carets: { [number]: { CollaboratePresence.OtherCaret } } = {}
+local opened: { string } = {}
+local said: { string } = {}
+local stored: CollaboratePresence.Privacy? = nil
+local overlay: PeopleOverlay.Controller = { people = Island.feed<<PeopleOverlay.Drawn?>>() }
+local plates: { PeopleOverlay.Plate } = {}
+
+local scope = Runtime.Scope.new("collaborate presence spec")
+overlay.people.attach(scope, function(drawn: PeopleOverlay.Drawn?)
+	plates = if drawn then drawn.plates else {}
+end)
+local function plate(kind: "camera" | "pointer"): PeopleOverlay.Plate?
+	for _, each in plates do
+		if each.kind == kind then
+			return each
+		end
+	end
+	return nil
+end
+local commands = Commands.registry()
+local service = CollaboratePresence.layer.build({
+	host = host,
+	collaborate = collaborate,
+	commands = commands,
+	region = { name = "spec", mark = function() end, subscribe = function(_s: Runtime.Scope, _l: () -> ()) end },
+	clock = clock,
+	view = view,
+	store = {
+		read = function(): unknown
+			return nil
+		end,
+		write = function(value: CollaboratePresence.Privacy)
+			stored = value
+		end,
+	},
+	shell = {
+		pointer = function(): (number?, number?, number?)
+			return 400, 300, pointerMoved
+		end,
+		tool = function(): string?
+			return "move"
+		end,
+		subject = function(): string?
+			return nil
+		end,
+		sceneKey = function(): string?
+			return "Lobby"
+		end,
+		openScene = function(key: string)
+			table.insert(opened, `place:{key}`)
+		end,
+		openScript = function(id: number)
+			table.insert(opened, `script:{id}`)
+		end,
+		caret = function(): (number?, number?, number?)
+			return 7, 2, 2
+		end,
+		setCarets = function(byScript: { [number]: { CollaboratePresence.OtherCaret } })
+			carets = byScript
+		end,
+		windowFocused = function(): boolean
+			return true
+		end,
+		overlay = overlay,
+		say = function(notice: Notice.Notice)
+			table.insert(said, notice.text)
+		end,
+	},
+}, scope).service
+
+local function tick(seconds: number?)
+	now += seconds or 0.1
+	service.tick(0.1)
+end
+
+tick()
+assert(#presented == 1, `sent once: {#presented}`)
+local first = presented[1]
+assert(first.camera and first.camera.eye[3] == 0 and first.camera.forward[3] == -1, "the camera")
+assert(first.pointer and first.pointer.point[3] == -5 and first.pointer.id == 41, "the pointer where the ray hits, and what it is over")
+assert(first.caret and first.caret.script == 7, "the caret in the Collaborate script")
+assert(not first.away)
+tick()
+tick()
+assert(#presented == 1, "nothing new: nothing sent")
+
+people = { person(2, "Mia") }
+heard()
+tick()
+local marks = drawnPeople[#drawnPeople]
+assert(marks and #marks == 1, "Mia is drawn")
+assert(marks[1].selection[1] == 41 and marks[1].pointer ~= nil, "her selection and pointer")
+assert(marks[1].hovered == 42, "what her pointer is over is tinted")
+local markedCamera = marks[1].camera
+assert(markedCamera and markedCamera.position[1] == 10 and markedCamera.rotation[4] == 1, "her avatar where her camera is")
+assert(marks[1].opacity == 1 and marks[1].lit == false, "fully shown, not picked out")
+local perMetre = 300 / math.tan(math.rad(35))
+local face = plate("camera")
+assert(face and not face.edge and face.x == 500 and face.y == 300, "pressable where her camera is")
+assert(face.size == math.max(CollaboratePresence.HEAD_LEAST, CollaboratePresence.HEAD * 2 * perMetre / 10), `as wide as her avatar there ({face.size})`)
+service.hoverPerson(2)
+tick()
+assert(drawnPeople[#drawnPeople][1].lit, "the pointer on her avatar lights it")
+service.hoverPerson(nil)
+tick()
+local arrow = plate("pointer")
+assert(arrow and arrow.x == 430 and arrow.y == 290, "her pointer")
+assert(carets[7] and carets[7][1].name == "Mia" and carets[7][1].head == 9 and carets[7][1].fresh, "her caret in script 7")
+local dots = service.selectedBy()[41]
+assert(dots and dots[1].name == "Mia" and dots[1].id == 2, "the Explorer marks what Mia selected, as her")
+local drawn = #drawnPeople
+tick()
+assert(#drawnPeople == drawn, "unchanged: not drawn again")
+
+people = { person(2, "Mia", { idle = 6 }) }
+heard()
+tick()
+marks = drawnPeople[#drawnPeople]
+assert(marks[1].pointer == nil and marks[1].hovered == nil, "a still pointer fades")
+assert(plate("camera") ~= nil and plate("pointer") == nil, "her face stays")
+assert(not carets[7][1].fresh, "her name flag goes")
+people = { person(2, "Mia", { away = true }) }
+heard()
+tick()
+marks = drawnPeople[#drawnPeople]
+assert(marks[1].pointer == nil and plate("pointer") == nil, "away: no pointer")
+assert(marks[1].opacity == CollaboratePresence.AWAY_OPACITY and plate("camera") ~= nil, "away: her avatar faint")
+assert(carets[7] == nil, "away: no caret")
+
+people = { person(2, "Mia", { at = { 20, 0, 0 } }) }
+heard()
+tick()
+local function cameraX(): number
+	local drawnCamera = drawnPeople[#drawnPeople][1].camera
+	assert(drawnCamera, "her avatar is drawn")
+	return drawnCamera.position[1]
+end
+assert(cameraX() == 10, "not yet moved")
+tick(CollaboratePresence.DELAY - 1 / 60)
+assert(math.abs(cameraX() - 15) < 1e-6, `half way: {cameraX()}`)
+tick()
+assert(cameraX() == 20, "there")
+local halfTurn = { 0, 1, 0, 0 }
+people = { person(2, "Mia", { at = { 20, 0, 0 }, turn = halfTurn }) }
+heard()
+tick()
+tick(CollaboratePresence.DELAY - 1 / 60)
+local turned = drawnPeople[#drawnPeople][1].camera
+assert(turned and math.abs(math.abs(turned.rotation[2]) - math.sqrt(0.5)) < 1e-6, "a quarter turn half way")
+
+people = { person(2, "Mia", { at = { 1, 0, 0 } }) }
+heard()
+tick()
+tick()
+face = plate("camera")
+assert(face and math.abs((face.size or 0) - CollaboratePresence.HEAD * 2 * perMetre) < 1e-6, "a metre off: as wide as her avatar")
+people = { person(2, "Mia", { at = { 100, 0, 0 } }) }
+heard()
+tick()
+tick()
+face = plate("camera")
+assert(face and face.edge and face.x == 730 and face.y == 300 and face.angle == 90, "off to the right: a chip on the right edge")
+assert(face.group == nil, "alone there")
+people = { person(2, "Mia", { at = { 100, 0, 0 } }), person(3, "Noor", { at = { 100, 2, 0 } }) }
+heard()
+tick()
+tick()
+local chips = 0
+for _, each in plates do
+	if each.kind == "camera" then
+		chips += 1
+	end
+end
+face = plate("camera")
+assert(chips == 1 and face and face.group and #face.group == 2 and face.group[2].name == "Noor", "Noor gathers into Mia's chip")
+
+people = { person(2, "Mia") }
+heard()
+tick()
+people = { person(2, "Mia", { pointerX = 5 }) }
+heard()
+tick()
+local function drawnX(): number
+	local pointer = drawnPeople[#drawnPeople][1].pointer
+	assert(pointer, "her pointer is drawn")
+	return pointer.point[1]
+end
+assert(drawnX() == 3, "not yet moved")
+tick(CollaboratePresence.DELAY - 1 / 60)
+assert(math.abs(drawnX() - 4) < 1e-6, `half way: {drawnX()}`)
+tick()
+assert(drawnX() == 5, "there")
+
+sky = true
+pointerMoved = now
+tick()
+assert(presented[#presented].pointer == nil, "nothing under it: no pointer")
+sky = false
+
+people = { person(2, "Mia") }
+heard()
+tick()
+service.follow(2)
+for _ = 1, 60 do
+	tick()
+end
+assert(math.abs(camera.eye[1] - 10) < 0.05, `the camera reached hers: {camera.eye[1]}`)
+assert(table.find(opened, "script:7"), "her script opened")
+assert(service.following() ~= nil)
+assert(presented[#presented].follow == 2, "following is part of presence")
+navigating = true
+tick()
+navigating = false
+assert(service.following() == nil, "own camera input stops following")
+
+people = { person(2, "Mia", { spotlight = true }) }
+heard()
+tick()
+local by = service.following()
+assert(by and by.id == 2, "following the spotlight")
+assert(commands.run("collaborate.stopFollowing", "menu", nil))
+tick()
+assert(service.following() == nil, "dismissed")
+tick()
+assert(service.following() == nil, "stays dismissed while it lasts")
+people = { person(2, "Mia") }
+heard()
+tick()
+people = { person(2, "Mia", { spotlight = true }) }
+heard()
+tick()
+by = service.following()
+assert(by and by.id == 2, "a new spotlight is followed again")
+assert(commands.run("collaborate.stopFollowing", "menu", nil))
+
+service.spotlight(true)
+assert(not service.spotlighting() and #said == 1, "one spotlight at a time")
+people = { person(2, "Mia") }
+heard()
+tick()
+service.spotlight(true)
+tick()
+assert(service.spotlighting() and presented[#presented].spotlight, "spotlighting")
+local readFlags = flags
+assert(readFlags, "presence told Collaborate its flags")
+local flagsNow = readFlags()
+assert(flagsNow.spotlight, "the Collaborate menu ticks it")
+
+assert(commands.run("collaborate.hideCamera", "menu", nil))
+assert(commands.run("collaborate.hidePointer", "menu", nil))
+tick()
+local last = presented[#presented]
+assert(last.camera == nil and last.pointer == nil, "hidden")
+assert(stored and stored.hideCamera and stored.hidePointer, "kept")
+
+tick(CollaboratePresence.IDLE + 1)
+assert(presented[#presented].away, "away after five idle minutes")
+pointerMoved = now
+tick()
+assert(not presented[#presented].away, "back")
+tick(CollaboratePresence.IDLE + 1)
+assert(presented[#presented].away, "away again")
+service.touched()
+tick()
+assert(not presented[#presented].away, "touched: back")
+
+liveState = { revision = 2, servers = {}, busy = {}, canShare = false }
+tick()
+marks = drawnPeople[#drawnPeople]
+assert(#marks == 0, "nothing drawn without a live link")
+assert(next(carets) == nil, "no carets")
+
+scope:close()
+print("collaborate presence feature: cases passed")

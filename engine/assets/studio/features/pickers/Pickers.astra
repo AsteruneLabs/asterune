@@ -1,0 +1,130 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local PickerError = require("./PickerError")
+local PickerState = require("./PickerState")
+local ReferenceSearch = require("./ReferenceSearch")
+
+local Result = Runtime.Result
+local mark = I18n.mark
+local Pickers = {}
+
+export type Error = PickerError.Error
+export type Material = { read material: string, read asset: string }
+export type Insert = { read kind: string, read id: string }
+
+export type Session<T> = {
+	read choose: (T) -> (),
+	read try: (T?) -> (),
+	read close: () -> (),
+}
+
+export type Requires = {
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read reference: (PickerState.Apply<ReferenceSearch.Choice>, PickerState.Try<ReferenceSearch.Choice>?) -> Session<ReferenceSearch.Choice>,
+	read material: (PickerState.Apply<Material>, PickerState.Try<Material>?) -> Session<Material>,
+	read insert: (PickerState.Apply<Insert>, PickerState.Try<Insert>?) -> Session<Insert>,
+}
+
+type Target<T> = { read serial: number, read choice: T }
+
+local function reference(target: unknown): Runtime.Result<ReferenceSearch.Choice, Runtime.Unit>
+	if type(target) ~= "table" then return Result.err(Result.unit) end
+	local kind = target.kind
+	if kind == "none" then
+		return Result.ok({ kind = "none" })
+	elseif kind == "create" then
+		return Result.ok({ kind = "create" })
+	elseif kind == "instance" and type(target.id) == "number" then
+		return Result.ok({ kind = "instance", id = target.id })
+	elseif kind == "content" and type(target.contentId) == "string" then
+		return Result.ok({ kind = "content", contentId = target.contentId })
+	end
+	return Result.err(Result.unit)
+end
+
+local function material(target: unknown): Runtime.Result<Material, Runtime.Unit>
+	if type(target) == "table" and type(target.material) == "string" and type(target.asset) == "string" then
+		return Result.ok({ material = target.material, asset = target.asset })
+	end
+	return Result.err(Result.unit)
+end
+
+local function insert(target: unknown): Runtime.Result<Insert, Runtime.Unit>
+	if type(target) == "table" and type(target.kind) == "string" and type(target.id) == "string" then
+		return Result.ok({ kind = target.kind, id = target.id })
+	end
+	return Result.err(Result.unit)
+end
+
+local function register<T>(
+	deps: Requires, scope: Runtime.Scope, description: Commands.Description, decode: Commands.Accepts<T>
+): (PickerState.Apply<T>, PickerState.Try<T>?) -> Session<T>
+	local state = PickerState.create<<T>>(deps.region)
+	local blocked = Commands.blocked(mark("shell.reasons.not_this_target"))
+	local function target(value: unknown): Runtime.Result<Target<T>, Runtime.Unit>
+		if type(value) ~= "table" or type(value.serial) ~= "number" then return Result.err(Result.unit) end
+		local choice = try decode(value.choice)
+		return Result.ok({ serial = value.serial, choice = choice })
+	end
+	deps.commands.register(scope, {
+		id = description.id, title = description.title, icon = description.icon,
+		available = function(ctx: Commands.Context<Target<T>>): Commands.Availability
+			local current = state.reader.get()
+			return if current.kind == "Picking" and current.serial == ctx.target.serial then Commands.ready else blocked
+		end,
+		run = function(ctx: Commands.Context<Target<T>>)
+			local current = state.reader.get()
+			if current.kind ~= "Picking" then return end
+			local answer = current.apply(ctx.target.choice)
+			if not answer.ok then deps.notify(Notice.make(PickerError.message(answer.error), "warning")) end
+		end,
+	}, target)
+
+	scope:add(function()
+		local current = state.reader.get()
+		if current.kind == "Picking" then state.close(current.serial) end
+	end)
+	return function(apply: PickerState.Apply<T>, try: PickerState.Try<T>?): Session<T>
+		local serial = state.open(apply)
+		local function tryOn(choice: T?)
+			if try then try(choice) end
+		end
+		return table.freeze({
+			choose = function(choice: T)
+				deps.commands.run(description.id, "view", { serial = serial, choice = choice })
+			end,
+			try = tryOn,
+			close = function()
+				tryOn(nil)
+				state.close(serial)
+			end,
+		})
+	end
+end
+
+Pickers.layer = Runtime.Layer.make("pickers", function(deps: Requires, parent: Runtime.Scope): Runtime.Built<Service>
+	local scope = parent:child("pickers")
+	return { service = table.freeze({
+		reference = register(deps, scope, {
+			id = "pickers.reference", title = mark("properties.references.pick_in_scene"), icon = "link",
+		}, reference),
+		material = register(deps, scope, {
+			id = "pickers.material", title = mark("common.labels.material"), icon = "material",
+		}, material),
+		insert = register(deps, scope, {
+			id = "pickers.insert", title = mark("common.actions.insert"), icon = "plus",
+		}, insert),
+	}) }
+end)
+
+return table.freeze(Pickers)

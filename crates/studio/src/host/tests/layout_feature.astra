@@ -1,0 +1,120 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local DocModel = require("@studio-internal/shell/DocModel")
+local DockModel = require("@studio-internal/features/layout/DockModel")
+local Layout = require("@studio-internal/features/layout/Layout")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+
+local Result = Runtime.Result
+local scope = Runtime.Scope.new()
+local commands = Commands.registry()
+local invalidation = Invalidate.coordinator()
+local docs = DocModel.new({ DocModel.WORLD, "script" }, "script")
+local notices: { Notice.Notice } = {}
+local writes: { SettingsHost.Edit } = {}
+local failWrite = false
+local prompted = 0
+local noOp = function() end
+
+local shell: Layout.Shell = {
+	screen = Instance.new("ScreenGui"),
+	documents = function(): DocModel.Docs return docs end,
+	currentTab = function(): string return DocModel.current(docs) end,
+	publish = noOp,
+	resetAssetPath = noOp,
+	setAnimationGraph = noOp,
+	isRust = function(): boolean return true end,
+	refreshProblems = noOp,
+	askToSave = function() prompted += 1 end,
+	focusEditor = noOp,
+	showMenu = noOp,
+	showScenes = noOp,
+	commitDocs = function(next: DocModel.Docs) docs = next end,
+	focusGroup = noOp,
+}
+local layout = Layout.layer.build({
+	shell = shell,
+	commands = commands,
+	region = invalidation.region("layout"),
+	notify = function(notice: Notice.Notice) table.insert(notices, notice) end,
+	write = function(edit: SettingsHost.Edit): Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>
+		if failWrite then
+			return Result.err({ kind = "Unavailable" })
+		end
+		table.insert(writes, edit)
+		local values: { [string]: unknown } = {}
+		local delta: SettingsHost.Delta = { scope = "studio", values = values }
+		return Result.ok(delta)
+	end,
+}, scope).service
+
+local before = layout.state.get()
+assert(table.isfrozen(before) and table.isfrozen(before.dock.root))
+assert(DockModel.locate(before.dock, "Explorer") == "left")
+assert(commands.run("layout.closePanel", "menu", "Explorer"))
+local closed = layout.state.get().dock
+assert(DockModel.locate(closed, "Explorer") == nil and table.isfrozen(closed.closed.Explorer))
+assert(DockModel.locate(before.dock, "Explorer") == "left")
+assert(commands.available("layout.closePanel", "menu", "Explorer").kind == "blocked")
+assert(commands.available("layout.togglePanel", "menu", false).kind == "blocked")
+assert(commands.run("layout.togglePanel", "menu", "Explorer"))
+assert(layout.isOpen("Explorer"))
+
+local refused = DockModel.close(closed, "Explorer")
+assert(not refused.ok and refused.error.kind == "MissingPanel")
+local floating, window = DockModel.float(before.dock, "left", nil, { x = 12, y = 24, w = 330, h = 380 })
+assert(floating.ok and window and DockModel.isFloating(floating.value, window))
+assert(table.isfrozen(floating.value.floating[1].stack.panels))
+local leaf = floating.value.floating[1].stack.panels[1]
+assert(leaf.kind == "panel" and leaf.id == "Explorer" and table.isfrozen(leaf))
+local serialized = DockModel.encode(floating.value)
+assert(type(serialized) == "table" and type(serialized.floating) == "table")
+local savedWindow: unknown = serialized.floating[1]
+assert(type(savedWindow) == "table" and type(savedWindow.stack) == "table")
+assert(type(savedWindow.stack.panels) == "table" and savedWindow.stack.panels[1] == "Explorer")
+local docked = DockModel.dock(floating.value, window)
+assert(docked.ok and #docked.value.floating == 0)
+assert(#before.dock.floating == 0)
+
+assert(commands.run("focusMode", "shortcut", nil) and layout.focused())
+assert(commands.run("layout.askToSave", "menu", nil) and prompted == 1)
+assert(commands.run("layout.saveAs", "view", "  Working layout  "))
+assert(layout.savedNames()[1] == "Working layout")
+local saved = writes[#writes]
+assert(saved.kind == "object" and saved.key == "workspace.layouts")
+assert(commands.run("layout.applySaved", "menu", "Working layout") and not layout.focused())
+assert(commands.run("layout.deleteSaved", "menu", "Working layout"))
+assert(#layout.savedNames() == 0)
+layout.restoreSaved(saved.value)
+assert(layout.savedNames()[1] == "Working layout")
+
+failWrite = true
+assert(commands.run("layout.saveAs", "view", "Will fail"))
+assert(#notices == 1 and #layout.savedNames() == 1)
+assert(commands.run("layout.saveAs", "view", " "))
+assert(#notices == 2 and #layout.savedNames() == 1)
+local prior = docs
+layout.floatDoc(DocModel.WORLD)
+assert(#notices == 3 and docs == prior)
+
+local changes = 0
+layout.state.subscribe(scope, function() changes += 1 end)
+invalidation.flush()
+assert(changes == 1)
+local command: MenuEntry.Invocation? = nil
+for _, row in layout.layoutEntries() do
+	if row.id == "dock-focus" then
+		command = row.command
+	end
+end
+assert(command and command.id == "focusMode")
+scope:close()
+assert(not commands.has(command.id))
+assert(not commands.run(command.id, "menu", command.target))
+
+print("workspace layout cases passed")

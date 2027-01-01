@@ -1,0 +1,105 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Work = require("@studio-internal/plugins/PluginWork")
+local Tasks = require("@studio-internal/features/tasks/Tasks")
+local I18n = require("@studio-internal/i18n/I18n")
+
+export type Requires = {
+	read track: (job: Tasks.Job) -> (),
+	read report: (job: Tasks.Job) -> (),
+	read finish: (job: Tasks.Job, ending: Tasks.Ending) -> (),
+}
+
+export type Service = Work.Studio & {
+	read tick: () -> (),
+}
+
+local PluginWorkTasks = {}
+
+local function jobOf(record: Work.JobRecord): Tasks.Job
+	return table.freeze({
+		title = function(): string
+			return record.title
+		end,
+		detail = function(): string?
+			return if record.detail ~= "" then record.detail else nil
+		end,
+		plugin = function(): string
+			return record.runtime.name
+		end,
+		cancellable = function(): boolean
+			return record.cancellable
+		end,
+		progress = function(): number?
+			return record.progress
+		end,
+		cancelled = function()
+			if record.status == "running" then
+				record.cancelled = true
+			end
+		end,
+	})
+end
+
+local function ending(record: Work.JobRecord): Tasks.Ending
+	local status = record.status
+	if status == "done" then
+		return { state = "done" }
+	elseif status == "cancelled" then
+		return { state = "cancelled" }
+	elseif status == "stopped" then
+		return { state = "cancelled", message = I18n.tr("plugins.labels.stopped_parent_plugin") }
+	end
+	return { state = "failed", message = record.failure }
+end
+
+function PluginWorkTasks.create(deps: Requires, scope: Runtime.Scope): Service
+	local jobs: { [Work.JobRecord]: Tasks.Job } = {}
+
+	local function finish(record: Work.JobRecord)
+		local job = jobs[record]
+		if job then
+			jobs[record] = nil
+			deps.finish(job, ending(record))
+		end
+	end
+
+	local function tick()
+		for record in jobs do
+			if record.runtime.disposed then
+				record.status = "stopped"
+				finish(record)
+			end
+		end
+	end
+
+	scope:add(tick)
+
+	return table.freeze({
+		jobStarted = function(record: Work.JobRecord)
+			local job = jobOf(record)
+			jobs[record] = job
+			deps.track(job)
+		end,
+		jobChanged = function(record: Work.JobRecord)
+			local job = jobs[record]
+			if job then
+				deps.report(job)
+			end
+		end,
+		jobEnded = finish,
+		jobCount = function(): number
+			local count = 0
+			for record in jobs do
+				if record.status == "running" then
+					count += 1
+				end
+			end
+			return count
+		end,
+		tick = tick,
+	})
+end
+
+return table.freeze(PluginWorkTasks)

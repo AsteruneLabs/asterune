@@ -1,0 +1,262 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SetupIsland = require("@studio-internal/ui/Island")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local Terrain = require("@studio-internal/features/terrain/Terrain")
+local Parts = Terrain.Parts
+local tr = UI.tr
+
+local SettingsView = require("./FoliageSettingsView")
+local Types = require("./FoliageTypes")
+local Transport = require("@studio-internal/host/Transport")
+local Host = require("@studio-internal/host/generated/FoliageHost")
+
+local t = UI.tokens
+local m = UI.metrics
+
+type Element = Astrux.Element
+type Hint = Terrain.Hint
+export type SilhouetteProps = { key: string?, Name: string?, settings: Host.TypeSettings?, side: number?, order: number? }
+export type MenuButtonProps = {
+	key: string?, Name: string?, label: string, icon: string?, order: number?, Size: UDim2?,
+	iconSize: UDim2?, iconColor: Color?, open: (Instance?) -> (),
+}
+export type PickButtonProps = { key: string?, Name: string?, order: number?, open: (Instance?) -> (), children: { Element } }
+export type TypeRowProps = { key: string?, kind: Host.TypeRow, foliage: Types.Service, chosen: boolean?, order: number }
+export type AddButtonProps = { key: string?, open: (Instance?) -> (), children: { Element } }
+export type Props = {
+	key: string?, foliage: Types.Service, Size: UDim2?, docked: boolean?, layer: string?,
+	section: string?, sections: { string }?, onSection: ((string) -> ())?,
+	inspected: boolean?,
+}
+export type IslandProps = Props & { controller: Types.IslandController }
+
+local FoliagePanelParts = {}
+
+local PAD = Parts.PAD
+local CAPTION = Parts.CAPTION
+local HERO = 60
+local TYPE_ROW = 52
+local THUMB = 40
+local ROW = 30
+local CARD_PAD = 10
+FoliagePanelParts.PAD = PAD
+FoliagePanelParts.CAPTION = CAPTION
+FoliagePanelParts.HERO = HERO
+FoliagePanelParts.TYPE_ROW = TYPE_ROW
+FoliagePanelParts.THUMB = THUMB
+FoliagePanelParts.ROW = ROW
+FoliagePanelParts.CARD_PAD = CARD_PAD
+
+local function spacer(key: string, order: number, height: number): Element
+	return UI.Frame({
+		key = key,
+		Name = "Spacer",
+		Size = UDim2.new(1, 0, 0, height),
+		LayoutOrder = order,
+	})
+end
+
+local function column(): ((Element, number) -> (), () -> number, { Element }, () -> number)
+	local rows: { Element } = { UI.stack({ flow = "column", gap = 0 }) }
+	local height = 0
+	local order = 0
+	local function push(element: Element, cost: number)
+		order += 1
+		rows[#rows + 1] = element
+		height += cost
+	end
+	local function nextOrder(): number
+		return order + 1
+	end
+	return push, nextOrder, rows, function()
+		return height
+	end
+end
+
+
+local function sideExtent(part: Host.Part): (number, number)
+	local size = part.size or { 1, 1, 1 }
+	local turn = part.turn or { 0, 0, 0 }
+	local frame = Transform.fromOrientation(math.rad(turn[1]), math.rad(turn[2]), math.rad(turn[3]))
+	local axes = {
+		frame.RightVector * size[1],
+		frame.UpVector * size[2],
+		frame.LookVector * size[3],
+	}
+	local across, up = 0, 0
+	for _, axis in axes do
+		across += math.abs(axis.X)
+		up += math.abs(axis.Y)
+	end
+	return across, up
+end
+
+local Silhouette = Astrux.view<<SilhouetteProps>>("FoliagePanel.Silhouette", function(props: SilhouetteProps)
+	local settings = props.settings
+	local side: number = props.side or THUMB
+	local parts: { Host.Part } = if settings then settings.shapes else {}
+	local boxes = {}
+	local left, right, top = math.huge, -math.huge, 0.01
+	for index, part in parts do
+		local across, up = sideExtent(part)
+		local offset = part.offset or { 0, 0, 0 }
+		local box = {
+			x = offset[1] - across / 2,
+			y = offset[2] - up / 2,
+			w = across,
+			hgt = up,
+			part = part,
+			index = index,
+		}
+		boxes[#boxes + 1] = box
+		left = math.min(left, box.x)
+		right = math.max(right, box.x + box.w)
+		top = math.max(top, box.y + box.hgt)
+	end
+	if #boxes == 0 then
+		left, right = -0.5, 0.5
+	end
+	local span = math.max(right - left, top, 0.01)
+	local inner = side - 6
+	local scale = inner / span
+	local children: { Element } = {
+		UI.Frame({
+			key = "shadow",
+			Name = "Shadow",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(0.5, 0, 1, -4),
+			Size = UDim2.fromOffset(math.max((right - left) * scale * 0.9, 8), 4),
+			BackgroundColor = Color.new(0, 0, 0),
+			BackgroundTransparency = 0.75,
+			CornerRadius = t.radius.pill,
+			CatchesPointer = false,
+		}),
+	}
+	local middle = (left + right) / 2
+	for _, box in boxes do
+		local part = box.part
+		local shape = part.shapeName or "Block"
+		local colour = Parts.display(part.color or { 0.3, 0.5, 0.2 })
+		local w = math.max(box.w * scale, 2)
+		local tall = math.max(box.hgt * scale, 2)
+		local corner = if shape == "Ball"
+			then t.radius.pill
+			elseif shape == "Cylinder" then math.min(w, tall) * 0.3
+			else 2
+		children[#children + 1] = UI.Frame({
+			key = `part-{box.index}`,
+			Name = "SilhouettePart",
+			AnchorPoint = Vector2.new(0.5, 1),
+			Position = UDim2.new(0.5, (box.x + box.w / 2 - middle) * scale, 1, -4 - box.y * scale),
+			Size = UDim2.fromOffset(w, tall),
+			BackgroundColor = colour,
+			BackgroundTransparency = 0,
+			CornerRadius = corner,
+			CatchesPointer = false,
+			ZIndex = 1 + box.index,
+			children = {
+				UI.gradient({
+					key = "light",
+					direction = Vector2.new(0, 1),
+					stops = {
+						{ At = 0, Color = colour:Lerp(Color.new(1, 1, 1), 0.18), Opacity = 1 },
+						{ At = 1, Color = colour:Lerp(Color.new(0, 0, 0), 0.22), Opacity = 1 },
+					},
+				}),
+			},
+		})
+	end
+	return UI.Frame({
+		key = props.key,
+		Name = props.Name or "Silhouette",
+		Size = UDim2.fromOffset(side, side),
+		LayoutOrder = props.order,
+		CatchesPointer = false,
+		ClipsDescendants = true,
+		children = { children },
+	})
+end)
+local function thumbWell(key: string, settings: Host.TypeSettings?, side: number, lit: boolean, order: number?): Element
+	return UI.Frame({
+		key = key,
+		Name = "TypeThumb",
+		Size = UDim2.fromOffset(side, side),
+		LayoutOrder = order,
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.soft,
+		CatchesPointer = false,
+		children = {
+			UI.stroke({
+				key = "edge",
+				color = if lit then t.color.accent else t.color.border,
+				opacity = if lit then 0.7 else 0.5,
+				thickness = t.size.hairline,
+				align = "inside",
+			}),
+			Silhouette({ key = "picture", settings = settings, side = side }),
+		},
+	})
+end
+
+
+local MenuButton = Astrux.component<<MenuButtonProps>>("FoliagePanel.MenuButton", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+
+	return function(props: MenuButtonProps)
+		return UI.IconButton({
+			key = props.key,
+			Name = props.Name,
+			label = props.label,
+			icon = props.icon or "chevron-down",
+			kind = "ghost",
+			LayoutOrder = props.order,
+			Size = props.Size or UDim2.fromOffset(20, 20),
+			iconSize = props.iconSize or UDim2.fromOffset(10, 10),
+			iconColor = props.iconColor or t.color.textMuted,
+			[Astrux.Ref] = anchor,
+			onActivated = function()
+				props.open(anchor.current)
+			end,
+		})
+	end
+end)
+
+local function cardRow(key: string, order: number, label: string, control: Element, height: number?): Element
+	return UI.Frame({
+		key = key,
+		Name = key,
+		Size = UDim2.new(1, 0, 0, height or ROW),
+		LayoutOrder = order,
+		children = {
+			UI.stack({ gap = 8, align = "center" }),
+			UI.Text({
+				key = "label",
+				Name = "RowLabel",
+				Text = label,
+				TextSize = t.type.caption,
+				TextColor = t.color.textMuted,
+				LayoutOrder = 1,
+				Size = UDim2.new(0, 64, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+			control,
+		},
+	})
+end
+
+
+FoliagePanelParts.spacer = spacer
+FoliagePanelParts.column = column
+FoliagePanelParts.sideExtent = sideExtent
+FoliagePanelParts.Silhouette = Silhouette
+FoliagePanelParts.thumbWell = thumbWell
+FoliagePanelParts.MenuButton = MenuButton
+FoliagePanelParts.cardRow = cardRow
+
+return table.freeze(FoliagePanelParts)

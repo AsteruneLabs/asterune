@@ -1,0 +1,121 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local Edits = require("./PluginDocumentEdits")
+local Failure = require("./PluginDocumentError")
+local PluginSignal = require("./PluginSignal")
+
+local Sessions = {}
+local Result = Runtime.Result
+
+export type Session<I> = {
+	read label: string,
+	read ended: PluginSignal.Signal,
+	read preview: <T>(unknown, (Edits.Edit<I>) -> T) -> Failure.Outcome<T>,
+	read apply: <T>(unknown, (Edits.Edit<I>) -> T) -> Failure.Outcome<T>,
+	read commit: (unknown) -> Failure.Outcome<boolean>,
+	read cancel: (unknown) -> Failure.Outcome<boolean>,
+	read isOpen: (unknown) -> boolean,
+}
+
+export type Requires<I> = {
+	read invoke: (string, unknown?) -> Failure.Outcome<unknown>,
+	read signal: () -> (PluginSignal.Signal, (...unknown) -> ()),
+	read invalidate: () -> (),
+	read run: <T>(
+		(Edits.Edit<I>) -> T,
+		({ PluginsHost.EditOperation }, { PluginsHost.EditReference }?) -> Failure.Outcome<unknown>,
+		boolean?
+	) -> Failure.Outcome<T>,
+}
+
+export type Service<I> = {
+	read begin: (unknown, string) -> Failure.Outcome<Session<I>>,
+	read ended: (number, string) -> (),
+}
+
+type SessionState = { read kind: "open" } | { read kind: "ended", read reason: string }
+
+function Sessions.create<I>(deps: Requires<I>): Service<I>
+	local sessions: { [number]: ((string) -> ())? } = {}
+
+	local function begin(_: unknown, label: string): Failure.Outcome<Session<I>>
+		if type(label) ~= "string" or label == "" then
+			return Result.err({ kind = "invalidLabel" })
+		end
+		local answer = try deps.invoke("document.begin", { label = label })
+		local serial = if type(answer) == "table" then answer.session else nil
+		if type(serial) ~= "number" then
+			return Result.err(Failure.reply("document.begin"))
+		end
+		local ended, fireEnded = deps.signal()
+		local state: SessionState = { kind = "open" }
+		local function finish(reason: string)
+			if state.kind == "open" then
+				state = { kind = "ended", reason = reason }
+				sessions[serial] = nil
+				fireEnded(reason)
+			end
+		end
+		sessions[serial] = finish
+
+		local function apply<T>(change: (Edits.Edit<I>) -> T, replace: boolean): Failure.Outcome<T>
+			local phase = state
+			if phase.kind == "ended" then
+				return Result.err({ kind = "sessionEnded", reason = phase.reason })
+			end
+			return deps.run(change, function(operations, selection)
+				return deps.invoke("document.preview", {
+					session = serial, operations = operations, select = selection, replace = replace,
+				})
+			end, replace)
+		end
+
+		local function endSession(method: "document.commit" | "document.cancel", reason: string): Failure.Outcome<boolean>
+			local phase = state
+			if phase.kind == "ended" then
+				return Result.err({ kind = "sessionEnded", reason = phase.reason })
+			end
+			local changed = try deps.invoke(method, { session = serial })
+			deps.invalidate()
+			finish(reason)
+			if type(changed) ~= "boolean" then
+				return Result.err(Failure.reply(method))
+			end
+			return Result.ok(changed)
+		end
+
+		local session = {
+			label = label,
+			ended = ended,
+			preview = function<T>(_: unknown, change: (Edits.Edit<I>) -> T): Failure.Outcome<T>
+				return apply(change, true)
+			end,
+			apply = function<T>(_: unknown, change: (Edits.Edit<I>) -> T): Failure.Outcome<T>
+				return apply(change, false)
+			end,
+			commit = function(_: unknown): Failure.Outcome<boolean>
+				return endSession("document.commit", "committed")
+			end,
+			cancel = function(_: unknown): Failure.Outcome<boolean>
+				return endSession("document.cancel", "cancelled")
+			end,
+			isOpen = function(_: unknown): boolean return state.kind == "open" end,
+		}
+		return Result.ok(table.freeze(session))
+	end
+
+
+	return table.freeze({
+		begin = begin,
+		ended = function(serial: number, reason: string)
+			local finish = sessions[serial]
+			if finish then
+				finish(reason)
+			end
+		end,
+	})
+end
+
+return table.freeze(Sessions)

@@ -1,0 +1,764 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local Plugin = require("@studio-internal/features/plugin/Plugin")
+local PluginDocument = require("@studio-internal/plugins/PluginDocument")
+local UI = require("@studio-internal/ui/StudioUI")
+local Metrics = require("./PropertyMetrics")
+local PropertyControls = require("./PropertyControls")
+
+local t = UI.tokens
+
+local Text = game:GetService("Text")
+
+local ROW = Metrics.ROW
+local EDIT_ROW = Metrics.EDIT_ROW
+local CONTROL = Metrics.CONTROL
+local NAME_FRACTION = Metrics.NAME_FRACTION
+local STACK_NAME = Metrics.STACK_NAME
+
+local PropertyRows = {}
+
+export type Editor = Plugin.PropertyEditor
+
+export type Plugins = {
+	read propertyEditor: (Property, string, boolean) -> Editor?,
+}
+
+export type Context = PropertyControls.Context & {
+	plugins: Plugins?,
+	_pluginEditors: { [Property]: Editor | false }?,
+	attribute: boolean?,
+	className: string?,
+	selected: number?,
+	width: number?,
+	nameFraction: number?,
+	onRemove: ((string) -> ())?,
+	setNameFraction: ((number) -> ())?,
+}
+export type NameProps = {
+	read key: string?, read text: string, read title: string?, read doc: string?,
+	read report: CoreUI.Report?, read Size: UDim2, read color: Color, read onResize: ((number) -> ())?,
+	read overridden: boolean?,
+}
+
+type Property = PropertyControls.Property
+type ComponentInfo = PropertyControls.ComponentInfo
+
+local control = PropertyControls.control
+
+
+local function editorFor(entry: Property, context: Context): Editor?
+	local plugins = context.plugins
+	if not plugins then
+		return nil
+	end
+	local cache = context._pluginEditors
+	if not cache then
+		cache = {}
+		context._pluginEditors = cache
+	end
+	local found: (Editor | false)? = cache[entry]
+	if found == nil then
+		found = plugins.propertyEditor(entry, context.className or "", context.attribute == true) or false
+		cache[entry] = found
+	end
+	return if found then found else nil
+end
+
+local function signature(value: unknown): string
+	if type(value) == "table" then
+		local parts = {}
+		for index, part in value do
+			parts[#parts + 1] = `{index}={signature(part)}`
+		end
+		return `\{{table.concat(parts, ",")}\}`
+	end
+	return tostring(value)
+end
+
+local function pluginControl(entry: Property, context: Context, found: Editor, writable: boolean): Astrux.Element
+	local document = PluginDocument
+	local root = Plugin.Root
+	local runtime = found.runtime
+	local editor = found.editor
+	local attribute = context.attribute == true
+	local onChange = context.onChange
+	local readOnly = not writable
+	return root({
+		key = "value",
+		Name = "PluginPropertyEditor",
+		generation = runtime,
+		LayoutOrder = 2,
+		Grow = 1,
+		Size = UDim2.new(0, 0, 1, 0),
+		signature = `{entry.name}:{signature(entry.value)}:{readOnly}:{tostring(editor)}:{context.selected}:{context.className}`,
+		element = function()
+			local instance: unknown = nil
+			local selected = context.selected
+			if selected and runtime.permissions.document ~= "none" then
+				local ok, nodes = runtime.channel.call("document.nodes", { ids = { selected } })
+				if ok and type(nodes) == "table" and nodes[1] then
+					instance = found.drive.refs.make(nodes[1])
+				end
+			end
+			local name = entry.name
+			local set = function(value: unknown)
+				if runtime.permissions.document ~= "write" then
+					error(`{runtime.name} cannot edit the scene. Add "document": "write" to editor.permissions in package.json`, 2)
+				end
+				if readOnly or not onChange then
+					error(`{name} cannot be changed here`, 2)
+				end
+				local encoded = document.encode(name, value, 2)
+				runtime.defer(function()
+					onChange(name, encoded)
+				end)
+			end
+			local kit = found.kit
+			return kit.Root({
+				Name = "PluginPropertyRoot",
+				render = kit.bind(editor.render, {
+					key = "editor",
+					name = name,
+					kind = entry.kind or "text",
+					value = document.decode(entry.kind, entry.value),
+					className = context.className or "",
+					instance = instance,
+					attribute = attribute,
+					readOnly = readOnly,
+					set = set,
+				}),
+			})
+		end,
+	})
+end
+
+local function useful(doc: string?, ...: string): boolean
+	if not doc or doc == "" then
+		return false
+	end
+	local plainDoc = string.lower((string.gsub(doc, "[%s%p]", "")))
+	for index = 1, select("#", ...) do
+		local name: string = select(index, ...)
+		local plainName = string.lower((string.gsub(name, "[%s%p%d]", "")))
+		if plainDoc == plainName or plainDoc == `the{plainName}` then
+			return false
+		end
+	end
+	return true
+end
+PropertyRows.useful = useful
+
+local Name = Astrux.component<<NameProps>>("PropertyRows.Name", function(self)
+	local ref = Astrux.ref<<Instance>>()
+	local textRef = Astrux.ref<<TextLabel>>()
+	local gripRef = Astrux.ref<<Frame>>()
+	local held = Astrux.ref<<number>>()
+	self.watch(function(props: NameProps)
+		return props.onResize ~= nil
+	end, function()
+		local grip = gripRef.current
+		if grip then
+			pcall(function()
+				grip:SetAttribute("Cursor", "EwResize")
+			end)
+		end
+	end)
+
+	return function(props: NameProps)
+		local report = props.report
+		local function enter()
+			if not report then
+				return
+			end
+			local text: string = props.text
+			local label = textRef.current
+			local cut = false
+			if label and label:IsA("GuiObject") then
+				local size = Text:GetTextSize(text, t.type.body, Enum.FontWeight.Regular, Vector2.new(4096, 0))
+				cut = size.X > label.AbsoluteSize.X + 0.5
+			end
+			if props.doc then
+				report({ label = props.title or text, detail = props.doc }, ref.current)
+			elseif cut then
+				report({ label = text }, ref.current)
+			end
+		end
+		local function leave()
+			if report then
+				report(nil, nil)
+			end
+		end
+		return UI.Frame({
+			Name = "Name",
+			Size = props.Size,
+			CatchesPointer = true,
+			[Astrux.Ref] = ref,
+			[Astrux.Event.PointerEntered] = enter,
+			[Astrux.Event.PointerExited] = leave,
+			children = {
+				if props.overridden
+					then UI.Frame({
+						key = "override",
+						Name = "OverrideMark",
+						Position = UDim2.fromOffset(-Metrics.ROW_LEFT + 1, 3),
+						Size = UDim2.new(0, 2, 1, -6),
+						BackgroundColor = t.color.accent,
+						BackgroundTransparency = 0,
+						CatchesPointer = false,
+					})
+					else nil,
+				UI.Text({
+					key = "text",
+					Name = "NameText",
+					Text = props.text,
+					TextSize = t.type.body,
+					FontWeight = if props.overridden then t.font.semibold else nil,
+					TextColor = props.color,
+					Size = UDim2.new(1, if props.onResize then -6 else 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+					[Astrux.Ref] = textRef,
+				}),
+				if props.onResize
+					then UI.Pressable({
+						key = "grip",
+						Name = "ColumnSeam",
+						AccessibleName = UI.tr("properties.labels.name_column"),
+						AnchorPoint = Vector2.new(1, 0),
+						Position = UDim2.new(1, Metrics.ROW_GAP / 2 + 3, 0, 0),
+						Size = UDim2.new(0, 7, 1, 0),
+						ZIndex = 2,
+						[Astrux.Ref] = gripRef,
+						paint = function()
+							return { BackgroundTransparency = 1 }
+						end,
+						[Astrux.Event.Pressed] = function(x: number)
+							local own = ref.current
+							held.current = if own and own:IsA("GuiObject") then x - (own.AbsolutePosition.X + own.AbsoluteSize.X) else nil
+						end,
+						[Astrux.Event.PointerMoved] = function(x: number)
+							local own = ref.current
+							local row = own and own.Parent
+							local grabbed = held.current
+							if grabbed == nil or not row or not row:IsA("GuiObject") then
+								return
+							end
+							local left = row.AbsolutePosition.X + Metrics.ROW_LEFT
+							local inner = row.AbsoluteSize.X - Metrics.ROW_LEFT - Metrics.ROW_RIGHT
+							if inner > 0 and props.onResize then
+								props.onResize((x - grabbed - left + Metrics.ROW_GAP / 2) / inner)
+							end
+						end,
+						[Astrux.Event.Released] = function()
+							held.current = nil
+						end,
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+local spoken: { [string]: string } = {
+	BorderSizePixel = "Border size",
+	IesProfile = "IES profile",
+	ExposureCompensation = "Exposure bias",
+	TextStrokeColor = "Outline color",
+	BackgroundColor = "Background color",
+	BackgroundTransparency = "Background transparency",
+	TextStrokeTransparency = "Outline transparency",
+	TextXAlignment = "Horizontal align",
+	TextYAlignment = "Vertical align",
+	RolloffMinDistance = "Min distance",
+	RolloffMaxDistance = "Max distance",
+	RollOffMode = "Rolloff",
+	ClipsDescendants = "Clip contents",
+	MaxVisibleGraphemes = "Visible characters",
+	GeographicLatitude = "Latitude",
+	VelocityInheritance = "Inherit velocity",
+	FlipbookStartRandom = "Random start frame",
+	SubEmitterTrigger = "Trigger",
+	SubEmitterCount = "Count",
+	SubEmitter = "Emitter",
+}
+local function words(name: string): string
+	local found = spoken[name]
+	if found then
+		return found
+	end
+	local text = string.gsub(name, "_", " ")
+	text = string.gsub(text, "(%a)3$", "%1")
+	text = string.gsub(text, "(%l)(%u)", "%1 %2")
+	text = string.gsub(text, "(%u)(%u%l)", "%1 %2")
+	text = string.gsub(text, "(%a)(%d)", "%1 %2")
+	local first = true
+	text = string.gsub(text, "(%S+)", function(word: string): string
+		if first then
+			first = false
+			return word
+		end
+		if string.match(word, "^%u%u+$") then
+			return word
+		end
+		return string.lower(word)
+	end)
+	spoken[name] = text
+	return text
+end
+PropertyRows.words = words
+
+local function plain(entry: Property): boolean
+	return entry.label == nil or entry.label == entry.name
+end
+
+local function labelOf(entry: Property): string
+	local label = if entry.label == nil or entry.label == entry.name
+		then (if string.find(entry.name, "[%.%/@]") then entry.name else words(entry.name))
+		else entry.label
+	return if entry.unit then `{label} ({entry.unit})` else label
+end
+PropertyRows.labelOf = labelOf
+
+local function stacked(entry: Property, context: Context): boolean
+	local kind = entry.kind or "text"
+	local writable = entry.readOnly ~= true and context.onChange ~= nil
+	if not writable then
+		return false
+	end
+	local cells = Metrics.cells(kind, kind == "color" and context.onPickColour ~= nil)
+	return Metrics.stacks(cells, context.width or 0, context.nameFraction or NAME_FRACTION)
+end
+
+local function property(key: string, entry: Property, context: Context, order: number?): Astrux.Element
+	local writable = entry.readOnly ~= true and context.onChange ~= nil
+	local found = editorFor(entry, context)
+	local nameColour = if entry.deprecated
+		then t.color.textSubtle
+		elseif entry.overridden then t.color.accent
+		elseif writable then t.color.textMuted
+		else t.color.textSubtle
+	local label = labelOf(entry)
+	local doc: string? = if useful(entry.doc, label, entry.name) then entry.doc else nil
+	local title = if doc and plain(entry) and label ~= entry.name then `{label} ({entry.name})` else label
+	local fraction: number = context.nameFraction or NAME_FRACTION
+	local stack = not found and stacked(entry, context)
+	local value = if found then pluginControl(entry, context, found, writable) else control(entry, context)
+	local onRemove: ((string) -> ())? = context.onRemove
+	local onRowAction = context.onAction
+	if not onRemove and entry.removable and onRowAction then
+		onRemove = function(name: string)
+			onRowAction(name, "remove")
+		end
+	end
+	local remove = if onRemove
+		then UI.IconButton({
+			key = "remove",
+			Name = `Remove_{entry.label or entry.name}`,
+			label = UI.tr("common.actions.remove"),
+			LayoutOrder = 4,
+			icon = "close",
+			kind = "ghost",
+			Size = UDim2.fromOffset(CONTROL, CONTROL),
+			iconSize = UDim2.fromOffset(12, 12),
+			iconColor = t.color.textSubtle,
+			onActivated = function()
+				if onRemove then
+					onRemove(entry.name)
+				end
+			end,
+		})
+		else nil
+	local onAction = context.onAction
+	local overrideButtons: { Astrux.Element } = {}
+	if entry.overridden and onAction and writable then
+		for index, choice in {
+			{ id = "revertOverride", icon = "reset", label = UI.tr("properties.actions.revert_override") },
+			{ id = "applyOverride", icon = "export", label = UI.tr("properties.actions.apply_override") },
+		} do
+			overrideButtons[#overrideButtons + 1] = UI.IconButton({
+				key = choice.id,
+				Name = `{choice.id}_{entry.label or entry.name}`,
+				label = choice.label,
+				LayoutOrder = 4 + index,
+				icon = choice.icon,
+				kind = "ghost",
+				Size = UDim2.fromOffset(CONTROL, CONTROL),
+				iconSize = UDim2.fromOffset(12, 12),
+				iconColor = t.color.accent,
+				onActivated = function()
+					onAction(entry.name, choice.id)
+				end,
+			})
+		end
+	end
+	local name = Name({
+		key = "name",
+		overridden = entry.overridden,
+		text = label,
+		title = title,
+		doc = doc,
+		color = nameColour,
+		report = context.report,
+		Size = if stack
+			then UDim2.new(1, 0, 0, STACK_NAME)
+			else UDim2.new(fraction, -Metrics.ROW_GAP / 2, 1, 0),
+		onResize = if stack then nil else context.setNameFraction,
+	})
+	if stack then
+		return UI.Frame({
+			key = key,
+			LayoutOrder = order,
+			Name = `Property_{entry.label or entry.name}`,
+			Size = UDim2.new(1, 0, 0, STACK_NAME + EDIT_ROW - 2),
+			children = {
+				UI.inset({ left = Metrics.ROW_LEFT, right = Metrics.ROW_RIGHT, top = 3 }),
+				name,
+				UI.Frame({
+					key = "controls",
+					Name = "StackedValue",
+					Position = UDim2.fromOffset(0, STACK_NAME),
+					Size = UDim2.new(1, 0, 0, CONTROL),
+					children = {
+						UI.stack({ gap = t.space.sm, align = "center" }),
+						value,
+						remove,
+					},
+				}),
+			},
+		})
+	end
+	local children: { Astrux.Element } = {
+		UI.stack({ gap = Metrics.ROW_GAP, align = "center" }),
+		UI.inset({ left = Metrics.ROW_LEFT, right = Metrics.ROW_RIGHT }),
+		name,
+		value,
+	}
+	if remove then
+		if (entry.kind or "text") == "bool" then
+			children[#children + 1] = UI.Frame({
+				key = "spacer",
+				Name = "RowSpacer",
+				LayoutOrder = 3,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+			})
+		end
+		children[#children + 1] = remove
+	end
+	for _, button in overrideButtons do
+		children[#children + 1] = button
+	end
+	return UI.Frame({
+		key = key,
+		LayoutOrder = order,
+		Name = `Property_{entry.label or entry.name}`,
+		Size = UDim2.new(
+			1,
+			0,
+			0,
+			if found then (found.editor.height or EDIT_ROW) elseif writable or entry.action then EDIT_ROW else ROW
+		),
+		children = { children },
+	})
+end
+
+local function header(key: string, name: string, open: boolean, order: number?, toggle: () -> ()): Astrux.Element
+	return UI.Pressable({
+		key = key,
+		Name = `Group_{name}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, Metrics.HEADER),
+		onActivated = toggle,
+		paint = function(state)
+			if state.hovered or state.pressed then
+				return UI.fill(state)
+			end
+			return { BackgroundColor = t.color.surfaceRaised, BackgroundTransparency = 0 }
+		end,
+		deps = { open },
+		children = {
+			UI.stack({ gap = t.space.xs, align = "center" }),
+			UI.inset({ x = t.space.xs }),
+			UI.Icon({
+				key = "twisty",
+				name = "chevron-down",
+				color = t.color.textSubtle,
+				Rotation = if open then 0 else -90,
+				Size = UDim2.fromOffset(12, 12),
+			}),
+			UI.Text({
+				key = "title",
+				Name = "GroupTitle",
+				LayoutOrder = 1,
+				Text = name,
+				TextSize = t.type.body,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.text,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+PropertyRows.header = header
+
+local MORE = 24
+local function more(key: string, group: string, count: number, open: boolean, toggle: () -> (), order: number?): Astrux.Element
+	return UI.Pressable({
+		key = key,
+		Name = `More_{group}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, MORE),
+		onActivated = toggle,
+		paint = function(state)
+			if state.hovered or state.pressed then
+				return UI.fill(state)
+			end
+			return { BackgroundTransparency = 1 }
+		end,
+		deps = { open, count },
+		children = {
+			UI.stack({ gap = t.space.xs, align = "center" }),
+			UI.inset({ left = t.space.md, right = t.space.sm }),
+			UI.Icon({
+				key = "chevron",
+				name = "chevron-down",
+				color = t.color.textSubtle,
+				Rotation = if open then 180 else 0,
+				Size = UDim2.fromOffset(12, 12),
+			}),
+			UI.Text({
+				key = "label",
+				Text = if open
+					then UI.tr("properties.labels.hide_advanced")
+					else UI.tr("properties.labels.advanced_count", { count = count }),
+				TextSize = t.type.caption,
+				TextColor = t.color.textMuted,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+PropertyRows.MORE = MORE
+PropertyRows.more = more
+
+local FRAMES = 30
+local function frameToggle(key: string, frame: string, onChange: (string) -> (), order: number?): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = "TransformFrames",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, FRAMES),
+		children = {
+			UI.inset({ left = t.space.md, right = t.space.sm, y = 3 }),
+			UI.Segmented({
+				key = "frames",
+				Name = "TransformFrame",
+				height = FRAMES - 8,
+				items = {
+					{ id = "world", name = "Frame_world", label = UI.tr("properties.labels.world") },
+					{ id = "local", name = "Frame_local", label = UI.tr("properties.labels.local") },
+				},
+				value = frame,
+				onChange = onChange,
+			}),
+		},
+	})
+end
+PropertyRows.FRAMES = FRAMES
+PropertyRows.frameToggle = frameToggle
+
+local function fact(key: string, label: string, text: string, onGoTo: (() -> ())?, order: number?): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = `Fact_{key}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, ROW),
+		children = {
+			UI.stack({ gap = Metrics.ROW_GAP, align = "center" }),
+			UI.inset({ left = Metrics.ROW_LEFT, right = Metrics.ROW_RIGHT }),
+			UI.Text({
+				key = "name",
+				Name = "FactName",
+				LayoutOrder = 1,
+				Text = label,
+				TextSize = t.type.body,
+				TextColor = t.color.textSubtle,
+				Size = UDim2.new(NAME_FRACTION, -Metrics.ROW_GAP / 2, 1, 0),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			if onGoTo
+				then UI.Pressable({
+					key = "value",
+					Name = "FactLink",
+					LayoutOrder = 2,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					onActivated = onGoTo,
+					paint = function()
+						return { BackgroundTransparency = 1 }
+					end,
+					children = {
+						UI.Text({
+							key = "text",
+							Name = "FactValue",
+							Text = text,
+							TextSize = t.type.body,
+							TextColor = t.color.accentText,
+							Size = UDim2.fromScale(1, 1),
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							TextYAlignment = Enum.TextYAlignment.Center,
+							CatchesPointer = false,
+						}),
+					},
+				})
+				else UI.Text({
+					key = "value",
+					Name = "FactValue",
+					LayoutOrder = 2,
+					Text = text,
+					TextSize = t.type.body,
+					TextColor = t.color.textMuted,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+		},
+	})
+end
+
+local CALLOUT_PAD = 8
+local CALLOUT_LINE = 15
+local function calloutText(width: number): number
+	return math.max(80, width - Metrics.ROW_LEFT - Metrics.ROW_RIGHT - CALLOUT_PAD * 2 - 20)
+end
+local function calloutHeight(text: string, width: number, fix: boolean?): number
+	local wrapped = Text:GetTextSize(text, t.type.caption, Enum.FontWeight.Regular, Vector2.new(calloutText(width), 0))
+	local lines = math.max(1, math.ceil(wrapped.Y / CALLOUT_LINE - 0.2))
+	return lines * CALLOUT_LINE + CALLOUT_PAD * 2 + (if fix then CONTROL + 6 else 0) + 6
+end
+local function callout(
+	key: string,
+	text: string,
+	tone: string,
+	width: number,
+	fix: string?,
+	onFix: (() -> ())?,
+	order: number?
+): Astrux.Element
+	local danger = tone == "danger"
+	local ink = if danger then t.color.danger else t.color.warning
+	local height = calloutHeight(text, width, fix ~= nil and onFix ~= nil)
+	return UI.Frame({
+		key = key,
+		Name = `ComponentNote_{tone}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, height),
+		children = {
+			UI.inset({ left = Metrics.ROW_LEFT - 4, right = Metrics.ROW_RIGHT, top = 3, bottom = 3 }),
+			UI.Frame({
+				key = "box",
+				Name = "Callout",
+				Size = UDim2.fromScale(1, 1),
+				BackgroundColor = ink,
+				BackgroundTransparency = 0.88,
+				CornerRadius = t.radius.soft,
+				children = {
+					UI.stroke({ key = "edge", color = ink, opacity = 0.35, thickness = t.size.hairline, align = "inside" }),
+					UI.Icon({
+						key = "glyph",
+						name = "warning",
+						color = ink,
+						Position = UDim2.fromOffset(CALLOUT_PAD, CALLOUT_PAD + 1),
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+					}),
+					UI.Text({
+						key = "text",
+						Name = "NoteText",
+						Text = text,
+						TextSize = t.type.caption,
+						TextColor = t.color.text,
+						TextWrapped = true,
+						Position = UDim2.fromOffset(CALLOUT_PAD + 20, CALLOUT_PAD),
+						Size = UDim2.new(1, -CALLOUT_PAD * 2 - 20, 1, -CALLOUT_PAD * 2 - (if fix and onFix then CONTROL + 6 else 0)),
+						TextYAlignment = Enum.TextYAlignment.Top,
+					}),
+					if fix and onFix
+						then UI.Button({
+							key = "fix",
+							Name = "NoteFix",
+							Text = fix,
+							kind = "secondary",
+							AnchorPoint = Vector2.new(0, 1),
+							Position = UDim2.new(0, CALLOUT_PAD + 20, 1, -CALLOUT_PAD),
+							AutomaticSize = Enum.AutomaticSize.X,
+							Size = UDim2.new(0, 0, 0, CONTROL),
+							TextSize = t.type.caption,
+							onActivated = onFix,
+						})
+						else nil,
+				},
+			}),
+		},
+	})
+end
+
+local NOTE_LINE = 15
+local function noteHeight(text: string, width: number?): number
+	local room = math.max(80, (width or 300) - Metrics.ROW_LEFT - Metrics.ROW_RIGHT)
+	local wrapped = Text:GetTextSize(text, t.type.caption, Enum.FontWeight.Regular, Vector2.new(room, 0))
+	return math.max(1, math.ceil(wrapped.Y / NOTE_LINE - 0.2)) * NOTE_LINE + 10
+end
+local function note(key: string, text: string, width: number?, order: number?): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = "ComponentNote_doc",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, noteHeight(text, width)),
+		children = {
+			UI.inset({ left = Metrics.ROW_LEFT, right = Metrics.ROW_RIGHT, y = 5 }),
+			UI.Text({
+				key = "text",
+				Name = "NoteText",
+				Text = text,
+				TextSize = t.type.caption,
+				TextColor = t.color.textSubtle,
+				TextWrapped = true,
+				Size = UDim2.fromScale(1, 1),
+				TextYAlignment = Enum.TextYAlignment.Top,
+			}),
+		},
+	})
+end
+
+PropertyRows.property = property
+function PropertyRows.hasEditor(entry: Property, context: Context): boolean
+	return editorFor(entry, context) ~= nil
+end
+function PropertyRows.height(entry: Property, context: Context): number
+	local found = editorFor(entry, context)
+	if found then
+		return found.editor.height or EDIT_ROW
+	end
+	if stacked(entry, context) then
+		return STACK_NAME + EDIT_ROW - 2
+	end
+	return if (entry.readOnly ~= true and context.onChange) or entry.action then EDIT_ROW else ROW
+end
+PropertyRows.noteHeight = noteHeight
+PropertyRows.note = note
+PropertyRows.FACT = ROW
+PropertyRows.fact = fact
+PropertyRows.calloutHeight = calloutHeight
+PropertyRows.callout = callout
+
+return table.freeze(PropertyRows)

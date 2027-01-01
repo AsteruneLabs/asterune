@@ -1,0 +1,544 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = UI.tr
+
+local PlaytestHost = require("@studio-internal/host/generated/PlaytestHost")
+local ConsoleCells = require("./ConsoleCells")
+local EmptyState = UI.EmptyState
+local ToolButton = UI.ToolButton
+local t = UI.tokens
+local m = UI.metrics
+
+local NetworkPanel = {}
+
+export type Call = PlaytestHost.NetworkCall
+export type Props = {
+	read Size: UDim2?,
+	read docked: boolean?,
+	read sections: { string }?,
+	read section: string?,
+	read onSection: ((string) -> ())?,
+	read calls: { Call }?,
+	read selected: number?,
+	read detail: PlaytestHost.NetworkDetail?,
+	read query: string?,
+	read running: boolean,
+	read onSelect: (number) -> (),
+	read onQuery: (string) -> (),
+	read onClose: () -> (),
+	read onClear: () -> (),
+}
+
+export type CallProps = { read key: string, read call: Call, read chosen: boolean, read onSelect: (number) -> () }
+export type DetailProps = { read key: string, read detail: PlaytestHost.NetworkDetail, read onClose: () -> () }
+type Status = { read state: string, read status: number?, read error: string? }
+
+local LINE = 22
+local WELL_INSET = 8
+local CONTROL = 24
+local METHOD_COLUMN = 64
+local STATUS_COLUMN = 44
+local PROCESS_COLUMN = 64
+local TIME_COLUMN = 64
+local SIZE_COLUMN = 64
+local BODY_SHOWN = 16 * 1024
+
+local KIND_NAME: { [string]: string } = {
+	request = UI.mark("network.kinds.request"),
+	stream = UI.mark("network.kinds.stream"),
+	socket = UI.mark("network.kinds.socket"),
+}
+
+local KIND_ICON: { [string]: string } = {
+	request = "class/globe-simple",
+	stream = "class/broadcast",
+	socket = "class/arrows-left-right",
+}
+
+local function bytes(size: number): string
+	if size < 1024 then
+		return `{size} B`
+	elseif size < 1024 * 1024 then
+		return string.format("%.1f KB", size / 1024)
+	end
+	return string.format("%.1f MB", size / (1024 * 1024))
+end
+
+local function elapsed(ms: number?): string
+	if ms == nil then
+		return ""
+	elseif ms < 1000 then
+		return `{math.round(ms)} ms`
+	end
+	return string.format("%.2f s", ms / 1000)
+end
+
+local function tone(call: Status): Color
+	local status = call.status
+	if call.state == "failed" or (status and status >= 500) then
+		return t.color.danger
+	elseif status and status >= 400 then
+		return t.color.warning
+	elseif call.state == "cancelled" then
+		return t.color.textMuted
+	elseif call.state == "pending" or call.state == "open" or call.state == "closing" then
+		return t.color.accentText
+	end
+	return t.color.success
+end
+
+local function statusText(call: Status): string
+	if call.state == "failed" and not call.status then
+		return tr("network.labels.failed")
+	elseif call.state == "cancelled" then
+		return tr("network.labels.cancelled")
+	elseif call.status then
+		return tostring(call.status)
+	end
+	return "…"
+end
+
+local cell = ConsoleCells.text
+
+local CallRow = Astrux.view<<CallProps>>("NetworkPanel.CallRow", function(props)
+	local call = props.call
+	local ink = tone(call)
+	return UI.Pressable({
+		Name = `NetworkCall_{call.key}`,
+		Size = UDim2.new(1, 0, 0, LINE),
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			local selectCall = props.onSelect
+			selectCall(call.key)
+		end,
+		paint = function(state)
+			return UI.fill(state, if props.chosen then "selected" else nil)
+		end,
+		deps = { props.chosen, call.state, call.status },
+		children = {
+			UI.inset({ x = t.space.sm }),
+			UI.stack({ gap = t.space.sm, align = "center" }),
+			cell("status", {
+				Name = "CallStatus",
+				LayoutOrder = 1,
+				Text = statusText(call),
+				FontMono = true,
+				TextSize = t.type.micro,
+				TextColor = ink,
+				Size = UDim2.new(0, STATUS_COLUMN, 1, 0),
+			}),
+			cell("method", {
+				Name = "CallMethod",
+				LayoutOrder = 2,
+				Text = if call.kind == "socket" then "WS" else call.method,
+				FontMono = true,
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				Size = UDim2.new(0, METHOD_COLUMN, 1, 0),
+			}),
+			UI.Icon({
+				key = "kind",
+				LayoutOrder = 3,
+				name = KIND_ICON[call.kind] or "class/globe-simple",
+				color = t.color.icon,
+				Size = UDim2.fromOffset(12, 12),
+			}),
+			cell("url", {
+				Name = "CallUrl",
+				LayoutOrder = 4,
+				Text = call.url,
+				TextColor = if call.state == "cancelled" then t.color.textMuted else t.color.text,
+				Grow = 1,
+			}),
+			cell("process", {
+				LayoutOrder = 5,
+				Text = call.process,
+				TextSize = t.type.micro,
+				TextColor = t.color.textMuted,
+				Size = UDim2.new(0, PROCESS_COLUMN, 1, 0),
+			}),
+			cell("time", {
+				Name = "CallTime",
+				LayoutOrder = 6,
+				Text = elapsed(call.duration),
+				FontMono = true,
+				TextSize = t.type.micro,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				Size = UDim2.new(0, TIME_COLUMN, 1, 0),
+			}),
+			cell("size", {
+				LayoutOrder = 7,
+				Text = if call.size > 0 then bytes(call.size) else "",
+				FontMono = true,
+				TextSize = t.type.micro,
+				TextColor = t.color.textMuted,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				Size = UDim2.new(0, SIZE_COLUMN, 1, 0),
+			}),
+		},
+	})
+end)
+
+local function heading(key: string, order: number, text: string): Astrux.Element
+	return UI.Text({
+		key = key,
+		LayoutOrder = order,
+		Text = string.upper(text),
+		TextSize = t.type.micro,
+		FontWeight = t.font.semibold,
+		TextColor = t.color.textSubtle,
+		Size = UDim2.new(1, 0, 0, 20),
+		TextYAlignment = Enum.TextYAlignment.Bottom,
+	})
+end
+
+local function pair(key: string, order: number, name: string, value: string, mono: boolean?): Astrux.Element
+	return UI.Frame({
+		key = key,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		children = {
+			UI.stack({ gap = t.space.sm }),
+			UI.Text({
+				key = "name",
+				Text = name,
+				TextSize = t.type.caption,
+				TextColor = t.color.textSubtle,
+				Size = UDim2.new(0.32, 0, 0, 18),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Top,
+			}),
+			UI.Text({
+				key = "value",
+				Text = value,
+				FontMono = mono,
+				TextSize = t.type.caption,
+				TextColor = t.color.text,
+				TextWrapped = true,
+				Size = UDim2.new(0.68, -t.space.sm, 0, 18),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				TextYAlignment = Enum.TextYAlignment.Top,
+			}),
+		},
+	})
+end
+
+local function block(key: string, order: number, text: string, name: string?): Astrux.Element
+	local shown = if #text > BODY_SHOWN then string.sub(text, 1, BODY_SHOWN) .. "\n…" else text
+	return UI.Frame({
+		key = key,
+		Name = name,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor = t.color.well,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.tight,
+		children = {
+			UI.inset({ x = t.space.sm, y = t.space.xs }),
+			UI.Text({
+				key = "text",
+				Name = if name then `{name}Text` else nil,
+				Text = if shown == "" then tr("network.labels.empty_body") else shown,
+				FontMono = true,
+				TextSize = t.type.micro,
+				TextColor = if shown == "" then t.color.textMuted else t.color.textSoft,
+				TextWrapped = true,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+			}),
+		},
+	})
+end
+
+local function headerLines(headers: { { string } }?): string
+	local lines = {}
+	for _, header in headers or {} do
+		lines[#lines + 1] = `{header[1]}: {header[2]}`
+	end
+	return table.concat(lines, "\n")
+end
+
+local Detail = Astrux.view<<DetailProps>>("NetworkPanel.Detail", function(props)
+	local detail = props.detail
+	local order = 0
+	local function nextOrder(): number
+		order += 1
+		return order
+	end
+	local content: { Astrux.Element } = {
+		UI.stack({ flow = "column", gap = t.space.xs }),
+		UI.inset({ x = t.space.md, y = t.space.sm }),
+	}
+	local function add(element: Astrux.Element)
+		content[#content + 1] = element
+	end
+	add(UI.Text({
+		key = "url",
+		Name = "NetworkDetailUrl",
+		LayoutOrder = nextOrder(),
+		Text = `{if detail.kind == "socket" then "WS" else detail.method} {detail.url}`,
+		FontMono = true,
+		TextSize = t.type.caption,
+		TextColor = t.color.text,
+		TextWrapped = true,
+		Size = UDim2.new(1, -CONTROL, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}))
+	add(heading("general", nextOrder(), tr("network.labels.general")))
+	local status = statusText(detail)
+	if detail.statusMessage and detail.statusMessage ~= "" then
+		status = `{status} {detail.statusMessage}`
+	end
+	add(pair("status", nextOrder(), tr("network.labels.status"), status, true))
+	add(pair("kind", nextOrder(), tr("network.labels.kind"), tr(KIND_NAME[detail.kind] or KIND_NAME.request)))
+	add(pair("process", nextOrder(), tr("network.labels.process"), detail.process))
+	if detail.waited then
+		add(pair("waited", nextOrder(), tr("network.labels.waited"), elapsed(detail.waited), true))
+	end
+	if detail.duration then
+		add(pair("duration", nextOrder(), tr("network.labels.duration"), elapsed(detail.duration), true))
+	end
+	if detail.timeout then
+		add(pair("timeout", nextOrder(), tr("network.labels.timeout"), `{detail.timeout} s`, true))
+	end
+	if (detail.retries or 0) > 0 then
+		add(pair("retries", nextOrder(), tr("network.labels.retries"), tostring(detail.retries), true))
+	end
+	if detail.protocol then
+		add(pair("protocol", nextOrder(), tr("network.labels.protocol"), detail.protocol, true))
+	end
+	if detail.close then
+		add(pair("close", nextOrder(), tr("network.labels.closed"), `{detail.close.code} {detail.close.reason}`, true))
+	end
+	if detail.error then
+		add(UI.Text({
+			key = "error",
+			Name = "NetworkDetailError",
+			LayoutOrder = nextOrder(),
+			Text = detail.error,
+			TextSize = t.type.caption,
+			TextColor = t.color.danger,
+			TextWrapped = true,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+		}))
+	end
+	add(heading("requestHeaders", nextOrder(), tr("network.labels.request_headers")))
+	add(block("requestHeadersText", nextOrder(), headerLines(detail.requestHeaders)))
+	if detail.kind ~= "socket" and detail.requestBody then
+		add(heading("requestBody", nextOrder(), tr("network.labels.request_body")))
+		add(block("requestBodyText", nextOrder(), detail.requestBody))
+	end
+	if #(detail.responseHeaders or {}) > 0 then
+		add(heading("responseHeaders", nextOrder(), tr("network.labels.response_headers")))
+		add(block("responseHeadersText", nextOrder(), headerLines(detail.responseHeaders)))
+	end
+	if detail.kind == "request" and detail.state == "done" then
+		add(heading("responseBody", nextOrder(), tr("network.labels.response_body")))
+		add(block("responseBodyText", nextOrder(), detail.responseBody or "", "NetworkResponseBody"))
+	end
+	if detail.kind ~= "request" then
+		add(heading("messages", nextOrder(), tr("network.messages.messages", { count = #(detail.log or {}) + (detail.droppedMessages or 0) })))
+		for index, message in detail.log or {} do
+			local arrow = if message.sent then "↑" else "↓"
+			add(UI.Frame({
+				key = `message{index}`,
+				Name = `NetworkMessage_{index}`,
+				LayoutOrder = nextOrder(),
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.stack({ gap = t.space.sm }),
+					cell("arrow", {
+						Text = arrow,
+						TextColor = if message.sent then t.color.accentText else t.color.success,
+						Size = UDim2.new(0, 12, 0, 16),
+					}),
+					cell("at", {
+						Text = elapsed(message.at),
+						FontMono = true,
+						TextSize = t.type.micro,
+						TextColor = t.color.textMuted,
+						Size = UDim2.new(0, 56, 0, 16),
+					}),
+					UI.Text({
+						key = "data",
+						Text = if message.binary then tr("network.messages.binary", { size = bytes(message.size) }) else message.data,
+						FontMono = true,
+						TextSize = t.type.micro,
+						TextColor = t.color.textSoft,
+						TextWrapped = true,
+						Size = UDim2.new(1, -(12 + 56 + t.space.sm * 2), 0, 16),
+						AutomaticSize = Enum.AutomaticSize.Y,
+					}),
+				},
+			}))
+		end
+	end
+	return UI.Frame({
+		Name = "NetworkDetail",
+		Size = UDim2.fromScale(1, 1),
+		children = {
+			UI.ScrollArea({
+				key = "scroll",
+				Name = "NetworkDetailScroll",
+				Size = UDim2.fromScale(1, 1),
+				children = { content },
+			}),
+			ToolButton({
+				key = "close",
+				Name = "NetworkDetailClose",
+				AnchorPoint = Vector2.new(1, 0),
+				Position = UDim2.new(1, -t.space.xs, 0, t.space.xs),
+				size = CONTROL,
+				icon = "close",
+				hint = { label = tr("common.actions.close") },
+				onActivated = props.onClose,
+			}),
+		},
+	})
+end)
+
+local function matches(call: Call, query: string): boolean
+	if query == "" then
+		return true
+	end
+	local needle = string.lower(query)
+	return string.find(string.lower(call.url), needle, 1, true) ~= nil
+		or string.find(string.lower(call.method), needle, 1, true) ~= nil
+		or (call.status ~= nil and string.find(tostring(call.status), needle, 1, true) ~= nil)
+end
+
+local function bar(props: Props, shown: number, total: number): Astrux.Element
+	return UI.PanelBar({
+		key = "bar",
+		Name = "NetworkActions",
+		Position = UDim2.fromOffset(0, m.tabStrip),
+		items = {
+			{
+				id = "filter",
+				kind = "search",
+				name = "NetworkFilter",
+				search = {
+					boxName = "NetworkFilterBox",
+					icon = "filter",
+					placeholder = tr("network.labels.filter"),
+					value = props.query or "",
+					delay = 0.1,
+					onChange = props.onQuery,
+					onSubmit = props.onQuery,
+				},
+			},
+			{
+				id = "count",
+				kind = "readout",
+				name = "NetworkCount",
+				zone = "end",
+				group = "count",
+				label = if shown == total
+					then tr("network.counts.calls", { count = total })
+					else tr("network.messages.shown_of", { shown = shown, total = total }),
+			},
+			{
+				id = "clear",
+				name = "NetworkClear",
+				zone = "end",
+				group = "edit",
+				icon = "trash",
+				disabled = total == 0,
+				hint = { label = tr("network.actions.clear") },
+				onActivated = props.onClear,
+			},
+		},
+	})
+end
+
+NetworkPanel.NetworkPanel = Astrux.view<<Props>>("NetworkPanel", function(props)
+	local calls: { Call } = props.calls or {}
+	local query = props.query or ""
+	local rows: { Astrux.Element } = {
+		UI.stack({ flow = "column", gap = 0 }),
+		UI.inset({ x = t.space.xs, y = t.space.xs }),
+	}
+	local shown = 0
+	for _, call in calls do
+		if matches(call, query) then
+			shown += 1
+			rows[#rows + 1] = CallRow({
+				key = `call{call.key}`,
+				call = call,
+				chosen = call.key == props.selected,
+				onSelect = props.onSelect,
+			})
+		end
+	end
+	local detail = props.detail
+	local split = detail ~= nil
+	local listWidth = if split then UDim2.new(0.55, -2, 1, 0) else UDim2.fromScale(1, 1)
+	return UI.Frame({
+		Name = "NetworkPanel",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = props.Size or UDim2.new(1, 0, 0, m.consolePanel),
+		children = {
+			UI.PanelTabs({
+				hidden = props.docked,
+				key = "tabs",
+				items = props.sections,
+				value = props.section,
+				onChange = props.onSection,
+			}),
+			bar(props, shown, #calls),
+			UI.Frame({
+				key = "content",
+				Name = "NetworkContent",
+				Position = UDim2.fromOffset(WELL_INSET, m.tabStrip + m.bar),
+				Size = UDim2.new(1, -WELL_INSET * 2, 1, -m.tabStrip - m.bar - WELL_INSET),
+				ClipsDescendants = true,
+				children = {
+					if #calls == 0
+						then EmptyState({
+							key = "empty",
+							Name = "NetworkEmpty",
+							icon = "class/globe-simple",
+							tone = if props.running then "accent" else "neutral",
+							title = if props.running then tr("network.labels.no_calls_yet") else tr("network.labels.no_calls"),
+							text = if props.running
+								then tr("network.messages.calls_appear_here")
+								else tr("network.messages.run_to_inspect"),
+						})
+						else UI.ScrollArea({
+							key = "list",
+							Name = "NetworkList",
+							Size = listWidth,
+							CanvasSize = UDim2.new(0, 0, 0, shown * LINE + t.space.xs * 2),
+							children = { rows },
+						}),
+					if detail
+						then UI.Frame({
+							key = "detail",
+							Name = "NetworkDetailPane",
+							Position = UDim2.new(0.55, 2, 0, 0),
+							Size = UDim2.new(0.45, -2, 1, 0),
+							children = {
+								UI.Frame({
+									key = "rule",
+									Name = "NetworkRule",
+									Size = UDim2.new(0, t.size.hairline, 1, 0),
+									BackgroundColor = t.color.border,
+									BackgroundTransparency = 0,
+								}),
+								Detail({ key = "inner", detail = detail, onClose = props.onClose }),
+							},
+						})
+						else nil,
+				},
+			}),
+		},
+	})
+end)
+return table.freeze(NetworkPanel)

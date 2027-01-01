@@ -1,0 +1,527 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Subject = require("./Subject")
+local Focus = require("@studio-internal/features/focus/Focus")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local Assets = require("@studio-internal/features/assets/Assets")
+local Lighting = require("@studio-internal/features/lighting/Lighting")
+local TextureGraph = require("@studio-internal/features/texgraph/TextureGraph")
+local Bakes = require("@studio-internal/features/bakes/Bakes")
+local Problems = require("@studio-internal/features/console/Problems")
+local AnimGraph = require("@studio-internal/features/animgraph/AnimGraph")
+local Code = require("@studio-internal/features/code/Code")
+local Packages = require("@studio-internal/features/packages/Packages")
+local PropertyModel = require("@studio-internal/features/properties/PropertyModel")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local I18n = require("@studio-internal/i18n/I18n")
+local AnimGraphInspect = require("@studio-internal/features/animgraph/AnimGraphInspect")
+local ProblemInspect = require("@studio-internal/features/console/ProblemInspect")
+local BakeInspect = require("@studio-internal/features/bakes/BakeInspect")
+local TextureGraphInspect = require("@studio-internal/features/texgraph/TextureGraphInspect")
+local Commands = require("./Commands")
+local DocumentState = require("./DocumentState")
+local ScenePage = require("./ScenePage")
+local Output = require("@studio-internal/features/output/Output")
+local ObjectFacets = require("./ObjectFacets")
+local Viewport = require("@studio-internal/features/viewport/Viewport")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+local CurvesHost = require("@studio-internal/host/generated/CurvesHost")
+local Lineage = require("@studio-internal/features/lineage/Lineage")
+local Fracture = require("@studio-internal/features/fracture/Fracture")
+local Tasks = require("@studio-internal/features/tasks/Tasks")
+local TaskInspect = require("@studio-internal/features/tasks/TaskInspect")
+local SettingInspect = require("@studio-internal/features/settings/SettingInspect")
+local CurvePointInspect = require("@studio-internal/features/curves/CurvePointInspect")
+local CurveEdit = require("@studio-internal/features/curves/CurveEdit")
+local Animation = require("@studio-internal/features/animation/Animation")
+local KeyInspect = require("@studio-internal/features/animation/KeyInspect")
+local Tools = require("@studio-internal/features/tools/Tools")
+local Open = require("@studio-internal/features/open/Open")
+local OpenWiring = require("./OpenWiring")
+local Foliage = require("@studio-internal/features/foliage/Foliage")
+local FoliageInspect = require("@studio-internal/features/foliage/FoliageInspect")
+local ImageView = require("@studio-internal/features/imageview/ImageView")
+local ImageInspect = require("@studio-internal/features/imageview/ImageInspect")
+local ImageViewHost = require("@studio-internal/host/generated/ImageViewHost")
+local ToolsModel = require("@studio-internal/features/tools/ToolsModel")
+
+local InspectorWiring = {}
+
+export type Parts = {
+	read open: Open.Service,
+	read openScript: (id: number) -> boolean,
+	read revealPanel: (panel: string) -> (),
+	read pluginOpeners: () -> { { read id: string, read label: string, read icon: string?, read kinds: { [string]: boolean }, read open: (string) -> () } },
+	read lineage: Lineage.Service,
+	read fracture: Fracture.Service,
+	read curves: CurvesHost.Client,
+	read curveEdit: CurveEdit.Service,
+	read animation: Animation.Service,
+	read tasks: Tasks.Service,
+	read settings: SettingInspect.Parts,
+	read onSettings: (Runtime.Scope, () -> ()) -> (),
+	read tools: Tools.Service,
+	read foliage: Foliage.Service,
+	read onTerrain: (Runtime.Scope, () -> ()) -> (),
+	read imageView: ImageView.Service,
+	read imageHost: ImageViewHost.Client,
+	read focus: Focus.Service,
+	read inspector: Inspector.Service,
+	read assets: Assets.Service,
+	read lighting: Lighting.Service,
+	read output: Output.Reader,
+	read textureGraph: TextureGraph.Service,
+	read bakes: Bakes.Service,
+	read problems: Problems.Service,
+	read animGraph: AnimGraph.Service,
+	read code: Code.Service,
+	read documentHost: DocumentHost.Client,
+	read viewport: Viewport.Service,
+	read packages: Packages.Service,
+	read document: DocumentState.Reader,
+	read commands: Commands.Registry,
+	read onDocument: (Runtime.Scope, (StudioEventsHost.DocumentChanged) -> ()) -> (),
+}
+
+type Made = { read groups: { PropertyModel.Group }, read icon: string?, read tint: Color? }
+local function rowsPage(subject: string, made: Made?, change: (string, unknown) -> (), action: (string, string) -> ()): Inspector.Page?
+	if not made then
+		return nil
+	end
+	local name = PropertyModel.findRow(made.groups, "Name")
+	local class = PropertyModel.findRow(made.groups, "ClassName")
+	return {
+		subject = subject,
+		title = if name then tostring(name.value) else "",
+		kind = if class then tostring(class.value) else "",
+		icon = made.icon,
+		tint = made.tint,
+		groups = made.groups,
+		onChange = change,
+		onAction = action,
+		onRename = if name and name.readOnly ~= true
+			then function(value: string)
+				change("Name", value)
+			end
+			else nil,
+	}
+end
+
+local function follow(
+	focus: Focus.Service,
+	scope: Runtime.Scope,
+	subscribe: (Runtime.Scope, () -> ()) -> (),
+	read: () -> string?,
+	chosen: (string) -> ()
+)
+	local last = read()
+	subscribe(scope, function()
+		local now = read()
+		if now == last then
+			return
+		end
+		local was = last
+		last = now
+		if now then
+			local focused = focus.subjects()
+			if #focused == 1 and focused[1] == now then
+				return
+			end
+			chosen(now)
+		elseif was and focus.first() == was then
+			focus.reclaim()
+		end
+	end)
+end
+
+function InspectorWiring.connect(parts: Parts, scope: Runtime.Scope)
+	local focus, inspector = parts.focus, parts.inspector
+	OpenWiring.connect(parts, scope)
+
+	parts.onDocument(scope, function(event: StudioEventsHost.DocumentChanged)
+		if not event.transformOnly and inspector.view().page then
+			inspector.changed()
+		end
+	end)
+
+	local host = parts.documentHost
+	inspector.register(scope, "instance", function(subject: string, focused: { string })
+		local id = Subject.instanceId(subject)
+		if not id or Subject.kind(subject) ~= "instance" or (#focused == 1 and focused[1] == subject) then
+			return nil
+		end
+		local answer = host.propertiesOf(id)
+		local shown = if answer.ok then answer.value else nil
+		if not shown then
+			return nil
+		end
+		return {
+			subject = subject,
+			title = shown.name,
+			kind = shown.class,
+			detail = I18n.tr("inspector.labels.not_chosen"),
+			icon = InsertCatalog.glyph(shown.class, "box"),
+			tint = InsertCatalog.tint(shown.class),
+			groups = shown.groups,
+			onChange = function(name: string, value: unknown)
+				local _ = host.command({ command = "setProperty", id = id, name = name, value = value })
+			end,
+			onRename = function(name: string)
+				local _ = host.command({ command = "setProperty", id = id, name = "Name", value = name })
+			end,
+		}
+	end)
+
+	local lineage = parts.lineage
+	parts.onDocument(scope, function(event: StudioEventsHost.DocumentChanged)
+		if not event.transformOnly then
+			lineage.changed()
+		end
+	end)
+	parts.bakes.subscribe(scope, lineage.changed)
+	parts.lighting.subscribe(scope, lineage.changed)
+	local graphRevision: number? = nil
+	parts.textureGraph.subscribe(scope, function()
+		local view = parts.textureGraph.state().view
+		local revision = if view then view.revision else nil
+		if revision ~= graphRevision then
+			graphRevision = revision
+			lineage.staleChanged()
+		end
+	end)
+	parts.tasks.onEnded(scope, function()
+		lineage.changed()
+	end)
+
+	local tools = parts.tools
+	inspector.registerActions(scope, function(subject: string, page: Inspector.Page?): { Inspector.Action }?
+		local kind: ToolsModel.Kind? = nil
+		if page then
+			kind = page.tools
+		else
+			local card = parts.document.get().card
+			if card and Subject.kind(subject) == "instance" and Subject.instanceId(subject) == card.id then
+				kind = tools.kind()
+			end
+		end
+		if not kind then
+			return nil
+		end
+		local actions: { Inspector.Action } = {}
+		for _, row in tools.top(kind, Inspector.ACTIONS) do
+			table.insert(actions, {
+				key = row.key,
+				label = row.label,
+				icon = row.icon,
+				run = function()
+					tools.run(row)
+				end,
+			})
+		end
+		return actions
+	end)
+
+	inspector.registerActions(scope, function(subject: string, _page: Inspector.Page?): { Inspector.Action }?
+		if not lineage.isStale(subject) then
+			return nil
+		end
+		return { {
+			key = "bring-up-to-date",
+			label = I18n.tr("lineage.actions.bring_up_to_date"),
+			icon = "sync",
+			run = function()
+				lineage.refresh(nil)
+			end,
+		} }
+	end)
+
+	Commands.action(parts.commands, scope, {
+		id = "lineage.review", title = I18n.mark("lineage.actions.review_stale"), icon = "sync",
+	}, function()
+		local subjects: { string } = {}
+		for _, link in lineage.stale() do
+			table.insert(subjects, link.subject)
+		end
+		if #subjects > 0 then
+			parts.focus.set(subjects, "Status")
+			parts.revealPanel(Inspector.MAIN)
+		end
+	end, function(): Commands.Availability
+		return if #lineage.stale() > 0 then Commands.ready else Commands.blocked(I18n.mark("lineage.messages.up_to_date"))
+	end)
+
+	ObjectFacets.connect({
+		inspector = inspector,
+		viewport = parts.viewport,
+		lighting = parts.lighting,
+		lineage = lineage,
+		fracture = parts.fracture,
+		curves = parts.curves,
+		document = parts.document,
+	}, scope)
+
+	local foliage = parts.foliage
+	inspector.register(scope, "foliage", function(subject: string)
+		return FoliageInspect.page(foliage, subject)
+	end)
+	local function foliageChanged(lifetime: Runtime.Scope, listener: () -> ())
+		foliage.state.subscribe(lifetime, listener)
+		parts.onTerrain(lifetime, listener)
+	end
+	follow(focus, scope, foliageChanged, function(): string?
+		return FoliageInspect.chosen(foliage)
+	end, function(subject: string)
+		focus.set({ subject }, "Foliage")
+	end)
+	foliageChanged(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "foliage" then
+			inspector.changed()
+		end
+	end)
+
+	inspector.register(scope, "generated", function(subject: string)
+		return ImageInspect.page(parts.imageHost, parts.imageView, subject)
+	end)
+	parts.lighting.subscribe(scope, ImageInspect.changed)
+	focus.onChanged(scope, function()
+		ImageInspect.changed()
+	end)
+
+	local assets = parts.assets
+	inspector.register(scope, "scene", function(subject: string)
+		local key = Subject.sceneKey(subject)
+		if key and key ~= "" and key ~= parts.document.get().place then
+			return assets.inspectScene(subject)
+		end
+		return ScenePage.page({
+			document = parts.document, lighting = parts.lighting, commands = parts.commands, output = parts.output,
+		})
+	end)
+	local errors, warnings = 0, 0
+	parts.output.subscribe(scope, function()
+		local counts = parts.output.get().counts
+		if counts.error == errors and counts.warning == warnings then
+			return
+		end
+		errors, warnings = counts.error or 0, counts.warning or 0
+		if inspector.view().subjects[1] == Subject.SCENE then
+			inspector.changed()
+		end
+	end)
+
+	inspector.register(scope, "asset", function(subject: string)
+		return assets.inspect(subject)
+	end)
+	inspector.registerActions(scope, function(subject: string, _page: Inspector.Page?): { Inspector.Action }?
+		return assets.actions(subject)
+	end)
+	follow(focus, scope, assets.state.subscribe, assets.subject, function(subject: string)
+		focus.set({ subject }, "Assets")
+	end)
+	local graph = parts.textureGraph
+	local function graphPage(subject: string): Inspector.Page?
+		return TextureGraphInspect.page(graph, subject)
+	end
+	inspector.register(scope, "asset", graphPage)
+	inspector.register(scope, "node", graphPage)
+	inspector.register(scope, "output", graphPage)
+	local loaded: string? = nil
+	focus.onChanged(scope, function(change: Focus.Change)
+		local subjects = change.state.subjects
+		local first = subjects[1]
+		local path = if #subjects == 1 and first then Subject.assetOf(first) else nil
+		if not path or string.sub(path, -9) ~= ".texgraph" then
+			return
+		end
+		local view = graph.state().view
+		if not view or view.path ~= path then
+			local parsed = Subject.parse(first)
+			loaded = path
+			graph.load(path, if parsed then parsed.node else nil)
+		end
+	end)
+	follow(focus, scope, graph.subscribe, function(): string?
+		return TextureGraphInspect.chosen(graph)
+	end, function(subject: string)
+		local first = focus.first()
+		if loaded and Subject.assetOf(subject) == loaded and first and Subject.assetOf(first) == loaded then
+			loaded = nil
+			return
+		end
+		focus.set({ subject }, "TextureGraph")
+	end)
+	graph.subscribe(scope, function()
+		local shown = inspector.view().subjects[1]
+		local view = graph.state().view
+		local parsed = if shown then Subject.parse(shown) else nil
+		if view and parsed and parsed.path == view.path then
+			inspector.changed()
+		end
+	end)
+
+	local bakes = parts.bakes
+	inspector.register(scope, "asset", function(subject: string)
+		return BakeInspect.page(bakes, subject)
+	end)
+	follow(focus, scope, bakes.subscribe, function(): string?
+		return bakes.state().chosen
+	end, function(subject: string)
+		focus.set({ subject }, "Bakes")
+	end)
+	bakes.subscribe(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and string.sub(shown, -5) == ".bake" then
+			inspector.changed()
+		end
+	end)
+
+	local tasks = parts.tasks
+	local taskParts: TaskInspect.Parts = {
+		state = tasks.state,
+		run = function(command: string, id: Tasks.TaskId)
+			parts.commands.run(command, "view", id)
+		end,
+		detail = tasks.detail,
+	}
+	inspector.register(scope, "task", function(subject: string)
+		return TaskInspect.page(taskParts, subject)
+	end)
+	inspector.registerActions(scope, function(subject: string, _page: Inspector.Page?): { Inspector.Action }?
+		return if Subject.kind(subject) == "task" then TaskInspect.actions(taskParts, subject) else nil
+	end)
+	tasks.listen(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "task" then
+			inspector.changed()
+		end
+	end)
+
+	local pointParts: CurvePointInspect.Parts = {
+		host = parts.curves,
+		edit = function(command): boolean
+			return host.command(command).ok
+		end,
+		name = function(id: number): string?
+			local path = host.path(id)
+			local found = if path.ok then path.value else nil
+			return if found then string.match(found, "([^%.]+)$") else nil
+		end,
+	}
+	inspector.register(scope, "point", function(subject: string)
+		return CurvePointInspect.page(pointParts, subject)
+	end)
+	inspector.registerActions(scope, function(subject: string, _page: Inspector.Page?): { Inspector.Action }?
+		return CurvePointInspect.actions(pointParts, subject, function(next: string)
+			focus.set({ next }, "Curve")
+		end)
+	end)
+	follow(focus, scope, parts.curveEdit.onChosen, function(): string?
+		local curve, point = parts.curveEdit.target()
+		return if curve and point then Subject.point(curve.id, point) else nil
+	end, function(subject: string)
+		focus.set({ subject }, "Curve")
+	end)
+
+	local timeline = parts.animation.panel
+	inspector.register(scope, "key", function(subject: string)
+		return KeyInspect.page(timeline, subject)
+	end)
+	follow(focus, scope, timeline.state.subscribe, function(): string?
+		return KeyInspect.chosen(timeline)
+	end, function(subject: string)
+		focus.set({ subject }, "Animation")
+	end)
+	timeline.state.subscribe(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "key" then
+			inspector.changed()
+		end
+	end)
+
+	inspector.register(scope, "setting", function(subject: string)
+		return SettingInspect.page(parts.settings, subject)
+	end)
+	parts.onSettings(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "setting" then
+			inspector.changed()
+		end
+	end)
+
+	local problems = parts.problems
+	inspector.register(scope, "problem", function(subject: string)
+		return ProblemInspect.page(problems, subject, parts.document.get().contentRevision)
+	end)
+	follow(focus, scope, problems.state.subscribe, function(): string?
+		local key = problems.state.get().selected
+		return if key then ProblemInspect.subject(key) else nil
+	end, function(subject: string)
+		focus.set({ subject }, "Problems")
+	end)
+	problems.state.subscribe(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "problem" then
+			inspector.changed()
+		end
+	end)
+
+	local animGraph = parts.animGraph
+	inspector.register(scope, "instance", function(subject: string)
+		return AnimGraphInspect.page(animGraph, subject)
+	end)
+	animGraph.state.subscribe(scope, function()
+		local open = animGraph.state.model().open
+		local shown = inspector.view().subjects[1]
+		if open and shown and Subject.instanceId(shown) == open then
+			inspector.changed()
+		end
+	end)
+
+	local code, packages = parts.code, parts.packages
+	inspector.register(scope, "code", function(subject: string)
+		local parsed = Subject.parse(subject)
+		local id = if parsed then parsed.id else nil
+		return if id then rowsPage(subject, code.properties(id), code.change, code.action) else nil
+	end)
+	follow(focus, scope, code.state.subscribe, function(): string?
+		local id = code.state.get().selected
+		return if id then `code:{id}` else nil
+	end, function(subject: string)
+		focus.set({ subject }, "Code")
+	end)
+	code.state.subscribe(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "code" then
+			inspector.changed()
+		end
+	end)
+	inspector.register(scope, "package", function(subject: string)
+		local parsed = Subject.parse(subject)
+		local id = if parsed then parsed.id else nil
+		return if id then rowsPage(subject, packages.properties(id), packages.change, packages.action) else nil
+	end)
+	follow(focus, scope, packages.state.subscribe, function(): string?
+		local id = packages.chosen()
+		return if id then `package:{id}` else nil
+	end, function(subject: string)
+		focus.set({ subject }, "Packages")
+	end)
+	packages.state.subscribe(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "package" then
+			inspector.changed()
+		end
+	end)
+
+	assets.state.subscribe(scope, function()
+		local shown = inspector.view().subjects[1]
+		if shown and Subject.kind(shown) == "asset" then
+			inspector.changed()
+		end
+	end)
+end
+
+return table.freeze(InspectorWiring)

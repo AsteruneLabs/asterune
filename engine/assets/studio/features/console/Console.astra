@@ -1,0 +1,183 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local Island = require("@studio-internal/ui/Island")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local PlaytestHost = require("@studio-internal/host/generated/PlaytestHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local ViewportHost = require("@studio-internal/host/generated/ViewportHost")
+local ConsoleCommands = require("./ConsoleCommands")
+local ConsoleError = require("./ConsoleError")
+local ConsoleState = require("./ConsoleState")
+local Find = require("./Find")
+local FindCommands = require("./FindCommands")
+local FindState = require("./FindState")
+local Problems = require("./Problems")
+
+local Console = {}
+local Result = Runtime.Result
+
+export type Shell = {
+	read contentRevision: () -> number,
+	read goToProblem: (Problems.Entry) -> (),
+	read documentRevision: () -> number,
+	read goToMatch: (FindCommands.Location) -> (),
+	read revealPanel: (name: string) -> (),
+	read reveal: (ids: { number }) -> (),
+	read networkShowing: () -> boolean,
+	read profilerViewing: (view: string) -> boolean,
+	read running: () -> boolean,
+	read runTests: (string?, { string }?) -> (),
+	read openFailure: (string, number, number?) -> (),
+}
+
+export type Requires = {
+	read playtest: PlaytestHost.Client,
+	read entityReport: () -> Runtime.Result<ViewportHost.EntityWorld?, ViewportHost.Failure>,
+	read findPath: (string) -> Runtime.Result<DocumentHost.FoundPath?, DocumentHost.Failure>,
+	read shell: Shell,
+	read find: Find.Service,
+	read problems: Problems.Service,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read notify: (Notice.Notice) -> (),
+	read now: () -> number,
+}
+
+type Search = (string, Find.Options?) -> ()
+export type Service = {
+	read state: ConsoleState.Reader,
+	read actions: ConsoleCommands.Actions,
+	read outputIsland: Island.Redraw,
+	read problems: Problems.Service,
+	read findState: FindState.Reader,
+	read findActions: FindCommands.Actions,
+	read find: Search,
+	read findWith: Search,
+	read freshFind: () -> (),
+	read refreshProblems: () -> (),
+	read problemsChanged: () -> (),
+	read tickProblems: () -> (),
+	read restoreProblems: (unknown) -> (),
+	read showProblems: () -> (),
+	read pollNetwork: () -> (),
+	read pollSchedule: () -> (),
+}
+
+type Effect = Runtime.Result<Runtime.Unit, ConsoleError.Error>
+
+local function playtestFailure(cause: PlaytestHost.Failure): ConsoleError.Error
+	return table.freeze({ kind = "Playtest", cause = cause })
+end
+
+Console.layer = Runtime.Layer.make("console", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = ConsoleState.create(deps.region)
+	local problemActions = deps.problems.actions
+	local networkClock, scheduleClock = 0, 0
+
+	local function inspect(key: number): Effect
+		local detail = try deps.playtest.networkCall(key) |> Result.mapError(playtestFailure)
+		state.selectRequest(key, detail)
+		return Result.ok(Result.unit)
+	end
+
+	local function pollRequests(): Effect
+		local current = state.reader.requests()
+		local report = try deps.playtest.network(current.revision) |> Result.mapError(playtestFailure)
+		local calls = report.calls
+		if calls then
+			state.replaceRequests(report.revision, calls)
+			if current.selected then
+				try inspect(current.selected)
+			end
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function pollSystems(running: boolean): Effect
+		local current = state.reader.schedules()
+		if running then
+			local report = try deps.playtest.schedule(current.revision) |> Result.mapError(playtestFailure)
+			if report.sources then
+				state.replaceSchedules(report.revision, report.sources)
+			end
+		else
+			local world = try deps.entityReport() |> Result.mapError(function(cause: ViewportHost.Failure): ConsoleError.Error
+				return table.freeze({ kind = "Viewport", cause = cause })
+			end)
+			if world and world.Entities == 0 then
+				world = nil
+			end
+			if not Runtime.Equal.deep(world, current.editWorld) then
+				state.setEditWorld(world)
+			end
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local actions = ConsoleCommands.register(deps.commands, scope, {
+		state = state,
+		inspect = inspect,
+		notify = deps.notify,
+		runTests = deps.shell.runTests,
+		openFailure = deps.shell.openFailure,
+		clear = function(): Effect
+			try deps.playtest.clearNetwork() |> Result.mapError(playtestFailure)
+			state.selectRequest(nil, nil)
+			state.replaceRequests(nil, {})
+			networkClock = 0
+			return Result.ok(Result.unit)
+		end,
+		navigate = function(path: string): Effect
+			local found = try deps.findPath(path) |> Result.mapError(function(cause: DocumentHost.Failure): ConsoleError.Error
+				return table.freeze({ kind = "Document", cause = cause })
+			end)
+			if not found then
+				return Result.err(table.freeze({ kind = "PathMissing", path = path }))
+			end
+			deps.shell.reveal({ found.id })
+			return Result.ok(Result.unit)
+		end,
+		selectSection = function(section: string)
+			if section == "Problems" then
+				problemActions.open()
+			else
+				deps.shell.revealPanel(section)
+			end
+		end,
+	})
+
+	return {
+		service = table.freeze({
+			state = state.reader,
+			actions = actions,
+			outputIsland = Island.redraw(),
+			problems = deps.problems,
+			findState = deps.find.state, findActions = deps.find.actions,
+			find = deps.find.open, findWith = deps.find.open, freshFind = deps.find.refresh,
+			refreshProblems = deps.problems.refresh, problemsChanged = deps.problems.changed,
+			tickProblems = deps.problems.tick, restoreProblems = deps.problems.restore, showProblems = problemActions.open,
+			pollNetwork = function()
+				local now = deps.now()
+				if deps.shell.networkShowing() and now - networkClock >= 0.25 then
+					networkClock = now
+					ConsoleCommands.report(deps.notify, pollRequests())
+				end
+			end,
+			pollSchedule = function()
+				local now = deps.now()
+				local running = deps.shell.running()
+				local viewing = deps.shell.profilerViewing("entities") or (running and deps.shell.profilerViewing("systems"))
+				if viewing and now - scheduleClock >= 0.5 then
+					scheduleClock = now
+					ConsoleCommands.report(deps.notify, pollSystems(running))
+				end
+			end,
+		}),
+	}
+end)
+
+return table.freeze(Console)

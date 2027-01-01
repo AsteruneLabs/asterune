@@ -1,0 +1,145 @@
+--!strict
+
+
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local Export = require("@studio-internal/features/export/Export")
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local scope = Runtime.Scope.new()
+local commands = Commands.registry()
+local notices: { Notice.Notice } = {}
+local events: { unknown } = {}
+local checks = 0
+local options: ExportHost.Options = {
+	configuration = "debug", layout = "folder", encrypt = false, embed = false, network = "auto",
+	textures = "off", materials = "full", audio = "off", cooking = "source", package = {}, sealed = false, locked = false,
+	compiles = false, keepsNames = false,
+}
+local webPlayer = false
+local function saved(): ExportHost.State
+	return {
+		name = "Game", fileName = "Game", directory = "/exports", chosen = if webPlayer then { "web" } else {},
+		openFolder = false, downloads = false, profile = "debug",
+		targets = {
+			{ key = "linux", label = "Linux", available = true, host = true, inProfile = true },
+			{ key = "web", label = "Web", available = webPlayer, host = false, inProfile = false },
+		},
+		options = options, base = { configuration = "debug" }, key = { source = "new" }, history = {},
+		game = true, pending = false, vr = "", templatesEnv = "", templatesDirectory = "",
+		build = { id = "default", label = "Default", product = "client", productLabel = "Client", cooking = "source", package = {}, builtin = true },
+		builds = {}, profilesFile = "", profilesPath = "", version = "1", profilesWritten = false, profileWarnings = {},
+	}
+end
+
+local transport = Transport.over({
+	call = function(method: string, payload: unknown): (boolean, unknown)
+		if method == "export.state" then
+			return true, saved()
+		elseif method == "export.options" then
+			local change = if type(payload) == "table" then payload.change else nil
+			if type(change) == "table" and change.field == "encrypt" and change.value == true then
+				options = {
+					configuration = options.configuration, layout = options.layout, encrypt = true,
+					embed = options.embed, network = options.network, textures = options.textures, materials = options.materials,
+					audio = options.audio, cooking = options.cooking, package = options.package,
+					sealed = options.sealed, locked = options.locked, compiles = options.compiles,
+					keepsNames = options.keepsNames,
+				}
+				return true, saved()
+			end
+			return false, { code = "malformed", message = "Options refused" }
+		elseif method == "export.start" then
+			return true, { task = 42 }
+		elseif method == "export.check" then
+			checks += 1
+			return true, { kind = "started", task = checks }
+		end
+		error(`unexpected call {method}`)
+	end,
+	poll = function(): { unknown }
+		local queued = events
+		events = {}
+		return queued
+	end,
+})
+local client: ExportHost.Client = ExportHost.client(transport)
+local export = Export.layer.build({
+	host = client,
+	desktop = DesktopHost.client(transport),
+	commands = commands,
+	region = Invalidate.coordinator().region("shell"),
+	layer = "test",
+	size = function() return Vector2.new(1600, 900) end,
+	notify = function(notice) table.insert(notices, notice) end,
+	onTaskEnded = function() end,
+	cancel = function() return Runtime.Result.ok(Runtime.Result.unit) end,
+	show = function() end,
+	dismiss = function() end,
+	appSettings = function() end,
+}, scope).service
+
+assert(commands.available("export.start", "test", nil).kind == "blocked")
+assert(commands.run("export.open", "test", nil))
+assert(commands.run("export.check", "test", nil))
+export.poll()
+local before = export.state.get()
+assert(before.kind == "Editing" and before.check.kind == "Running")
+assert(not commands.run("export.options", "test", { field = "encrypt", value = "yes" }))
+assert(commands.run("export.options", "test", { field = "layout", value = "folder" }))
+assert(#notices == 1 and notices[1].text == "Options refused")
+assert(export.state.get() == before)
+assert(commands.run("export.options", "test", { field = "encrypt", value = true }))
+local edited = export.state.get()
+assert(edited.kind == "Editing" and edited.draft.saved.options.encrypt and edited.check.kind == "Scheduled")
+
+assert(commands.run("export.check", "test", nil))
+export.poll()
+events = { { kind = "exportPreflight", task = 1, preflight = { clear = false, findings = {} } } }
+transport.pump()
+local waiting = export.state.get()
+assert(waiting.kind == "Editing" and waiting.check.kind == "Running")
+events = { { kind = "exportPreflight", task = 2, preflight = { clear = true, findings = {} } } }
+transport.pump()
+local checked = export.state.get()
+assert(checked.kind == "Editing" and checked.check.kind == "Checked" and checked.check.preflight.clear)
+assert(commands.available("export.start", "test", nil).kind == "ready")
+
+assert(commands.run("export.page", "test", "checks"))
+local reviewed = export.state.get()
+assert(reviewed.kind == "Editing" and reviewed.draft.page == "checks" and reviewed.check == checked.check)
+assert(commands.run("export.start", "test", nil))
+assert(export.state.get().kind == "Preparing")
+for _ = 1, 3 do export.poll() end
+assert(export.state.get().kind == "Running")
+events = {
+	{ kind = "exportProgress", task = 42, step = "target", index = 0, total = 1, target = "linux" },
+	{ kind = "exportDone", outcome = {
+		directory = "/exports", skipped = {}, warnings = {},
+		written = { {
+			target = "linux", path = "/exports/Game", report = "/exports/Game.build.json",
+			packages = {}, signed = false, bytes = 10, protection = { compiledScripts = 0 },
+		} },
+	} },
+}
+transport.pump()
+local completed = export.state.get()
+assert(completed.kind == "Finished" and completed.outcome.written[1].target == "linux")
+
+export.close()
+assert(commands.run("export.open", "test", nil))
+local unavailable = export.state.get()
+assert(unavailable.kind == "Editing" and not unavailable.draft.chosen.web)
+webPlayer = true
+events = { { kind = "exportPlayers" } }
+transport.pump()
+local arrived = export.state.get()
+assert(arrived.kind == "Editing" and arrived.draft.saved.targets[2].available and arrived.draft.chosen.web)
+
+scope:close()
+assert(not commands.has("export.open"))
+print("export cases passed")

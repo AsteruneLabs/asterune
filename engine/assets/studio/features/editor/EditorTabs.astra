@@ -1,0 +1,752 @@
+--!strict
+
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local CodeFiles = require("@studio-internal/shell/CodeFiles")
+local Document = require("@studio-internal/shell/Document")
+local Desktop = require("@studio-internal/shell/Desktop")
+local Language = require("@studio-internal/shell/Language")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local DocModel = require("@studio-internal/shell/DocModel")
+local I18n = require("@studio-internal/i18n/I18n")
+local tr = I18n.tr
+
+local Runtime = require("@asterune/runtime")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local SessionHost = require("@studio-internal/host/generated/SessionHost")
+local Transport = require("@studio-internal/host/Transport")
+local Commands = require("@studio-internal/shell/Commands")
+local Editor = require("./Editor")
+local TabsState = require("./TabsState")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local EditorTabMenu = require("./EditorTabMenu")
+local MenuList = require("@studio-internal/ui/MenuList")
+
+local Layer = Runtime.Layer
+local Result = Runtime.Result
+
+local EditorTabs = {}
+
+local WORKSPACE = TabsState.WORKSPACE
+local REOPEN_LIMIT = 20
+
+export type TabState = TabsState.TabState
+export type TabEntry = TabsState.TabEntry
+export type Patch = TabsState.Patch
+export type Snapshot = TabsState.Snapshot
+export type Reader = TabsState.Reader
+
+EditorTabs.WORKSPACE = TabsState.WORKSPACE
+EditorTabs.fresh = TabsState.fresh
+
+export type Shell = {
+	read preferences: () -> PreferencesState.Snapshot,
+	read safety: SessionHost.Client,
+	read toast: (text: string, tone: string?) -> (),
+	read say: (event: { text: string, severity: string, source: string }) -> (),
+	read confirmCloseTab: (tab: string) -> (),
+	read viewClosed: (tab: string) -> (),
+	read reveal: (ids: { number }) -> (),
+	read code: { read reveal: (id: number) -> (), read path: (id: number) -> string? },
+	read layout: {
+		read splitDoc: (tab: string, side: DocModel.Side) -> (),
+		read floatDoc: (tab: string) -> (),
+		read dockDocWindow: (group: string) -> (),
+	},
+	read runCommand: (id: string, source: Commands.Source) -> boolean,
+	read showMenu: (entries: { MenuList.Entry }, anchor: Instance?) -> (),
+}
+
+export type Requires = {
+	read editor: Editor.Service,
+	read region: Invalidate.Region,
+	read shell: Shell,
+	read language: Language.Service,
+	read commands: Commands.Registry,
+}
+
+
+export type Current = { id: number, name: string, source: string?, caretLine: number, caretColumn: number }
+
+type ClosedTab = { read kind: "builtin", read file: string } | { read kind: "script", read id: number }
+
+export type Service = {
+	read state: TabsState.Reader,
+	read replace: (TabsState.Snapshot) -> (),
+	read setDocs: (docs: DocModel.Docs) -> (),
+	read current: () -> Current?,
+	read open: (id: number) -> boolean,
+	read openView: (tab: string, label: string, icon: string) -> (),
+	read isView: (tab: string) -> boolean,
+	read recoverFile: (id: number, text: string) -> boolean,
+	read openBuiltin: (file: string) -> boolean,
+	read openPackage: (id: number, name: string?) -> boolean,
+	read saveCode: () -> boolean,
+	read save: () -> boolean,
+	read select: (id: string) -> (),
+	read focusGroup: (id: string) -> (),
+	read focusWorld: () -> (),
+	read cycle: (delta: number) -> (),
+	read isDirty: (id: string) -> boolean,
+	read unsavedBuffers: () -> { [string]: string },
+	read apply: (id: string) -> boolean,
+	read close: (id: string, force: boolean?) -> (),
+	read closeMany: (list: { string }) -> (),
+	read closeQueued: () -> (),
+	read closeOthers: (id: string) -> (),
+	read closeToRight: (id: string) -> (),
+	read closeSaved: (id: string) -> (),
+	read closeAll: (id: string?) -> (),
+	read closeGroup: (group: string) -> (),
+	read reopenClosed: () -> boolean,
+	read canReopen: () -> boolean,
+	read instanceOf: (id: string) -> number?,
+	read reveal: (id: string) -> (),
+	read copyPath: (id: string) -> (),
+	read closeCurrent: () -> (),
+	read goToLine: (line: number) -> (),
+	read go: (id: number, line: number?, column: number?) -> (),
+	read tabEntries: (id: string) -> { MenuList.Entry },
+	read openTabMenu: (id: string, anchor: Instance?) -> (),
+	read editor: () -> { controller: Editor.Service }?,
+	read isScript: (tab: string) -> boolean,
+	read caretMoved: (tab: string) -> (),
+	read trackCaret: () -> (),
+	read reloadChanged: (replace: { number }?) -> (),
+	read commit: (Patch, DocModel.Docs?) -> (),
+}
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local editor, shell, language = deps.editor, deps.shell, deps.language
+	local tabsState = TabsState.create(deps.region)
+	local function now(): TabsState.Snapshot
+		return tabsState.reader.get()
+	end
+
+	local reportedUnsaved = ""
+	local function reportUnsaved(all: { [string]: TabState })
+		local ids: { number } = {}
+		for _, open in all do
+			if open.dirty and not open.readOnly and not open.file then
+				table.insert(ids, open.id)
+			end
+		end
+		table.sort(ids)
+		local key = table.concat(ids, ",")
+		if key ~= reportedUnsaved then
+			reportedUnsaved = key
+			local typed: { InstanceId.InstanceId } = {}
+			for index, id in ids do
+				local decoded = InstanceId.decode(id, `ids[{index}]`)
+				if decoded.ok then
+					table.insert(typed, decoded.value)
+				end
+			end
+			local told = shell.safety.unsavedScripts(typed)
+			if not told.ok then
+				reportedUnsaved = ""
+				shell.say({ text = Transport.message(told.error), severity = "warning", source = "Studio" })
+			end
+		end
+	end
+
+	local function update(patch: Patch)
+		tabsState.update(patch)
+		if patch.scripts ~= nil then
+			reportUnsaved(patch.scripts)
+		end
+	end
+
+	local scripts = {}
+
+	local function withScript(tab: string, next: TabState)
+		local all = table.clone(now().scripts)
+		all[tab] = next
+		update({ scripts = all })
+	end
+
+	local function addTab(tab: string, label: string, class: string, icon: string?)
+		local tabs = table.clone(now().tabs)
+		tabs[#tabs + 1] = {
+			id = tab,
+			label = label,
+			icon = icon or InsertCatalog.glyph(class, "code"),
+			tint = InsertCatalog.tint(class),
+		}
+		return tabs
+	end
+
+	local function isScript(tab: string): boolean
+		return now().scripts[tab] ~= nil
+	end
+
+	local function ids(tabs: { TabEntry }): { string }
+		local out: { string } = table.create(#tabs)
+		for index, tab in tabs do
+			out[index] = tab.id
+		end
+		return out
+	end
+
+	local function commit(patch: Patch, docs: DocModel.Docs?)
+		local tabs = patch.tabs or now().tabs
+		local next = DocModel.normalize(docs or now().docs, ids(tabs))
+		patch.docs = next
+		patch.tab = DocModel.current(next)
+		update(patch)
+	end
+
+	scripts.commit = commit
+	scripts.state = tabsState.reader
+	scripts.replace = tabsState.replace
+
+	function scripts.setDocs(docs: DocModel.Docs)
+		if docs ~= now().docs then
+			commit({}, docs)
+		end
+		if isScript(now().tab) then
+			editor.focus()
+		end
+	end
+
+	local closed: { ClosedTab } = {}
+	local queue: { string } = {}
+	local views: { [string]: true } = {}
+
+	function scripts.openView(tab: string, label: string, icon: string)
+		if not views[tab] then
+			views[tab] = true
+			local tabs = table.clone(now().tabs)
+			tabs[#tabs + 1] = { id = tab, label = label, icon = icon }
+			commit({ tabs = tabs }, DocModel.activate(DocModel.normalize(now().docs, ids(tabs)), tab))
+		else
+			commit({}, DocModel.activate(now().docs, tab))
+		end
+		editor.blur()
+	end
+
+	function scripts.isView(tab: string): boolean
+		return views[tab] == true
+	end
+
+	function scripts.current(): Current?
+		local open = now().scripts[now().tab]
+		if not open then
+			return nil
+		end
+		local session = editor.session(now().tab)
+		return {
+			id = open.id,
+			name = open.name,
+			source = if session then editor.text(now().tab) else "",
+			caretLine = open.caretLine,
+			caretColumn = open.caretColumn,
+		}
+	end
+
+	function scripts.open(id: number): boolean
+		local tab = `script-{id}`
+		if now().scripts[tab] then
+			commit({}, DocModel.activate(now().docs, tab))
+			editor.focus()
+			return true
+		end
+		local script = Document.source(id)
+		if not script then
+			return false
+		end
+		local class = script.class or "Script"
+		local readOnly = script.readOnly == true
+		editor.open(tab, id, script.name, class, script.source, script.language, readOnly)
+		local all = table.clone(now().scripts)
+		all[tab] = {
+			id = id,
+			name = script.name,
+			dirty = false,
+			caretLine = 1,
+			caretColumn = 1,
+			readOnly = if readOnly then true else nil,
+			file = if CodeFiles.isFile(id) then script.path or script.name else nil,
+		}
+		commit({ tabs = addTab(tab, script.name, class), scripts = all }, DocModel.add(now().docs, tab))
+		editor.focus()
+		return true
+	end
+
+	function scripts.recoverFile(id: number, text: string): boolean
+		if not scripts.open(id) then
+			return false
+		end
+		editor.recover(`script-{id}`, text)
+		return true
+	end
+
+	function scripts.openBuiltin(file: string): boolean
+		local tab = `builtin-{file}`
+		if not now().scripts[tab] then
+			local found = language.builtin(file)
+			if not found.ok or not found.value then
+				return false
+			end
+			editor.openBuiltin(tab, file, found.value.source)
+			local all = table.clone(now().scripts)
+			all[tab] = { id = -1, name = file, dirty = false, caretLine = 1, caretColumn = 1, readOnly = true }
+			commit({ tabs = addTab(tab, file, "ModuleScript", "book"), scripts = all }, DocModel.add(now().docs, tab))
+			return true
+		end
+		commit({}, DocModel.activate(now().docs, tab))
+		return true
+	end
+
+	function scripts.openPackage(id: number, name: string?): boolean
+		return scripts.open(id) or false
+	end
+
+	local function store(open: TabsState.TabState, text: string): Runtime.Result<Runtime.Unit, string>
+		if open.file then
+			return CodeFiles.save(open.id, text) |> Result.mapError(Transport.message)
+		end
+		local written = Document.command({ command = "setProperty", id = open.id, name = "Source", value = text })
+		if not written.ok then
+			return Result.err(Transport.message(written.error))
+		end
+		return Result.ok(Result.unit)
+	end
+
+	function scripts.saveCode(): boolean
+		local all = table.clone(now().scripts)
+		local changed, ok = false, true
+		local formatOnSave = shell.preferences().editorSettings.formatOnSave == true
+		for tab, open in now().scripts do
+			if not open.file or open.readOnly or not editor.isDirty(tab) then
+				continue
+			end
+			if formatOnSave then
+				local formatted = editor.formatNow(tab)
+				if not formatted.ok then
+					shell.say({ text = Editor.errorMessage(formatted.error), severity = "warning", source = "Studio" })
+				end
+			end
+			local text = editor.text(tab)
+			if text then
+				local saved = store(open, text)
+				if not saved.ok then
+					ok = false
+					shell.toast(saved.error, "error")
+					continue
+				end
+				editor.markSaved(tab)
+				local next = table.clone(open)
+				next.dirty = false
+				all[tab] = next
+				changed = true
+			end
+		end
+		if changed then
+			update({ scripts = all })
+		end
+		return ok
+	end
+
+	function scripts.save(): boolean
+		local saved = false
+		local all = table.clone(now().scripts)
+		local formatOnSave = shell.preferences().editorSettings.formatOnSave == true
+		for tab, open in now().scripts do
+			if open.readOnly or not editor.isDirty(tab) then
+				continue
+			end
+			if formatOnSave then
+				local formatted = editor.formatNow(tab)
+				if not formatted.ok then
+					shell.say({ text = Editor.errorMessage(formatted.error), severity = "warning", source = "Studio" })
+				end
+			end
+			local text = editor.text(tab)
+			if text then
+				local stored = store(open, text)
+				if not stored.ok then
+					shell.toast(stored.error, "error")
+					continue
+				end
+				editor.markSaved(tab)
+				local next = table.clone(open)
+				next.dirty = false
+				all[tab] = next
+				saved = true
+			end
+		end
+		if saved then
+			update({ scripts = all })
+		end
+		return saved
+	end
+
+	function scripts.select(id: string)
+		commit({}, DocModel.activate(now().docs, id))
+		if isScript(id) then
+			editor.focus()
+		end
+	end
+
+	function scripts.focusGroup(id: string)
+		if now().docs.focus == id then
+			return
+		end
+		commit({}, DocModel.focus(now().docs, id))
+		if isScript(now().tab) then
+			editor.focus()
+		else
+			editor.blur()
+		end
+	end
+
+	function scripts.focusWorld()
+		if now().tab ~= WORKSPACE then
+			scripts.select(WORKSPACE)
+			editor.blur()
+		end
+	end
+
+	function scripts.cycle(delta: number)
+		local tab = DocModel.cycle(now().docs, delta)
+		if tab and tab ~= now().tab then
+			scripts.select(tab)
+		end
+	end
+
+	function scripts.isDirty(id: string): boolean
+		local open = now().scripts[id]
+		return open ~= nil and not open.readOnly and editor.isDirty(id)
+	end
+
+	function scripts.unsavedBuffers(): { [string]: string }
+		local buffers: { [string]: string } = {}
+		for tab, open in now().scripts do
+			if open.readOnly or not editor.isDirty(tab) then
+				continue
+			end
+			local text = editor.text(tab)
+			if text then
+				buffers[tostring(open.id)] = text
+			end
+		end
+		return buffers
+	end
+
+	function scripts.apply(id: string): boolean
+		local open = now().scripts[id]
+		local text = if open and not open.readOnly then editor.text(id) else nil
+		if not (open and text) then
+			return false
+		end
+		if editor.isCollaborate(id) then
+			return not editor.isDirty(id)
+		end
+		local stored = store(open, text)
+		if not stored.ok then
+			shell.toast(stored.error, "error")
+			return false
+		end
+		editor.markSaved(id)
+		return true
+	end
+
+	function scripts.close(id: string, force: boolean?)
+		if id == WORKSPACE then
+			return
+		end
+		if views[id] then
+			views[id] = nil
+			local kept = {}
+			for _, tab in now().tabs do
+				if tab.id ~= id then
+					kept[#kept + 1] = tab
+				end
+			end
+			commit({ tabs = kept }, DocModel.remove(now().docs, id))
+			shell.viewClosed(id)
+			if isScript(now().tab) then
+				editor.focus()
+			end
+			return
+		end
+		local open = now().scripts[id]
+		if not open then
+			return
+		end
+		if not force and scripts.isDirty(id) then
+			shell.confirmCloseTab(id)
+			return
+		end
+		local tabs = {}
+		for _, tab in now().tabs do
+			if tab.id ~= id then
+				tabs[#tabs + 1] = tab
+			end
+		end
+		editor.close(id)
+		local all = table.clone(now().scripts)
+		all[id] = nil
+		closed[#closed + 1] = if open.readOnly and string.sub(id, 1, 8) == "builtin-"
+			then { kind = "builtin", file = string.sub(id, 9) }
+			else { kind = "script", id = open.id }
+		if #closed > REOPEN_LIMIT then
+			table.remove(closed, 1)
+		end
+		local focused = now().tab ~= id
+		commit({ tabs = tabs, scripts = all }, DocModel.remove(now().docs, id))
+		if not focused and isScript(now().tab) then
+			editor.focus()
+		end
+	end
+
+	function scripts.closeMany(list: { string })
+		queue = {}
+		for _, id in list do
+			if id == WORKSPACE or not (now().scripts[id] or views[id]) then
+				continue
+			end
+			if scripts.isDirty(id) then
+				queue[#queue + 1] = id
+			else
+				scripts.close(id, true)
+			end
+		end
+		scripts.closeQueued()
+	end
+
+	function scripts.closeQueued()
+		while #queue > 0 do
+			local id = assert(table.remove(queue, 1))
+			if now().scripts[id] then
+				scripts.close(id)
+				return
+			end
+		end
+	end
+
+	local function groupTabs(id: string): { string }
+		local group = DocModel.groupOf(now().docs, id)
+		return if group then table.clone(group.tabs) else {}
+	end
+
+	function scripts.closeOthers(id: string)
+		local list = {}
+		for _, other in groupTabs(id) do
+			if other ~= id then
+				list[#list + 1] = other
+			end
+		end
+		scripts.closeMany(list)
+	end
+
+	function scripts.closeToRight(id: string)
+		local tabs = groupTabs(id)
+		local at = table.find(tabs, id) or #tabs
+		scripts.closeMany({ table.unpack(tabs, at + 1) })
+	end
+
+	function scripts.closeSaved(id: string)
+		local list = {}
+		for _, other in groupTabs(id) do
+			if not scripts.isDirty(other) then
+				list[#list + 1] = other
+			end
+		end
+		scripts.closeMany(list)
+	end
+
+	function scripts.closeAll(id: string?)
+		scripts.closeMany(if id then groupTabs(id) else ids(now().tabs))
+	end
+
+	function scripts.closeGroup(group: string)
+		local found = DocModel.group(now().docs, group)
+		if found then
+			scripts.closeMany(table.clone(found.tabs))
+		end
+	end
+
+	function scripts.reopenClosed(): boolean
+		while #closed > 0 do
+			local entry = assert(table.remove(closed))
+			if entry.kind == "builtin" then
+				if scripts.openBuiltin(entry.file) then
+					return true
+				end
+			elseif entry.kind == "script" then
+				if scripts.open(entry.id) then
+					return true
+				end
+			else
+				Runtime.absurd(entry)
+			end
+		end
+		return false
+	end
+
+	function scripts.canReopen(): boolean
+		return #closed > 0
+	end
+
+	function scripts.instanceOf(id: string): number?
+		local open = now().scripts[id]
+		return if open and open.id and open.id > 0 then open.id else nil
+	end
+
+	function scripts.reveal(id: string)
+		local instance = scripts.instanceOf(id)
+		if instance and CodeFiles.isCode(instance) then
+			shell.code.reveal(instance)
+		elseif instance then
+			shell.reveal({ instance })
+		end
+	end
+
+	function scripts.copyPath(id: string)
+		local instance = scripts.instanceOf(id)
+		local filePath = if instance and CodeFiles.isCode(instance) then shell.code.path(instance) else nil
+		local path = if filePath then filePath
+			elseif instance then Document.path(instance)
+			else nil
+		if path then
+			Desktop.setClipboardText(path)
+		end
+	end
+
+	function scripts.closeCurrent()
+		scripts.close(now().tab)
+	end
+
+	function scripts.goToLine(line: number)
+		local session = editor.current()
+		if not session then
+			return
+		end
+		local target = math.clamp(line, 1, #session.buffer.lines)
+		editor.goTo(target, 1)
+	end
+
+	function scripts.go(id: number, line: number?, column: number?)
+		scripts.open(id)
+		if line then
+			local session = editor.current()
+			if session and column then
+				editor.goTo(math.clamp(line, 1, #session.buffer.lines), column)
+			else
+				scripts.goToLine(line)
+			end
+		end
+	end
+
+	local menuActions: EditorTabMenu.Actions = table.freeze({
+		isDirty = scripts.isDirty,
+		close = scripts.close,
+		closeOthers = scripts.closeOthers,
+		closeToRight = scripts.closeToRight,
+		closeSaved = scripts.closeSaved,
+		closeGroup = scripts.closeGroup,
+		splitDoc = shell.layout.splitDoc,
+		dockDocWindow = shell.layout.dockDocWindow,
+		floatDoc = shell.layout.floatDoc,
+		instanceOf = scripts.instanceOf,
+		runCommand = shell.runCommand,
+		reveal = scripts.reveal,
+		copyPath = scripts.copyPath,
+		canReopen = scripts.canReopen,
+		reopenClosed = scripts.reopenClosed,
+	})
+
+	scripts.tabEntries = EditorTabMenu.create(scope, deps.commands, function(): DocModel.Docs
+		return now().docs
+	end, menuActions)
+
+	function scripts.openTabMenu(id: string, anchor: Instance?)
+		shell.showMenu(scripts.tabEntries(id), anchor)
+	end
+
+	function scripts.editor(): { controller: Editor.Service }?
+		if not now().scripts[now().tab] then
+			return nil
+		end
+		return { controller = editor }
+	end
+
+	function scripts.isScript(tab: string): boolean
+		return now().scripts[tab] ~= nil
+	end
+
+	function scripts.caretMoved(tab: string)
+		local open = now().scripts[tab]
+		if not open then
+			return
+		end
+		local line, column = editor.caret(tab)
+		local dirty = editor.isDirty(tab)
+		if open.caretLine == line and open.caretColumn == column and open.dirty == dirty then
+			return
+		end
+		local next = table.clone(open)
+		next.caretLine = line
+		next.caretColumn = column
+		next.dirty = dirty
+		withScript(tab, next)
+	end
+
+	function scripts.trackCaret() end
+
+	function scripts.reloadChanged(replace: { number }?)
+		local given: { [number]: boolean } = {}
+		for _, id in replace or {} do
+			given[id] = true
+		end
+		local all = table.clone(now().scripts)
+		local changed = false
+		for tab, open in now().scripts do
+			if editor.isCollaborate(tab) then
+				continue
+			end
+			local current = Document.source(open.id)
+			local text = editor.text(tab)
+			local source = if current and open.file then current.disk else if current then current.source else nil
+			if not source or source == text then
+				continue
+			end
+			if not editor.isDirty(tab) or given[open.id] then
+				editor.reload(tab, source)
+				if open.dirty then
+					local next = table.clone(open)
+					next.dirty = false
+					all[tab] = next
+					changed = true
+				end
+			elseif not open.warnedExternal then
+				local next = table.clone(open)
+				next.warnedExternal = true
+				all[tab] = next
+				changed = true
+				shell.say({
+					text = if open.file
+						then tr("shell.messages.file_changed_on_disk_unsaved_studio_edits", { name = open.file })
+						else tr(
+							"shell.messages.name_changed_workspace_unsaved_studio_edits_saving",
+							{ name = open.name }
+						),
+					severity = "warning",
+					source = if open.file then "Code" else "Sync",
+				})
+			end
+		end
+		if changed then
+			update({ scripts = all })
+		end
+	end
+
+	return table.freeze(scripts)
+end
+
+EditorTabs.layer = Layer.make("editorTabs", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(EditorTabs)

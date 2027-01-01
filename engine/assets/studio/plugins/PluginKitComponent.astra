@@ -1,0 +1,203 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local Sandbox = require("./PluginSandbox")
+local Signal = require("./PluginSignal")
+local DocumentError = require("./PluginDocumentError")
+local Nodes = require("./PluginNodes")
+local Placement = require("./PluginKitPlacement")
+local Panel = require("./PluginKitPanel")
+
+export type Selection = {
+	read changed: Signal.Signal,
+	read get: (Selection) -> DocumentError.Outcome<{ unknown }>,
+}
+
+export type Document = {
+	read changed: Signal.Signal,
+	read revision: (Document) -> DocumentError.Outcome<number>,
+}
+
+export type Settings = {
+	read changed: Signal.Signal,
+	read get: (Settings, string, unknown?) -> unknown,
+	read set: (Settings, string, unknown) -> (),
+	read presets: (Settings) -> { { read name: string, read scope: string } },
+	read applyPreset: (Settings, string) -> (),
+	read savePreset: (Settings, string) -> (),
+}
+
+export type Context = {
+	read scope: (string?) -> Signal.ScopeHandle,
+	read selection: Selection,
+	read document: Document,
+	read settings: Settings,
+}
+
+export type Self = {
+	read state: (unknown) -> Astrux.Cell<unknown>,
+	read selection: () -> () -> { unknown },
+	read document: () -> () -> number,
+	read setting: (string, unknown) -> Astrux.Cell<unknown>,
+	read effect: (unknown) -> (),
+}
+
+export type Component = (unknown) -> Nodes.Node
+export type Adapter = (unknown) -> Nodes.Render
+export type Components = {
+	read component: (unknown) -> Component,
+	read bind: (unknown, unknown) -> Nodes.Render,
+}
+
+local Components = {}
+
+function Components.subscribe(context: Context, scope: Runtime.Scope, signal: Signal.Signal, apply: (...unknown) -> ())
+	local subscription = context.scope("panel subscription")
+	local result = signal:subscribe(subscription, apply)
+	if result.ok then
+		scope:add(subscription)
+	else
+		subscription:close()
+	end
+end
+
+function Components.create(runtime: Sandbox.Runtime, context: Context, nodes: Nodes.Nodes): Components
+	local function draw(callback: (...unknown) -> ...unknown, input: Placement.Placed<unknown>): Astrux.Child
+		local result = table.pack(Sandbox.call(runtime, callback, input.value))
+		local given = result[2]
+		local message: string
+		if result[1] ~= true then
+			message = Sandbox.describe(runtime.id, tostring(given))
+		elseif result.n == 1 then
+			message = "Component yielded during render. Perform async work in an effect or task."
+		elseif given == nil or given == false then
+			return nil
+		else
+			local render = nodes.resolve(given)
+			if render then
+				return render(input.place)
+			end
+			message = `A component returned a {typeof(given)}. Return a kit element or nil.`
+		end
+		return Panel.ErrorCard({ message = message, LayoutOrder = input.place.order })
+	end
+
+	local adopted: { [unknown]: ((Placement.Placed<unknown>) -> Astrux.Element)? } = setmetatable({}, { __mode = "k" })
+
+	return table.freeze({
+		component = function(setup: unknown): Component
+			local view = Astrux.component<<Placement.Placed<unknown>>>("PluginComponent", function(self: Astrux.Self<Placement.Placed<unknown>>)
+				local life = self.scope
+				local support: Self = table.freeze({
+					state = function(initial: unknown): Astrux.Cell<unknown>
+						local cell = self.state(initial)
+						return table.freeze({
+							get = cell.get,
+							set = cell.set,
+							update = function(change: unknown)
+								if type(change) == "function" then
+									local ok, value = Sandbox.call(runtime, change, cell.get())
+									if ok then
+										cell.set(value)
+									end
+								end
+							end,
+						})
+					end,
+					selection = function(): () -> { unknown }
+						local selection = context.selection
+						local cell = self.state(DocumentError.read(selection:get()))
+						Components.subscribe(context, life, selection.changed, function()
+							cell.set(DocumentError.read(selection:get()))
+						end)
+						return cell.get
+					end,
+					document = function(): () -> number
+						local document = context.document
+						local cell = self.state(DocumentError.read(document:revision()))
+						Components.subscribe(context, life, document.changed, function()
+							cell.set(DocumentError.read(document:revision()))
+						end)
+						return cell.get
+					end,
+					setting = function(key: string, default: unknown): Astrux.Cell<unknown>
+						local settings = context.settings
+						local cell = self.state(settings:get(key, default))
+						Components.subscribe(context, life, settings.changed, function(changedKey: unknown)
+							if changedKey == key then
+								cell.set(settings:get(key, default))
+							end
+						end)
+						local function set(value: unknown)
+							settings:set(key, value)
+						end
+						return table.freeze({
+							get = cell.get,
+							set = set,
+							update = function(change: unknown)
+								if type(change) == "function" then
+									local ok, value = Sandbox.call(runtime, change, cell.get())
+									if ok then
+										set(value)
+									end
+								end
+							end,
+						})
+					end,
+					effect = function(effect: unknown)
+						if type(effect) == "function" then
+							self.watch(function() return true end, function(_, scope)
+								local ok, cleanup = Sandbox.call(runtime, effect)
+								if ok and type(cleanup) == "function" then
+									scope:add(function()
+										Sandbox.call(runtime, cleanup)
+									end)
+								end
+							end)
+						end
+					end,
+				})
+				local render: unknown = nil
+				local message = "UI.component setup must return a render function."
+				if type(setup) == "function" then
+					local ok, value = Sandbox.call(runtime, setup, support)
+					if ok then
+						render = value
+					else
+						message = Sandbox.describe(runtime.id, tostring(value))
+					end
+				end
+				if type(render) == "function" then
+					local ready = render
+					return function(input: Placement.Placed<unknown>)
+						return draw(ready, input)
+					end
+				end
+				return function(input: Placement.Placed<unknown>)
+					return Panel.ErrorCard({ message = message, LayoutOrder = input.place.order })
+				end
+			end)
+			return function(props: unknown): Nodes.Node
+				return nodes.seal(Placement.render(view, props, props))
+			end
+		end,
+		bind = function(callback: unknown, props: unknown): Nodes.Render
+			local view = adopted[callback]
+			if not view then
+				view = Astrux.view<<Placement.Placed<unknown>>>("PluginRender", function(input)
+					if type(callback) == "function" then
+						return draw(callback, input)
+					end
+					return Panel.ErrorCard({ message = "The plugin did not supply a render function.", LayoutOrder = input.place.order })
+				end)
+				if callback ~= nil then
+					adopted[callback] = view
+				end
+			end
+			return Placement.render(view, props, props)
+		end,
+	})
+end
+
+return table.freeze(Components)

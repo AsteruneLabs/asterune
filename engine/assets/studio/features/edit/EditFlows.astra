@@ -1,0 +1,161 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local AttributeDialog = require("./AttributeDialog")
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local MaterialPicker = require("@studio-internal/features/pickers/MaterialPicker")
+local Notice = require("@studio-internal/shell/Notice")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local RenameDialog = require("@studio-internal/features/dialogs/RenameDialog")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local Result, mark, tr = Runtime.Result, I18n.mark, I18n.tr
+local EditFlows = {}
+
+export type Ports = {
+	read layer: string,
+	read subject: () -> string,
+	read selected: () -> { number },
+	read attributes: () -> { [string]: boolean },
+	read material: () -> MaterialPicker.Props,
+	read materialSession: () -> Pickers.Session<Pickers.Material>,
+	read openColour: () -> (),
+	read openMaterial: () -> (),
+	read openScript: (number) -> (),
+}
+
+type Attribute = { read name: string, read value: unknown, read colour: boolean }
+
+local function attribute(target: unknown): Runtime.Result<Attribute, Runtime.Unit>
+	if type(target) == "table" and type(target.name) == "string" and type(target.colour) == "boolean" then
+		return Result.ok({ name = target.name, value = target.value, colour = target.colour })
+	end
+	return Result.err(Result.unit)
+end
+
+function EditFlows.register(register: Dialogs.Registrar, ports: Ports,
+	document: DocumentHost.Client, notify: (Notice.Notice) -> ())
+	local function report(failure: DocumentHost.Failure)
+		notify(Notice.make(Transport.message(failure), "error"))
+	end
+
+	register("colour", function()
+		ports.openColour()
+		return nil
+	end)
+
+	register("material", function()
+		ports.openMaterial()
+		return nil
+	end)
+
+	register("materialBrowser", function(owner)
+		local session = ports.materialSession()
+		owner.scope:add(session.close)
+		return {
+			render = function()
+				local props = ports.material()
+				return MaterialPicker.MaterialPicker({
+					materials = props.materials, current = props.current, currentAsset = props.currentAsset,
+					color = props.color, subject = props.subject,
+					onChoose = function(material: string, asset: string) session.choose({ material = material, asset = asset }) end,
+					onTry = function(material: string?, asset: string?)
+						session.try(if material then { material = material, asset = asset or "" } else nil)
+					end,
+					onDismiss = owner.dismiss,
+				})
+			end,
+		}
+	end)
+
+	register("newComponent", function(owner)
+		local create = owner.text("create", mark("common.actions.create"), "plus", function(name)
+			local answer = document.command({ command = "newComponent", name = name })
+			if not answer.ok then report(answer.error) return end
+			owner.dismiss()
+			local made = answer.value
+			if made.kind == "made" then ports.openScript(made.id) end
+		end)
+		return {
+			render = function()
+				return RenameDialog.RenameDialog({
+					title = tr("shell.actions.new_component"), confirm = tr("common.actions.create"),
+					note = tr("shell.messages.new_component_note"), placeholder = tr("shell.labels.component_name_placeholder"),
+					onRename = create, onDismiss = owner.dismiss,
+				})
+			end,
+		}
+	end)
+
+	register("attribute", function(owner)
+		local selected = table.clone(ports.selected())
+		local added = false
+		local add = owner.bind("add", mark("common.actions.create"), "plus", attribute, function(target)
+			local answer = document.command({ command = "addAttribute", ids = selected, name = target.name, value = target.value, colour = target.colour,
+			})
+			if not answer.ok then report(answer.error) return end
+			local outcome = answer.value
+			added = outcome.kind == "count" and outcome.count > 0
+			if added then owner.dismiss() end
+		end)
+		return {
+			render = function()
+				return AttributeDialog.AttributeDialog({
+					subject = ports.subject(), existing = ports.attributes(), layer = ports.layer,
+					onAdd = function(name: string, value: AttributeDialog.Value, colour: boolean): boolean
+						added = false
+						add({ name = name, value = value, colour = colour })
+						return added
+					end,
+					onDismiss = owner.dismiss,
+				})
+			end,
+		}
+	end)
+
+	local project = ProjectHost.client(Transport.studio())
+	register("makeScene", function(owner)
+		local name = ports.subject()
+		if not ports.selected()[1] then return nil end
+		local make = owner.text("makeScene", mark("document.actions.make_scene"), "plus", function(key)
+			local answer = project.makeScene(key)
+			if not answer.ok then
+				notify(Notice.make(Transport.message(answer.error), "error"))
+				return
+			end
+			owner.dismiss()
+			notify(Notice.make(tr("document.messages.scene_made", { key = answer.value.key }), "info"))
+		end)
+		return {
+			render = function()
+				return RenameDialog.RenameDialog({
+					title = tr("document.actions.make_scene"), confirm = tr("common.actions.create"),
+					note = tr("document.messages.make_scene_note"), placeholder = "props/Name",
+					value = `props/{name}`, onRename = make, onDismiss = owner.dismiss,
+				})
+			end,
+		}
+	end)
+
+	register("rename", function(owner)
+		local id = ports.selected()[1]
+		local name = ports.subject()
+		if not id then return nil end
+		local rename = owner.text("rename", mark("common.actions.rename"), "edit", function(nextName)
+			local answer = document.command({ command = "rename", id = id, name = nextName })
+			if not answer.ok then report(answer.error) return end
+			owner.dismiss()
+		end)
+		return {
+			render = function()
+				return RenameDialog.RenameDialog({ name = name, onRename = rename, onDismiss = owner.dismiss })
+			end,
+		}
+	end)
+end
+
+return table.freeze(EditFlows)

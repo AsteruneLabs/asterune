@@ -1,0 +1,183 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local HomeCommands = require("./HomeCommands")
+local HomeError = require("./HomeError")
+local HomeNotices = require("./HomeNotices")
+local HomeState = require("./HomeState")
+local StudioWindow = require("@studio-internal/shell/Window")
+
+export type Requires = {
+	read host: HomeHost.Client,
+	read commands: Commands.Registry,
+	read state: HomeState.Slice,
+	read notices: HomeNotices.Service,
+	read copy: (string) -> (),
+	read directoryChanged: (string) -> (),
+}
+
+export type Service = {
+	read adopt: (HomeHost.State) -> (),
+	read refresh: () -> (),
+	read select: (string) -> (),
+}
+
+local HomeProjects = {}
+local Result = Runtime.Result
+local DOUBLE_CLICK = 0.45
+local couldNotOpen = HomeError.host(I18n.mark("home.errors.could_not_open"))
+local couldNotScan = HomeError.host(I18n.mark("home.errors.could_not_scan"))
+
+local function later(project: HomeHost.RecentProject, than: HomeHost.RecentProject): boolean
+	if project.available ~= than.available then
+		return project.available
+	end
+	return project.opened > than.opened or (project.opened == than.opened and than.pinned and not project.pinned)
+end
+
+HomeProjects.layer = Runtime.Layer.make("home.projects", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state, host, reader = deps.state, deps.host, deps.state.reader
+	local lastClick: { read path: string, read at: number }? = nil
+
+	local function inspect(path: string?)
+		if not path or reader.get().details[path] then
+			return
+		end
+		local answer = host.details(path)
+		if answer.ok then
+			state.setDetails(path, answer.value)
+		else
+			deps.notices.failure(couldNotOpen(answer.error))
+		end
+	end
+
+	local function select(path: string)
+		state.select(path)
+		inspect(path)
+	end
+
+	local function adopt(snapshot: HomeHost.State)
+		state.replace(snapshot)
+		if not reader.selected() then
+			local latest: HomeHost.RecentProject? = nil
+			for _, project in snapshot.recent do
+				if not latest or later(project, latest) then
+					latest = project
+				end
+			end
+			state.select(if latest then latest.path else nil)
+		end
+		inspect(reader.get().selected)
+	end
+
+	local function refresh()
+		local answer = host.state() |> Result.mapError(couldNotOpen)
+		if answer.ok then
+			state.clearDetails()
+			adopt(answer.value)
+		else
+			deps.notices.failure(answer.error)
+		end
+	end
+
+	local function scan(path: string): HomeError.Attempt<Runtime.Unit>
+		local answer = try host.scan(path) |> Result.mapError(couldNotScan)
+		adopt(answer.state)
+		state.setPage("projects")
+		if answer.found == 0 then
+			deps.notices.warning(I18n.mark("home.messages.scan_none"), { folder = path })
+		elseif answer.added == 0 then
+			deps.notices.toast(I18n.mark("home.messages.scan_known"), { count = answer.found }, "info")
+		else
+			deps.notices.toast(I18n.mark("home.messages.scan_added"), { count = answer.added }, "success")
+		end
+		return Result.ok(Runtime.unit)
+	end
+
+	host.onSize(scope, function(event: HomeHost.Size)
+		state.setSize(event.path, event.bytes)
+	end)
+	host.onFolder(scope, function(event: HomeHost.Folder)
+		local path = event.path
+		if not path or reader.isOpening() then
+			return
+		end
+		if event.purpose == "scan" then
+			scan(path) |> HomeNotices.report(deps.notices.failure)
+		elseif event.purpose == "directory" then
+			local answer = host.setDirectory(path) |> Result.mapError(couldNotScan)
+			if answer.ok then
+				adopt(answer.value)
+				deps.directoryChanged(answer.value.directory)
+			else
+				deps.notices.failure(answer.error)
+			end
+		end
+	end)
+
+	local function update(answer: Runtime.Result<HomeHost.State, HomeHost.Failure>)
+		answer |> Result.mapError(couldNotOpen) |> Result.match(adopt, deps.notices.failure)
+	end
+
+	local register = HomeCommands.inScope(scope, deps.commands, reader)
+	local projectTarget = HomeCommands.project(reader)
+	register("home.select", I18n.mark("common.actions.open"), projectTarget, function(project: HomeHost.RecentProject)
+		local now = os.clock()
+		local previous = lastClick
+		if previous and previous.path == project.path and now - previous.at < DOUBLE_CLICK then
+			lastClick = nil
+			deps.commands.run("home.openRecent", "view", project.path)
+			return
+		end
+		lastClick = table.freeze({ path = project.path, at = now })
+		select(project.path)
+	end)
+	register("home.pin", I18n.mark("home.actions.pin"), projectTarget, function(project: HomeHost.RecentProject)
+		update(host.pin(project.path, not project.pinned))
+	end)
+	register("home.forget", I18n.mark("home.actions.remove_from_list"), projectTarget, function(project: HomeHost.RecentProject)
+		local answer = host.forget(project.path)
+		if answer.ok then
+			state.setDetails(project.path, nil)
+		end
+		update(answer)
+	end)
+	register("home.reveal", StudioWindow.folderAction(), projectTarget, function(project: HomeHost.RecentProject)
+		host.reveal(project.path) |> Result.mapError(couldNotOpen) |> HomeNotices.report(deps.notices.failure)
+	end)
+	register("home.copyPath", I18n.mark("home.actions.copy_path"), projectTarget, function(project: HomeHost.RecentProject)
+		deps.copy(project.path)
+		deps.notices.toast(I18n.mark("home.messages.path_copied"), { name = project.name }, "info")
+	end)
+	register("home.scan", I18n.mark("home.actions.add_folder"), Commands.nothing, function()
+		host.chooseFolder("scan", reader.get().data.directory) |> Result.mapError(couldNotScan) |> HomeNotices.report(deps.notices.failure)
+	end)
+	register("home.changeDirectory", I18n.mark("home.actions.change_default_location"), Commands.nothing, function()
+		host.chooseFolder("directory", reader.get().data.directory) |> Result.mapError(couldNotScan) |> HomeNotices.report(deps.notices.failure)
+	end)
+	register("home.showDirectory", I18n.mark("home.actions.show_projects_folder"), Commands.nothing, function()
+		host.reveal(reader.get().data.directory) |> Result.mapError(couldNotOpen) |> HomeNotices.report(deps.notices.failure)
+	end)
+	register("home.query", I18n.mark("home.pages.projects"), HomeCommands.text, state.setQuery)
+	register("home.filter", I18n.mark("home.pages.projects"), HomeProjects.filter, state.setFilter)
+	register("home.layout", I18n.mark("home.pages.projects"), HomeCommands.text, function(layout)
+		update(host.setView(layout, nil))
+	end)
+	register("home.sort", I18n.mark("home.pages.projects"), HomeCommands.text, function(sort)
+		update(host.setView(nil, sort))
+	end)
+
+	return { service = table.freeze({ adopt = adopt, refresh = refresh, select = select }) }
+end)
+
+function HomeProjects.filter(target: unknown): Runtime.Result<HomeState.Filter, Runtime.Unit>
+	if target == "all" or target == "pinned" or target == "missing" then
+		return Result.ok(target)
+	end
+	return Result.err(Runtime.unit)
+end
+
+return table.freeze(HomeProjects)

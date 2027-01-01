@@ -1,0 +1,290 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local PlaytestCommands = require("./PlaytestCommands")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local PlaytestHost = require("@studio-internal/host/generated/PlaytestHost")
+local Transport = require("@studio-internal/host/Transport")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local PlaytestState = require("./PlaytestState")
+
+local Runtime = require("@asterune/runtime")
+
+local Layer = Runtime.Layer
+
+local Playtest = {}
+
+export type Shell = {
+	read preference: (key: SettingsHost.BooleanKey) -> boolean?,
+	read say: (event: { text: string, severity: string, source: string? }) -> (),
+	read writePreference: (edit: SettingsHost.Edit) -> (),
+	read clearOutput: () -> (),
+	read scripts: { read saveCode: () -> boolean, read unsavedBuffers: () -> { [string]: string } },
+}
+
+export type Requires = {
+	read host: PlaytestHost.Client,
+	read shell: Shell,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+}
+
+export type DevTools = PlaytestHost.DevTools
+export type DevToolsPatch = PlaytestHost.DevToolsPatch
+export type Vr = PlaytestHost.Vr
+
+export type Reader = PlaytestState.Reader
+
+export type Service = {
+	read state: Reader,
+	read running: () -> boolean,
+	read building: () -> boolean,
+	read option: (PlaytestCommands.OptionName) -> boolean,
+	read options: () -> { [string]: boolean },
+	read setOption: (PlaytestCommands.OptionName, boolean) -> (),
+	read launchTools: () -> DevToolsPatch,
+	read start: (StartOptions?) -> (),
+	read stop: () -> (),
+	read toggle: () -> (),
+	read playHere: () -> (),
+	read restart: () -> (),
+	read runTopology: (number, boolean) -> (),
+	read onProcess: (StudioEventsHost.Process) -> (),
+	read emulate: (string) -> (),
+	read playVr: (string) -> (),
+	read vr: (boolean?) -> Vr,
+	read devtools: () -> DevTools?,
+	read setDevtools: (DevToolsPatch) -> (),
+	read poll: () -> (),
+}
+
+local OPTIONS: { [PlaytestCommands.OptionName]: { read key: SettingsHost.BooleanKey, read default: boolean } } = {
+	devTools = { key = "playtest.devTools", default = true },
+	devPanel = { key = "playtest.devPanel", default = false },
+	stats = { key = "playtest.stats", default = false },
+	inViewport = { key = "playtest.inViewport", default = true },
+	inspect = { key = "playtest.inspect", default = true },
+}
+
+export type StartOptions = {
+	debug: boolean?,
+	clients: number?,
+	server: boolean?,
+	here: boolean?,
+	connect: number?,
+}
+
+local function yawFacing(from: { [string]: number }, to: { [string]: number }): number
+	return math.atan2(to.x - from.x, to.z - from.z)
+end
+
+local function firstClient(states: { [string]: DevTools }?): DevTools?
+	if not states then
+		return nil
+	end
+	local best: string? = nil
+	for label in states do
+		if best == nil or label < best then
+			best = label
+		end
+	end
+	return if best then states[best] else nil
+end
+
+local VR_INTERVAL = 4
+local NO_VR: Vr = table.freeze({ mode = "off", file = nil, runtime = table.freeze({ found = false, name = nil, manifest = nil }) })
+
+local function create(deps: Requires): Service
+	local shell, host = deps.shell, deps.host
+	local state = PlaytestState.create(deps.region)
+	local read = state.reader.get
+	local playtest = {
+		state = state.reader,
+		running = function() return read().run.kind == "Running" end,
+		building = function() return read().run.kind == "Building" end,
+	}
+	local last: StartOptions = {}
+	local vrCache: Vr? = nil
+	local vrAt = -math.huge
+
+	local function say(failure: PlaytestHost.Failure)
+		shell.say({ source = "Play", severity = "error", text = Transport.message(failure) })
+	end
+
+	function playtest.option(name: PlaytestCommands.OptionName): boolean
+		local option = OPTIONS[name]
+		local value = shell.preference(option.key)
+		return if value == nil then option.default else value
+	end
+
+	function playtest.options(): { [string]: boolean }
+		local options = {}
+		for name in OPTIONS do
+			options[name] = playtest.option(name)
+		end
+		return options
+	end
+
+	function playtest.setOption(name: PlaytestCommands.OptionName, value: boolean)
+		shell.writePreference({ kind = "boolean", key = OPTIONS[name].key, value = value })
+	end
+
+	function playtest.launchTools(): DevToolsPatch
+		if not playtest.option("devTools") then
+			return { enabled = false }
+		end
+		return {
+			enabled = true,
+			panel = playtest.option("devPanel"),
+			overlays = if playtest.option("stats") then { "unit", "unitgraph" } else nil,
+		}
+	end
+
+	local function cameraStart(): { number }?
+		local view = DocumentView.state()
+		local camera, focus = view.camera, view.focus
+		if not camera or not focus then
+			return nil
+		end
+		return { camera.x, camera.y - 3, camera.z, yawFacing(camera, focus) }
+	end
+
+	function playtest.start(options: StartOptions?)
+		local options: StartOptions = options or {}
+		local run = read().run
+		if run.kind ~= "Idle" then
+			local stopped = host.stop()
+			if not stopped.ok then
+				say(stopped.error)
+			end
+		end
+		last = table.clone(options)
+		if shell.preference("output.clearOnRun") == true then
+			shell.clearOutput()
+		end
+		shell.scripts.saveCode()
+		local started = host.start(
+			options.clients or 1,
+			options.server == true,
+			options.debug,
+			playtest.launchTools(),
+			if options.here then cameraStart() else nil,
+			shell.scripts.unsavedBuffers(),
+			options.connect
+		)
+		if not started.ok then
+			say(started.error)
+			state.setRun(false, nil, nil)
+			return
+		end
+		state.setRun(started.value.running, started.value.building, nil)
+	end
+
+	function playtest.stop()
+		local stopped = host.stop()
+		if not stopped.ok then
+			say(stopped.error)
+		end
+		state.setRun(false, nil, nil)
+	end
+
+	function playtest.toggle()
+		local run = read().run
+		if run.kind ~= "Idle" then
+			playtest.stop()
+			return
+		end
+		playtest.start()
+	end
+
+	function playtest.playHere()
+		playtest.start({ here = true })
+	end
+
+	function playtest.restart()
+		playtest.start(last)
+	end
+
+	function playtest.runTopology(clients: number, server: boolean)
+		playtest.start({ clients = clients, server = server })
+	end
+
+	function playtest.onProcess(event: StudioEventsHost.Process)
+		state.noteProcess(event.running, event.label)
+	end
+
+	local function emulate(device: string): string
+		local answer = host.emulate(device)
+		if not answer.ok then
+			say(answer.error)
+			return "none"
+		end
+		return answer.value.emulation or "none"
+	end
+
+	function playtest.emulate(device: string)
+		state.setEmulation(emulate(device))
+	end
+
+	function playtest.playVr(device: string)
+		state.setEmulation(emulate(device))
+		playtest.start()
+	end
+
+	function playtest.vr(fresh: boolean?): Vr
+		local now = os.clock()
+		if fresh or not vrCache or now - vrAt > VR_INTERVAL then
+			local answer = host.vr()
+			if answer.ok then
+				vrCache = answer.value
+			end
+			vrAt = now
+		end
+		return vrCache or NO_VR
+	end
+
+	function playtest.devtools(): DevTools?
+		local run = read().run
+		return if run.kind == "Running" then run.tools else nil
+	end
+
+	function playtest.setDevtools(patch: DevToolsPatch)
+		local run = read().run
+		if run.kind ~= "Running" then
+			return
+		end
+		local answer = host.devtools(patch, nil)
+		if not answer.ok then
+			shell.say({ source = "Studio", severity = "error", text = Transport.message(answer.error) })
+			return
+		end
+		local tools = firstClient(answer.value.devtools)
+		if tools then
+			state.setRun(true, nil, tools)
+		end
+	end
+
+	function playtest.poll()
+		local read = host.run()
+		if not read.ok then
+			return
+		end
+		local answer = read.value
+		local running = answer.running
+		local tools = if running then firstClient(answer.devtools) else nil
+		state.setRun(running, answer.building, tools)
+	end
+
+	return table.freeze(playtest)
+end
+
+
+Playtest.layer = Layer.make("playtest", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local service = create(deps)
+	PlaytestCommands.register(deps.commands, scope, service)
+	return { service = service }
+end)
+
+return table.freeze(Playtest)

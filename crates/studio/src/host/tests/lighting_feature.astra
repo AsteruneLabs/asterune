@@ -1,0 +1,105 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Lighting = require("@studio-internal/features/lighting/Lighting")
+local LightingHost = require("@studio-internal/host/generated/LightingHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local function summary(stale: number, auto: boolean, lightmaps: number?): { [string]: unknown }
+	return {
+		statuses = {
+			{ id = 5, component = "ReflectionProbe", state = 2, probes = 8, bytes = 0, reason = "", quality = "", progress = 0 },
+			{ id = 5, component = "LightProbeVolume", state = 3, probes = 8, bytes = 0, reason = "inputs", quality = "", progress = 0 },
+		},
+		baked = 0, stale = stale, notBaked = 0, baking = false, autoBake = auto, quality = "Production",
+		lightmaps = if lightmaps then {
+			state = lightmaps, reason = "", pages = 1, objects = 2, pageSize = 256, bytes = 0, quality = "Preview",
+		} else nil,
+	}
+end
+local queued: { unknown } = {}
+local asked: { string } = {}
+local cleared: unknown = nil
+local transport = Transport.over({
+	call = function(method: string, payload: unknown): (boolean, unknown)
+		table.insert(asked, method)
+		if method == "lighting.status" then
+			return true, summary(1, false)
+		elseif method == "lighting.bake" then
+			return false, { code = "failed", message = "Nothing to bake here", details = nil }
+		elseif method == "lighting.bakeLightmaps" then
+			return true, { task = 1 }
+		elseif method == "lighting.setOptions" then
+			local auto = type(payload) == "table" and payload.autoBake == true
+			return true, summary(1, auto)
+		end
+		if method == "lighting.clear" then
+			cleared = payload
+			return true, 1
+		end
+		error(`no {method}`)
+	end,
+	poll = function(): { unknown }
+		local events = queued
+		queued = {}
+		return events
+	end,
+})
+
+local toasts: { Lighting.Toast } = {}
+local scope = Runtime.Scope.new("lighting test")
+local invalidate = Invalidate.coordinator()
+local built = Lighting.layer.build({
+	host = LightingHost.client(transport),
+	region = invalidate.region("shell"),
+	toast = function(toast: Lighting.Toast)
+		table.insert(toasts, toast)
+	end,
+	commands = Commands.registry(),
+}, scope)
+local start = built.start
+assert(start and start().ok, "it starts")
+local lighting = built.service
+assert(lighting.waiting() == 1, "seeded: one bake is stale")
+local status = lighting.statusOf(5, "LightProbeVolume")
+assert(status and status.state == Lighting.STALE, "a volume's bake reads as stale")
+local reflections = lighting.statusOf(5, "ReflectionProbe")
+assert(reflections and reflections.state == Lighting.BAKED, "its Object's other bake does not")
+lighting.clear("ids", { 5 }, "ReflectionProbe")
+assert(type(cleared) == "table" and cleared.component == "ReflectionProbe", "a clear names the bake")
+
+lighting.bakeDue()
+assert(asked[#asked] == "lighting.bake" and #toasts == 1, "a refused bake is told")
+assert(toasts[1].text == "Nothing to bake here", "with the host's words")
+
+lighting.setAutoBake(true)
+assert(lighting.ribbon().autoBake, "the options answer is taken")
+
+local event = summary(0, true)
+event.kind = "lightingStatus"
+table.insert(queued, event)
+invalidate.flush()
+transport.pump()
+assert(lighting.waiting() == 0 and invalidate.flush() == 1, "an event updates it and redraws the shell")
+
+local function hear(next: { [string]: unknown })
+	next.kind = "lightingStatus"
+	table.insert(queued, next)
+	transport.pump()
+end
+hear(summary(0, true, 2))
+assert(lighting.waiting() == 0, "baked lightmaps wait for nothing")
+hear(summary(0, true, Lighting.STALE))
+assert(lighting.waiting() == 1, "stale lightmaps wait")
+table.clear(asked)
+lighting.bakeDue()
+assert(table.concat(asked, " ") == "lighting.bakeLightmaps", table.concat(asked, " "))
+hear(summary(1, true, Lighting.STALE))
+table.clear(asked)
+lighting.bakeDue()
+assert(table.concat(asked, " ") == "lighting.bakeLightmaps lighting.bake", table.concat(asked, " "))
+
+scope:close()
+print("lighting feature: cases passed")

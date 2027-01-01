@@ -1,0 +1,602 @@
+--!strict
+
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Parts = require("./TerrainParts")
+local Tools = require("@studio-internal/catalogs/TerrainTools")
+local tr = UI.tr
+
+local Types = require("./TerrainTypes")
+local Host = require("@studio-internal/host/generated/TerrainHost")
+
+type Element = Astrux.Element
+type Controls = {
+	read setGenerate: (string, unknown) -> (), read setGenerateSide: (number) -> (),
+	read setImport: (string, unknown) -> (), read setImportSide: (number) -> (),
+	read toggleBiome: (string) -> (), read reseed: () -> (), read generate: () -> (),
+	read chooseImage: (string) -> (), read clearImage: (string) -> (), read importHeightmap: () -> (),
+}
+export type Props = { which: string, model: Types.Snapshot, terrain: Controls }
+type StepperProps = { min: number, max: number, unit: string?, step: number?, whole: boolean?, onValue: (number) -> () }
+
+local t = UI.tokens
+
+local TerrainLandscape = {}
+
+local WIDTH = 360
+local PAD = 14
+local HEAD = 64
+local ROW = 32
+local SEGMENTS = Parts.SEGMENTS
+local GAP = 8
+local BUTTON = 32
+local NOTE = 30
+local STEPPER = 150
+local CHIP_GAP = 5
+local LARGE = 1024
+
+
+local function percent(value: number): string
+	return `{math.floor(value * 100 + 0.5)}`
+end
+
+local function sizeText(side: number): string
+	if side >= 1024 and side % 1024 == 0 then
+		return `{side // 1024}K`
+	end
+	return tostring(side)
+end
+
+local CENTRES = {
+	{ id = "view", label = UI.mark("common.labels.camera"), icon = "focus", detail = UI.mark("terrain.labels.centred_camera_target") },
+	{ id = "origin", label = UI.mark("terrain.labels.origin"), icon = "class/crosshair", detail = UI.mark("terrain.labels.centred_0_0") },
+}
+UI.I18n.lazy(CENTRES, { "label", "detail" })
+
+local function column(): ((Element, number) -> (), () -> number, { Element }, () -> number)
+	local rows: { Element } = { UI.stack({ flow = "column", gap = 0 }) }
+	local height = 0
+	local order = 0
+	local function push(element: Element, cost: number)
+		order += 1
+		rows[#rows + 1] = element
+		height += cost
+	end
+	local function nextOrder(): number
+		return order + 1
+	end
+	return push, nextOrder, rows, function()
+		return height
+	end
+end
+
+local function spacer(key: string, order: number, height: number): Element
+	return UI.Frame({ key = key, Name = "Spacer", Size = UDim2.new(1, 0, 0, height), LayoutOrder = order })
+end
+
+local function header(order: number, icon: string, title: string, detail: string): Element
+	return UI.Frame({
+		key = "head",
+		Name = "LandscapeHead",
+		Size = UDim2.new(1, 0, 0, HEAD),
+		LayoutOrder = order,
+		children = {
+			UI.Frame({
+				key = "well",
+				Position = UDim2.fromOffset(0, 6),
+				Size = UDim2.fromOffset(32, 32),
+				BackgroundColor = t.color.accent,
+				BackgroundTransparency = 0.82,
+				CornerRadius = t.radius.soft,
+				children = {
+					UI.Icon({
+						key = "glyph",
+						name = icon,
+						color = t.color.accentText,
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.fromOffset(t.size.icon, t.size.icon),
+					}),
+				},
+			}),
+			UI.Text({
+				key = "title",
+				Name = "LandscapeTitle",
+				Text = title,
+				TextSize = t.type.bodyStrong,
+				FontWeight = t.font.semibold,
+				Position = UDim2.fromOffset(42, 5),
+				Size = UDim2.new(1, -42, 0, 18),
+			}),
+			UI.Text({
+				key = "detail",
+				Name = "LandscapeDetail",
+				Text = detail,
+				TextSize = t.type.caption,
+				TextColor = t.color.textMuted,
+				TextWrapped = true,
+				Position = UDim2.fromOffset(42, 24),
+				Size = UDim2.new(1, -42, 0, 34),
+				TextYAlignment = Enum.TextYAlignment.Top,
+			}),
+		},
+	})
+end
+
+local function label(key: string, order: number, text: string, tail: string?, tone: Color?): Element
+	return UI.Frame({
+		key = key,
+		Name = "LandscapeLabel",
+		Size = UDim2.new(1, 0, 0, 22),
+		LayoutOrder = order,
+		children = {
+			UI.Text({
+				key = "text",
+				Text = text:upper(),
+				TextSize = t.type.micro,
+				FontWeight = t.font.semibold,
+				LetterSpacing = 0.8,
+				TextColor = t.color.textSubtle,
+				Position = UDim2.fromOffset(0, 4),
+				Size = UDim2.new(0.5, 0, 0, 14),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			if tail
+				then UI.Text({
+					key = "tail",
+					Name = "LandscapeTail",
+					Text = tail,
+					TextSize = t.type.micro,
+					FontWeight = t.font.medium,
+					TextColor = tone or t.color.textMuted,
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, 0, 0, 4),
+					Size = UDim2.new(0.5, 0, 0, 14),
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				})
+				else nil,
+		},
+	})
+end
+
+local function stepperRow(key: string, order: number, text: string, box: string, value: number, props: StepperProps): Element
+	return Parts.paramRow(key, order, text, Parts.Stepper({
+		key = "stepper",
+		order = 2,
+		box = box,
+		value = value,
+		unit = props.unit or tr("common.labels.metres"),
+		step = props.step or 16,
+		min = props.min,
+		max = props.max,
+		whole = props.whole ~= false,
+		width = STEPPER,
+		onValue = props.onValue,
+	}))
+end
+
+local function sizeRows(
+	push: (Element, number) -> (),
+	nextOrder: () -> number,
+	prefix: string,
+	options: Types.Dimensions,
+	setField: (string, unknown) -> (),
+	setSide: (number) -> ()
+)
+	local sides = {}
+	for _, side in Tools.SIZES do
+		sides[#sides + 1] = { id = tostring(side), label = sizeText(side) }
+	end
+	local square = if options.width == options.length then tostring(options.width) else ""
+	local area = options.width * options.length / 1000000
+	local large = math.max(options.width, options.length) > LARGE
+	push(
+		label(
+			"sizeLabel",
+			nextOrder(),
+			tr("common.labels.size"),
+			if large
+				then tr("terrain.messages.area_large_region_may_slow", { area = area })
+				else tr("terrain.messages.area", { area = area }),
+			if large then t.color.warning else nil
+		),
+		22
+	)
+	push(
+		Parts.Segments({
+			key = "sizes",
+			prefix = `{prefix}Size`,
+			order = nextOrder(),
+			items = sides,
+			value = square,
+			onPick = function(id: string)
+				local side = tonumber(id)
+				if side then setSide(side) end
+			end,
+		}),
+		SEGMENTS
+	)
+	push(spacer("sizeGap", nextOrder(), 4), 4)
+	push(
+		stepperRow("width", nextOrder(), tr("terrain.labels.width_x"), `{prefix}Width`, options.width, {
+			min = 16,
+			max = Tools.MAX_SIDE,
+			onValue = function(value: number)
+				setField("width", value)
+			end,
+		}),
+		ROW
+	)
+	push(
+		stepperRow("length", nextOrder(), tr("terrain.labels.length_z"), `{prefix}Length`, options.length, {
+			min = 16,
+			max = Tools.MAX_SIDE,
+			onValue = function(value: number)
+				setField("length", value)
+			end,
+		}),
+		ROW
+	)
+	push(
+		stepperRow("height", nextOrder(), tr("terrain.labels.height"), `{prefix}Height`, options.height, {
+			min = 16,
+			max = Tools.MAX_HEIGHT,
+			onValue = function(value: number)
+				setField("height", value)
+			end,
+		}),
+		ROW
+	)
+	push(spacer("centreGap", nextOrder(), 4), 4)
+	push(
+		Parts.Segments({
+			key = "centre",
+			prefix = `{prefix}Centre`,
+			order = nextOrder(),
+			items = CENTRES,
+			value = options.centre,
+			onPick = function(id: string)
+				setField("centre", id)
+			end,
+		}),
+		SEGMENTS
+	)
+end
+
+local function generate(push: (Element, number) -> (), nextOrder: () -> number, model: Types.Snapshot, terrain: Controls)
+	local options = model.generate
+	local palette = (model.info and model.info.palette) or {}
+	local function swatch(name: string): Color
+		for _, entry in palette do
+			if entry.name == name then
+				return Parts.rgb(entry.swatch)
+			end
+		end
+		return t.color.textMuted
+	end
+	push(
+		header(
+			nextOrder(),
+			"terrain/generate",
+			tr("terrain.actions.generate_landscape"),
+			tr("terrain.messages.replaces_terrain_within_selected_region")
+		),
+		HEAD
+	)
+	sizeRows(push, nextOrder, "Generate", options, terrain.setGenerate, terrain.setGenerateSide)
+	push(spacer("biomeGap", nextOrder(), GAP), GAP)
+	push(label("biomeLabel", nextOrder(), tr("terrain.labels.biomes")), 22)
+	local chips: { Element } = { UI.stack({ gap = CHIP_GAP, wrap = true, align = "start" }) }
+	for index, biome in Tools.BIOMES do
+		chips[#chips + 1] = Parts.BiomeChip({
+			key = biome.id,
+			id = biome.id,
+			label = biome.label,
+			color = swatch(biome.swatch),
+			chosen = options.biomes[biome.id] == true,
+			order = index,
+			onToggle = function()
+				terrain.toggleBiome(biome.id)
+			end,
+		})
+	end
+	local chipRows = TerrainLandscape.biomeRows()
+	local chipHeight = chipRows * Parts.CHIP + (chipRows - 1) * CHIP_GAP
+	push(
+		UI.Frame({
+			key = "biomes",
+			Name = "Biomes",
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, chipHeight),
+			children = { chips },
+		}),
+		chipHeight
+	)
+	push(spacer("sliderGap", nextOrder(), GAP), GAP)
+	push(
+		Parts.ValueSlider({
+			key = "biomeSize",
+			name = "BiomeSize",
+			label = tr("terrain.labels.biome_size"),
+			order = nextOrder(),
+			value = options.biomeSize,
+			min = 16,
+			max = 1024,
+			step = 4,
+			curve = 2,
+			unit = tr("common.labels.metres"),
+			onValue = function(value: number)
+				terrain.setGenerate("biomeSize", value)
+			end,
+		}),
+		Parts.SLIDER
+	)
+	push(
+		Parts.ValueSlider({
+			key = "amplitude",
+			name = "GenerateRelief",
+			label = tr("common.labels.relief"),
+			order = nextOrder(),
+			value = options.amplitude,
+			min = 0.25,
+			max = 2,
+			step = 0.05,
+			unit = "×",
+			onValue = function(value: number)
+				terrain.setGenerate("amplitude", value)
+			end,
+		}),
+		Parts.SLIDER
+	)
+	push(
+		Parts.ValueSlider({
+			key = "erosion",
+			name = "GenerateErosion",
+			label = tr("terrain.labels.erosion"),
+			order = nextOrder(),
+			value = options.erosion,
+			min = 0,
+			max = 1,
+			step = 0.05,
+			unit = "%",
+			format = percent,
+			parse = function(value: number)
+				return value / 100
+			end,
+			onValue = function(value: number)
+				terrain.setGenerate("erosion", value)
+			end,
+		}),
+		Parts.SLIDER
+	)
+	push(
+		Parts.ValueSlider({
+			key = "sea",
+			name = "SeaLevel",
+			label = tr("terrain.labels.sea_level"),
+			order = nextOrder(),
+			value = options.seaLevel,
+			min = 0,
+			max = 0.8,
+			step = 0.01,
+			unit = "%",
+			format = percent,
+			parse = function(value: number)
+				return value / 100
+			end,
+			onValue = function(value: number)
+				terrain.setGenerate("seaLevel", value)
+			end,
+		}),
+		Parts.SLIDER
+	)
+	push(
+		Parts.SwitchRow({
+			key = "water",
+			name = "GenerateWater",
+			label = tr("terrain.labels.rivers_and_lakes"),
+			order = nextOrder(),
+			on = options.water,
+			onChange = function(on: boolean)
+				terrain.setGenerate("water", on)
+			end,
+		}),
+		Parts.SWITCH
+	)
+	push(
+		Parts.SwitchRow({
+			key = "caves",
+			name = "GenerateCaves",
+			label = tr("terrain.labels.hollow_out_caves"),
+			order = nextOrder(),
+			on = options.caves,
+			onChange = function(on: boolean)
+				terrain.setGenerate("caves", on)
+			end,
+		}),
+		Parts.SWITCH
+	)
+	push(
+		UI.Frame({
+			key = "seed",
+			Name = "SeedRow",
+			Size = UDim2.new(1, 0, 0, ROW),
+			LayoutOrder = nextOrder(),
+			children = {
+				UI.stack({ gap = 6, align = "center" }),
+				UI.Text({
+					key = "label",
+					Text = tr("terrain.labels.seed"),
+					TextSize = t.type.caption,
+					TextColor = t.color.textMuted,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					LayoutOrder = 1,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				Parts.Stepper({
+					key = "stepper",
+					order = 2,
+					box = "GenerateSeed",
+					value = options.seed,
+					step = 1,
+					min = 1,
+					whole = true,
+					width = STEPPER - 32,
+					onValue = function(value: number)
+						terrain.setGenerate("seed", value)
+					end,
+				}),
+				UI.ToolButton({
+					key = "dice",
+					Name = "GenerateReseed",
+					icon = "class/arrows-clockwise",
+					size = 26,
+					LayoutOrder = 3,
+					onActivated = terrain.reseed,
+				}),
+			},
+		}),
+		ROW
+	)
+	push(spacer("goGap", nextOrder(), GAP), GAP)
+	push(
+		UI.Button({
+			key = "go",
+			Name = "GenerateTerrain",
+			Text = tr("terrain.actions.generate_width_length_metres", {
+				width = UI.I18n.decimal(options.width, 3),
+				length = UI.I18n.decimal(options.length, 3),
+			}),
+			TextSize = t.type.caption,
+			kind = "primary",
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, BUTTON),
+			onActivated = terrain.generate,
+		}),
+		BUTTON
+	)
+end
+
+local function import(push: (Element, number) -> (), nextOrder: () -> number, model: Types.Snapshot, terrain: Controls)
+	local options = model.import
+	local images: Host.Images = if model.info then model.info.images else {}
+	push(
+		header(
+			nextOrder(),
+			"class/image-square",
+			tr("terrain.actions.import_heightmap"),
+			tr("terrain.messages.generates_terrain_selected_region_greyscale_image_white")
+		),
+		HEAD
+	)
+	push(
+		Parts.FileChip({
+			key = "heightmap",
+			Name = "HeightmapFile",
+			order = nextOrder(),
+			image = images.heightmap,
+			prompt = if model.choosing == "heightmap" then tr("terrain.labels.choosing") else tr("terrain.actions.choose_heightmap"),
+			detail = tr("terrain.labels.greyscale_png_jpeg"),
+			onChoose = function()
+				terrain.chooseImage("heightmap")
+			end,
+			onClear = function()
+				terrain.clearImage("heightmap")
+			end,
+		}),
+		34
+	)
+	push(spacer("fileGap", nextOrder(), 6), 6)
+	push(
+		Parts.FileChip({
+			key = "colormap",
+			Name = "ColormapFile",
+			order = nextOrder(),
+			icon = "class/palette",
+			image = images.colormap,
+			prompt = if model.choosing == "colormap" then tr("terrain.labels.choosing") else tr("terrain.actions.choose_colour_map_optional"),
+			detail = tr("terrain.messages.maps_each_colour_nearest_material"),
+			onChoose = function()
+				terrain.chooseImage("colormap")
+			end,
+			onClear = function()
+				terrain.clearImage("colormap")
+			end,
+		}),
+		34
+	)
+	push(spacer("filesGap", nextOrder(), GAP), GAP)
+	sizeRows(push, nextOrder, "Import", options, terrain.setImport, terrain.setImportSide)
+	push(spacer("goGap", nextOrder(), GAP), GAP)
+	push(
+		UI.Button({
+			key = "go",
+			Name = "ImportHeightmap",
+			Text = tr("common.actions.import"),
+			TextSize = t.type.caption,
+			kind = if images.heightmap then "primary" else "secondary",
+			disabled = images.heightmap == nil,
+			LayoutOrder = nextOrder(),
+			Size = UDim2.new(1, 0, 0, BUTTON),
+			onActivated = terrain.importHeightmap,
+		}),
+		BUTTON
+	)
+	if not images.heightmap then
+		push(
+			Parts.note("ImportNote", tr("terrain.actions.choose_heightmap_import"), nextOrder(), NOTE),
+			NOTE
+		)
+	end
+end
+
+function TerrainLandscape.biomeRows(): number
+	return math.ceil(#Tools.BIOMES / 3)
+end
+
+local function build(which: string, model: Types.Snapshot, terrain: Controls): ({ Element }, number)
+	local push, nextOrder, rows, height = column()
+	if which == "import" then
+		import(push, nextOrder, model, terrain)
+	else
+		generate(push, nextOrder, model, terrain)
+	end
+	return rows, height()
+end
+
+function TerrainLandscape.size(which: string, model: Types.Snapshot): Vector2
+	local function ignore(...: unknown) end
+	local noop: Controls = {
+		setGenerate = ignore, setGenerateSide = ignore, setImport = ignore, setImportSide = ignore,
+		toggleBiome = ignore, reseed = ignore, generate = ignore, chooseImage = ignore,
+		clearImage = ignore, importHeightmap = ignore,
+	}
+	local _, height = build(which, model, noop)
+	return Vector2.new(WIDTH, height + PAD * 2)
+end
+
+TerrainLandscape.View = Astrux.view<<Props>>("TerrainLandscape.View", function(props: Props)
+	local rows, _ = build(props.which, props.model, props.terrain)
+	return UI.Frame({
+		Name = if props.which == "import" then "ImportLandscape" else "GenerateLandscape",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.soft,
+		children = {
+			UI.stroke({ key = "edge", color = t.color.border, opacity = 0.6, thickness = t.size.hairline, align = "inside" }),
+			UI.Frame({
+				key = "body",
+				Name = "LandscapeBody",
+				Position = UDim2.fromOffset(PAD, PAD),
+				Size = UDim2.new(1, -PAD * 2, 1, -PAD * 2),
+				children = { rows },
+			}),
+		},
+	})
+end)
+
+return table.freeze(TerrainLandscape)

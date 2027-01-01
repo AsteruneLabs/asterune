@@ -1,0 +1,336 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Runtime = require("@asterune/runtime")
+local Notice = require("@studio-internal/shell/Notice")
+local Profiler = require("@studio-internal/features/profiler/Profiler")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local Transport = require("@studio-internal/host/Transport")
+
+type Wire = { [string]: unknown }
+
+local function timeline(fields: Wire?): Wire
+	local wire: Wire = {
+		from = 20,
+		to = 80,
+		first = 1,
+		last = 100,
+		count = 61,
+		buckets = {
+			{ from = 20, to = 20, worst = 20, value = 16, cats = { 16 } },
+			{ from = 21, to = 80, worst = 40, value = 18, cats = { 18 } },
+		},
+		peak = 18,
+		p50 = 16,
+		p95 = 18,
+		budget = 16.667,
+		hitch = 33.3,
+		overview = {},
+		metric = "interval",
+	}
+	for key, value in fields or {} do
+		wire[key] = value
+	end
+	return wire
+end
+
+local function control(revision: number, recording: boolean): Wire
+	return { recording = recording, astra = true, scopes = true, intervalUs = 250, history = 120, revision = revision }
+end
+
+type Scripted = {
+	revision: number,
+	recording: boolean,
+	timeline: Wire?,
+	source: string,
+	live: boolean,
+	snapshots: number,
+	requests: { Wire },
+	queued: { unknown },
+	refuse: { [string]: { code: string, message: string } },
+	bridge: { read call: (method: string, payload: unknown) -> (boolean, unknown), read poll: () -> { unknown } },
+}
+
+local function scripted(): Scripted
+	local host: Scripted
+	local answers: { [string]: (payload: Wire) -> (boolean, unknown) } = {
+		["profiler.state"] = function()
+			return true, control(host.revision, host.recording)
+		end,
+		["profiler.configure"] = function(payload)
+			if type(payload.recording) == "boolean" then
+				host.recording = payload.recording
+			end
+			return true, control(host.revision, host.recording)
+		end,
+		["profiler.clear"] = function()
+			return true, control(host.revision, host.recording)
+		end,
+		["profiler.snapshot"] = function(payload)
+			host.snapshots += 1
+			table.insert(host.requests, payload)
+			return true, {
+				revision = host.revision,
+				history = 120,
+				categories = { "scripts" },
+				sources = {
+					{
+						label = host.source,
+						role = "Client",
+						live = host.live,
+						frames = 100,
+						seconds = 2,
+						fps = 60,
+						astra = true,
+						scopes = true,
+						gpu = false,
+					},
+				},
+				source = host.source,
+				timeline = host.timeline,
+				control = control(host.revision, host.recording),
+				running = true,
+			}
+		end,
+		["profiler.save"] = function()
+			return true, { kind = "pending", task = 7 }
+		end,
+		["profiler.captures"] = function()
+			return true, { folder = "profiles", captures = {} }
+		end,
+	}
+	host = {
+		revision = 1,
+		recording = true,
+		timeline = timeline(),
+		source = "Client",
+		live = true,
+		snapshots = 0,
+		requests = {},
+		queued = {},
+		refuse = {},
+		bridge = {
+			call = function(method: string, payload: unknown): (boolean, unknown)
+				local refusal = host.refuse[method]
+				if refusal then
+					return false, refusal
+				end
+				local answer = answers[method]
+				assert(answer, `the scripted host has no {method}`)
+				return answer(if type(payload) == "table" then payload else {})
+			end,
+			poll = function(): { unknown }
+				local events = host.queued
+				host.queued = {}
+				return events
+			end,
+		},
+	}
+	return host
+end
+
+type Shell = {
+	time: number,
+	marks: number,
+	said: { Notice.Notice },
+	toasts: { Profiler.Toast },
+	saved: number,
+	scope: Runtime.Scope,
+	transport: Transport.Transport,
+	service: Profiler.Service,
+}
+
+local function launch(host: Scripted): Shell
+	local scope = Runtime.Scope.new("profiler feature")
+	local transport = Transport.over(host.bridge)
+	local s: Shell
+	local ports: Profiler.Shell = {
+		now = function(): number
+			return s.time
+		end,
+		running = function(): boolean
+			return true
+		end,
+		building = function(): boolean
+			return false
+		end,
+		reveal = function() end,
+		showing = function(): boolean
+			return true
+		end,
+		showMenu = function() end,
+		goTo = function() end,
+		say = function(notice: Notice.Notice)
+			table.insert(s.said, notice)
+		end,
+		togglePlaytest = function() end,
+		toast = function(toast: Profiler.Toast)
+			table.insert(s.toasts, toast)
+		end,
+		save = function()
+			s.saved += 1
+		end,
+	}
+	local region = table.freeze({
+		name = "shell",
+		mark = function() s.marks += 1 end,
+		subscribe = function() end,
+	})
+	local built = Profiler.layer.build({ host = ProfilerHost.client(transport), shell = ports, region = region, commands = Commands.registry() }, scope)
+	s = {
+		time = 0,
+		marks = 0,
+		said = {},
+		toasts = {},
+		saved = 0,
+		scope = scope,
+		transport = transport,
+		service = built.service,
+	}
+	return s
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["polls are throttled to the refresh rate and the revision"] = function()
+	local host = scripted()
+	local s = launch(host)
+	local profiler = s.service
+	profiler.tick()
+	assert(host.snapshots == 1, "the first look asks at once")
+	local _, settings = profiler.model()
+	settings.refreshHz = 1
+	s.time = 0.6
+	host.revision = 2
+	profiler.tick()
+	assert(host.snapshots == 1, "not again before a second has passed")
+	s.time = 1
+	profiler.tick()
+	assert(host.snapshots == 2, "a second on, and the revision moved: again")
+	s.time = 2
+	profiler.tick()
+	assert(host.snapshots == 2, "the same revision is not asked for twice")
+	s.scope:close()
+end
+
+cases["how it looks redraws without asking the host"] = function()
+	local host = scripted()
+	local s = launch(host)
+	local profiler = s.service
+	profiler.tick()
+	local draws = 0
+	profiler.island.attach(Runtime.Scope.new("counted island"), function()
+		draws += 1
+	end)
+	profiler.toggleCategory("scripts")
+	profiler.showOnly(nil)
+	profiler.set({ kind = "units", value = "budget" })
+	profiler.tick()
+	assert(draws == 3 and host.snapshots == 1, `{draws} draws, {host.snapshots} snapshots`)
+	assert(s.saved == 3, "each change is kept")
+	s.scope:close()
+end
+
+cases["stepping moves the frame and keeps it in the history"] = function()
+	local host = scripted()
+	local s = launch(host)
+	local profiler = s.service
+	profiler.tick()
+	profiler.selectFrame(20)
+	profiler.tick()
+	assert(host.snapshots == 2, "a selection asks again")
+	profiler.step(-1)
+	local request = profiler.request()
+	assert(request.frame == 19, `frame {request.frame}`)
+	assert(request.view.from ~= nil and request.view.from >= 1, "the window stays in the history")
+	profiler.selectFrame(1)
+	profiler.step(-1)
+	assert(profiler.request().frame == 1, "the first frame is as far back as it goes")
+	s.scope:close()
+end
+
+cases["a hitch since the last look pauses on it"] = function()
+	local host = scripted()
+	local s = launch(host)
+	local profiler = s.service
+	local model, settings = profiler.model()
+	profiler.tick()
+	settings.pauseOnHitch = true
+	host.timeline = timeline({ to = 81, newHitch = { seq = 81, value = 50 } })
+	profiler.refresh()
+	assert(model.follow == false, "it stops following")
+	local selection = model.selection
+	assert(model.frame == 81 and selection and selection.from == 81 and selection.to == 81, "on the hitch")
+	assert(model.dirty, "and looks again")
+	s.scope:close()
+end
+
+cases["a snapshot the host refuses is a problem, not a crash"] = function()
+	local host = scripted()
+	host.refuse["profiler.snapshot"] = { code = "unavailable", message = "the profiler's store is unavailable" }
+	local s = launch(host)
+	local model = s.service.model()
+	s.service.tick()
+	assert(model.problem == "the profiler's store is unavailable", tostring(model.problem))
+	assert(model.snapshot == nil, "and nothing is shown")
+	s.scope:close()
+end
+
+cases["a capture opened becomes the source"] = function()
+	local host = scripted()
+	local s = launch(host)
+	local profiler = s.service
+	profiler.tick()
+	table.insert(host.queued, { kind = "profiler", what = "opened", label = "capture.prof" })
+	s.transport.pump()
+	assert(profiler.request().source == "capture.prof", "it shows the capture")
+	table.insert(host.queued, { kind = "profiler", what = "saved", path = "profiles/a.prof" })
+	s.transport.pump()
+	assert(#s.toasts == 1 and s.toasts[1].tone == "success", "a save is a toast")
+	s.scope:close()
+	table.insert(host.queued, { kind = "profiler", what = "saved", path = "profiles/b.prof" })
+	s.transport.pump()
+	assert(#s.toasts == 1, "a closed feature hears nothing")
+end
+
+cases["saving needs a source"] = function()
+	local host = scripted()
+	local s = launch(host)
+	s.service.save(true, false)
+	assert(#s.said == 1 and s.said[1].severity == "warning", "it says to record first")
+	s.service.tick()
+	s.service.save(true, false)
+	assert(#s.said == 1, "with a source it saves")
+	s.scope:close()
+end
+
+cases["recording follows the newest frames and tells the ribbon"] = function()
+	local host = scripted()
+	host.recording = false
+	local s = launch(host)
+	local profiler = s.service
+	profiler.tick()
+	profiler.selectFrame(30)
+	local marks = s.marks
+	profiler.toggleRecording()
+	local model = profiler.model()
+	assert(profiler.recording(), "it records")
+	assert(model.follow and model.selection == nil, "following the newest frames")
+	assert(s.marks > marks, "the ribbon is told")
+	s.scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`profiler feature: {#names} cases passed`)

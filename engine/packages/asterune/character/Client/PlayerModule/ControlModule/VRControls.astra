@@ -1,0 +1,279 @@
+--!strict
+
+local Players = game:GetService("Players")
+local Time = game:GetService("Time")
+local VR = game:GetService("VR")
+local UI = game:GetService("UI")
+
+local Runtime = require("@asterune/runtime")
+
+local VRControls = {}
+
+export type Handlers = {
+	move: (direction: Vector3) -> (),
+	jump: (held: boolean) -> (),
+}
+
+local STICK_DEAD_ZONE = 0.18
+local SNAP_TRIGGER = 0.7
+local SNAP_REARM = 0.35
+local TELEPORT_AIM = 0.7
+local TELEPORT_RELEASE = 0.3
+local ARC_SPEED = 10.0
+local ARC_GRAVITY = 16.0
+local ARC_STEP = 1 / 30
+local ARC_POINTS = 48
+local ARC_DOTS = 24
+local MAX_SLOPE = 0.7
+
+local VALID = Color.fromRGB(123, 232, 186)
+local INVALID = Color.fromRGB(240, 96, 96)
+
+local function shaped(stick: Vector2): Vector2
+	local length = stick.Magnitude
+	if length < STICK_DEAD_ZONE then
+		return Vector2.zero
+	end
+	local scaled = math.min((length - STICK_DEAD_ZONE) / (1 - STICK_DEAD_ZONE), 1)
+	return stick.Unit * scaled
+end
+
+local function yawOf(transform: Transform): number
+	local look = transform.LookVector
+	return math.atan2(-look.X, -look.Z)
+end
+
+local function stickOf(hand: VRController): Vector2
+	if hand.Profile == "ViveWand" then
+		return if hand:IsTouched(Enum.VRButton.Trackpad) then hand.Trackpad else Vector2.zero
+	end
+	return hand.Thumbstick
+end
+
+local function localBody(): Object?
+	return Players.LocalPlayer and Players.LocalPlayer.Controlled
+end
+
+local function marker(preset: string, name: string, size: Vector3): Object
+	local object = Object[preset]({
+		Name = name,
+		Size = size,
+		Material = Enum.Material.Glow,
+		Transparency = 1,
+		Physics = "Static",
+	})
+	object:RemoveComponent(Collider)
+	object:GetComponent(Renderable).CastShadow = false
+	return object
+end
+
+local function dot(name: string): Object
+	return marker("ball", name, Vector3.new(0.05, 0.05, 0.05))
+end
+
+type Arc = {
+	folder: Folder,
+	dots: { Object },
+	marker: Object,
+}
+
+local function buildArc(scope: Runtime.Scope): Arc
+	local folder = Instance.new("Folder")
+	folder.Name = "VRTeleportArc"
+	local dots = {}
+	for index = 1, ARC_DOTS do
+		local part = dot("ArcDot" .. index)
+		part.Parent = folder
+		table.insert(dots, part)
+	end
+	local landing = marker("cylinder", "TeleportMarker", Vector3.new(0.0224, 0.672, 0.672))
+	landing.Parent = folder
+	folder.Parent = world.CurrentCamera or world
+	scope:add(folder)
+	return { folder = folder, dots = dots, marker = landing }
+end
+
+local function look(part: Object): Renderable
+	return assert(part:GetComponent(Renderable), "an arc part draws")
+end
+
+local function hideArc(arc: Arc)
+	for _, part in arc.dots do
+		look(part).Transparency = 1
+	end
+	look(arc.marker).Transparency = 1
+end
+
+local function traceArc(from: Transform, ignore: { Instance }): (Vector3?, { Vector3 }, boolean)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = ignore
+	local position = from.Position
+	local velocity = from.LookVector * ARC_SPEED
+	local path = { position }
+	for _ = 1, ARC_POINTS do
+		local nextVelocity = velocity - Vector3.new(0, ARC_GRAVITY * ARC_STEP, 0)
+		local step = (velocity + nextVelocity) * 0.5 * ARC_STEP
+		local hit = world:Raycast(position, step, params)
+		if hit then
+			table.insert(path, hit.Position)
+			return if hit.Normal.Y >= MAX_SLOPE then hit.Position else nil, path, true
+		end
+		position += step
+		velocity = nextVelocity
+		table.insert(path, position)
+	end
+	return nil, path, false
+end
+
+local function drawArc(arc: Arc, path: { Vector3 }, landing: Vector3?)
+	local color = if landing then VALID else INVALID
+	local count = #path
+	for index, part in arc.dots do
+		local at = path[math.clamp(math.floor((index - 1) / ARC_DOTS * count) + 1, 1, count)]
+		local dot = look(part)
+		dot.Color = color
+		dot.Transparency = 0.15 + 0.6 * (index / ARC_DOTS)
+		part.Transform = Transform.new(at)
+	end
+	if landing then
+		local marker = look(arc.marker)
+		marker.Color = color
+		marker.Transparency = 0.25
+		arc.marker.Transform = Transform.new(landing + Vector3.new(0, 0.014, 0)) * Transform.Angles(0, 0, math.pi / 2)
+	else
+		look(arc.marker).Transparency = 1
+	end
+end
+
+local function teleportTo(target: Vector3)
+	local body = localBody()
+	if not body then
+		return
+	end
+	local movement = body:GetComponent(Movement)
+	local animator = body:GetComponent(Animator)
+	local root = (movement and movement.Root) or (animator and animator.SkeletonRoot)
+	local lift = 3
+	local geometry = if root and root:IsA("Object") then root:GetComponent(Geometry) else nil
+	local size = if geometry then geometry.Size else nil
+	local hipHeight = if movement then movement.HipHeight else nil
+	if typeof(size) == "Vector3" and type(hipHeight) == "number" then
+		lift = hipHeight + size.Y / 2
+	end
+	local pivot = body.Transform
+	local facing = pivot - pivot.Position
+	body:PivotTo(Transform.new(target + Vector3.new(0, lift, 0)) * facing)
+end
+
+function VRControls.start(scope: Runtime.Scope, handlers: Handlers)
+	local left = VR.LeftHand
+	local right = VR.RightHand
+
+	local snapArmed = true
+	local aiming = false
+	local landing: Vector3? = nil
+	local arc: Arc? = nil
+
+	local function stopAiming()
+		aiming = false
+		landing = nil
+		if arc then
+			hideArc(arc)
+		end
+	end
+
+	scope:add(function()
+		handlers.move(Vector3.zero)
+		handlers.jump(false)
+		stopAiming()
+	end)
+
+	scope:connect(VR.NavigationRequested, function(transform: Transform, _hand: EnumItem)
+		teleportTo(transform.Position)
+	end)
+
+	scope:connect(Time.BeforeSimulation, function(deltaTime: number)
+		if not VR.VREnabled or not VR.UserPresent
+			or VR.SessionState ~= Enum.VRSessionState.Focused
+			or UI.MenuIsOpen then
+			handlers.move(Vector3.zero)
+			handlers.jump(false)
+			stopAiming()
+			snapArmed = true
+			return
+		end
+
+		handlers.jump(right.Tracked and right:IsDown(Enum.VRButton.Primary))
+
+		local raw = if not left.Tracked or left.PointerOnGui then Vector2.zero else stickOf(left)
+		local stick = shaped(raw)
+		if VR.LocomotionMode == Enum.VRLocomotion.Teleport then
+			handlers.move(Vector3.zero)
+			if not aiming and raw.Y > TELEPORT_AIM then
+				aiming = true
+			end
+			if aiming and (not left.Tracked or left.PointerOnGui) then
+				stopAiming()
+			end
+			if aiming then
+				local currentArc = arc or buildArc(scope)
+				arc = currentArc
+				local ignore: { Instance } = { currentArc.folder }
+				local body = localBody()
+				if body then
+					table.insert(ignore, body)
+				end
+				local target, path = traceArc(left.AimTransform, ignore)
+				landing = target
+				drawArc(currentArc, path, target)
+				if raw.Magnitude < TELEPORT_RELEASE then
+					local chosen = landing
+					stopAiming()
+					if chosen then
+						VR:RequestNavigation(Transform.new(chosen), Enum.UserTransform.LeftHand)
+						left:Vibrate(0.35, 0.06)
+					end
+				end
+			end
+		else
+			if aiming then
+				stopAiming()
+			end
+			local direction = Vector3.new(stick.X, 0, stick.Y)
+			if
+				direction.Magnitude > 0
+				and VR.MovementDirection == Enum.VRMovementDirection.Hand
+				and left.Tracked
+			then
+				local turn = yawOf(left.AimTransform) - yawOf(VR.HeadTransform)
+				local cosTurn, sinTurn = math.cos(turn), math.sin(turn)
+				direction = Vector3.new(
+					direction.X * cosTurn - direction.Z * sinTurn,
+					0,
+					direction.X * sinTurn + direction.Z * cosTurn
+				)
+			end
+			handlers.move(direction)
+		end
+
+		local turnStick = if not right.Tracked or right.PointerOnGui then 0 else stickOf(right).X
+		local mode = VR.TurnMode
+		if mode == Enum.VRTurnMode.Snap then
+			if snapArmed and math.abs(turnStick) > SNAP_TRIGGER then
+				snapArmed = false
+				local angle = VR.SnapTurnAngle
+				VR:Turn(if turnStick > 0 then -angle else angle)
+			elseif math.abs(turnStick) < SNAP_REARM then
+				snapArmed = true
+			end
+		elseif mode == Enum.VRTurnMode.Smooth then
+			local shapedTurn = shaped(Vector2.new(turnStick, 0)).X
+			if shapedTurn ~= 0 then
+				VR:Turn(-shapedTurn * VR.SmoothTurnSpeed * deltaTime)
+			end
+		end
+	end)
+end
+
+return VRControls

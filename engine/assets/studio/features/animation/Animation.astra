@@ -1,0 +1,118 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local AnimationState = require("./AnimationState")
+local AnimationError = require("./AnimationError")
+local AnimationSession = require("./AnimationSession")
+local AnimationPlayback = require("./AnimationPlayback")
+local AnimationKeys = require("./AnimationKeys")
+local AnimationEvents = require("./AnimationEvents")
+local AnimationCommands = require("./AnimationCommands")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local ScopedPaint = require("@studio-internal/ui/ScopedPaint")
+
+local Animation = {}
+
+Animation.Looks = require("./AnimationLooks")
+
+export type View = AnimationState.View
+export type Origin = AnimationState.Origin
+export type Window = AnimationState.Window
+export type Error = AnimationError.Error
+export type Outcome<T> = AnimationError.Outcome<T>
+export type Live = ScopedPaint.Reader<number>
+export type Panel = AnimationCommands.Panel
+export type Requires = {
+	read host: AnimationHost.Client,
+	read shell: AnimationSession.Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read timeRegion: Invalidate.Region,
+	read shellRegion: Invalidate.Region,
+}
+export type Service = {
+	read state: AnimationState.Reader,
+	read panel: Panel,
+	read paint: Live,
+	read mode: () -> View,
+	read setView: (View) -> (),
+	read open: (number?, number?, Origin?) -> Outcome<Runtime.Unit>,
+	read openFrom: (number) -> boolean,
+	read buildRig: (string) -> (),
+	read stop: () -> (),
+	read refresh: () -> (),
+	read advance: (number) -> (),
+	read paintTime: () -> (),
+	read autoKey: () -> (),
+}
+
+Animation.message = AnimationError.message
+
+Animation.layer = Runtime.Layer.make("animation", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local host, shell = deps.host, deps.shell
+	local slice = AnimationState.create(deps.region, deps.timeRegion, deps.shellRegion)
+	local state = slice.reader
+	local session = AnimationSession.create(slice, host, shell)
+	local paint = ScopedPaint.create<<number>>()
+	local playback = AnimationPlayback.create(slice, host, {
+		stopGraphFor = function(model: number): boolean
+			return not shell.animgraph.drives(model) or shell.animgraph.stopPreview()
+		end,
+		notify = shell.notify,
+	})
+	local events = AnimationEvents.create(slice, {
+		edit = session.edit, notify = shell.notify, scrub = playback.scrub, openDialog = shell.openDialog,
+	})
+	local keys = AnimationKeys.create(slice, {
+		held = shell.held, edit = session.edit, notify = shell.notify, scrub = playback.scrub,
+		select = shell.select, removeEvent = events.removeEvent,
+	})
+	local panel = AnimationCommands.register(scope, deps.commands, slice, shell, session, playback, keys, events)
+	shell.revision(scope, session.invalidate)
+
+	local function report<T>(answer: Outcome<T>)
+		if not answer.ok then
+			shell.notify(answer.error)
+		end
+	end
+	local service: Service = table.freeze({
+		state = state,
+		panel = panel,
+		paint = paint.reader,
+		mode = session.mode,
+		setView = session.setView,
+		open = session.open,
+		openFrom = function(id: number): boolean
+			local answer = session.sequenceOf(id)
+			if not answer.ok then
+				shell.notify(answer.error)
+				return false
+			end
+			if answer.value then
+				report(session.open(answer.value))
+				return true
+			end
+			return false
+		end,
+		buildRig = function(template: string) report(session.buildRig(template)) end,
+		stop = playback.stop,
+		refresh = function() report(session.refresh()) end,
+		advance = playback.advance,
+		paintTime = function()
+			if session.showing() then
+				paint.emit(state.time())
+			end
+		end,
+		autoKey = function()
+			local snapshot = state.get()
+			if snapshot.autoKey == "auto" and snapshot.clip.bound and snapshot.clip.rig then
+				report(session.edit({ name = "capture", time = state.time() }, state.time()))
+			end
+		end,
+	})
+	return { service = service }
+end)
+
+return table.freeze(Animation)

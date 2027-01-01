@@ -1,0 +1,218 @@
+--!strict
+
+local ProfilerModel = require("./ProfilerModel")
+local ProfilerSession = require("./ProfilerSession")
+
+local ProfilerNavigation = {}
+
+export type Navigation = {
+	read live: () -> (),
+	read pause: () -> (),
+	read toggleFollow: () -> (),
+	read setSource: (label: string?) -> (),
+	read selectRange: (from: number, to: number, worst: number?) -> (),
+	read selectFrame: (seq: number) -> (),
+	read inspectFrame: (seq: number) -> (),
+	read clearSelection: () -> (),
+	read setDetail: (kind: ProfilerModel.DetailKind) -> (),
+	read step: (direction: number) -> (),
+	read worst: () -> (),
+	read zoom: (fraction: number, factor: number) -> (),
+	read panTo: (seq: number) -> (),
+	read onKey: (key: ProfilerModel.KeyPress) -> boolean,
+}
+
+function ProfilerNavigation.create(session: ProfilerSession.Session): Navigation
+	local model, changed = session.model, session.changed
+
+	local function hold()
+		local timeline = session.shownTimeline()
+		if model.follow and timeline then
+			model.follow = false
+			model.window = { from = timeline.from, to = timeline.to }
+		end
+	end
+
+	local function live()
+		model.follow = true
+		model.window = nil
+		model.selection = nil
+		model.frame = nil
+		model.notice = nil
+		changed()
+	end
+
+	local function pause()
+		local timeline = session.shownTimeline()
+		model.follow = false
+		if timeline then
+			model.window = { from = timeline.from, to = timeline.to }
+		end
+		changed()
+	end
+
+	local function toggleFollow()
+		if model.follow then pause() else live() end
+	end
+
+	local function setSource(label: string?)
+		if label == model.source then
+			return
+		end
+		model.source = label
+		model.follow = true
+		session.forgetView()
+	end
+
+	local function selectFrame(seq: number)
+		hold()
+		model.selection = { from = seq, to = seq }
+		model.frame = seq
+		changed()
+	end
+
+	local function setDetail(kind: ProfilerModel.DetailKind)
+		local settings = session.settings()
+		if settings.detail == kind then
+			return
+		end
+		settings.detail = kind
+		model.query = ""
+		session.persist()
+		changed()
+	end
+
+	local function inspectFrame(seq: number)
+		selectFrame(seq)
+		setDetail("frame")
+	end
+
+	local function clearSelection()
+		model.selection = nil
+		model.frame = nil
+		model.notice = nil
+		changed()
+	end
+
+	local function step(direction: number)
+		local snapshot = model.snapshot
+		local detail = if snapshot then snapshot.detail else nil
+		local timeline = session.shownTimeline()
+		local target: number? = nil
+		if detail and detail.kind == "frame" then
+			target = if direction < 0 then detail.view.previous else detail.view.next
+		elseif model.frame then
+			target = model.frame + direction
+		end
+		if not (target and timeline) then
+			return
+		end
+		local oldest = timeline.first or timeline.from
+		local newest = timeline.last or timeline.to
+		local seq = math.clamp(target, oldest, newest)
+		selectFrame(seq)
+		local window = model.window
+		if window and (seq < window.from or seq > window.to) then
+			local span = window.to - window.from
+			local from = math.clamp(seq - math.floor(span / 2), oldest, math.max(newest - span, oldest))
+			model.window = { from = from, to = math.min(from + span, newest) }
+		end
+	end
+
+	local function worst()
+		local snapshot = model.snapshot
+		local summary = if snapshot then snapshot.summary else nil
+		local seq = if summary then summary.worst else nil
+		if seq then
+			inspectFrame(seq)
+		end
+	end
+
+	local function zoom(fraction: number, factor: number)
+		local timeline = session.shownTimeline()
+		if not timeline then
+			return
+		end
+		if model.follow then
+			local settings = session.settings()
+			settings.windowSeconds = math.clamp(settings.windowSeconds * factor, 0.5, settings.historySeconds)
+			session.persist()
+			changed()
+			return
+		end
+		local oldest = timeline.first or timeline.from
+		local newest = timeline.last or timeline.to
+		local span = math.max(timeline.to - timeline.from, 1)
+		local anchor = timeline.from + span * math.clamp(fraction, 0, 1)
+		local next = math.clamp(math.floor(span * factor + 0.5), 8, math.max(newest - oldest, 8))
+		local from = math.clamp(math.floor(anchor - next * fraction + 0.5), oldest, math.max(newest - next, oldest))
+		model.window = { from = from, to = from + next }
+		changed()
+	end
+
+	local function panTo(seq: number)
+		local timeline = session.shownTimeline()
+		if not timeline then
+			return
+		end
+		local oldest = timeline.first or timeline.from
+		local newest = timeline.last or timeline.to
+		local span = timeline.to - timeline.from
+		local from = math.clamp(math.floor(seq - span / 2), oldest, math.max(newest - span, oldest))
+		model.follow = false
+		model.window = { from = from, to = from + span }
+		changed()
+	end
+
+	local function onKey(key: ProfilerModel.KeyPress): boolean
+		local snapshot = model.snapshot
+		if not (model.hovered and model.showing and snapshot and snapshot.timeline) then
+			return false
+		end
+		if key.ctrl or key.alt then
+			return false
+		end
+		if key.key == "Space" then
+			toggleFollow()
+		elseif key.key == "ArrowLeft" or key.key == "ArrowRight" then
+			if model.frame then
+				step(if key.key == "ArrowLeft" then -1 else 1)
+			else
+				worst()
+			end
+		elseif key.key == "Escape" then
+			if not model.selection then
+				return false
+			end
+			clearSelection()
+		else
+			return false
+		end
+		return true
+	end
+
+	return table.freeze({
+		live = live,
+		pause = pause,
+		toggleFollow = toggleFollow,
+		setSource = setSource,
+		selectRange = function(from: number, to: number, worstFrame: number?)
+			hold()
+			model.selection = { from = math.min(from, to), to = math.max(from, to) }
+			model.frame = worstFrame
+			model.notice = nil
+			changed()
+		end,
+		selectFrame = selectFrame,
+		inspectFrame = inspectFrame,
+		clearSelection = clearSelection,
+		setDetail = setDetail,
+		step = step,
+		worst = worst,
+		zoom = zoom,
+		panTo = panTo,
+		onKey = onKey,
+	})
+end
+
+return table.freeze(ProfilerNavigation)

@@ -1,0 +1,146 @@
+--!strict
+
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local ExportError = require("./ExportError")
+
+local ExportState = {}
+
+export type Page = "build" | "checks" | "protection" | "content" | "packaging" | "history"
+export type Check =
+	{ read kind: "Scheduled", read frames: number }
+	| { read kind: "Running", read task: ExportHost.TaskId }
+	| { read kind: "Checked", read preflight: ExportHost.Preflight }
+	| { read kind: "Failed", read error: ExportError.Error }
+
+export type Draft = {
+	read saved: ExportHost.State,
+	read chosen: { [string]: boolean },
+	read page: Page,
+	read name: string?,
+	read directory: string?,
+	read openFolder: boolean,
+}
+
+export type Progress = {
+	read step: string,
+	read current: string?,
+	read finished: { string },
+	read targets: { string },
+}
+
+export type Editing = {
+	read kind: "Editing",
+	read draft: Draft,
+	read check: Check,
+	read report: ExportHost.Report?,
+	read buildError: ExportError.Error?,
+}
+
+export type Snapshot =
+	{ read kind: "Closed" }
+	| Editing
+	| { read kind: "Preparing", read draft: Draft, read progress: Progress, read frames: number }
+	| { read kind: "Running", read draft: Draft, read progress: Progress, read task: ExportHost.TaskId }
+	| { read kind: "Finished", read draft: Draft, read outcome: ExportHost.Outcome, read report: ExportHost.Report? }
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+}
+
+export type Slice = {
+	read reader: Reader,
+	read close: () -> (),
+	read edit: (draft: Draft, check: Check, report: ExportHost.Report?, buildError: ExportError.Error?) -> (),
+	read prepare: (draft: Draft, progress: Progress, frames: number) -> (),
+	read run: (draft: Draft, progress: Progress, task: ExportHost.TaskId) -> (),
+	read finish: (draft: Draft, outcome: ExportHost.Outcome, report: ExportHost.Report?) -> (),
+}
+
+export type DraftFields = {
+	saved: ExportHost.State,
+	chosen: { [string]: boolean },
+	page: Page,
+	name: string?,
+	directory: string?,
+	openFolder: boolean,
+}
+
+function ExportState.chosen(saved: ExportHost.State): { [string]: boolean }
+	local chosen: { [string]: boolean } = {}
+	if #saved.chosen > 0 then
+		for _, key in saved.chosen do
+			chosen[key] = true
+		end
+	else
+		for _, target in saved.targets do
+			chosen[target.key] = target.available
+		end
+	end
+	return table.freeze(chosen)
+end
+
+function ExportState.targets(saved: ExportHost.State, chosen: { [string]: boolean }): { string }
+	local targets: { string } = {}
+	for _, target in saved.targets do
+		if target.available and chosen[target.key] then
+			table.insert(targets, target.key)
+		end
+	end
+	return targets
+end
+
+function ExportState.revise(draft: Draft, apply: (DraftFields) -> ()): Draft
+	local next: DraftFields = {
+		saved = draft.saved,
+		chosen = draft.chosen,
+		page = draft.page,
+		name = draft.name,
+		directory = draft.directory,
+		openFolder = draft.openFolder,
+	}
+	apply(next)
+	return table.freeze(next)
+end
+
+function ExportState.create(region: Invalidate.Region): Slice
+	local closed: Snapshot = table.freeze({ kind = "Closed" })
+	local snapshot = closed
+
+	local function replace(next: Snapshot)
+		if snapshot ~= next then
+			snapshot = next
+			region.mark()
+		end
+	end
+
+	local reader: Reader = table.freeze({
+		get = function(): Snapshot return snapshot end,
+		subscribe = region.subscribe,
+	})
+	return table.freeze({
+		reader = reader,
+		close = function() replace(closed) end,
+		edit = function(draft: Draft, check: Check, report: ExportHost.Report?, buildError: ExportError.Error?)
+			if not table.isfrozen(check) then table.freeze(check) end
+			replace(table.freeze({
+				kind = "Editing", draft = draft, check = check, report = report, buildError = buildError,
+			}))
+		end,
+		prepare = function(draft: Draft, progress: Progress, frames: number)
+			if not table.isfrozen(progress) then table.freeze(progress) end
+			replace(table.freeze({ kind = "Preparing", draft = draft, progress = progress, frames = frames }))
+		end,
+		run = function(draft: Draft, progress: Progress, task: ExportHost.TaskId)
+			if not table.isfrozen(progress) then table.freeze(progress) end
+			replace(table.freeze({ kind = "Running", draft = draft, progress = progress, task = task }))
+		end,
+		finish = function(draft: Draft, outcome: ExportHost.Outcome, report: ExportHost.Report?)
+			replace(table.freeze({ kind = "Finished", draft = draft, outcome = outcome, report = report }))
+		end,
+	})
+end
+
+return table.freeze(ExportState)

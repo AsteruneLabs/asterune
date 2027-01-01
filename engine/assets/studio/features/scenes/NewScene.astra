@@ -1,0 +1,129 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local SceneKey = require("@studio-internal/shell/SceneKey")
+local Runtime = require("@asterune/runtime")
+local NewSceneDialog = require("./NewSceneDialog")
+local NewSceneError = require("./NewSceneError")
+local NewSceneState = require("./NewSceneState")
+
+local Result = Runtime.Result
+local NewScene = {}
+
+export type Draft = NewSceneDialog.Draft
+
+export type Requires = {
+	read host: ProjectHost.Client,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+	read game: () -> string?,
+	read existing: () -> { [string]: boolean },
+	read readDraft: () -> Draft?,
+	read writeBuffers: () -> (),
+	read notify: (Notice.Notice) -> (),
+	read show: () -> (),
+	read dismiss: () -> (),
+}
+
+export type Service = {
+	read state: NewSceneState.Reader,
+	read close: () -> (),
+	read render: () -> Astrux.Element?,
+	read poll: () -> (),
+}
+
+local function decode(target: unknown): Runtime.Result<NewSceneDialog.Draft, Runtime.Unit>
+	if type(target) == "table" then
+		local name, summary, tags = target.name, target.summary, target.tags
+		if type(name) == "string" and type(summary) == "string" and type(tags) == "string" then
+			return Result.ok({ name = name, summary = summary, tags = tags })
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+NewScene.layer = Runtime.Layer.make("newScene", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = NewSceneState.create(deps.region)
+	local commands = deps.commands
+
+	local function createScene(draft: NewSceneDialog.Draft): Runtime.Result<ProjectHost.Added, NewSceneError.Error>
+		if SceneKey.fromName(draft.name) == "" then
+			return Result.err({ kind = "NameRequired" })
+		end
+		local current = state.reader.get()
+		local folder = if current.kind == "NewScene" then current.folder else ""
+		deps.writeBuffers()
+		return deps.host.addScene(draft.name, NewSceneDialog.keyOf(folder, draft.name), draft.summary, NewSceneDialog.tags(draft.tags))
+			|> Result.mapError(NewSceneError.host)
+	end
+
+	local function available(): Commands.Availability
+		return if state.reader.get().kind == "NewScene" then Commands.ready
+			else Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+	end
+
+	commands.register(scope, {
+		id = "scenes.new",
+		title = I18n.mark("common.actions.new_place"),
+		icon = "plus",
+		available = function()
+			return if state.reader.get().kind == "Closed" then Commands.ready
+				else Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+		end,
+		run = function(context: Commands.Context<string?>)
+			state.open(context.target or "")
+			deps.show()
+		end,
+	}, function(target: unknown): Runtime.Result<string?, Runtime.Unit>
+		if target == nil then return Result.ok(nil) end
+		return if type(target) == "string" then Result.ok(target) else Result.err(Result.unit)
+	end)
+
+	commands.register(scope, {
+		id = "scenes.create",
+		title = I18n.mark("common.actions.create"),
+		icon = "check",
+		available = available,
+		run = function(context: Commands.Context<NewSceneDialog.Draft>)
+			local added = createScene(context.target)
+			if added.ok then
+				deps.dismiss()
+			else
+				deps.notify(Notice.make(NewSceneError.message(added.error), "error"))
+			end
+		end,
+	}, decode)
+
+	commands.register(scope, {
+		id = "scenes.dismiss",
+		title = I18n.mark("common.actions.cancel"),
+		icon = "close",
+		available = available,
+		run = deps.dismiss,
+	}, Commands.nothing)
+
+	return { service = table.freeze({
+		state = state.reader,
+		close = state.close,
+		render = function(): Astrux.Element?
+			local current = state.reader.get()
+			if current.kind == "Closed" then return nil end
+			return NewSceneDialog.NewSceneDialog({
+				game = deps.game(), existing = deps.existing(), draft = current.draft, folder = current.folder,
+				onCreate = function(draft) commands.run("scenes.create", "view", draft) end,
+				onDismiss = function() commands.run("scenes.dismiss", "view", nil) end,
+			})
+		end,
+		poll = function()
+			local draft = deps.readDraft()
+			if draft then state.setDraft(draft) end
+		end,
+	}) }
+end)
+
+return table.freeze(NewScene)

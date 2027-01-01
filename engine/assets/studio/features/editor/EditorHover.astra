@@ -1,0 +1,153 @@
+--!strict
+
+local Language = require("@studio-internal/shell/Language")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorPopups = require("./EditorPopups")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorRequest = require("./EditorRequest")
+local tr = I18n.tr
+
+type Session = EditorSessions.Session
+
+local EditorHover = {}
+
+export type Service = {
+	read show: (Session, number, number, number?, number?) -> (),
+	read card: () -> EditorPopups.Hover?,
+	read clear: () -> (),
+	read leave: () -> (),
+	read stay: () -> (),
+	read tick: (now: number) -> boolean,
+}
+
+local GRACE = 0.4
+
+function EditorHover.create(
+	viewport: EditorViewport.Service,
+	guard: EditorRequest.Service,
+	language: Language.Service,
+	analysis: EditorLanguage.Service,
+	shell: EditorPorts.Shell,
+	expressionAt: (Session, number, number) -> string?
+): Service
+	local pixel = viewport.pixel
+	local grid = viewport.grid
+	local redraw = viewport.redraw
+	local sizeOf = viewport.sizeOf
+	local stillAt = guard.stillAt
+	local hover: EditorPopups.Hover? = nil
+	local hoverAsked = 0
+	local over = false
+	local leftAt = 0
+
+	local function showHover(session: Session, line: number, col: number, x: number?, y: number?)
+		analysis.sync(session)
+		hoverAsked += 1
+		local asked = hoverAsked
+		local at = stillAt(session)
+		local function still(): boolean
+			return hoverAsked == asked and at()
+		end
+		task.spawn(function()
+			local problems = {}
+			for _, diagnostic in session.analysis.diagnostics do
+				local inside = (diagnostic.line < line or (diagnostic.line == line and diagnostic.column <= col))
+					and (diagnostic.endLine > line or (diagnostic.endLine == line and diagnostic.endColumn >= col))
+				if inside and diagnostic.severity ~= "hint" then
+					problems[#problems + 1] = diagnostic
+				end
+			end
+			local result = if EditorLanguage.isScript(session) then language.hover(session.id, line, col, still) else nil
+			local answer = if result and result.kind == "done" then result.value else nil
+			if not still() then
+				return
+			end
+			local live: EditorPopups.LiveValue? = nil
+			if EditorLanguage.isScript(session) and shell.debugger.pausedIn(session.id) ~= nil then
+				local expression = expressionAt(session, line, col)
+				if expression then
+					local result = shell.debugger.evaluate(expression)
+					if result.ok then
+						live = { kind = "value", expression = expression, type = result.value.type, value = result.value.value }
+					elseif result.error.kind == "EvaluationFailed" then
+						live = { kind = "error", expression = expression, error = result.error.message }
+					end
+				end
+			end
+			if type(answer) ~= "table" and #problems == 0 and not live then
+				hover = nil
+				return
+			end
+			local range = if answer then answer.range else nil
+			local px, py = pixel(session, if range then range.line else line, if range then range.column else col)
+			local pitch = grid().pitch
+			local size = sizeOf(session.tab)
+			local above = py > size.Y * 0.45
+			hover = {
+				problems = problems,
+				live = live,
+				code = if answer then answer.code else nil,
+				documentation = if answer then answer.documentation else nil,
+				language = if answer and answer.language then answer.language else session.language,
+				room = if above then py - 10 else size.Y - (py + pitch + 2) - 8,
+				onPointer = function(on: boolean)
+					over = on
+					leftAt = if on then 0 else os.clock()
+				end,
+				tags = if answer then answer.tags else nil,
+				path = if answer then answer.path else nil,
+				fromKeyboard = x == nil and y == nil,
+				hint = if answer and answer.kind == "child" then tr("editor.messages.press_key_select_place", { key = I18n.keys("F12") }) else nil,
+				x = math.clamp(x or px, 4, math.max(size.X - 480, 4)),
+				y = if above then py - 2 else py + pitch + 2,
+				above = above,
+				line = line,
+				col = col,
+			}
+			over, leftAt = false, 0
+			redraw()
+		end)
+	end
+
+	local function card(): EditorPopups.Hover?
+		return hover
+	end
+
+	local function clear()
+		hoverAsked += 1
+		hover = nil
+		over, leftAt = false, 0
+	end
+
+	local function leave()
+		if not over and leftAt == 0 then
+			leftAt = os.clock()
+		end
+	end
+
+	local function stay()
+		leftAt = 0
+	end
+
+	local function tick(now: number): boolean
+		if hover and not over and leftAt > 0 and now - leftAt > GRACE then
+			clear()
+			return true
+		end
+		return false
+	end
+
+	return table.freeze({
+		show = showHover,
+		card = card,
+		clear = clear,
+		leave = leave,
+		stay = stay,
+		tick = tick,
+	})
+end
+
+return table.freeze(EditorHover)

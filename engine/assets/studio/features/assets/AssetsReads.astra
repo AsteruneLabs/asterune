@@ -1,0 +1,130 @@
+--!strict
+
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Notice = require("@studio-internal/shell/Notice")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local AssetsReads = {}
+
+type Cached<T> = { read kind: "Ready", read value: T } | { read kind: "Unavailable" }
+local unavailable: Cached<never> = table.freeze({ kind = "Unavailable" })
+
+export type Reader = {
+	read listing: () -> AssetsHost.Listing?,
+	read usage: (AssetsHost.Listing?, number, number) -> { [string]: AssetsHost.Uses },
+	read users: (string, string) -> AssetsHost.Users,
+	read waveform: (string, number, number) -> { number }?,
+	read preview: (ProjectHost.Scene, revision: number) -> ProjectHost.Preview?,
+	read redrawn: (key: string) -> (),
+	read previews: () -> number,
+	read stale: (path: string) -> boolean,
+}
+
+function AssetsReads.create(host: AssetsHost.Client, project: ProjectHost.Client,
+	revision: () -> number, notify: (Notice.Notice) -> (), stale: (subject: string) -> boolean): Reader
+	local held: AssetsHost.Listing? = nil
+	local heldAt = -1
+	local usage: { [string]: AssetsHost.Uses } = {}
+	local usageAt = ""
+	local users: { [string]: AssetsHost.Users } = {}
+	local usersAt = ""
+	local waveforms: { [string]: Cached<{ number }> } = {}
+	local wavesAt = -1
+	type Drawn = { read shot: Cached<ProjectHost.Preview>, read revision: number, read scene: ProjectHost.Scene }
+	local previews: { [string]: Drawn } = {}
+	local redraws = 0
+
+	local function refused<C>(failure: Transport.Failure<C>)
+		notify(Notice.make(Transport.message(failure), "error"))
+	end
+
+	return table.freeze({
+		stale = function(path: string): boolean
+			return stale(`asset://{path}`)
+		end,
+		listing = function(): AssetsHost.Listing?
+			local stamp = revision()
+			if heldAt ~= stamp then
+				heldAt = stamp
+				local answer = host.list()
+				if answer.ok then held = answer.value else refused(answer.error) end
+			end
+			return held
+		end,
+		usage = function(listing: AssetsHost.Listing?, document: number, library: number): { [string]: AssetsHost.Uses }
+			local stamp = `{document}:{library}`
+			if usageAt == stamp then return usage end
+			usageAt = stamp
+			local paths: { string } = {}
+			for _, asset in (if listing then listing.assets else {}) do table.insert(paths, asset.path) end
+			usage = {}
+			if #paths > 0 then
+				local answer = host.usage(paths)
+				if answer.ok then usage = answer.value else refused(answer.error) end
+			end
+			return usage
+		end,
+		users = function(path: string, stamp: string): AssetsHost.Users
+			if usersAt ~= stamp then
+				usersAt = stamp
+				users = {}
+			end
+			local current = users[path]
+			if current then return current end
+			local answer = host.users(path)
+			if answer.ok then
+				current = answer.value
+			else
+				refused(answer.error)
+				current = table.freeze({ path = path, users = table.freeze({}), total = 0 })
+			end
+			users[path] = current
+			return current
+		end,
+		waveform = function(path: string, bars: number, stamp: number): { number }?
+			if wavesAt ~= stamp then
+				waveforms = {}
+				wavesAt = stamp
+			end
+			local key = `{path}:{bars}`
+			local current = waveforms[key]
+			if current == nil then
+				local answer = host.waveform(path, bars)
+				if answer.ok then
+					current = table.freeze({ kind = "Ready", value = answer.value.peaks })
+				else
+					refused(answer.error)
+					current = unavailable
+				end
+				waveforms[key] = current
+			end
+			return if current.kind == "Ready" then current.value else nil
+		end,
+		preview = function(scene: ProjectHost.Scene, revision: number): ProjectHost.Preview?
+			local key = scene.key
+			local held = previews[key]
+			if held and held.scene == scene and (not scene.current or held.revision == revision) then
+				return if held.shot.kind == "Ready" then held.shot.value else nil
+			end
+			local answer = project.scenePreview(key)
+			local shot: Cached<ProjectHost.Preview> = unavailable
+			if answer.ok then
+				shot = table.freeze({ kind = "Ready", value = answer.value })
+			else
+				refused(answer.error)
+			end
+			previews[key] = table.freeze({ shot = shot, revision = revision, scene = scene })
+			return if shot.kind == "Ready" then shot.value else nil
+		end,
+		redrawn = function(key: string)
+			previews[key] = nil
+			redraws += 1
+		end,
+		previews = function(): number
+			return redraws
+		end,
+	})
+end
+
+return table.freeze(AssetsReads)

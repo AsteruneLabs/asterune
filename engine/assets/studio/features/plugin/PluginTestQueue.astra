@@ -1,0 +1,86 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+
+local PluginTestQueue = {}
+local Result = Runtime.Result
+
+export type Error =
+	{ read kind: "timeout" }
+	| { read kind: "closed" }
+	| { read kind: "raised", read cause: unknown }
+
+export type Outcome = Runtime.Result<unknown, Error>
+
+export type Queue = {
+	read submit: (generation: Runtime.Scope, deadline: () -> number?, work: () -> unknown) -> Outcome,
+	read tick: () -> (),
+}
+
+type Awaiting = { read kind: "awaiting" }
+type Complete = { read kind: "complete", read outcome: Outcome }
+type Request = {
+	read scope: Runtime.Scope,
+	read work: () -> unknown,
+	state: Awaiting | Complete,
+}
+
+local awaiting: Awaiting = table.freeze({ kind = "awaiting" })
+
+function PluginTestQueue.message(failure: Error): string
+	if failure.kind == "timeout" then
+		return "the test ran out of time (T.timeout(seconds) gives it longer)"
+	elseif failure.kind == "closed" then
+		return "the plugin stopped before the request finished"
+	elseif failure.kind == "raised" then
+		return (string.gsub(tostring(failure.cause), "^runtime error: ", ""))
+	end
+	return Runtime.absurd(failure)
+end
+
+function PluginTestQueue.create(): Queue
+	local pending: { Request } = {}
+
+	local function submit(generation: Runtime.Scope, deadline: () -> number?, work: () -> unknown): Outcome
+		if generation.closed() then
+			return Result.err({ kind = "closed" })
+		end
+		local scope = generation:child("plugin test request")
+		local request: Request = { scope = scope, state = awaiting, work = work }
+		pending[#pending + 1] = request
+		while true do
+			local state = request.state
+			if state.kind == "complete" then
+				scope:close()
+				return state.outcome
+			end
+			task.wait()
+			if scope.closed() then
+				return Result.err({ kind = "closed" })
+			end
+			local by = deadline()
+			if request.state.kind == "awaiting" and by and os.clock() > by then
+				scope:close()
+				return Result.err({ kind = "timeout" })
+			end
+		end
+	end
+
+	local function tick()
+		local batch = pending
+		pending = {}
+		for _, request in batch do
+			if not request.scope.closed() then
+				request.scope:spawn(function()
+					local result = Result.try(request.work)
+					local outcome: Outcome = if result.ok then result else Result.err({ kind = "raised", cause = result.error })
+					request.state = { kind = "complete", outcome = outcome }
+				end)
+			end
+		end
+	end
+
+	return table.freeze({ submit = submit, tick = tick })
+end
+
+return table.freeze(PluginTestQueue)

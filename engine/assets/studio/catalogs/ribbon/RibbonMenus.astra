@@ -1,0 +1,376 @@
+--!strict
+
+local Document = require("@studio-internal/shell/Document")
+local Devices = require("@studio-internal/features/devices/Devices")
+local Playtest = require("@studio-internal/features/playtest/Playtest")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Items = require("./RibbonItems")
+local I18n = require("@studio-internal/i18n/I18n")
+local ViewModes = require("@studio-internal/catalogs/ViewModes")
+local StudioWindow = require("@studio-internal/shell/Window")
+local tr = I18n.tr
+
+local RibbonMenus = {}
+
+local STATS = I18n.lazy({
+	{ id = "fps", label = I18n.mark("playtest.stats.fps") },
+	{ id = "unit", label = I18n.mark("playtest.stats.unit") },
+	{ id = "unitgraph", label = I18n.mark("playtest.stats.unitgraph") },
+	{ id = "gpu", label = I18n.mark("playtest.stats.gpu") },
+	{ id = "game", label = I18n.mark("playtest.stats.game") },
+	{ id = "scene", label = I18n.mark("playtest.stats.scene") },
+	{ id = "memory", label = I18n.mark("playtest.stats.memory") },
+	{ id = "net", label = I18n.mark("playtest.stats.net") },
+}, { "label" })
+
+local function row(context: Items.Context, id: string, target: unknown, look: MenuEntry.Look): MenuEntry.Entry
+	local registry = context.registry
+	if registry then
+		return MenuEntry.command(registry, id, target, look)
+	end
+	return { id = look.key or id, label = look.label or id, icon = if look.icon then look.icon else nil, checked = look.checked, disabled = true }
+end
+
+local function sends(context: Items.Context, patch: Playtest.DevToolsPatch, look: MenuEntry.Look): MenuEntry.Entry
+	return row(context, "playtest.devtools", patch, look)
+end
+
+local function runOptions(context: Items.Context): { MenuEntry.Entry }
+	local options = context.playtestOptions or {}
+	local function option(name: string, label: string, hint: string, disabled: boolean?): MenuEntry.Entry
+		return row(context, "playtest.option", { name = name, value = not options[name] }, {
+			key = `option-{name}`, label = label, hint = hint, checked = options[name] == true, disabled = disabled,
+		})
+	end
+	local off = options.devTools ~= true
+	return {
+		option("inViewport", tr("playtest.options.in_viewport"), tr("playtest.options.in_viewport_hint")),
+		option("inspect", tr("playtest.options.inspect"), tr("playtest.options.inspect_hint")),
+		{ id = "option-sep-tools" },
+		option("devTools", tr("playtest.options.dev_tools"), tr("playtest.options.dev_tools_hint")),
+		option("stats", tr("playtest.options.stats"), tr("playtest.options.stats_hint"), off),
+		option("devPanel", tr("playtest.options.dev_panel"), tr("playtest.options.dev_panel_hint"), off),
+	}
+end
+
+
+local function statsMenu(context: Items.Context): { MenuEntry.Entry }
+	local tools = context.devtools
+	local shown: { [string]: boolean } = {}
+	local overlays: { string } = if tools then tools.overlays else {}
+	for _, name in overlays do
+		shown[name] = true
+	end
+	local entries: { MenuEntry.Entry } = {}
+	for _, stat in STATS do
+		entries[#entries + 1] = sends(context, { stat = stat.id }, {
+			key = `stat-{stat.id}`, label = stat.label, hint = `stat {stat.id}`, checked = shown[stat.id] == true,
+		})
+	end
+	entries[#entries + 1] = { id = "stat-sep" }
+	entries[#entries + 1] = sends(context, { stat = "none" }, {
+		key = "stat-none", label = tr("playtest.actions.hide_stats"), hint = "stat none", disabled = next(shown) == nil,
+	})
+	return entries
+end
+
+local function viewsMenu(context: Items.Context): { MenuEntry.Entry }
+	local tools = context.devtools
+	return ViewModes.menu(if tools then tools.debugView else 0, function(view: ViewModes.Mode, checked: boolean): MenuEntry.Entry
+		return sends(context, { debugView = view.id }, {
+			key = `view-{view.id}`, label = view.label, hint = `viewmode {view.id}`, checked = checked,
+		})
+	end)
+end
+
+local function liveTools(context: Items.Context): { MenuEntry.Entry }
+	local tools = context.devtools
+	if not tools then
+		return {
+			{ id = "tools-waiting", label = tr("playtest.labels.tools_waiting"), icon = "clock", disabled = true },
+		}
+	end
+	if not tools.enabled then
+		return {
+			sends(context, { enabled = true }, {
+				key = "tools-enable", label = tr("playtest.actions.enable_dev_tools"),
+				hint = tr("playtest.messages.enable_dev_tools_hint"), icon = "wrench",
+			}),
+		}
+	end
+	return {
+		{
+			id = "tools-stats",
+			label = tr("playtest.labels.stats"),
+			icon = "gauge",
+			items = statsMenu(context),
+		},
+		{
+			id = "tools-view",
+			label = tr("playtest.labels.render_view"),
+			icon = "class/circle-half",
+			items = viewsMenu(context),
+		},
+		sends(context, { console = "toggle" }, {
+			key = "tools-console", label = tr("playtest.actions.toggle_console"), shortcut = "F9", icon = "terminal",
+		}),
+		sends(context, { panel = not tools.panel }, {
+			key = "tools-panel", label = tr("playtest.labels.dev_panel"), hint = tr("playtest.messages.dev_panel_hint"),
+			icon = "sliders", checked = tools.panel == true,
+		}),
+	}
+end
+
+local function runMenu(context: Items.Context): { MenuEntry.Entry }
+	local entries: { MenuEntry.Entry } = {}
+	local function add(entry: MenuEntry.Entry)
+		entries[#entries + 1] = entry
+	end
+	if context.building then
+		add(row(context, "playtest.toggle", nil, {
+			key = "cancel-build", label = tr("playtest.actions.cancel_build"), hint = context.building.stage,
+			shortcut = Items.keyFor("stopRun"), combo = Items.comboFor("stopRun"), icon = "stop",
+		}))
+		add(row(context, "playtest.restart", nil, {
+			key = "restart", hint = tr("playtest.messages.restart_build_hint"),
+		}))
+	elseif context.running then
+		add(row(context, "playtest.toggle", nil, {
+			key = "stop", label = tr("common.actions.stop_playtest"),
+			shortcut = Items.keyFor("stopRun"), combo = Items.comboFor("stopRun"), icon = "stop",
+		}))
+		add(row(context, "playtest.restart", nil, { key = "restart", hint = tr("playtest.messages.restart_hint") }))
+		add({ id = "sep-live" })
+		for _, entry in liveTools(context) do
+			add(entry)
+		end
+	else
+		add(row(context, "playtest.start", {}, {
+			key = "play", shortcut = Items.keyFor("run"), combo = Items.comboFor("run"),
+		}))
+		add(row(context, "playtest.playHere", nil, {
+			key = "play-here", hint = tr("playtest.messages.play_here_hint"),
+			shortcut = Items.keyFor("playHere"), combo = Items.comboFor("playHere"),
+		}))
+		add(row(context, "playtest.start", { debug = false }, {
+			key = "play-plain", label = tr("shortcuts.actions.play_without_debugger"),
+			shortcut = Items.keyFor("runWithoutDebugging"), combo = Items.comboFor("runWithoutDebugging"),
+		}))
+		add({ id = "sep-ways" })
+		local desktop = not StudioWindow.inPage()
+		if desktop then
+			add({
+				id = "multiplayer",
+				label = tr("shell.labels.multiplayer"),
+				icon = "people",
+				items = RibbonMenus.menu("Multiplayer", context),
+			})
+		end
+		add({
+			id = "emulate",
+			label = tr("shell.labels.emulate"),
+			icon = "device-mobile",
+			items = RibbonMenus.menu("Emulate", context),
+		})
+		if desktop then
+			add({
+				id = "device",
+				label = tr("shell.actions.run_device"),
+				icon = "class/rocket-launch",
+				items = RibbonMenus.menu("Device", context),
+			})
+		end
+	end
+	add({ id = "sep-options" })
+	add({
+		id = "options",
+		label = tr("playtest.labels.run_options"),
+		icon = "gear",
+		items = runOptions(context),
+	})
+	return entries
+end
+
+local function bakeMenu(context: Items.Context): { MenuEntry.Entry }
+	local lighting = context.lighting
+	if not lighting then
+		return {}
+	end
+	local baking = lighting.baking
+	local selected = context.selection > 0
+	local quality = lighting.quality
+	return {
+		row(context, "lighting.bake", "all", {
+			key = "bake-all", label = tr("lighting.actions.bake_all"), hint = tr("lighting.messages.bake_all_hint"),
+		}),
+		row(context, "lighting.bake", "selected", {
+			key = "bake-selected", label = tr("lighting.actions.bake_selected"),
+			hint = tr("lighting.messages.bake_selected_hint"), icon = "probe-grid", disabled = not selected,
+		}),
+		row(context, "lighting.bake", "stale", {
+			key = "bake-stale", label = tr("lighting.actions.bake_stale", { count = lighting.waiting }),
+			hint = tr("lighting.messages.bake_stale_hint"), icon = "sync", disabled = lighting.waiting == 0,
+		}),
+		row(context, "lighting.bakeLightmaps", nil, {
+			key = "bake-lightmaps", label = tr("lighting.actions.bake_lightmaps"),
+			hint = tr("lighting.messages.bake_lightmaps_hint"), icon = "class/lightmap",
+		}),
+		row(context, "lighting.viewLightmaps", nil, {
+			key = "view-lightmaps", label = tr("lighting.actions.view_lightmaps"),
+			hint = tr("lighting.messages.view_lightmaps_hint"), icon = "class/image",
+		}),
+		{ id = "bake-sep" },
+		row(context, "lighting.quality", "production", {
+			key = "bake-production", label = tr("lighting.labels.production"),
+			hint = tr("lighting.messages.production_hint"), checked = quality == "Production",
+		}),
+		row(context, "lighting.quality", "preview", {
+			key = "bake-preview", label = tr("lighting.labels.preview"),
+			hint = tr("lighting.messages.preview_hint"), checked = quality == "Preview",
+		}),
+		{ id = "bake-sep2" },
+		row(context, "lighting.autoBake", not lighting.autoBake, {
+			key = "bake-auto", hint = tr("lighting.messages.auto_bake_hint"), checked = lighting.autoBake,
+		}),
+		{ id = "bake-sep3" },
+		row(context, "lighting.clear", "selected", {
+			key = "bake-clear", hint = tr("lighting.messages.clear_selected_hint"),
+			disabled = baking or not selected,
+		}),
+	}
+end
+
+function RibbonMenus.menu(name: string, context: Items.Context): { MenuEntry.Entry }
+	if name == "Run" then
+		return runMenu(context)
+	end
+	if name == "Bake" then
+		return bakeMenu(context)
+	end
+	if name == "EditRenderView" then
+		return ViewModes.menu(context.renderView or 0, function(view: ViewModes.Mode, checked: boolean): MenuEntry.Entry
+			return row(context, "preferences.renderView", view.id, {
+				key = `edit-view-{view.id}`, label = view.label, checked = checked,
+			})
+		end)
+	end
+	if name == "ExplorerComponents" then
+		local entries: { MenuEntry.Entry } = {}
+		for _, option in Items.EXPLORER_COMPONENTS do
+			local mode = option.mode
+			entries[#entries + 1] = row(context, "preferences.explorerComponents", mode, {
+				key = `explorer-components-{mode}`, label = tr(option.label),
+				checked = (context.explorerComponents or "all") == mode,
+			})
+		end
+		return entries
+	end
+	if name == "Stats" then
+		return statsMenu(context)
+	end
+	if name == "RenderView" then
+		return viewsMenu(context)
+	end
+	if name == "Multiplayer" then
+		local preset = function(id: string, label: string, hint: string?, clients: number): MenuEntry.Entry
+			return row(context, "playtest.topology", { clients = clients, server = true }, { key = id, label = label, hint = hint })
+		end
+		return {
+			preset("server", tr("shell.actions.run_dedicated_server"), tr("shell.labels.server_only_clients_connect_externally"), 0),
+			preset("client-server", tr("shell.actions.run_client_server"), tr("shell.messages.one_client_against_real_server"), 1),
+			preset("two-clients", tr("shell.actions.run_count_clients", { count = 2 }), nil, 2),
+			preset("four-clients", tr("shell.actions.run_count_clients", { count = 4 }), nil, 4),
+		}
+	end
+	if name == "Device" then
+		local connected = context.connectedDevices
+		local listed: { Devices.DeviceView } = if connected then connected() else {}
+		local entries: { MenuEntry.Entry } = {}
+		for index, view in listed do
+			local info = view.info
+			local via = if view.via == "usb" then tr("common.labels.usb") elseif view.via == "wifi" then tr("common.labels.wifi") elseif view.via == "emulator" then tr("common.labels.emulator") else nil
+			entries[#entries + 1] = row(context, "devices.run", view.id, {
+				key = `device-{index}`,
+				label = if info.name then tr("shell.actions.run_name", { name = info.name }) else tr("common.actions.run_device"),
+				hint = table.concat({ info.os or "", via or "" }, if via and info.os then " · " else ""),
+				icon = "device-mobile",
+			})
+		end
+		if #entries == 0 then
+			entries[#entries + 1] = {
+				id = "no-device",
+				label = tr("shell.labels.no_device_connected"),
+				hint = tr("shell.messages.open_asterune_bridge_paired_phone_plug_one"),
+				icon = "device-mobile",
+				disabled = true,
+			}
+		end
+		entries[#entries + 1] = row(context, "devices.show", nil, {
+			key = "open", hint = tr("shell.messages.play_emulated_paired_phone_tablet"),
+		})
+		entries[#entries + 1] = row(context, "devices.pair", nil, { key = "pair" })
+		entries[#entries + 1] = row(context, "devices.manage", nil, { key = "manage", hint = tr("common.labels.settings_devices") })
+		return entries
+	end
+	if name == "Emulate" then
+		local current = context.emulation or "none"
+		local function preset(id: string, label: string, hint: string, icon: string): MenuEntry.Entry
+			return row(context, "playtest.emulate", id, {
+				key = `emulate-{id}`, label = label, hint = hint, icon = icon, checked = current == id,
+			})
+		end
+		local presets: { MenuEntry.Entry } = {
+			preset("none", tr("common.labels.computer"), tr("devices.messages.keyboard_mouse_current_window_size"), "class/monitor"),
+			preset("phone", tr("common.labels.phone"), tr("shell.messages.n915_412_mouse_emulates_touch_touch_controls"), "device-landscape"),
+			preset("phone-portrait", tr("shell.labels.phone_portrait"), tr("shell.labels.n412_915_portrait"), "device-mobile"),
+			preset("tablet", tr("common.labels.tablet"), tr("shell.labels.n1280_800_touch"), "device-tablet"),
+		}
+		if not StudioWindow.inPage() then
+			table.insert(presets, preset(
+				"vr",
+				tr("shell.labels.vr_headset"),
+				tr("shell.messages.uses_connected_open_xr_headset_steam_vr"),
+				"class/virtual-reality"
+			))
+			table.insert(presets, preset(
+				"vr-sim",
+				tr("shell.labels.vr_simulator"),
+				tr("shell.messages.emulated_headset_mouse_look_clicks_triggers_wasd"),
+				"keyboard"
+			))
+		end
+		return presets
+	end
+	if name == "PluginExport" then
+		local plugins = context.plugins
+		return if plugins then plugins.exportEntries("ribbon") else {}
+	end
+	if name == "Shape" then
+		local entries: { MenuEntry.Entry } = {}
+		for _, shape in Items.SHAPES do
+			local item = Items.recipe(context, { id = shape.id, label = tr(shape.label), icon = shape.icon }, shape.recipe)
+			entries[#entries + 1] = {
+				id = item.id, label = item.label, icon = item.icon, tint = item.tint,
+				hint = item.hint, disabled = item.disabled, run = item.run,
+			}
+		end
+		return entries
+	end
+	if name == "Physics" then
+		local subject = Document.subject()
+		local entries = {}
+		for _, option in Items.PHYSICS do
+			entries[#entries + 1] = {
+				id = `physics-{string.lower(option.mode)}`,
+				label = tr(option.label),
+				hint = tr(option.hint),
+				checked = subject and subject.physics == option.mode,
+				run = Items.command(context, { command = "physics", mode = option.mode }),
+			}
+		end
+		return entries
+	end
+	return {}
+end
+
+return table.freeze(RibbonMenus)

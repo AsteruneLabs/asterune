@@ -1,0 +1,194 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local DockModel = require("./DockModel")
+local LayoutSession = require("./LayoutSession")
+
+local LayoutMenus = {}
+local tr = StudioUI.tr
+
+export type Shell = {
+	read showMenu: ({ MenuEntry.Entry }, Instance?) -> (),
+	read askToSave: () -> (),
+}
+
+export type Service = {
+	read panelEntries: () -> { MenuEntry.Entry },
+	read layoutEntries: () -> { MenuEntry.Entry },
+	read tabEntries: (string) -> { MenuEntry.Entry },
+	read openTabMenu: (string, Instance?) -> (),
+	read openMenu: (string, Instance?) -> (),
+}
+
+function LayoutMenus.create(shell: Shell, session: LayoutSession.Service, commands: Commands.Registry): Service
+	local function bind(entry: MenuEntry.Entry, id: string, target: unknown): MenuEntry.Entry
+		return MenuEntry.bind(commands, entry, id, target)
+	end
+	local layout = {}
+
+	function layout.panelEntries(): { MenuEntry.Entry }
+		local entries: { MenuEntry.Entry } = {}
+		local previous: string? = nil
+		for _, panel in DockModel.PANELS do
+			if panel.experiment and not StudioUI.Experiments.on(panel.experiment) then
+				continue
+			end
+			if not session.available(panel.id) then
+				continue
+			end
+			if previous and previous ~= panel.side then
+				entries[#entries + 1] = { id = `dock-sep-{panel.id}` }
+			end
+			previous = panel.side
+			local id = panel.id
+			entries[#entries + 1] = bind({
+				id = `dock-panel-{string.lower(id)}`,
+				label = panel.label,
+				icon = panel.icon,
+				checked = session.isOpen(id),
+			}, "layout.togglePanel", id)
+		end
+		return entries
+	end
+
+	function layout.layoutEntries(): { MenuEntry.Entry }
+		local named = session.savedNames()
+		local entries: { MenuEntry.Entry } = {}
+		for _, preset in DockModel.PRESETS do
+			local id = preset.id
+			entries[#entries + 1] = bind({
+				id = `dock-preset-{id}`,
+				label = preset.label,
+				icon = "layout",
+			}, "layout.preset", id)
+		end
+		if #named > 0 then
+			entries[#entries + 1] = { id = "dock-sep-saved" }
+			for index, name in named do
+				entries[#entries + 1] = bind({
+					id = `dock-saved-{index}`,
+					label = name,
+					icon = "pin",
+				}, "layout.applySaved", name)
+			end
+		end
+		entries[#entries + 1] = { id = "dock-sep-save" }
+		entries[#entries + 1] = bind({
+			id = "dock-save",
+			label = tr("shell.actions.save_layout_label"),
+			icon = "save",
+		}, "layout.askToSave", nil)
+		if #named > 0 then
+			local removals: { MenuEntry.Entry } = {}
+			for index, name in named do
+				removals[index] = bind({
+					id = `dock-forget-{index}`,
+					label = name,
+				}, "layout.deleteSaved", name)
+			end
+			entries[#entries + 1] = {
+				id = "dock-forget",
+				label = tr("shell.actions.delete_saved_layout"),
+				icon = "trash",
+				submenu = true,
+				items = removals,
+			}
+		end
+		entries[#entries + 1] = { id = "dock-sep-focus" }
+		entries[#entries + 1] = bind({
+			id = "dock-focus",
+			label = tr("shell.actions.focus_mode"),
+			icon = "class/eyeglasses",
+			checked = session.focused(),
+		}, "focusMode", nil)
+		return entries
+	end
+
+	function layout.tabEntries(panel: string): { MenuEntry.Entry }
+		local stack, floating = DockModel.locate(session.state.get().dock, panel)
+		if not stack then
+			return {}
+		end
+		local view = session.measured().stacks[stack]
+		local count = if view then #view.panels else 1
+		local catalog = DockModel.panel(panel)
+		local name = if catalog then catalog.label else panel
+		local entries: { MenuEntry.Entry } = {}
+		if floating then
+			entries[#entries + 1] = bind({
+				id = "dock-tab-dock",
+				label = tr("shell.labels.dock"),
+				icon = "pin",
+			}, "layout.dockWindow", stack)
+		else
+			entries[#entries + 1] = bind({
+				id = "dock-tab-float",
+				label = if count > 1 then tr("shell.messages.float_panel", { panel = name }) else tr("common.labels.float"),
+				icon = "open-external",
+			}, "layout.floatPanel", panel)
+		end
+		local sides: { MenuEntry.Entry } = {}
+		local edges: { { side: DockModel.Side, label: string } } = {
+			{ side = "left", label = tr("shell.labels.left_edge") },
+			{ side = "right", label = tr("shell.labels.right_edge") },
+			{ side = "top", label = tr("shell.labels.top_edge") },
+			{ side = "bottom", label = tr("shell.labels.bottom_edge") },
+		}
+		for _, edge in edges do
+			local side = edge.side
+			sides[#sides + 1] = bind({
+				id = `dock-tab-edge-{side}`,
+				label = edge.label,
+			}, `layout.move.{side}`, panel)
+		end
+		entries[#entries + 1] = { id = "dock-tab-move", label = tr("shell.actions.move"), submenu = true, items = sides }
+		entries[#entries + 1] = { id = "dock-tab-sep" }
+		entries[#entries + 1] = bind({
+			id = "dock-tab-close",
+			label = tr("shell.actions.close_panel", { panel = name }),
+			icon = "close",
+		}, "layout.closePanel", panel)
+		if count > 1 then
+			entries[#entries + 1] = bind({
+				id = "dock-tab-close-group",
+				label = tr("shell.actions.close_group"),
+			}, "layout.closeStack", stack)
+		end
+		entries[#entries + 1] = { id = "dock-tab-sep-layout" }
+		entries[#entries + 1] = {
+			id = "dock-tab-layouts",
+			label = tr("common.labels.layout"),
+			icon = "layout",
+			submenu = true,
+			items = layout.layoutEntries(),
+		}
+		entries[#entries + 1] = bind({
+			id = "dock-tab-reset",
+			label = tr("common.actions.reset_layout"),
+			icon = "reset",
+		}, "layout.reset", nil)
+		return entries
+	end
+
+	function layout.openTabMenu(panel: string, anchor: Instance?)
+		shell.showMenu(layout.tabEntries(panel), anchor)
+	end
+
+	function layout.openMenu(kind: string, anchor: Instance?)
+		if kind == "panels" then
+			shell.showMenu(layout.panelEntries(), anchor)
+		elseif kind == "layouts" then
+			local entries = layout.layoutEntries()
+			entries[#entries + 1] = { id = "dock-sep-reset" }
+			entries[#entries + 1] = bind({ id = "dock-reset", label = tr("common.actions.reset_layout"), icon = "reset" }, "layout.reset", nil)
+			shell.showMenu(entries, anchor)
+		end
+	end
+
+	return table.freeze(layout)
+end
+
+
+return table.freeze(LayoutMenus)

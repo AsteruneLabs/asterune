@@ -1,0 +1,617 @@
+--!strict
+
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local Model = require("./HomeState")
+local Astrux = require("@asterune/astrux")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local UI = require("@studio-internal/ui/StudioUI")
+local HomeArt = require("./HomeArt")
+local HomeCards = require("./HomeCards")
+local HomeInspector = require("./HomeInspector")
+local HomeLinks = require("./HomeLinks")
+local HomeProjectList = require("./HomeProjectList")
+local StudioWindow = require("@studio-internal/shell/Window")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local LINK_ROW = 72
+local FIRST_WIDTH = 1640
+
+export type LearnProps = {
+	read data: HomeHost.State,
+	read onHint: Model.ReportHint?,
+	read onNew: (string?) -> (),
+	read onLink: (HomeLinks.Link) -> (),
+}
+
+export type PageProps = LearnProps & {
+	read query: string,
+	read filter: Model.Filter,
+	read selected: string?,
+	read searchFocus: number,
+	read details: { read [string]: HomeHost.Details? },
+	read sizes: { read [string]: number? },
+	read onSelect: (HomeHost.RecentProject) -> (),
+	read onOpenRecent: (HomeHost.RecentProject) -> (),
+	read onPin: (HomeHost.RecentProject) -> (),
+	read onReveal: (HomeHost.RecentProject) -> (),
+	read onDuplicate: (HomeHost.RecentProject) -> (),
+	read onForget: (HomeHost.RecentProject) -> (),
+	read onCopyPath: (HomeHost.RecentProject) -> (),
+	read onRecentMenu: (HomeHost.RecentProject, Instance?) -> (),
+	read onAddMenu: (Instance?) -> (),
+	read onFilter: (string) -> (),
+	read onQuery: (string) -> (),
+	read onView: (string?, string?) -> (),
+	read onOpen: () -> (),
+	read onScan: () -> (),
+}
+
+export type Props = { key: string, props: PageProps, notice: Astrux.Element? }
+export type ProjectListProps = { key: string, props: PageProps, shown: { HomeHost.RecentProject }, layout: string }
+
+local HomePages = {}
+
+HomePages.TOP = t.space.lg + 2
+
+local CARD_LEAST = 216
+local GRID_GAP = 14
+local function gap(key: string, order: number, height: number): Astrux.Element
+	return UI.Frame({ key = key, LayoutOrder = order, Size = UDim2.new(1, 0, 0, height) })
+end
+
+local function section(key: string, name: string, order: number, title: string, children: { Astrux.Element }): Astrux.Element
+	return UI.Section({
+		key = key,
+		Name = name,
+		LayoutOrder = order,
+		title = title,
+		gap = t.space.sm,
+		children = { children },
+	})
+end
+
+local function grid(key: string, name: string, order: number, width: number, count: number, least: number, cell: (number, number) -> Astrux.Element, fill: boolean?, gapSize: number?, rowGap: number?): Astrux.Element
+	local spacing = gapSize or GRID_GAP
+	local columns = math.max(1, math.floor((width + spacing) / (least + spacing)))
+	if fill then
+		columns = math.max(1, math.min(columns, count))
+	end
+	local cellWidth = math.max(1, math.floor((width - spacing * (columns - 1)) / columns))
+	local rows: { Astrux.Element } = {
+		UI.stack({ flow = "column", gap = rowGap or spacing, align = "stretch" }),
+	}
+	for first = 1, count, columns do
+		local row: { Astrux.Element } = {
+			UI.stack({ flow = "row", gap = spacing, align = "start" }),
+		}
+		for index = first, math.min(first + columns - 1, count) do
+			row[#row + 1] = cell(index, cellWidth)
+		end
+		rows[#rows + 1] = UI.Frame({
+			key = `row-{first}`,
+			LayoutOrder = first,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = { row },
+		})
+	end
+	return UI.Frame({
+		key = key,
+		Name = name,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		FocusScope = Enum.FocusScope.Group,
+		ArrowKeys = Enum.ArrowKeys.Both,
+		children = { rows },
+	})
+end
+
+local function projectHandlers(props: PageProps, project: HomeHost.RecentProject): HomeCards.ProjectActions
+	return {
+		onOpen = function()
+			props.onSelect(project)
+		end,
+		onPin = function(_: Instance?)
+			props.onPin(project)
+		end,
+		onReveal = function(_: Instance?)
+			props.onReveal(project)
+		end,
+		onMore = function(anchor: Instance?)
+			props.onRecentMenu(project, anchor)
+		end,
+	}
+end
+
+local function projectCards(props: PageProps, key: string, name: string, order: number, list: { HomeHost.RecentProject }, width: number): Astrux.Element
+	return grid(key, name, order, width, #list, CARD_LEAST, function(index: number, cellWidth: number): Astrux.Element
+		local project = list[index]
+		return HomeCards.ProjectCard({
+			key = project.path,
+			index = index,
+			order = index,
+			project = project,
+			width = cellWidth,
+			now = props.data.now,
+			onHint = props.onHint,
+			chosen = props.selected == project.path,
+			actions = projectHandlers(props, project),
+		})
+	end)
+end
+
+local function projectRows(props: PageProps, key: string, name: string, order: number, list: { HomeHost.RecentProject }): Astrux.Element
+	local rows: { Astrux.Element } = {
+		UI.stack({ flow = "column", gap = t.space.xxs, align = "stretch" }),
+	}
+	for index, project in list do
+		rows[#rows + 1] = HomeCards.ProjectRow({
+			key = project.path,
+			index = index,
+			order = index,
+			project = project,
+			now = props.data.now,
+			homeFolder = props.data.homeFolder,
+			onHint = props.onHint,
+			chosen = props.selected == project.path,
+			actions = projectHandlers(props, project),
+		})
+	end
+	return UI.Frame({
+		key = key,
+		Name = name,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		FocusScope = Enum.FocusScope.Group,
+		ArrowKeys = Enum.ArrowKeys.Vertical,
+		children = { rows },
+	})
+end
+
+local function templates(props: LearnProps, order: number, width: number): Astrux.Element
+	local list = props.data.templates
+	return grid("templates", "HomeTemplates", order, width, #list, 200, function(index: number, cellWidth: number): Astrux.Element
+		local template = list[index]
+		return HomeCards.TemplateCard({
+			key = template.id,
+			order = index,
+			template = template,
+			width = cellWidth,
+			chosen = false,
+			summary = true,
+			onHint = props.onHint,
+			onChoose = function()
+				props.onNew(template.id)
+			end,
+		})
+	end, true)
+end
+
+local function links(props: LearnProps, key: string, order: number, width: number): Astrux.Element
+	return grid(key, `HomeLinks_{key}`, order, width, #HomeLinks, 320, function(index: number, cellWidth: number): Astrux.Element
+		local link = HomeLinks[index]
+		return UI.Frame({
+			key = link.id,
+			LayoutOrder = index,
+			Size = UDim2.fromOffset(cellWidth, LINK_ROW),
+			BackgroundColor = UI.cardColor(),
+			BackgroundTransparency = 0,
+			CornerRadius = UI.cardRadius(),
+			children = {
+				UI.cardDecor()[1],
+				UI.cardDecor()[2],
+				UI.inset({ all = t.space.xs }),
+				UI.RailItem({
+					key = "row",
+					Name = `Link_{link.id}`,
+					height = LINK_ROW - t.space.xs * 2,
+					leading = HomeCards.linkGlyph(link),
+					label = tr(link.label),
+					subtitle = tr(link.detail),
+					trailing = if link.url then "open-external" else nil,
+					onActivated = function()
+						props.onLink(link)
+					end,
+				}),
+			},
+		})
+	end)
+end
+
+local function banner(page: PageProps, order: number, width: number): Astrux.Element
+	local actions: { HomeCards.Action } = {
+		{ name = "EmptyNewProject", label = tr("home.actions.new_project"), icon = "plus", kind = "primary", run = function(_: Instance?)
+			page.onNew()
+		end },
+		{ name = "EmptyOpenProject", label = tr("home.actions.open_project"), icon = "folder", run = function(_: Instance?)
+			page.onOpen()
+		end },
+	}
+	if not StudioWindow.inPage() then
+		table.insert(actions, { name = "EmptyAddFolder", label = tr("home.actions.add_folder"), icon = "search", run = function(_: Instance?)
+			page.onScan()
+		end })
+	end
+	return UI.Frame({
+		key = "banner",
+		Name = "HomeNoProjects",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, math.clamp(math.floor(width * 0.19), 200, 280)),
+		BackgroundColor = t.color.well,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.sheet,
+		ClipsDescendants = true,
+		children = {
+			HomeArt.banner(),
+			UI.stroke({ key = "edge", color = UI.studio.cardEdge, opacity = 0.55, thickness = t.size.hairline, align = "inside" }),
+			UI.stack({ flow = "column", gap = 0, align = "start", justify = "center" }),
+			UI.inset({ x = t.space.xxl }),
+			UI.Text({
+				key = "title",
+				Name = "HomeWelcomeTitle",
+				LayoutOrder = 1,
+				Text = tr("home.empty.first_project"),
+				TextSize = t.type.display,
+				FontFace = t.font.display,
+				TextColor = t.color.text,
+				Size = UDim2.new(1, 0, 0, 36),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+			gap("gap-1", 2, t.space.xs),
+			UI.Text({
+				key = "text",
+				Name = "HomeWelcomeText",
+				LayoutOrder = 3,
+				Text = tr("home.empty.first_project_text"),
+				TextSize = t.type.body,
+				TextColor = t.color.textSoft,
+				Size = UDim2.new(1, 0, 0, 20),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+			gap("gap-2", 4, t.space.xl),
+			HomeCards.actions({
+				key = "actions",
+				order = 5,
+				height = 32,
+				onHint = page.onHint,
+				actions = actions,
+			}),
+		},
+	})
+end
+
+local FILTERS = {
+	{ id = "all", label = UI.mark("home.labels.filter_all") },
+	{ id = "pinned", label = UI.mark("home.labels.pinned") },
+	{ id = "missing", label = UI.mark("home.labels.missing") },
+}
+
+local ProjectsList = Astrux.component<<ProjectListProps>>("HomePages.ProjectsList", function(self)
+	local ref = Astrux.ref<<GuiObject>>()
+	local sizeOfRef = Measure.size(self, ref)
+
+	return function(props: ProjectListProps)
+		local page = props.props
+		local measured = sizeOfRef()
+		local shown: { HomeHost.RecentProject } = props.shown
+		local first = #(page.data.recent or {}) == 0
+		local right = if first then t.space.xxl else t.space.lg
+		local width = if measured.X > 0 then measured.X - t.space.xxl - right else 640
+		if first then
+			width = math.min(width, FIRST_WIDTH)
+		end
+		local body: Astrux.Element
+		if first then
+			body = UI.Frame({
+				key = "first",
+				Name = "HomeFirstStart",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.limit({ maxWidth = FIRST_WIDTH }),
+					UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+					banner(page, 1, width),
+					gap("gap", 2, t.space.xl),
+					section("templates", "HomeTemplatesSection", 3, tr("home.labels.start_from_template"), {
+						templates(page, 1, width),
+					}),
+				},
+			})
+		elseif #shown == 0 then
+			body = UI.Frame({
+				key = "none", Size = UDim2.new(1, 0, 0, 260),
+				children = {
+					UI.emptyState({
+						icon = "search",
+						badge = "close",
+						title = tr("home.empty.no_matches"),
+						text = if (page.query or "") ~= ""
+							then tr("home.empty.no_matches_text", { query = page.query })
+							else tr("home.empty.no_filter_matches"),
+					}, { key = "state", Name = "ProjectsNoMatches" }),
+				},
+			})
+		elseif props.layout == "list" then
+			body = projectRows(page, "list", "ProjectsList", 1, shown)
+		else
+			body = projectCards(page, "list", "ProjectsList", 1, shown, width)
+		end
+		return UI.Frame({
+			Name = "ProjectsBody",
+			LayoutOrder = 2,
+			Grow = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			[Astrux.Ref] = ref,
+			children = {
+				UI.ScrollArea({
+					key = `scroll-{props.layout}-{page.filter}`,
+					Name = "ProjectsScroll",
+					Size = UDim2.fromScale(1, 1),
+					ground = t.color.surface,
+					children = {
+						UI.Frame({
+							key = "content",
+							Size = UDim2.new(1, 0, 0, 0),
+							AutomaticSize = Enum.AutomaticSize.Y,
+							children = {
+								UI.stack({ flow = "column", align = "stretch" }),
+								UI.inset({ left = t.space.xxl, right = right, top = t.space.xs, bottom = t.space.xl }),
+								body,
+							},
+						}),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+HomePages.ProjectsPage = Astrux.view<<Props>>("HomePages.ProjectsPage", function(given: Props)
+	local props = given.props
+	local data = props.data
+	local list = HomeProjectList.present(data, props.query, props.filter)
+	local layout, sort, filter = list.layout, list.sort, list.filter
+	local counts, shown = list.counts, list.shown
+	local chosen: HomeHost.RecentProject? = nil
+	for _, project in data.recent do
+		if project.path == props.selected then
+			chosen = project
+			break
+		end
+	end
+
+	local filterItems: { { id: string, name: string, label: string } } = {}
+	for _, entry in FILTERS do
+		if entry.id == "all" or counts[entry.id] > 0 then
+			filterItems[#filterItems + 1] = {
+				id = entry.id,
+				name = `ProjectsFilter_{entry.id}`,
+				label = `{tr(entry.label)}  {UI.I18n.number(counts[entry.id])}`,
+			}
+		end
+	end
+
+	local bar = UI.Frame({
+		key = "bar",
+		Name = "ProjectsToolbar",
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, t.size.md),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.Segmented({
+				key = "filter",
+				Name = "ProjectsFilter",
+				LayoutOrder = 1,
+				value = filter,
+				items = filterItems,
+				onChange = props.onFilter,
+			}),
+			SearchInput.SearchField({
+				key = `search-{props.searchFocus or 0}`,
+				Name = "ProjectsSearch",
+				LayoutOrder = 3,
+				Grow = 1,
+				boxName = "ProjectsSearchBox",
+				placeholder = tr("home.actions.search_projects"),
+				value = props.query or "",
+				delay = 0.05,
+				autoFocus = (props.searchFocus or 0) > 0,
+				Size = UDim2.new(0, 0, 0, t.size.md),
+				count = if list.searching then #shown else nil,
+				onChange = props.onQuery,
+				onSubmit = props.onQuery,
+			}),
+			UI.Select({
+				key = "sort",
+				Name = "ProjectsSort",
+				LayoutOrder = 4,
+				width = 124,
+				Size = UDim2.fromOffset(124, t.size.md),
+				value = sort,
+				items = {
+					{ id = "recent", label = tr("home.labels.sort_recent") },
+					{ id = "name", label = tr("home.labels.sort_name") },
+					{ id = "location", label = tr("home.labels.sort_location") },
+				},
+				onChange = function(id: string)
+					props.onView(nil, id)
+				end,
+			}),
+			UI.Segmented({
+				key = "layout",
+				Name = "ProjectsLayout",
+				LayoutOrder = 5,
+				value = layout,
+				onHint = props.onHint,
+				items = {
+					{ id = "grid", name = "Tab_grid", icon = "grid", hint = { label = tr("home.labels.view_grid") } },
+					{ id = "list", name = "Tab_list", icon = "class/list", hint = { label = tr("home.labels.view_list") } },
+				},
+				onChange = function(id: string)
+					props.onView(id, nil)
+				end,
+			}),
+		},
+	})
+
+	local actions = HomeCards.actions({
+		key = "actions",
+		Name = "ProjectsActions",
+		order = 4,
+		height = 30,
+		onHint = props.onHint,
+		actions = {
+			{
+				name = "ProjectsAdd",
+				label = tr("home.actions.add"),
+				icon = "import",
+				kind = "secondary",
+				hint = { label = tr("home.actions.add_hint") },
+				run = function(anchor: Instance?)
+					props.onAddMenu(anchor)
+				end,
+			},
+		},
+	})
+
+	local first = #data.recent == 0
+	local main = UI.Frame({
+		key = "main",
+		Name = "ProjectsMain",
+		LayoutOrder = 1,
+		Grow = 1,
+		Size = UDim2.new(0, 0, 1, 0),
+		children = {
+			UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+			UI.Frame({
+				key = "head",
+				LayoutOrder = 1,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.stack({ flow = "column", gap = t.space.md, align = "stretch" }),
+					UI.inset({
+						left = t.space.xxl,
+						right = if first then t.space.xxl else t.space.lg,
+						top = HomePages.TOP,
+						bottom = t.space.lg,
+					}),
+					HomeCards.PageHeader({
+						key = "header",
+						order = 1,
+						title = tr("home.pages.projects"),
+						trailing = if first then nil else actions,
+					}),
+					given.notice,
+					if first then nil else bar,
+				},
+			}),
+			ProjectsList({
+				key = "list",
+				props = props,
+				shown = shown,
+				layout = layout,
+			}),
+		},
+	})
+
+	local side = UI.Frame({
+		key = "side",
+		Name = "ProjectsSide",
+		LayoutOrder = 3,
+		Size = UDim2.new(0, HomeInspector.WIDTH, 1, 0),
+		children = {
+			UI.inset({ top = HomePages.TOP, bottom = t.space.xs }),
+			HomeInspector.Inspector({
+				key = `inspector-{if chosen then chosen.path else ""}`,
+				order = 1,
+				project = chosen,
+				details = if chosen then props.details[chosen.path] else nil,
+				size = if chosen then props.sizes[chosen.path] else nil,
+				now = data.now,
+				homeFolder = data.homeFolder,
+				onHint = props.onHint,
+				onOpen = function()
+					if chosen then
+					props.onOpenRecent(chosen)
+				end
+				end,
+				onReveal = function()
+					if chosen then
+					props.onReveal(chosen)
+				end
+				end,
+				onDuplicate = function()
+					if chosen then
+					props.onDuplicate(chosen)
+				end
+				end,
+				onCopyPath = function()
+					if chosen then
+					props.onCopyPath(chosen)
+				end
+				end,
+				onForget = function()
+					if chosen then
+					props.onForget(chosen)
+				end
+				end,
+				onMore = function(anchor: Instance?)
+					if chosen then
+					props.onRecentMenu(chosen, anchor)
+				end
+				end,
+			}),
+		},
+	})
+
+	if first then
+		return UI.Frame({
+			Name = "ProjectsPage",
+			Size = UDim2.fromScale(1, 1),
+			children = {
+				UI.stack({ flow = "row", gap = 0, align = "stretch" }),
+				main,
+			},
+		})
+	end
+	return UI.Frame({
+		Name = "ProjectsPage",
+		Size = UDim2.fromScale(1, 1),
+		children = {
+			UI.stack({ flow = "row", gap = 0, align = "stretch" }),
+			main,
+			UI.Frame({
+				key = "seam",
+				Name = "ProjectsSeam",
+				LayoutOrder = 2,
+				Size = UDim2.new(0, t.size.hairline, 1, 0),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0.25,
+			}),
+			side,
+		},
+	})
+end)
+
+
+function HomePages.Learn(props: LearnProps, width: number): { Astrux.Element }
+	return {
+		HomeCards.PageHeader({
+			key = "header",
+			order = 1,
+			title = tr("home.pages.learn"),
+		}),
+		gap("gap-1", 2, t.space.lg),
+		section("help", "LearnHelp", 7, tr("home.labels.help_community"), {
+			links(props, "all", 1, width),
+		}),
+	}
+end
+
+return table.freeze(HomePages)

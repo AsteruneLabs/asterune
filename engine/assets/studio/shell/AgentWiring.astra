@@ -1,0 +1,270 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Subject = require("./Subject")
+local Commands = require("./Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Focus = require("@studio-internal/features/focus/Focus")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local Open = require("@studio-internal/features/open/Open")
+local Lineage = require("@studio-internal/features/lineage/Lineage")
+local PropertyModel = require("@studio-internal/features/properties/PropertyModel")
+local PropertyRows = require("@studio-internal/features/properties/PropertyRows")
+
+local AgentWiring = {}
+local Result = Runtime.Result
+local mark = I18n.mark
+
+export type Parts = {
+	read commands: Commands.Registry,
+	read agents: AgentsHost.Client,
+	read documentHost: DocumentHost.Client,
+	read focus: Focus.Service,
+	read inspector: Inspector.Service,
+	read open: Open.Service,
+	read lineage: Lineage.Service,
+}
+
+type Report = { read request: number?, read subject: string? }
+type Act = {
+	read subject: string,
+	read verb: "focus" | "open" | "set" | "press" | "action",
+	read name: string?,
+	read value: unknown,
+}
+
+local function decodeReport(value: unknown): Runtime.Result<Report, Runtime.Unit>
+	if type(value) ~= "table" then
+		return Result.ok({})
+	end
+	local request: unknown, subject: unknown = value.request, value.subject
+	return Result.ok({
+		request = if type(request) == "number" then request else nil,
+		subject = if type(subject) == "string" then subject else nil,
+	})
+end
+
+local REASONS = {
+	noOpener = mark("inspector.reasons.no_opener"),
+	needsName = mark("inspector.reasons.needs_name"),
+	noAction = mark("inspector.reasons.no_action"),
+	noRow = mark("inspector.reasons.no_row"),
+	noButton = mark("inspector.reasons.no_button"),
+	readOnly = mark("inspector.reasons.read_only"),
+}
+
+local VERBS: { [string]: "focus" | "open" | "set" | "press" | "action" } =
+	{ focus = "focus", open = "open", set = "set", press = "press", action = "action" }
+
+local function decodeAct(value: unknown): Runtime.Result<Act, Runtime.Unit>
+	if type(value) ~= "table" then
+		return Result.err(Result.unit)
+	end
+	local subject: unknown, verb: unknown, name: unknown = value.subject, value.verb, value.name
+	local known = if type(verb) == "string" then VERBS[verb] else nil
+	if type(subject) ~= "string" or not known then
+		return Result.err(Result.unit)
+	end
+	return Result.ok({
+		subject = subject,
+		verb = known,
+		name = if type(name) == "string" then name else nil,
+		value = value.value,
+	})
+end
+
+function AgentWiring.show(value: unknown): string
+	if value == nil then
+		return ""
+	elseif type(value) == "number" then
+		return if value % 1 == 0 then string.format("%d", value) else string.format("%.4g", value)
+	elseif type(value) == "boolean" or type(value) == "string" then
+		return tostring(value)
+	elseif type(value) == "table" then
+		local parts: { string } = {}
+		for index, item in ipairs(value) do
+			parts[index] = AgentWiring.show(item)
+		end
+		if #parts > 0 then
+			return `[{table.concat(parts, ", ")}]`
+		end
+		local keys: { string } = {}
+		for key in value do
+			if type(key) == "string" then
+				table.insert(keys, key)
+			end
+		end
+		table.sort(keys)
+		for _, key in keys do
+			table.insert(parts, `{key}: {AgentWiring.show(value[key])}`)
+		end
+		return `\{{table.concat(parts, ", ")}\}`
+	end
+	return tostring(value)
+end
+
+function AgentWiring.cards(groups: { PropertyModel.Group }): { AgentsHost.InspectedCard }
+	local cards: { AgentsHost.InspectedCard } = {}
+	for _, group in groups do
+		local rows: { AgentsHost.InspectedRow } = {}
+		for _, property in group.properties do
+			local action = property.action
+			table.insert(rows, {
+				name = property.name,
+				label = PropertyRows.labelOf(property),
+				value = AgentWiring.show(property.value),
+				kind = property.kind,
+				readOnly = property.readOnly == true,
+				action = if action then action.id else nil,
+			})
+		end
+		table.insert(cards, { name = group.name, label = group.label or group.name, rows = rows })
+	end
+	return cards
+end
+
+local function links(list: { { read subject: string } }): { string }
+	local out: { string } = {}
+	for _, link in list do
+		table.insert(out, link.subject)
+	end
+	return out
+end
+
+function AgentWiring.connect(parts: Parts, scope: Runtime.Scope)
+	local inspector, host = parts.inspector, parts.documentHost
+
+	local function model(subject: string): (Inspector.Page?, { PropertyModel.Group }, string?, string?)
+		local page = inspector.page(subject)
+		local groups: { PropertyModel.Group } = if page then PropertyModel.groups(page.groups or {}) else {}
+		local title, kind = if page then page.title else nil, if page then page.kind else nil
+		local id = Subject.instanceId(subject)
+		if not page and id and Subject.kind(subject) == "instance" then
+			local answer = host.propertiesOf(id)
+			local shown = if answer.ok then answer.value else nil
+			if shown then
+				groups, title, kind = PropertyModel.groups(shown.groups), shown.name, shown.class
+			end
+		end
+		if not (page and (page.body or page.facets == false)) then
+			groups = PropertyModel.withFacets(groups, PropertyModel.groups(inspector.facets(subject)))
+		end
+		return page, groups, title, kind
+	end
+
+	local function report(request: Report)
+		local subject = request.subject or inspector.view(Inspector.MAIN).subjects[1] or Subject.SCENE
+		local page, groups, title, kind = model(subject)
+		local actions: { AgentsHost.InspectedAction } = {}
+		for _, action in inspector.actions(subject, page) do
+			table.insert(actions, { key = action.key, label = action.label })
+		end
+		local info = parts.lineage.of(subject)
+		local madeBy = if info then info.madeBy else nil
+		local _ = parts.agents.inspected(
+			request.request,
+			subject,
+			title ~= nil,
+			title or "",
+			kind or "",
+			if page then page.detail else nil,
+			page ~= nil and page.body ~= nil,
+			AgentWiring.cards(groups),
+			actions,
+			parts.lineage.freshness(subject),
+			if info then links(info.madeFrom) else {},
+			if info then links(info.usedBy) else {},
+			if madeBy then madeBy.subject else nil
+		)
+	end
+
+	type Plan = { run: (() -> ())?, refused: string? }
+
+	local function plan(request: Act): Plan
+		local subject = request.subject
+		if request.verb == "focus" then
+			return { run = function() parts.focus.set({ subject }, "Agent") end }
+		elseif request.verb == "open" then
+			if #parts.open.openers(subject) == 0 then
+				return { refused = REASONS.noOpener }
+			end
+			return { run = function() parts.open.open(subject) end }
+		end
+		local name = request.name
+		if not name then
+			return { refused = REASONS.needsName }
+		end
+		if request.verb == "action" then
+			for _, action in inspector.actions(subject, inspector.page(subject)) do
+				if action.key == name then
+					return { run = action.run }
+				end
+			end
+			return { refused = REASONS.noAction }
+		end
+		local page, groups = model(subject)
+		local row = PropertyModel.findRow(groups, name)
+		if not row then
+			return { refused = REASONS.noRow }
+		end
+		local id = Subject.instanceId(subject)
+		local byId = id ~= nil and Subject.kind(subject) == "instance" and page == nil
+		if request.verb == "press" then
+			local action = row.action
+			if not action then
+				return { refused = REASONS.noButton }
+			end
+			local onAction = if page then page.onAction else nil
+			return { run = function()
+				if not inspector.facetAction(subject, name, action.id) and onAction then
+					onAction(name, action.id)
+				end
+			end }
+		end
+		if row.readOnly then
+			return { refused = REASONS.readOnly }
+		end
+		local value = request.value
+		local onChange = if page then page.onChange else nil
+		return { run = function()
+			if inspector.facetChange(subject, name, value) then
+				return
+			elseif onChange then
+				onChange(name, value)
+			elseif byId and id then
+				local _ = host.command({ command = "setProperty", id = id, name = name, value = value })
+			end
+		end }
+	end
+
+	parts.commands.register(scope, {
+		id = "inspector.report",
+		title = mark("inspector.actions.report"),
+		icon = "sliders",
+		available = function(): Commands.Availability return Commands.ready end,
+		run = function(ctx: Commands.Context<Report>)
+			report(ctx.target)
+		end,
+	}, decodeReport)
+	parts.commands.register(scope, {
+		id = "inspector.act",
+		title = mark("inspector.actions.act"),
+		icon = "sliders",
+		available = function(ctx: Commands.Context<Act>): Commands.Availability
+			local planned = plan(ctx.target)
+			local refused = planned.refused
+			return if refused then Commands.blocked(refused) else Commands.ready
+		end,
+		run = function(ctx: Commands.Context<Act>)
+			local planned = plan(ctx.target)
+			local run = planned.run
+			if run then
+				run()
+			end
+		end,
+	}, decodeAct)
+end
+
+return table.freeze(AgentWiring)

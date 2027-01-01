@@ -1,0 +1,293 @@
+--!strict
+
+local DocumentState = require("@studio-internal/shell/DocumentState")
+local SelectionPresentation = require("@studio-internal/shell/SelectionPresentation")
+local Astrux = require("@asterune/astrux")
+local Properties = require("./Properties")
+local PropertiesPanel = require("./PropertiesPanel")
+local PropertyModel = require("./PropertyModel")
+local PropertyRows = require("./PropertyRows")
+local PropertiesHeader = require("./PropertiesHeader")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local Focus = require("@studio-internal/features/focus/Focus")
+local InspectorBar = require("@studio-internal/features/inspector/InspectorBar")
+local Subject = require("@studio-internal/shell/Subject")
+local Lineage = require("@studio-internal/features/lineage/Lineage")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+
+local PropertiesProps = {}
+
+
+export type Shell = {
+	read document: DocumentState.Slice,
+	read selectionView: SelectionPresentation.Reader,
+	read properties: Properties.Service,
+	read inspector: Inspector.Service,
+	read focus: Focus.Service,
+	read openMenu: (subject: string, at: Vector2?) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+	read modes: {
+		read section: () -> PropertiesPanel.Block?,
+		read cards: () -> unknown,
+		read change: (name: string, value: unknown) -> boolean,
+		read action: (name: string, action: string) -> boolean,
+	},
+	read plugins: PropertyRows.Plugins,
+	read pluginsRevision: () -> number,
+	read openScene: (string) -> (),
+	read lineage: { read of: (string) -> Lineage.Info?, read isStale: (string) -> boolean },
+}
+
+function PropertiesProps.create(shell: Shell): { read build: (section: string?) -> PropertiesPanel.IslandProps }
+	local properties = shell.properties
+	local modes = shell.modes
+
+	local actions = {
+		onAttributeChange = properties.changeAttribute,
+		onAttributeRemove = properties.removeAttribute,
+		onAttributeAdd = properties.openAddAttribute,
+		onComponentMenu = properties.openComponentMenu,
+		onComponentEnabled = properties.setComponentEnabled,
+		onFix = properties.applyFix,
+		onMakeIt = properties.makeIt,
+		onSection = properties.setSection,
+		onPickColour = properties.pickColour,
+		onPickMaterial = properties.pickMaterial,
+		onDropMaterial = properties.dropMaterial,
+		onAddComponent = properties.addComponent,
+		onShowAll = properties.showAll,
+		onPickReference = properties.pickReference,
+		onArmPick = properties.armPick,
+		onUsedBy = properties.openUsedBy,
+		onAttributePickReference = properties.pickAttributeReference,
+		onAttributeArmPick = properties.armAttributePick,
+		onGoTo = properties.goTo,
+		onGoToInstance = properties.goToInstance,
+		onEditSource = properties.editSource,
+		onSuggest = properties.suggest,
+		onOpenScene = shell.openScene,
+	}
+
+	local inspector = shell.inspector
+	local focus = shell.focus
+	local onBack = function() focus.back() end
+	local onForward = function() focus.forward() end
+	local lockOf: { [string]: () -> () } = {}
+	local function lockFor(panel: string): () -> ()
+		local made = lockOf[panel]
+		if not made then
+			made = function()
+				inspector.toggleLock(panel)
+			end
+			lockOf[panel] = made
+		end
+		return made
+	end
+
+	local function shownSubject(panel: string): (string?, Inspector.Page?)
+		local page = inspector.view(panel).page
+		if page then
+			return page.subject, page
+		end
+		local id = shell.selectionView.selected()[1]
+		return if id then Subject.instance(id) else nil, nil
+	end
+	local function routedAction(panel: string, name: string, action: string)
+		if modes.action(name, action) then
+			return
+		end
+		local subject, page = shownSubject(panel)
+		if subject and inspector.facetAction(subject, name, action) then
+			return
+		end
+		if page then
+			if page.onAction then
+				page.onAction(name, action)
+			end
+		else
+			properties.action(name, action)
+		end
+	end
+	local function routedChange(panel: string, name: string, value: unknown)
+		if modes.change(name, value) then
+			return
+		end
+		local subject, page = shownSubject(panel)
+		if subject and inspector.facetChange(subject, name, value) then
+			return
+		end
+		if page then
+			if page.onChange then
+				page.onChange(name, value)
+			end
+		else
+			properties.change(name, value)
+		end
+	end
+	local function pointedAt(entry: PropertyModel.Property): string?
+		local target = entry.target
+		local value = entry.value
+		if target and target.id then
+			return Subject.instance(target.id)
+		elseif type(value) == "string" and Subject.parse(value) then
+			return value
+		elseif target and target.contentId and Subject.parse(target.contentId) then
+			return target.contentId
+		end
+		return nil
+	end
+	local function follow(entry: PropertyModel.Property)
+		local subject = pointedAt(entry)
+		if subject then
+			inspector.follow(subject)
+		else
+			properties.goTo(entry)
+		end
+	end
+	local function pointAt(entry: PropertyModel.Property?)
+		focus.hover(if entry then pointedAt(entry) else nil)
+	end
+
+	local function subjectMenu(entry: PropertyModel.Property, at: Vector2)
+		local subject = pointedAt(entry)
+		if subject then
+			shell.openMenu(subject, at)
+		end
+	end
+
+	type Routes = {
+		onAction: (string, string) -> (),
+		onChange: (string, unknown) -> (),
+	}
+	local routesOf: { [string]: Routes } = {}
+	local function routesFor(panel: string): Routes
+		local made = routesOf[panel]
+		if not made then
+			made = {
+				onAction = function(name: string, action: string)
+					routedAction(panel, name, action)
+				end,
+				onChange = function(name: string, value: unknown)
+					routedChange(panel, name, value)
+				end,
+			}
+			routesOf[panel] = made
+		end
+		return made
+	end
+
+	local function bar(panel: string, view: Inspector.View): InspectorBar.Props
+		local away = view.away
+		return {
+			trail = view.trail,
+			canBack = view.canBack,
+			canForward = view.canForward,
+			locked = view.locked,
+			away = if away then math.max(1, #away) else nil,
+			onBack = onBack,
+			onForward = onForward,
+			onCrumb = inspector.follow,
+			onLock = lockFor(panel),
+			onHoverCrumb = focus.hover,
+		}
+	end
+
+	local function build(section: string?): PropertiesPanel.IslandProps
+		local interaction = properties.state.get()
+		local armed = interaction.referencePick
+		local picked = if armed and armed.owner == shell.selectionView.selected()[1] then armed.name else nil
+		local panel = section or Inspector.MAIN
+		local view = inspector.view(panel)
+		local page = if view then view.page else nil
+		if page then
+			picked = nil
+		end
+		local props = table.clone(actions)
+		local document = shell.document.reader.get()
+		local selected = if page then nil else shell.selectionView.selected()[1]
+		local facetSubject = if page then (if page.groups and not page.body and page.facets ~= false then page.subject else nil)
+			elseif selected and view and #shell.selectionView.selected() == 1 then Subject.instance(selected)
+			else nil
+		local facets = if facetSubject then PropertyModel.groups(inspector.facets(facetSubject)) else nil
+		local groups = if page then PropertyModel.groups(page.groups or {}) else document.properties
+		if groups then
+			groups = PropertyModel.withFacets(groups, facets)
+		end
+		props.groups = groups
+		props.facets = facets
+		props.attributes = if page then {} else interaction.attributes
+		props.count = if page then 1 else #shell.selectionView.selected()
+		props.section = "Properties"
+		local leads = panel == Inspector.MAIN and not (page and page.body)
+		props.mode = if leads then modes.section() else nil
+		local modeCards = if leads then modes.cards() else nil
+		props.modeGroups = if modeCards then PropertyModel.groups(modeCards) else nil
+		props.seek = if panel == Inspector.MAIN then inspector.sought() else nil
+		props.card = if page then nil else document.card
+		props.linked = if page then nil else document.linked
+		props.shared = if page then false else document.shared
+		props.plugins = shell.plugins
+		props.pluginsRevision = shell.pluginsRevision()
+		props.selected = selected
+		props.picking = picked
+		props.usedBy = if page then nil else #properties.usedBy()
+		props.attributePicking = if picked and string.sub(picked, 1, 1) == "@"
+			then string.sub(picked, 2)
+			else nil
+		local shownSubjectNow = if page then page.subject elseif selected and #shell.selectionView.selected() == 1
+			then Subject.instance(selected)
+			else nil
+		local tools = if shownSubjectNow then inspector.actions(shownSubjectNow, page) else {}
+		props.onTools = if #tools > 0
+			then function(anchor: Instance?)
+				local entries: { MenuEntry.Entry } = {}
+				for _, tool in tools do
+					table.insert(entries, { id = tool.key, label = tool.label, icon = tool.icon, run = tool.run })
+				end
+				shell.showMenu(entries, anchor)
+			end
+			else nil
+		props.stale = if shownSubjectNow then shell.lineage.isStale(shownSubjectNow) else nil
+		local lineage = if shownSubjectNow then shell.lineage.of(shownSubjectNow) else nil
+		local made = if lineage then lineage.madeBy else nil
+		props.madeBy = if made then {
+			label = made.label,
+			relation = made.relation,
+			onEdit = function()
+				inspector.follow(made.subject)
+			end,
+		} else nil
+		local routes = routesFor(panel)
+		props.onAction = routes.onAction
+		props.onChange = routes.onChange
+		props.onGoTo = follow
+		props.onSubjectMenu = subjectMenu
+		props.onPointAt = pointAt
+		props.bar = if view then bar(panel, view) else nil
+		props.page = if page then {
+			title = page.title,
+			kind = page.kind,
+			icon = page.icon,
+			tint = page.tint,
+			picture = page.picture,
+			badge = page.badge,
+			detail = page.detail,
+			body = page.body,
+			lead = page.lead,
+			tail = page.tail,
+			onRename = page.onRename,
+		} else nil
+		if page then
+			props.subjectIcon = page.icon
+			props.subjectTint = page.tint
+			props.onAddComponent = nil
+			props.onAttributeAdd = nil
+			props.onMakeIt = nil
+		end
+		return { controller = properties.island, panel = props }
+	end
+
+	return { build = build }
+end
+
+return table.freeze(PropertiesProps)

@@ -1,0 +1,260 @@
+--!strict
+
+local Tools = require("@studio-internal/catalogs/TerrainTools")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local Commands = require("@studio-internal/shell/Commands")
+local Types = require("./TerrainTypes")
+local State = require("./TerrainState")
+local Pointer = require("./TerrainPointer")
+local Preferences = require("./TerrainPreferences")
+local Notice = require("./TerrainNotice")
+local Picker = require("./TerrainPicker")
+local Water = require("./TerrainWater")
+local tr = StudioUI.tr
+
+local TerrainBrushing = {}
+
+export type Brushing = {
+	read armed: () -> boolean,
+	read setArmed: (boolean) -> (),
+	read wantsArm: () -> boolean,
+	read putDown: () -> (),
+	read arm: (id: string) -> (),
+	read engage: (mode: Types.Mode) -> (),
+	read setBrush: (field: string, value: unknown) -> (),
+	read setFoliage: (field: string, value: unknown) -> (),
+	read togglePicking: () -> (),
+	read openMaterials: (anchor: Instance?, which: string) -> (),
+	read onKey: (event: Types.KeyEvent) -> boolean,
+	read entry: (name: string) -> TerrainHost.PaletteEntry?,
+}
+
+function TerrainBrushing.create(
+	state: State.Slice,
+	context: Types.Context,
+	commands: Commands.Registry,
+	pointer: () -> Pointer.Editor,
+	water: () -> Water.Water
+): Brushing
+	local model = state.draft
+	local shell, host = context.shell, context.host
+	local armed = false
+
+	local function palette(): { TerrainHost.PaletteEntry }
+		local info = model.info
+		return if info then info.palette or {} else {}
+	end
+
+	local function setArmed(next: boolean)
+		model.armed = next
+		if armed == next then
+			return
+		end
+		armed = next
+		local held = host.arm(next)
+		if not held.ok then
+			context.notice(Notice.failure(held.error))
+		end
+		if not next then
+			model.picking = false
+			model.pasting = false
+			pointer().stop()
+		end
+		context.overlays()
+		context.redraw()
+	end
+
+	local function wantsArm(): boolean
+		return model.engaged
+			and context.onTab()
+			and shell.currentTab() == "workspace"
+			and not (model.info and model.info.locked)
+	end
+
+	local function putDown()
+		model.engaged = false
+		model.picking = false
+		model.mode = "Sculpt"
+		if armed then
+			setArmed(false)
+		else
+			context.redraw()
+		end
+	end
+
+	local function letGoOfSelection()
+		if #shell.selected() > 0 then
+			shell.clearSelection()
+		end
+	end
+
+	local function arm(id: string)
+		letGoOfSelection()
+		state.selectTool(id)
+		pointer().reset()
+		context.persist()
+		setArmed(wantsArm())
+		context.overlays()
+		context.redraw()
+	end
+
+	local function setBrush(field: string, value: unknown)
+		if not Preferences.writeBrush(model.brush, field, value) then
+			return
+		end
+		if field == "lockPlane" and value == false then
+			pointer().unlockPlane()
+		end
+		context.persist()
+		pointer().refreshBrush()
+		context.redraw()
+	end
+
+	local function setFoliage(field: string, value: unknown)
+		if not Preferences.writeFoliage(model.foliage, field, value) then
+			return
+		end
+		context.persist()
+		pointer().refreshBrush()
+		context.redraw()
+	end
+
+	return table.freeze({
+		armed = function(): boolean return armed end,
+		setArmed = setArmed,
+		wantsArm = wantsArm,
+		putDown = putDown,
+		arm = arm,
+		engage = function(mode: Types.Mode)
+			letGoOfSelection()
+			model.mode = mode
+			model.engaged = true
+			model.picking = false
+			model.notice = nil
+			pointer().hideBrush()
+			setArmed(wantsArm())
+			context.overlays()
+			context.redraw()
+		end,
+		setBrush = setBrush,
+		setFoliage = setFoliage,
+		togglePicking = function()
+			model.picking = not model.picking
+			if model.picking then
+				if not model.engaged or model.mode ~= "Sculpt" then
+					commands.run("terrain.arm", "ribbon", model.tool)
+				end
+				model.picking = true
+				local from = pointer().materialSlot() == "from"
+				context.notice(Notice.text(function()
+					return if from then tr("terrain.messages.click_terrain_sample_material_replace")
+						else tr("terrain.messages.click_terrain_sample_material")
+				end))
+			else
+				context.notice(nil)
+			end
+			context.redraw()
+		end,
+		openMaterials = function(anchor: Instance?, which: string)
+			if not anchor then
+				return
+			end
+			local tool = Tools.tool(model.tool)
+			local region = model.mode == "Region"
+			local chosen = if which == "from" then model.brush.from else model.brush.material
+			local entries = palette()
+			StudioUI.openPopover(shell.layer, {
+				anchor = anchor,
+				size = Picker.size(#entries),
+				placement = "below",
+				gap = 2,
+				instant = true,
+				render = function()
+					return Picker.Picker({
+						entries = entries,
+						chosen = chosen,
+						title = if which == "from" then tr("common.actions.replace") else if region then tr("terrain.labels.fill_label") else tr("common.labels.material"),
+						detail = if which == "from"
+							then tr("terrain.labels.source_material")
+							elseif region then tr("terrain.messages.target_material_fill_replace")
+							else tr("terrain.messages.tool_material", { tool = tool.label }),
+						onPick = function(name: string)
+							StudioUI.closePopover(shell.layer)
+							setBrush(which, name)
+						end,
+					})
+				end,
+			})
+		end,
+		onKey = function(event: Types.KeyEvent): boolean
+			if not armed or event.pressed ~= true or event.consumed == true then
+				return false
+			end
+			local key: string = event.key or ""
+			if model.mode == "Water" then
+				if key == "Enter" or key == "NumpadEnter" then
+					water().finish()
+					return true
+				elseif key == "Backspace" then
+					return water().back()
+				elseif key == "Escape" and water().cancel() then
+					return true
+				elseif key == "BracketLeft" or key == "BracketRight" then
+					water().widen(key == "BracketRight")
+					return true
+				end
+			elseif key == "BracketLeft" or key == "BracketRight" then
+				local grow = key == "BracketRight"
+				if event.shift then
+					local step = if grow then 0.1 else -0.1
+					setBrush("strength", math.clamp(model.brush.strength + step, 0.01, 1))
+				elseif Tools.tool(model.tool).foliage then
+					local size = model.foliage.size
+					local step = if size < 16 then 1 elseif size < 64 then 4 else 16
+					setFoliage("size", if grow then size + step else size - step)
+				else
+					local size = model.brush.size
+					local step = if size < 2 then 0.25 elseif size < 8 then 0.5 else 2
+					setBrush("size", if grow then size + step else size - step)
+				end
+				return true
+			end
+			if not event.ctrl and not event.alt then
+				for _, tool in Tools.BRUSHES do
+					if key == `Digit{tool.key}` then
+						commands.run("terrain.arm", "ribbon", tool.id)
+						return true
+					end
+				end
+			end
+			if key == "Escape" and model.picking then
+				model.picking = false
+				context.notice(nil)
+				return true
+			end
+			if key == "Escape" and model.mode == "Region" and (model.pasting or model.region) then
+				model.pasting = false
+				state.setRegion(nil, nil, nil)
+				context.overlays()
+				context.redraw()
+				return true
+			end
+			if key == "Escape" and not pointer().editing() then
+				putDown()
+				return true
+			end
+			return false
+		end,
+		entry = function(name: string): TerrainHost.PaletteEntry?
+			for _, entry in palette() do
+				if entry.name == name then
+					return entry
+				end
+			end
+			return nil
+		end,
+	})
+end
+
+return table.freeze(TerrainBrushing)

@@ -1,0 +1,82 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local Problems = require("@studio-internal/features/console/Problems")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+
+local registry = Commands.registry()
+local scope = Runtime.Scope.new()
+local coordinator = Invalidate.coordinator()
+local navigated = 0
+local applied = 0
+local notices: { Notice.Notice } = {}
+local failedFix = true
+local diagnostic: LanguageHost.Problem = {
+	line = 4, column = 2, endLine = 4, endColumn = 6, severity = "warning", code = "Fix",
+	text = "A warning", fixes = { { id = "apply", label = "Apply" } },
+}
+local report: LanguageHost.Problems = {
+	errors = 0, warnings = 1, infos = 0, scripts = {
+		{ id = 9, script = "Module", class = "ModuleScript", path = "Module",
+			errors = 0, warnings = 1, infos = 0, problems = { diagnostic } },
+	},
+}
+
+local requires: Problems.Requires = {
+	host = {
+		problems = function(): Runtime.Result<LanguageHost.Problems, LanguageHost.Failure>
+			return Runtime.Result.ok(report)
+		end,
+		fixProblem = function(id: number, fix: string): Runtime.Result<LanguageHost.FixApplied, LanguageHost.Failure>
+			assert(id == 9 and fix == "apply")
+			if failedFix then
+				return Runtime.Result.err({ kind = "Unavailable" })
+			end
+			applied += 1
+			report = { errors = 0, warnings = 0, infos = 0, scripts = {} }
+			return Runtime.Result.ok({ fixed = fix })
+		end,
+		excerpt = function(): Runtime.Result<LanguageHost.Excerpt?, LanguageHost.Failure>
+			return Runtime.Result.ok(nil)
+		end,
+	},
+	commands = registry,
+	region = coordinator.region("problems"),
+	notify = function(notice: Notice.Notice) table.insert(notices, notice) end,
+	copy = function(): Runtime.Result<Runtime.Unit, DesktopHost.Failure>
+		return Runtime.Result.err({ kind = "Unavailable" })
+	end,
+	write = function(): Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>
+		return Runtime.Result.err({ kind = "Unavailable" })
+	end,
+	now = function() return 2 end,
+	revision = function() return 1 end,
+	reveal = function() end,
+	navigate = function(entry: Problems.Entry) navigated = entry.problem.line end,
+}
+local service = Problems.layer.build(requires, scope).service
+service.refresh()
+local key = "9:4:2:Fix"
+assert(service.state.get().problems.warnings == 1)
+service.actions.choose(key)
+assert(service.state.get().selected == key and navigated == 4)
+service.actions.fix({ key = key, id = "apply" })
+assert(applied == 0 and #notices == 1)
+failedFix = false
+service.actions.fix({ key = key, id = "apply" })
+assert(applied == 1 and service.state.get().problems.warnings == 0)
+service.actions.fix({ key = key, id = "apply" })
+assert(applied == 1 and #notices == 2)
+service.actions.copy("warning")
+assert(#notices == 3)
+service.actions.severity("warning")
+assert(#notices == 4 and service.state.get().severities.warning == false)
+assert(registry.available("problems.fix", "test", { key = key }).kind == "blocked")
+scope:close()
+assert(not registry.has("problems.fix"))
+print("Problems cases passed")

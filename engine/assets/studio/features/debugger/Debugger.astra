@@ -1,0 +1,138 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DebuggerBreakpoints = require("./DebuggerBreakpoints")
+local DebuggerCommands = require("./DebuggerCommands")
+local DebuggerError = require("./DebuggerError")
+local DebuggerHost = require("@studio-internal/host/generated/DebuggerHost")
+local DebuggerRows = require("./DebuggerRows")
+local DebuggerSession = require("./DebuggerSession")
+local DebuggerState = require("./DebuggerState")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+
+local Debugger = {}
+
+export type Mark = DebuggerState.Mark
+export type Tab = DebuggerState.Tab
+export type Value = DebuggerState.Value
+export type Row = DebuggerRows.Row
+export type Panel = DebuggerRows.Panel
+export type Ribbon = DebuggerRows.Ribbon
+export type Edit = DebuggerBreakpoints.Edit
+export type Error = DebuggerError.Error
+export type BreakpointRow = DebuggerHost.BreakpointRow
+export type Frame = DebuggerHost.Frame
+
+export type Shell = DebuggerSession.Ports & DebuggerBreakpoints.Ports & {
+	read copy: (text: string) -> (),
+	read toast: (text: string) -> (),
+}
+
+export type Requires = {
+	read host: DebuggerHost.Client,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+}
+
+export type KeyPress = { read key: string, read ctrl: boolean?, read alt: boolean?, read shift: boolean? }
+
+export type Service = {
+	read state: DebuggerState.Reader,
+	read tick: () -> (),
+	read breakpointsFor: (id: number) -> { [number]: Mark },
+	read linesShifted: (id: number, from: number, delta: number) -> (),
+	read editBreakpoint: (id: number, line: number) -> (),
+	read doneEditing: () -> (),
+	read isPaused: () -> boolean,
+	read canPause: () -> boolean,
+	read pausedIn: (id: number) -> number?,
+	read evaluate: (expression: string) -> DebuggerError.Outcome<Value>,
+	read selectProcess: (label: string) -> (),
+	read selectFrame: (index: number) -> (),
+	read setTab: (tab: Tab) -> (),
+	read toggleRow: (key: string, reference: number) -> (),
+	read run: (id: string, target: unknown?) -> (),
+	read onKey: (key: KeyPress) -> boolean,
+	read panel: () -> Panel,
+	read ribbon: () -> Ribbon,
+}
+
+local function keyCommand(event: KeyPress): string?
+	if event.ctrl or event.alt then
+		return nil
+	elseif event.key == "F5" and not event.shift then
+		return "debugger.continue"
+	elseif event.key == "F10" then
+		return "debugger.stepOver"
+	elseif event.key == "F11" then
+		return if event.shift then "debugger.stepOut" else "debugger.stepInto"
+	end
+	return nil
+end
+
+Debugger.message = DebuggerError.message
+
+Debugger.layer = Runtime.Layer.make("debugger", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell = deps.shell
+	local slice = DebuggerState.create(deps.region)
+	local reader = slice.reader
+	local session = DebuggerSession.create(slice, deps.host, shell)
+	local breakpoints = DebuggerBreakpoints.create(slice, deps.host, session.refresh, shell)
+
+	local function say(outcome: DebuggerError.Outcome<Runtime.Unit>)
+		if not outcome.ok then
+			shell.say(Notice.make(DebuggerError.message(outcome.error), "warning"))
+		end
+	end
+
+	DebuggerCommands.register({
+		commands = deps.commands, slice = slice, session = session, breakpoints = breakpoints,
+		say = shell.say, copy = shell.copy, toast = shell.toast, reveal = shell.reveal,
+	}, scope)
+
+	local function run(id: string, target: unknown?)
+		deps.commands.run(id, "view", target)
+	end
+
+	return {
+		service = table.freeze({
+			state = reader,
+			tick = function()
+				local polled = session.tick()
+				if not polled.ok and not (polled.error.kind == "Host" and polled.error.failure.kind == "Unavailable") then
+					say(polled)
+				end
+			end,
+			breakpointsFor = reader.marks,
+			linesShifted = function(id: number, from: number, delta: number)
+				say(breakpoints.linesShifted(id, from, delta))
+			end,
+			editBreakpoint = breakpoints.edit,
+			doneEditing = breakpoints.doneEditing,
+			isPaused = function(): boolean return reader.current() ~= nil end,
+			canPause = function(): boolean return reader.get().host.canPause end,
+			pausedIn = session.pausedIn,
+			evaluate = session.evaluate,
+			selectProcess = session.selectProcess,
+			selectFrame = session.selectFrame,
+			setTab = slice.setTab,
+			toggleRow = session.toggleRow,
+			run = run,
+			onKey = function(event: KeyPress): boolean
+				local id = if reader.current() then keyCommand(event) else nil
+				return id ~= nil and deps.commands.run(id, "shortcut", nil)
+			end,
+			panel = function(): Panel return DebuggerRows.panel(reader.get(), reader.current()) end,
+			ribbon = function(): Ribbon return DebuggerRows.ribbon(reader.get(), reader.current() ~= nil) end,
+		}),
+		start = function(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+			say(session.refresh())
+			return Runtime.Result.ok(Runtime.Result.unit)
+		end,
+	}
+end)
+
+return table.freeze(Debugger)

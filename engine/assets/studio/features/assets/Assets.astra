@@ -1,0 +1,292 @@
+--!strict
+
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+local AssetCatalog = require("./AssetCatalog")
+local AssetFlows = require("./AssetFlows")
+local AssetsCommands = require("./AssetsCommands")
+local AssetsError = require("./AssetsError")
+local AssetsLibrary = require("./AssetsLibrary")
+local AssetsMenus = require("./AssetsMenus")
+local AssetsPanel = require("./AssetsPanel")
+local AssetsReads = require("./AssetsReads")
+local AssetsState = require("./AssetsState")
+local AssetInspect = require("./AssetInspect")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local SceneKey = require("@studio-internal/shell/SceneKey")
+local Search = require("@studio-internal/ui/Search")
+local Subject = require("@studio-internal/shell/Subject")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Assets = {}
+
+local SCENES = Search.token("kind", "scene")
+
+export type Shell = AssetsCommands.Ports & AssetsMenus.Shell & {
+	read layer: string,
+	read revealPanel: () -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read host: AssetsHost.Client,
+	read project: ProjectHost.Client,
+	read document: DocumentHost.Client,
+	read desktop: DesktopHost.Client,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read notify: (Notice.Notice) -> (),
+	read showModal: (Dialogs.Modal) -> (),
+	read closeModal: () -> (),
+	read now: () -> number,
+	read stale: (subject: string) -> boolean,
+}
+
+export type Dock = {
+	read key: string,
+	read docked: boolean,
+	read Size: UDim2,
+	read section: string,
+	read sections: { string },
+	read onSection: (string) -> (),
+}
+
+export type Service = {
+	read state: AssetsState.Reader,
+	read list: () -> AssetsHost.Listing?,
+	read panelProps: (Dock?) -> AssetsPanel.Props,
+	read inspect: (subject: string) -> Inspector.Page?,
+	read actions: (subject: string) -> { Inspector.Action }?,
+	read changed: () -> (),
+	read landed: (string) -> (),
+	read libraryGo: (string) -> (),
+	read libraryPick: (string) -> (),
+	read use: (string) -> (),
+	read drop: (string, { number }) -> (),
+	read showScenes: () -> (),
+	read revealScene: (string) -> (),
+	read showAll: () -> (),
+	read inspectScene: (subject: string) -> Inspector.Page?,
+	read subject: () -> string?,
+	read preferences: (AssetsState.View, number) -> (),
+}
+
+Assets.layer = Runtime.Layer.make("assets", function(deps: Requires, parent: Runtime.Scope): Runtime.Built<Service>
+	local scope = parent:child("assets")
+	local shell, host = deps.shell, deps.host
+	local state = AssetsState.create(deps.region)
+	local reader = state.reader
+	local reads = AssetsReads.create(host, deps.project, function() return reader.get().revision end, deps.notify, deps.stale)
+	local function listing(): AssetsHost.Listing?
+		return AssetCatalog.merge(reads.listing(), shell.scenes())
+	end
+	deps.project.onScenePreview(scope, function(drawn)
+		reads.redrawn(drawn.key)
+		deps.region.mark()
+	end)
+
+	local library = AssetsLibrary.create(host, deps.document, state, shell.reveal, deps.now, {
+		listing = listing, rename = shell.renameScenes, whenSaved = shell.whenSaved,
+		failed = function(problem) deps.notify(Notice.make(AssetsError.message(problem), "error")) end,
+	})
+	local openModal = AssetFlows.create({
+		host = host, commands = deps.commands, notify = deps.notify, region = deps.region,
+		screen = shell.screen, layer = shell.layer, show = deps.showModal, close = deps.closeModal, listing = listing,
+	}, scope, state, library)
+	local commands = AssetsCommands.register({
+		host = host, desktop = deps.desktop, commands = deps.commands, notify = deps.notify, shell = shell,
+		listing = listing, openModal = openModal,
+	}, scope, state, library)
+	local menus = AssetsMenus.create(shell, reader, commands, listing, state.changed, deps.commands)
+
+	scope:add(function()
+		if reader.get().preview.kind == "Playing" then
+			local stop = host.audition(nil)
+			if not stop.ok then deps.notify(Notice.make(AssetsError.message(AssetsError.host(stop.error)), "error")) end
+		end
+	end)
+
+	local actions: AssetsPanel.Actions = table.freeze({
+		onGo = commands.libraryGo, onSearch = commands.search, onSearchMenu = menus.searchMenu,
+		onKind = commands.showKind, onState = commands.showState,
+		onFold = function(path, open) commands.fold({ path = path, option = open }) end,
+		onSeed = commands.seed, onStyle = commands.styleFolder,
+		onDrop = function(item, folder) commands.move({ path = item.path, folder = folder, follow = false }) end,
+		onBackground = menus.backgroundContext, onClearChoice = commands.clearChoice,
+		onBrowse = menus.browse, onHiddenPath = menus.hiddenPath,
+		onPick = function(item) commands.libraryPick(item.path) end,
+		onContext = menus.context, onFolderContext = menus.folderContext,
+		onImport = function(folder, material) commands.libraryImport({ path = folder, option = material }) end,
+		onNewFolder = commands.libraryNewFolder,
+		onNewScene = function(folder)
+			deps.commands.run("scenes.new", "view", if folder == "" then nil else folder)
+		end,
+		onOpenScene = function(item)
+			if not item.scene.current then shell.openScene(item.scene.key) end
+		end,
+		onSceneDrop = function(payload, folder)
+			local id = payload.id
+			if not id then return end
+			local listed = deps.project.scenes()
+			local taken: { [string]: boolean } = {}
+			if listed.ok and listed.value then
+				for _, scene in listed.value.scenes do taken[string.lower(scene.key)] = true end
+			end
+			local name = SceneKey.fromName(payload.name)
+			if name == "" then name = "scene" end
+			local base = if folder ~= "" then `{folder}/{name}` else name
+			local key, count = base, 1
+			while taken[string.lower(key)] do
+				count += 1
+				key = `{base}-{count}`
+			end
+			local made = deps.project.makeScene(key, id)
+			if not made.ok then
+				deps.notify(Notice.make(AssetsError.message(AssetsError.host(made.error)), "error"))
+				return
+			end
+			local path = AssetCatalog.scenePath(key)
+			state.navigate(AssetCatalog.parent(path), path)
+			state.filter("")
+		end,
+		onView = commands.setView, onSort = function(sort) commands.setSort({ path = sort }) end,
+		onSortMenu = menus.sortMenu, onDetails = commands.toggleDetails,
+		onPlay = function(item) commands.play(item.path) end,
+		onAuditionEnded = function() state.preview(table.freeze({ kind = "Silent" })) end,
+		onUse = function(item) commands.use(item.path) end,
+		onTry = function(item) commands.try(if item then item.path else nil) end,
+		onTune = function(item) commands.tune(item.path) end,
+		onInsert = function(item, _plain)
+			local scene = item.scene
+			if scene then commands.place(scene.key) end
+		end,
+		onCopy = commands.copy,
+		onSelectUser = function(id) commands.selectUsers({ id }) end,
+		onSelectUsers = function(users)
+			local ids: { number } = {}
+			for _, user in users do
+				if not table.find(ids, user.id) then table.insert(ids, user.id) end
+			end
+			commands.selectUsers(ids)
+		end,
+	})
+
+	local tuner: AssetInspect.Tuner = {
+		tune = function(path: string, base: string?, tuning: { [string]: number })
+			local answer = host.tune(path, base, tuning)
+			if not answer.ok then
+				deps.notify(Notice.make(AssetsError.message(AssetsError.host(answer.error)), "error"))
+			end
+			state.changed()
+		end,
+		changed = state.changed,
+	}
+
+	local function panelProps(dock: Dock?): AssetsPanel.Props
+		local current = reader.get()
+		local preview = current.preview
+		return {
+			key = if dock then dock.key else nil,
+			docked = if dock then dock.docked else nil,
+			Size = if dock then dock.Size else nil,
+			section = if dock then dock.section else nil,
+			sections = if dock then dock.sections else nil,
+			onSection = if dock then dock.onSection else nil,
+			onGo = actions.onGo, onSearch = actions.onSearch, onSearchMenu = actions.onSearchMenu,
+			onKind = actions.onKind, onState = actions.onState, onFold = actions.onFold, onSeed = actions.onSeed,
+			onStyle = actions.onStyle, onDrop = actions.onDrop, onBackground = actions.onBackground,
+			onClearChoice = actions.onClearChoice,
+			onBrowse = actions.onBrowse, onHiddenPath = actions.onHiddenPath, onPick = actions.onPick,
+			onContext = actions.onContext, onFolderContext = actions.onFolderContext, onImport = actions.onImport,
+			onNewFolder = actions.onNewFolder, onNewScene = actions.onNewScene, onOpenScene = actions.onOpenScene,
+			onView = actions.onView, onSceneDrop = actions.onSceneDrop,
+			onSort = actions.onSort, onSortMenu = actions.onSortMenu, onDetails = actions.onDetails, onPlay = actions.onPlay,
+			onAuditionEnded = actions.onAuditionEnded, onUse = actions.onUse, onTune = actions.onTune, onTry = actions.onTry,
+			onInsert = actions.onInsert, onCopy = actions.onCopy, onSelectUser = actions.onSelectUser, onSelectUsers = actions.onSelectUsers,
+			query = current.query, open = current.open,
+			folder = current.location.path, chosen = current.location.chosen, revision = shell.revision(),
+			assetsRevision = current.revision, view = current.view, tile = current.tile,
+			sort = current.sort, down = current.down,
+			audition = if preview.kind == "Playing" then preview else nil,
+			listing = listing(), reads = reads, previews = reads.previews(), scenes = shell.scenes(),
+		}
+	end
+
+	return { service = table.freeze({
+		state = reader,
+		list = listing,
+		panelProps = panelProps,
+		inspect = function(subject: string): Inspector.Page?
+			return AssetInspect.page(panelProps(nil), subject, tuner)
+		end,
+		actions = function(subject: string): { Inspector.Action }?
+			local path = Subject.assetPath(subject)
+			local found = if path then AssetInspect.item(listing(), path) else nil
+			if not path or not found or found.kind ~= "File" or found.asset.kind ~= "material" then
+				return nil
+			end
+			local chosen: string = path
+			return {
+				{ key = "use", label = I18n.tr("assets.labels.use_selection_label"), icon = "check", run = function() commands.use(chosen) end },
+				{ key = "tune", label = I18n.tr("assets.labels.tune"), icon = "class/sliders-horizontal", run = function() commands.tune(chosen) end },
+			}
+		end,
+		changed = state.changed,
+		landed = function(path: string)
+			state.navigate(AssetCatalog.parent(path), path)
+			state.filter("")
+			shell.revealPanel()
+		end,
+		libraryGo = commands.libraryGo,
+		libraryPick = commands.libraryPick,
+		use = commands.use,
+		drop = function(path, ids) commands.drop({ path = path, ids = ids }) end,
+		showScenes = function()
+			state.navigate("", nil)
+			state.filter(SCENES)
+			shell.revealPanel()
+		end,
+		revealScene = function(key: string)
+			local index = AssetCatalog.scenes(listing())
+			local item = if index then index.byKey(key) else nil
+			if item then
+				state.navigate(AssetCatalog.parent(item.path), item.path)
+				state.filter("")
+				shell.revealPanel()
+			end
+		end,
+		showAll = function()
+			if reader.get().query == SCENES then
+				state.filter("")
+			end
+		end,
+		inspectScene = function(subject: string): Inspector.Page?
+			return AssetInspect.scenePage(panelProps(nil), subject)
+		end,
+		subject = function(): string?
+			local location = reader.get().location
+			local chosen = location.chosen
+			local held = listing()
+			local item = if chosen and chosen ~= "" then AssetCatalog.find(held, chosen) else nil
+			if item and item.kind == "Scene" then
+				return Subject.scene(item.scene.key)
+			elseif item then
+				return Subject.asset(item.path)
+			end
+			return if location.path ~= "" then Subject.asset(location.path) else nil
+		end,
+		preferences = function(view: AssetsState.View, tile: number)
+			state.view(view)
+			state.tile(tile)
+		end,
+	}) }
+end)
+
+return table.freeze(Assets)

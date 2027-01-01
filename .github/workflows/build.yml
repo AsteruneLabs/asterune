@@ -1,0 +1,247 @@
+name: Build Release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Full version string (e.g. 26.1.0, 26.2.0-beta.1, or 26.2.0-nightly.20261206)"
+        required: true
+        type: string
+      ref:
+        description: "Git tag or commit SHA to build"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ASTERUNE_VERSION: ${{ inputs.version }}
+  ASTERUNE_OFFICIAL: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  templates:
+    name: Templates (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x86_64, server: true }
+          - { os: macos-15, target: macos-aarch64 }
+          - { os: macos-15-intel, target: macos-x86_64 }
+          - { os: windows-2022, target: windows-x86_64, server: true }
+    steps:
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake clang mold \
+            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
+            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
+            libzstd-dev libsqlite3-dev libgit2-dev
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Record commit SHA
+        shell: bash
+        run: echo "ASTERUNE_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Add swap for the player link
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 4G /player-link.swap
+          sudo chmod 600 /player-link.swap
+          sudo mkswap /player-link.swap
+          sudo swapon /player-link.swap
+      - name: Build player template
+        shell: bash
+        run: node engine/scripts/build-player.mjs --out "$PWD/player-templates"
+      - name: Build server template
+        if: matrix.server
+        shell: bash
+        run: node engine/scripts/build-server.mjs --out "$PWD/server-templates"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: player-template-${{ matrix.target }}
+          path: player-templates/${{ matrix.target }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: matrix.server
+        with:
+          name: server-template-${{ matrix.target }}
+          path: server-templates/${{ matrix.target }}
+          if-no-files-found: error
+
+  web:
+    name: Web player template
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake clang llvm mold \
+            libasound2-dev libudev-dev libfontconfig-dev libssl-dev libzstd-dev
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Record commit SHA
+        run: echo "ASTERUNE_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Build player template
+        run: node engine/scripts/build-player.mjs --web --out "$PWD/player-templates"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: player-template-web
+          path: player-templates/web
+          if-no-files-found: error
+
+  package:
+    name: Package (${{ matrix.target }})
+    needs: [templates, web]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x86_64, exe: "" }
+          - { os: macos-15, target: macos-aarch64, exe: "" }
+          - { os: macos-15-intel, target: macos-x86_64, exe: "" }
+          - { os: windows-2022, target: windows-x86_64, exe: ".exe" }
+    steps:
+      - name: Install Linux build and packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake clang mold \
+            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
+            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
+            libzstd-dev libsqlite3-dev libgit2-dev zstd binutils dpkg-dev rpm \
+            libfuse2
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: choco install innosetup --no-progress -y
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Record commit SHA
+        shell: bash
+        run: echo "ASTERUNE_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: player-template-${{ matrix.target }}
+          path: player-templates/${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: player-template-web
+          path: player-templates/web
+      - uses: actions/download-artifact@v8
+        with:
+          name: server-template-linux-x86_64
+          path: server-templates/linux-x86_64
+      - uses: actions/download-artifact@v8
+        if: runner.os == 'Windows'
+        with:
+          name: server-template-windows-x86_64
+          path: server-templates/windows-x86_64
+      - name: Pack the SDK for Rust games
+        shell: bash
+        env:
+          ARCHIVE: ${{ github.workspace }}/target/asterune-sdk.tar.zst
+        run: |
+          node engine/scripts/pack-sdk.mjs "$ARCHIVE"
+          echo "ASTERUNE_SDK_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+      - name: Build Studio
+        shell: bash
+        run: |
+          chmod +x player-templates/*/asterune-player* server-templates/*/asterune-server* || true
+          node engine/scripts/build-studio.mjs --require "${{ matrix.target }},web" \
+            --templates "$PWD/player-templates" --server-templates "$PWD/server-templates" \
+            --out "$PWD/dist/studio"
+      - name: Build CLI, launcher, and release tool
+        shell: bash
+        run: cargo build --release -p asterune-cli -p asterune-launcher -p asterune-release
+      - name: Build a Rust game with the packed SDK
+        if: runner.os == 'Linux'
+        run: |
+          target/release/asterune new "$RUNNER_TEMP/rust-game" --yes
+          target/release/asterune check "$RUNNER_TEMP/rust-game" --role offline
+      - name: Package
+        shell: bash
+        run: |
+          node engine/scripts/package.mjs --target "${{ matrix.target }}" \
+            --studio "$PWD/dist/studio" \
+            --cli "target/release/asterune${{ matrix.exe }}" \
+            --launcher "target/release/asterune-launcher${{ matrix.exe }}" \
+            --release-tool "target/release/asterune-release${{ matrix.exe }}" \
+            ${APPIMAGETOOL:+--appimagetool "$APPIMAGETOOL"} \
+            --out "$PWD/dist/release"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  flatpak:
+    name: Flatpak
+    needs: package
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-linux-x86_64
+          path: release
+      - name: Generate channel Flatpak manifest
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ inputs.version }}"
+          version="${version%%+*}"
+          case "$version" in
+            *-beta.*)    id=com.asterune.Studio.Beta;    slug=asterune-studio-beta ;;
+            *-nightly.*) id=com.asterune.Studio.Nightly; slug=asterune-studio-nightly ;;
+            *)           id=com.asterune.Studio;         slug=asterune-studio ;;
+          esac
+          mkdir -p flatpak
+          cp "release/Asterune-Studio-$version-linux-x86_64.tar.gz" flatpak/studio.tar.gz
+          sed -e "s/@APP_ID@/$id/g" -e "s/@SLUG@/$slug/g" engine/platform/flatpak/studio.yml.in > "flatpak/$id.yml"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "bundle=Asterune-Studio-$version-linux-x86_64.flatpak" >> "$GITHUB_OUTPUT"
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: flatpak/${{ steps.manifest.outputs.id }}.yml
+          bundle: ${{ steps.manifest.outputs.bundle }}
+          upload-artifact: false
+          cache: false
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-flatpak
+          path: ${{ steps.manifest.outputs.bundle }}
+          if-no-files-found: error

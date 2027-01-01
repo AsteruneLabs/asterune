@@ -1,0 +1,147 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local CoreUI = require("@asterune/ui")
+local Commands = require("@studio-internal/shell/Commands")
+local PluginWhen = require("@studio-internal/plugins/PluginWhen")
+local I18n = require("@studio-internal/i18n/I18n")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local ViewportHost = require("@studio-internal/host/generated/ViewportHost")
+
+local PluginCommands = {}
+local Result = Runtime.Result
+
+export type Owner = { read id: string, read name: string }
+
+export type Command = {
+	read id: string,
+	read title: string,
+	read icon: string?,
+	read shortcut: string?,
+	read when: PluginWhen.Rule?,
+	read disabled: (() -> boolean)?,
+	read surface: "menu"?,
+	read run: (context: unknown) -> (),
+}
+
+export type ContextSource = Commands.Source | "commandBar" | "command" | "explorer" | "viewport" | "export" | "check"
+
+export type HitTarget = { read raw: DocumentView.RayHit, read origin: Vector3? }
+
+export type MenuTarget = {
+	read surface: "explorer" | "viewport",
+	read hit: HitTarget?,
+}
+
+export type Requires = {
+	read registry: Commands.Registry,
+	read alive: (Owner) -> boolean,
+	read available: (Owner, PluginWhen.Rule?) -> Commands.Availability,
+	read context: (Owner, ContextSource, HitTarget?) -> unknown,
+}
+
+export type Service = {
+	read register: (Owner, Runtime.Scope, Command) -> (),
+	read invoke: (Owner, Command, Commands.Source, MenuTarget?) -> Commands.Availability,
+}
+
+function PluginCommands.id(plugin: string, command: string): string
+	return `plugin:{plugin}/{command}`
+end
+
+
+type Target = { read command: unknown, read menu: MenuTarget? }
+
+function PluginCommands.target(command: Command, menu: MenuTarget?): Target
+	return table.freeze({ command = command, menu = menu })
+end
+
+local function hitOf(value: unknown): Runtime.Result<HitTarget?, Runtime.Unit>
+	if value == nil then
+		return Result.ok(nil)
+	elseif type(value) ~= "table" then
+		return Result.err(Result.unit)
+	end
+	local raw = ViewportHost.schema.RayHit.decode(value.raw, "hit.raw")
+	local origin = value.origin
+	if not raw.ok or (origin ~= nil and typeof(origin) ~= "Vector3") then
+		return Result.err(Result.unit)
+	end
+	return Result.ok({ raw = raw.value, origin = if typeof(origin) == "Vector3" then origin else nil })
+end
+
+local function accept(target: unknown): Runtime.Result<Target?, Runtime.Unit>
+	if target == nil then
+		return Result.ok(nil)
+	end
+	if type(target) == "table" then
+		local menu = target.menu
+		if menu == nil then
+			return Result.ok({ command = target.command })
+		elseif type(menu) == "table" then
+			local surface = menu.surface
+			local hit = hitOf(menu.hit)
+			if (surface == "explorer" or surface == "viewport") and hit.ok then
+				return Result.ok({ command = target.command, menu = { surface = surface, hit = hit.value } })
+			end
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+local function surface(source: Commands.Source): ContextSource
+	if source == "palette" then
+		return "commandBar"
+	elseif source == "nativeMenu" then
+		return "menu"
+	elseif source == "test" then
+		return "command"
+	end
+	return source
+end
+
+function PluginCommands.create(deps: Requires): Service
+	local registry = deps.registry
+
+	local function register(owner: Owner, scope: Runtime.Scope, command: Command)
+		local check: Commands.Command<Target?> = {
+			id = PluginCommands.id(owner.id, command.id),
+			title = command.title,
+			icon = if command.icon == nil or CoreUI.Icons.names[command.icon] then command.icon else "class/puzzle-piece",
+			shortcut = command.shortcut,
+			available = function(ctx: Commands.Context<Target?>): Commands.Availability
+				local target = ctx.target
+				if not deps.alive(owner) or (target and target.command ~= command)
+					or (command.surface == "menu" and (target == nil or target.menu == nil))
+				then
+					return Commands.blocked(I18n.mark("plugins.labels.currently_unavailable"))
+				end
+				local disabled = command.disabled
+				if disabled and disabled() then
+					return Commands.blocked(I18n.mark("plugins.labels.currently_unavailable"))
+				end
+				return deps.available(owner, command.when)
+			end,
+			run = function(ctx: Commands.Context<Target?>)
+				local target = if ctx.target then ctx.target.menu else nil
+				local origin = if target then target.surface else surface(ctx.source)
+				command.run(deps.context(owner, origin, if target then target.hit else nil))
+			end,
+		}
+		registry.register(scope, check, accept)
+	end
+
+	return table.freeze({
+		register = register,
+		invoke = function(owner: Owner, command: Command, source: Commands.Source, target: MenuTarget?): Commands.Availability
+			local id = PluginCommands.id(owner.id, command.id)
+			local bound = PluginCommands.target(command, target)
+			if registry.run(id, source, bound) then
+				return Commands.ready
+			end
+			return registry.available(id, source, bound)
+		end,
+	})
+end
+
+return table.freeze(PluginCommands)

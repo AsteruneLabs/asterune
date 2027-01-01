@@ -1,0 +1,26 @@
+use super::enum_spec::{EnumSpec, enum_item, enum_type};
+
+pub(super) static ENUMS: &[EnumSpec] = &[
+    enum_type("LightingStyle").added(),
+    enum_type("SurfaceGuiSizingMode").added(),
+    enum_type("LogLevel").added(),
+    enum_type("AssetStatus").added(),
+    enum_type("RenderLayer").added(),
+    enum_type("ProximityPromptStyle").added(),
+    enum_type("SceneRenderMode").added(),
+    enum_type("SceneFraming").added(),
+    enum_type("ExecutionMode").added(),
+    enum_type("RunsOn").added(),
+    enum_type("ThreadSafety").added(),
+    enum_type("GravityFieldShape").added(),
+    enum_type("HighlightShape").added(),
+    enum_type("GravityFalloff").added(),
+    enum_type("ColliderShape").added(),
+    enum_type("PathRequestStatus").added(),
+    enum_type("TerrainJobStatus").added(),
+    enum_type("CameraProjection").added(),
+    enum_item("BuiltInUI", "Topbar").added(),
+    enum_item("BuiltInUI", "GameMenu").added(),
+    enum_item("BuiltInUI", "VersionTag").added(),
+    enum_item("BuiltInUI", "Notifications").added(),
+];

@@ -1,0 +1,704 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Failure = require("./PluginDocumentError")
+local Sessions = require("./PluginDocumentSessions")
+local Edits = require("./PluginDocumentEdits")
+local Changes = require("./PluginDocumentChanges")
+local Values = require("./PluginDocumentValues")
+local Wire = require("./PluginDocumentWire")
+local PluginSignal = require("./PluginSignal")
+
+local Document = {}
+local Result = Runtime.Result
+
+export opaque type InstanceHandle = {}
+
+export type HostChange = Changes.HostChange
+export type Change = Changes.Change<InstanceHandle>
+export type Facts = Changes.Facts<InstanceHandle>
+export type Filter = Changes.Filter
+export type FilterError = Changes.FilterError
+
+export type Bridge = {
+	read invoke: (method: string, payload: unknown?) -> Failure.Outcome<unknown>,
+	read signal: () -> (PluginSignal.Signal, (...unknown) -> ()),
+	read changed: PluginSignal.Signal,
+	read revision: () -> Failure.Outcome<string>,
+	read invalidate: () -> (),
+}
+
+export type Observe = (unknown, PluginSignal.ScopeHandle, unknown, (unknown) -> ())
+	-> Runtime.Result<Runtime.Unit, PluginSignal.SubscriptionError | FilterError>
+
+type State = {
+	id: number?,
+	key: string?,
+	load: string,
+	revision: string,
+	locator: { Wire.LocatorStep }?,
+	name: string,
+	class: string,
+	parent: number?,
+	children: number,
+	rows: { [string]: Wire.Property? }?,
+	rowsRevision: string?,
+}
+
+local INSTANCE = "Instance"
+
+Document.decode = Values.decode
+Document.encode = Values.encode
+local decode = Values.decode
+
+local function loadOf(revision: string): string
+	return string.match(revision, "^([^:]*)") or ""
+end
+
+Document.loadOf = loadOf
+
+function Document.create(bridge: Bridge)
+	local request = bridge.invoke
+	local function invoke(method: string, payload: unknown?): unknown
+		return Failure.read(request(method, payload))
+	end
+	local states: { [unknown]: State? } = setmetatable({}, { __mode = "k" })
+	local interned: { [number]: InstanceHandle? } = setmetatable({}, { __mode = "v" })
+	local internedLoad = ""
+
+	local function internFor(revision: string)
+		local load = loadOf(revision)
+		if internedLoad ~= load then
+			interned = setmetatable({}, { __mode = "v" })
+			internedLoad = load
+		end
+	end
+
+	local Meta = {}
+	local Methods: { [string]: unknown } = {}
+
+	local function makeNode(node: Wire.Node, known: string?): InstanceHandle
+		local revision = known or Failure.read(bridge.revision())
+		internFor(revision)
+		local existing = interned[node.id]
+		if existing then
+			local state = assert(states[existing])
+			state.name = node.name
+			state.class = node.class
+			state.parent = node.parent
+			state.children = node.children
+			state.locator = node.locator
+			if state.revision ~= revision then
+				state.revision = revision
+				state.rows = nil
+			end
+			return existing
+		end
+		local proxy: InstanceHandle = setmetatable({}, Meta)
+		states[proxy] = {
+			id = node.id,
+			load = loadOf(revision),
+			revision = revision,
+			locator = node.locator,
+			name = node.name,
+			class = node.class,
+			parent = node.parent,
+			children = node.children,
+		}
+		interned[node.id] = proxy
+		return proxy
+	end
+
+	local function make(raw: unknown): InstanceHandle?
+		local node = Wire.node(raw)
+		return if node then makeNode(node) else nil
+	end
+
+	local function stateOf(value: unknown, level: number): State
+		local state = if type(value) == "table" then states[value] else nil
+		if not state then
+			error(`expected an instance from plugin.document or plugin.selection, got {typeof(value)}`, level + 1)
+		end
+		return state
+	end
+
+	local function adopt(state: State, node: Wire.Node, revision: string)
+		state.id = node.id
+		state.locator = node.locator
+		state.name = node.name
+		state.class = node.class
+		state.parent = node.parent
+		state.children = node.children
+		state.revision = revision
+		state.rows = nil
+	end
+
+	local function resolve(state: State): Failure.Outcome<number>
+		if state.key then
+			return Result.err({ kind = "pendingInstance", name = state.name })
+		end
+		if state.id == nil then
+			return Result.err({ kind = "missingInstance", name = state.name })
+		end
+		local revision = try bridge.revision()
+		if state.revision ~= revision then
+			local load = loadOf(revision)
+			local node: Wire.Node?
+			if state.load == load then
+				local found = try request("document.nodes", { ids = { state.id } })
+				node = if type(found) == "table" then Wire.node(found[1]) else nil
+			elseif state.locator ~= nil then
+				local found = try request("document.relocate", { refs = { { locator = Wire.locator(state.locator) } } })
+				node = if type(found) == "table" then Wire.node(found[1]) else nil
+				if node ~= nil then
+					state.load = load
+				end
+			end
+			if node == nil then
+				return Result.err({ kind = "missingInstance", name = state.name })
+			end
+			adopt(state, node, revision)
+		end
+		local id = state.id
+		if id == nil then
+			return Result.err({ kind = "missingInstance", name = state.name })
+		end
+		return Result.ok(id)
+	end
+
+	local function resolveRef(value: unknown): Failure.Outcome<number>
+		local state = if type(value) == "table" then states[value] else nil
+		if not state then
+			return Result.err(Failure.argument("document", "an instance from this document"))
+		end
+		return resolve(state)
+	end
+
+	local function current(state: State, _level: number): number
+		return Failure.read(resolve(state))
+	end
+
+	local function rows(state: State, level: number): { [string]: Wire.Property? }
+		local id = current(state, level + 1)
+		local cached = state.rows
+		if cached and state.rowsRevision == state.revision then
+			return cached
+		end
+		local byName: { [string]: Wire.Property? } = {}
+		for _, row in Wire.properties(invoke("document.properties", { id = id })) do
+			byName[row.name] = row
+			if row.label and byName[row.label] == nil then
+				byName[row.label] = row
+			end
+		end
+		state.rows = byName
+		state.rowsRevision = state.revision
+		return byName
+	end
+
+	local function nodes(method: string, id: number): { InstanceHandle }
+		local out: { InstanceHandle } = {}
+		for _, node in Wire.nodes(invoke(method, { id = id })) do
+			table.insert(out, makeNode(node))
+		end
+		return out
+	end
+
+	local isACache: { [string]: boolean } = {}
+	local function isA(class: string, ancestor: string): boolean
+		local key = `{class}>{ancestor}`
+		local known = isACache[key]
+		if known == nil then
+			known = invoke("class.isA", { class = class, ancestor = ancestor }) == true
+			isACache[key] = known
+		end
+		return known
+	end
+
+	local function read(proxy: unknown, key: string, level: number): unknown
+		local method = Methods[key]
+		if method then
+			return method
+		end
+		local state = stateOf(proxy, level + 1)
+		if key == "Id" or key == "ClassName" or key == "Name" then
+			if not state.key and state.id ~= nil then
+				local _ = resolve(state)
+			else
+				current(state, level + 1)
+			end
+			return if key == "Id" then state.id elseif key == "Name" then state.name else state.class
+		elseif key == "Parent" then
+			current(state, level + 1)
+			local parent = state.parent
+			if parent == nil then
+				return nil
+			end
+			local found = invoke("document.nodes", { ids = { parent } })
+			return make(if type(found) == "table" then found[1] else nil)
+		end
+		local byName = rows(state, level + 1)
+		local row = byName[key]
+		if row then
+			return decode(row.kind, row.value)
+		end
+		if Values.components[key] then
+			local fields: { [string]: unknown }? = nil
+			local prefix = `{key}.`
+			for name, found in byName do
+				if found and string.sub(name, 1, #prefix) == prefix then
+					fields = fields or {}
+					fields[string.sub(name, #prefix + 1)] = decode(found.kind, found.value)
+				end
+			end
+			return fields
+		end
+		local positionRow, rotationRow = byName.Position, byName.Rotation
+		if key == "Transform" and positionRow and rotationRow then
+			local position = decode("vector3", positionRow.value)
+			local rotation = decode("vector3", rotationRow.value)
+			if typeof(position) == "Vector3" and typeof(rotation) == "Vector3" then
+				return Transform.new(position)
+					* Transform.fromEulerAnglesXYZ(math.rad(rotation.X), math.rad(rotation.Y), math.rad(rotation.Z))
+			end
+		end
+		error(`{state.class} "{state.name}" has no property {key}`, level + 1)
+	end
+
+	Meta.__index = function(proxy: unknown, key: string): unknown
+		return read(proxy, key, 2)
+	end
+	Meta.__newindex = function(proxy: unknown, key: string)
+		local state = assert(states[proxy])
+		error(
+			`{state and state.class or "an instance"}.{key} cannot be set directly; change it inside plugin.document:edit(label, function(edit) edit:set(instance, \{ {key} = … \}) end), so the change is one undo step`,
+			2
+		)
+	end
+	Meta.__tostring = function(proxy: unknown): string
+		local state = assert(states[proxy])
+		return if state then state.name else "Instance"
+	end
+	Meta.__eq = function(a: unknown, b: unknown): boolean
+		local first, second = states[a], states[b]
+		if not first or not second then
+			return false
+		end
+		if first.key or second.key then
+			return rawequal(first, second)
+		end
+		if first.load == second.load then
+			return first.id == second.id
+		end
+		local ok, left = pcall(current, first, 1)
+		local fine, right = pcall(current, second, 1)
+		return ok and fine and left == right
+	end
+	Meta.__metatable = INSTANCE
+
+	function Methods.IsA(self: unknown, class: string): boolean
+		local state = stateOf(self, 2)
+		current(state, 2)
+		return state.class == class or isA(state.class, class)
+	end
+
+	function Methods.GetChildren(self: unknown): { InstanceHandle }
+		return nodes("document.children", current(stateOf(self, 2), 2))
+	end
+
+	function Methods.GetDescendants(self: unknown): { InstanceHandle }
+		return nodes("document.descendants", current(stateOf(self, 2), 2))
+	end
+
+	function Methods.FindFirstChild(self: unknown, name: string, recursive: boolean?): InstanceHandle?
+		local method = if recursive then "document.descendants" else "document.children"
+		for _, child in Wire.nodes(invoke(method, { id = current(stateOf(self, 2), 2) })) do
+			if child.name == name then
+				return makeNode(child)
+			end
+		end
+		return nil
+	end
+
+	function Methods.FindFirstChildOfClass(self: unknown, class: string): InstanceHandle?
+		for _, child in Wire.nodes(invoke("document.children", { id = current(stateOf(self, 2), 2) })) do
+			if child.class == class then
+				return makeNode(child)
+			end
+		end
+		return nil
+	end
+
+	function Methods.FindFirstAncestorOfClass(self: unknown, class: string): InstanceHandle?
+		local state = stateOf(self, 2)
+		current(state, 2)
+		local parent = state.parent
+		while parent ~= nil do
+			local found = invoke("document.nodes", { ids = { parent } })
+			local node = if type(found) == "table" then Wire.node(found[1]) else nil
+			if not node then
+				return nil
+			end
+			if node.class == class then
+				return makeNode(node)
+			end
+			local nextParent = node.parent
+			parent = if type(nextParent) == "number" then nextParent else nil
+		end
+		return nil
+	end
+
+	function Methods.GetFullName(self: unknown): string
+		local state = stateOf(self, 2)
+		current(state, 2)
+		local names: { string } = {}
+		local locator = state.locator
+		if locator then
+			for _, step in locator do
+				table.insert(names, step.name)
+			end
+		end
+		return table.concat(names, ".")
+	end
+
+	function Methods.GetAttributes(self: unknown): { [string]: unknown }
+		local out = {}
+		for _, row in Wire.properties(invoke("document.attributes", { id = current(stateOf(self, 2), 2) })) do
+			out[row.name] = decode(row.kind, row.value)
+		end
+		return out
+	end
+
+	function Methods.GetAttribute(self: unknown, name: string): unknown
+		for _, row in Wire.properties(invoke("document.attributes", { id = current(stateOf(self, 2), 2) })) do
+			if row.name == name then
+				return decode(row.kind, row.value)
+			end
+		end
+		return nil
+	end
+
+	function Methods.GetProperties(self: unknown): { Wire.Property }
+		local state = stateOf(self, 2)
+		local id = current(state, 2)
+		local out = {}
+		for _, row in Wire.properties(invoke("document.properties", { id = id })) do
+			out[#out + 1] = table.freeze({
+				name = row.name,
+				label = row.label or row.name,
+				group = row.group or "",
+				kind = row.kind or "text",
+				value = decode(row.kind, row.value),
+				readOnly = row.readOnly == true,
+				options = row.options,
+				min = row.min,
+				max = row.max,
+			})
+		end
+		return out
+	end
+
+	function Methods.IsCurrent(self: unknown): boolean
+		local state = stateOf(self, 2)
+		if state.key then
+			return false
+		end
+		return resolve(state).ok
+	end
+
+
+	local document = { changed = bridge.changed }
+	local observe: Observe? = nil
+
+	function document.observe(
+		self: unknown, scope: PluginSignal.ScopeHandle, filter: unknown, callback: (unknown) -> ()
+	): Runtime.Result<Runtime.Unit, PluginSignal.SubscriptionError | FilterError>
+		local listening = assert(observe, "the plugin document needs its observer before activation")
+		return listening(self, scope, filter, callback)
+	end
+
+
+	local function nodeResult(raw: unknown, operation: string): Failure.Outcome<InstanceHandle?>
+		if raw == nil then
+			return Result.ok(nil)
+		end
+		local node = Wire.node(raw)
+		if not node then
+			return Result.err(Failure.reply(operation))
+		end
+		local revision = try bridge.revision()
+		return Result.ok(makeNode(node, revision))
+	end
+
+	local function readList(raw: unknown, operation: string): Failure.Outcome<{ InstanceHandle }>
+		if type(raw) ~= "table" then
+			return Result.err(Failure.reply(operation))
+		end
+		local revision = try bridge.revision()
+		local out: { InstanceHandle } = {}
+		for _, item in raw do
+			local node = Wire.node(item)
+			if not node then
+				return Result.err(Failure.reply(operation))
+			end
+			table.insert(out, makeNode(node, revision))
+		end
+		return Result.ok(out)
+	end
+
+	local function rootNode(): Failure.Outcome<Wire.Node>
+		local raw = try request("document.root")
+		local node = if type(raw) == "table" then Wire.node(raw.root) else nil
+		if not node then
+			return Result.err(Failure.reply("document.root"))
+		end
+		return Result.ok(node)
+	end
+
+	function document.root(_: unknown): Failure.Outcome<InstanceHandle>
+		local node = try rootNode()
+		local revision = try bridge.revision()
+		return Result.ok(makeNode(node, revision))
+	end
+
+	function document.service(_: unknown, class: string): Failure.Outcome<InstanceHandle?>
+		if type(class) ~= "string" then
+			return Result.err(Failure.argument("service", "a class name"))
+		end
+		local root = try rootNode()
+		local raw = try request("document.children", { id = root.id })
+		if type(raw) ~= "table" then
+			return Result.err(Failure.reply("document.children"))
+		end
+		for _, item in raw do
+			local node = Wire.node(item)
+			if not node then
+				return Result.err(Failure.reply("document.children"))
+			elseif node.class == class then
+				local revision = try bridge.revision()
+				return Result.ok(makeNode(node, revision))
+			end
+		end
+		return Result.ok(nil)
+	end
+
+	function document.get(_: unknown, id: number): Failure.Outcome<InstanceHandle?>
+		if type(id) ~= "number" or id <= 0 or id % 1 ~= 0 then
+			return Result.err(Failure.argument("get", "an instance id"))
+		end
+		local found = try request("document.nodes", { ids = { id } })
+		if type(found) ~= "table" then
+			return Result.err(Failure.reply("document.nodes"))
+		end
+		return nodeResult(found[1], "document.nodes")
+	end
+
+	function document.find(_: unknown, path: string): Failure.Outcome<InstanceHandle?>
+		if type(path) ~= "string" then
+			return Result.err(Failure.argument("find", "an instance path"))
+		end
+		local node = try request("document.find", { path = path })
+		if node == nil then
+			local trimmed = string.match(path, "^game%.(.+)$")
+			if trimmed then
+				node = try request("document.find", { path = trimmed })
+			end
+		end
+		return nodeResult(node, "document.find")
+	end
+
+	function document.query(_: unknown, query: unknown): Failure.Outcome<{ InstanceHandle }>
+		if type(query) ~= "table" then
+			return Result.err(Failure.argument("query", "a query table"))
+		end
+		local under = rawget(query, "under")
+		local id: number? = nil
+		if under ~= nil then
+			id = try resolveRef(under)
+		end
+		local raw = try request("document.query", {
+			class = rawget(query, "class"), name = rawget(query, "name"), tag = rawget(query, "tag"),
+			limit = rawget(query, "limit"), under = id,
+		})
+		return readList(raw, "document.query")
+	end
+
+	function document.revision(_: unknown): Failure.Outcome<number>
+		local text = try bridge.revision()
+		local revision = tonumber(string.match(text, ":(%d+)$"))
+		if revision == nil then
+			return Result.err(Failure.reply("document.revision"))
+		end
+		return Result.ok(revision)
+	end
+
+	function document.source(_: unknown, script: unknown): Failure.Outcome<string>
+		local id = try resolveRef(script)
+		local found = try request("document.source", { id = id })
+		local source = if type(found) == "table" then found.source else nil
+		if type(source) ~= "string" then
+			return Result.err(Failure.reply("document.source"))
+		end
+		return Result.ok(source)
+	end
+
+	function document.execute(_: unknown, label: string, source: string): Failure.Outcome<{ string }>
+		if type(label) ~= "string" or label == "" then
+			return Result.err({ kind = "invalidLabel" })
+		elseif type(source) ~= "string" then
+			return Result.err(Failure.argument("execute", "Astra source text"))
+		end
+		local result = try request("document.execute", { label = label, code = source })
+		bridge.invalidate()
+		local output = if type(result) == "table" then result.output else nil
+		if type(output) ~= "table" then
+			return Result.err(Failure.reply("document.execute"))
+		end
+		local lines: { string } = {}
+		for _, line in output do
+			if type(line) ~= "table" or type(line.text) ~= "string" then
+				return Result.err(Failure.reply("document.execute"))
+			end
+			table.insert(lines, line.text)
+		end
+		return Result.ok(lines)
+	end
+
+	local builders: Edits.Requires<InstanceHandle> = {
+		inspect = function(value: unknown)
+			local state = stateOf(value, 3)
+			return { key = state.key, name = state.name, class = state.class }
+		end,
+		liveId = function(value: unknown): number
+			return current(stateOf(value, 3), 3)
+		end,
+		makePending = function(key: string, class: string, name: string): InstanceHandle
+			local proxy: InstanceHandle = setmetatable({}, Meta)
+			states[proxy] = {
+				key = key,
+				load = "",
+				revision = "",
+				name = name,
+				class = class,
+				children = 0,
+			}
+			return proxy
+		end,
+	}
+
+
+	local function run<T>(
+		change: (Edits.Edit<InstanceHandle>) -> T,
+		send: (operations: { PluginsHost.EditOperation }, selection: { PluginsHost.EditReference }?) -> Failure.Outcome<unknown>,
+		always: boolean?
+	): Failure.Outcome<T>
+		if type(change) ~= "function" then
+			return Result.err(Failure.argument("edit", "a function that describes the edit"))
+		end
+		local builder = Edits.create(builders)
+		local built = Result.try(function(): T return change(builder.edit) end)
+		local operations, selection, pending = builder.finish()
+		if not built.ok then
+			return Result.err({ kind = "callback", cause = built.error })
+		elseif #operations == 0 and selection == nil and not always then
+			return Result.ok(built.value)
+		end
+		local revision = try bridge.revision()
+		local answer = try send(operations, selection)
+		bridge.invalidate()
+		internFor(revision)
+		local keys = if type(answer) == "table" then answer.keys else nil
+		for key, proxy in pending do
+			local id = if type(keys) == "table" then keys[key] else nil
+			if type(id) == "number" then
+				local state = assert(states[proxy])
+				state.key = nil
+				state.id = id
+				state.load = loadOf(revision)
+				state.revision = ""
+				interned[id] = proxy
+			end
+		end
+		return Result.ok(built.value)
+	end
+
+	function document.edit<T>(
+		_: unknown,
+		label: string,
+		change: (Edits.Edit<InstanceHandle>) -> T,
+		options: { read merge: boolean? }?
+	): Failure.Outcome<T>
+		if type(label) ~= "string" or label == "" then
+			return Result.err({ kind = "invalidLabel" })
+		end
+		return run(change, function(operations, selection)
+			return request("document.edit", {
+				label = label, operations = operations, select = selection,
+				merge = if options and options.merge == true then true else nil,
+			})
+		end)
+	end
+
+	local sessions = Sessions.create<<InstanceHandle>>({
+		invoke = request, signal = bridge.signal, invalidate = bridge.invalidate, run = run,
+	})
+	document.begin = sessions.begin
+
+	local function named(item: PluginsHost.InstanceAtChange): InstanceHandle
+		local revision = Failure.read(bridge.revision())
+		internFor(revision)
+		local id = InstanceId.encode(item.id)
+		local existing = interned[id]
+		if existing then
+			local state = assert(states[existing])
+			state.name = item.name
+			state.class = item.class
+			state.revision = ""
+			return existing
+		end
+		local proxy: InstanceHandle = setmetatable({}, Meta)
+		states[proxy] = {
+			id = id,
+			load = loadOf(revision),
+			revision = "",
+			name = item.name,
+			class = item.class,
+			children = 0,
+		}
+		interned[id] = proxy
+		return proxy
+	end
+
+	return table.freeze(document),
+		{
+			make = make,
+			readList = readList,
+			resolve = resolveRef,
+			run = run,
+			current = function(value: unknown): number
+				return current(stateOf(value, 2), 2)
+			end,
+			isRef = function(value: unknown): boolean
+				return type(value) == "table" and states[value] ~= nil
+			end,
+			sessionEnded = sessions.ended,
+			setObserver = function(callback: Observe)
+				observe = callback
+			end,
+			change = function(record: HostChange): (Change, Facts)
+				return Changes.project(record, named)
+			end,
+			filtered = function(change: Change, facts: Facts, filter: Filter): Change?
+				return Changes.filter(change, facts, filter, isA)
+			end,
+			filter = function(value: unknown): Runtime.Result<Filter, FilterError>
+				return Changes.decodeFilter(value, function(instance: unknown): number
+					return current(stateOf(instance, 3), 3)
+				end)
+			end,
+		}
+end
+
+return table.freeze(Document)

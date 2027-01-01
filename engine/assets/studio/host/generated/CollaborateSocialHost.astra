@@ -1,0 +1,756 @@
+--!strict
+
+-- Generated from crates/studio/src/host/collaborate_social.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Manages project chat, pinned comment threads, reactions and inbox notifications.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- Anchor for a new thread in the current window.
+export type PinAt = {
+	read kind: string,
+	read instance: number?,
+	read offset: { number }?,
+	read at: { number }?,
+	read from: number?,
+	read to: number?,
+	read path: string?,
+	read keys: { string }?,
+	read version: number?,
+}
+
+export type Social = {
+	-- This person's account (none outside a live project).
+	read me: number?,
+	-- Oldest first.
+	read chat: { ChatRow },
+	read unread: number,
+	-- Older messages can be asked for.
+	read more: boolean,
+	read threads: { ThreadRow },
+	-- Newest first.
+	read inbox: { InboxRow },
+	read reactions: { Burst },
+	read members: { Member },
+	-- Server messages in chronological order. Use the cumulative `notices` count to avoid
+	-- duplicate notifications.
+	read notices: { string },
+	read noticeCount: number,
+}
+
+export type ChatRow = {
+	read id: number,
+	read account: number,
+	read name: string,
+	read colour: string,
+	read time: number,
+	-- Markdown; empty once deleted.
+	read text: string,
+	read links: { Link },
+	read mine: boolean,
+	read mentionsMe: boolean,
+	-- The message it answers.
+	read replyTo: number?,
+	read reactions: { Tally },
+	read edited: boolean,
+	read deleted: boolean,
+	-- This person may delete it (theirs, or they are an admin).
+	read canDelete: boolean,
+}
+
+-- Message reference and local display name, such as `instance:4` and `Door_03`.
+export type Link = {
+	read subject: string,
+	read label: string,
+}
+
+export type Tally = {
+	read emoji: string,
+	read count: number,
+	-- This person is one of them.
+	read mine: boolean,
+}
+
+export type ThreadRow = {
+	read id: number,
+	read pin: Pin,
+	read resolved: boolean,
+	-- The referenced item was deleted. Restoring it restores the reference.
+	read orphaned: boolean,
+	-- Started by this person.
+	read mine: boolean,
+	-- Someone named this person in it.
+	read mentionsMe: boolean,
+	read comments: { CommentRow },
+}
+
+-- Thread anchor resolved in this window.
+export type Pin = {
+	-- `instance`, `point`, `script`, `asset`, `setting` or `version`.
+	read kind: string,
+	-- This window's instance (an instance's pin) or script (a script's).
+	read instance: number?,
+	-- An instance's pin: where on it, in its own space.
+	read offset: { number }?,
+	-- The scene a point is in.
+	read scene: string?,
+	-- World position, if applicable.
+	read at: { number }?,
+	-- A script's pin: its range as UTF-8 bytes from 0, and the line it
+	-- starts on (from 1).
+	read from: number?,
+	read to: number?,
+	read line: number?,
+	-- An asset's path, a setting's document, a code file.
+	read path: string?,
+	-- A setting's key path.
+	read keys: { string },
+	read version: number?,
+	-- "Crate", "Rules line 4", "settings.json › physics.gravity".
+	read label: string,
+	-- True if the referenced instance, script or scene position is available in this window.
+	read here: boolean,
+}
+
+export type CommentRow = {
+	read id: number,
+	read account: number,
+	read name: string,
+	-- `#rrggbb`.
+	read colour: string,
+	-- Milliseconds since 1970.
+	read time: number,
+	read text: string,
+	read links: { Link },
+	read edited: boolean,
+	read mine: boolean,
+	read reactions: { Tally },
+}
+
+export type InboxRow = {
+	read id: number,
+	-- `mention`, `reply` or `collaborateTest`.
+	read kind: string,
+	-- Target identifier such as `chat:12` or `comment:4`.
+	read subject: string,
+	read text: string,
+	read time: number,
+	read read: boolean,
+}
+
+-- A reaction showing now: whose, what, where (a world point).
+export type Burst = {
+	read participant: number,
+	read name: string,
+	read colour: string,
+	read emoji: string,
+	read at: { number }?,
+	-- Seconds since it was sent.
+	read age: number,
+}
+
+-- Someone who can be @mentioned.
+export type Member = {
+	read account: number,
+	read name: string,
+	read initials: string,
+	read colour: string,
+	-- In this workspace now.
+	read here: boolean,
+}
+
+export type Client = {
+	-- The chat, threads, inbox and reactions, in this window's terms.
+	read state: () -> Runtime.Result<Social, Failure>,
+	-- Sends a chat message in Markdown, maybe answering one (@names and subject links in it are found).
+	read say: (text: string, replyTo: number?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Edits or deletes a chat message, or reacts to one.
+	read chat: (id: number, action: string, text: string?, emoji: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Requests earlier chat messages.
+	read older: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Everything in the chat counts as read.
+	read read: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Starts a thread, replies, edits, deletes, resolves or reacts.
+	read comment: (action: string, thread: number?, comment: number?, text: string?, emoji: string?, resolved: boolean?, pin: PinAt?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- A reaction burst at a world point (or none).
+	read react: (emoji: string, at: { number }?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Inbox items up to this one count as read.
+	read inboxRead: (through: number) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The chat, threads, inbox or reactions changed: ask with `state`.
+	read onChanged: (scope: Runtime.Scope, handler: (Runtime.Unit) -> ()) -> (),
+}
+
+local CollaborateSocialHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodePinAt: (value: unknown) -> Decoded<PinAt>
+local decodeSocial: (value: unknown) -> Decoded<Social>
+local decodeChatRow: (value: unknown) -> Decoded<ChatRow>
+local decodeLink: (value: unknown) -> Decoded<Link>
+local decodeTally: (value: unknown) -> Decoded<Tally>
+local decodeThreadRow: (value: unknown) -> Decoded<ThreadRow>
+local decodePin: (value: unknown) -> Decoded<Pin>
+local decodeCommentRow: (value: unknown) -> Decoded<CommentRow>
+local decodeInboxRow: (value: unknown) -> Decoded<InboxRow>
+local decodeBurst: (value: unknown) -> Decoded<Burst>
+local decodeMember: (value: unknown) -> Decoded<Member>
+
+decodePinAt = function(value: unknown): Decoded<PinAt>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_instance = value.instance
+	if f_instance ~= nil and type(f_instance) ~= "number" then
+		return invalid(".instance", "expected a number")
+	end
+	local f_offset = if value.offset == nil then nil else try within(numbers(value.offset), ".offset")
+	local f_at = if value.at == nil then nil else try within(numbers(value.at), ".at")
+	local f_from = value.from
+	if f_from ~= nil and type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if f_to ~= nil and type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	local f_path = value.path
+	if f_path ~= nil and type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_keys = if value.keys == nil then nil else try within(texts(value.keys), ".keys")
+	local f_version = value.version
+	if f_version ~= nil and type(f_version) ~= "number" then
+		return invalid(".version", "expected a number")
+	end
+	return Result.ok(table.freeze({ kind = f_kind, instance = f_instance, offset = f_offset, at = f_at, from = f_from, to = f_to, path = f_path, keys = f_keys, version = f_version }))
+end
+
+decodeSocial = function(value: unknown): Decoded<Social>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_me = value.me
+	if f_me ~= nil and type(f_me) ~= "number" then
+		return invalid(".me", "expected a number")
+	end
+	local f_chat = try within(list(value.chat, decodeChatRow), ".chat")
+	local f_unread = value.unread
+	if type(f_unread) ~= "number" then
+		return invalid(".unread", "expected a number")
+	end
+	local f_more = value.more
+	if type(f_more) ~= "boolean" then
+		return invalid(".more", "expected a boolean")
+	end
+	local f_threads = try within(list(value.threads, decodeThreadRow), ".threads")
+	local f_inbox = try within(list(value.inbox, decodeInboxRow), ".inbox")
+	local f_reactions = try within(list(value.reactions, decodeBurst), ".reactions")
+	local f_members = try within(list(value.members, decodeMember), ".members")
+	local f_notices = try within(texts(value.notices), ".notices")
+	local f_noticeCount = value.noticeCount
+	if type(f_noticeCount) ~= "number" then
+		return invalid(".noticeCount", "expected a number")
+	end
+	return Result.ok(table.freeze({ me = f_me, chat = f_chat, unread = f_unread, more = f_more, threads = f_threads, inbox = f_inbox, reactions = f_reactions, members = f_members, notices = f_notices, noticeCount = f_noticeCount }))
+end
+
+decodeChatRow = function(value: unknown): Decoded<ChatRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_account = value.account
+	if type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_time = value.time
+	if type(f_time) ~= "number" then
+		return invalid(".time", "expected a number")
+	end
+	local f_text = value.text
+	if type(f_text) ~= "string" then
+		return invalid(".text", "expected a string")
+	end
+	local f_links = try within(list(value.links, decodeLink), ".links")
+	local f_mine = value.mine
+	if type(f_mine) ~= "boolean" then
+		return invalid(".mine", "expected a boolean")
+	end
+	local f_mentionsMe = value.mentionsMe
+	if type(f_mentionsMe) ~= "boolean" then
+		return invalid(".mentionsMe", "expected a boolean")
+	end
+	local f_replyTo = value.replyTo
+	if f_replyTo ~= nil and type(f_replyTo) ~= "number" then
+		return invalid(".replyTo", "expected a number")
+	end
+	local f_reactions = try within(list(value.reactions, decodeTally), ".reactions")
+	local f_edited = value.edited
+	if type(f_edited) ~= "boolean" then
+		return invalid(".edited", "expected a boolean")
+	end
+	local f_deleted = value.deleted
+	if type(f_deleted) ~= "boolean" then
+		return invalid(".deleted", "expected a boolean")
+	end
+	local f_canDelete = value.canDelete
+	if type(f_canDelete) ~= "boolean" then
+		return invalid(".canDelete", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, account = f_account, name = f_name, colour = f_colour, time = f_time, text = f_text, links = f_links, mine = f_mine, mentionsMe = f_mentionsMe, replyTo = f_replyTo, reactions = f_reactions, edited = f_edited, deleted = f_deleted, canDelete = f_canDelete }))
+end
+
+decodeLink = function(value: unknown): Decoded<Link>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_subject = value.subject
+	if type(f_subject) ~= "string" then
+		return invalid(".subject", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	return Result.ok(table.freeze({ subject = f_subject, label = f_label }))
+end
+
+decodeTally = function(value: unknown): Decoded<Tally>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_emoji = value.emoji
+	if type(f_emoji) ~= "string" then
+		return invalid(".emoji", "expected a string")
+	end
+	local f_count = value.count
+	if type(f_count) ~= "number" then
+		return invalid(".count", "expected a number")
+	end
+	local f_mine = value.mine
+	if type(f_mine) ~= "boolean" then
+		return invalid(".mine", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ emoji = f_emoji, count = f_count, mine = f_mine }))
+end
+
+decodeThreadRow = function(value: unknown): Decoded<ThreadRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_pin = try within(decodePin(value.pin), ".pin")
+	local f_resolved = value.resolved
+	if type(f_resolved) ~= "boolean" then
+		return invalid(".resolved", "expected a boolean")
+	end
+	local f_orphaned = value.orphaned
+	if type(f_orphaned) ~= "boolean" then
+		return invalid(".orphaned", "expected a boolean")
+	end
+	local f_mine = value.mine
+	if type(f_mine) ~= "boolean" then
+		return invalid(".mine", "expected a boolean")
+	end
+	local f_mentionsMe = value.mentionsMe
+	if type(f_mentionsMe) ~= "boolean" then
+		return invalid(".mentionsMe", "expected a boolean")
+	end
+	local f_comments = try within(list(value.comments, decodeCommentRow), ".comments")
+	return Result.ok(table.freeze({ id = f_id, pin = f_pin, resolved = f_resolved, orphaned = f_orphaned, mine = f_mine, mentionsMe = f_mentionsMe, comments = f_comments }))
+end
+
+decodePin = function(value: unknown): Decoded<Pin>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_instance = value.instance
+	if f_instance ~= nil and type(f_instance) ~= "number" then
+		return invalid(".instance", "expected a number")
+	end
+	local f_offset = if value.offset == nil then nil else try within(numbers(value.offset), ".offset")
+	local f_scene = value.scene
+	if f_scene ~= nil and type(f_scene) ~= "string" then
+		return invalid(".scene", "expected a string")
+	end
+	local f_at = if value.at == nil then nil else try within(numbers(value.at), ".at")
+	local f_from = value.from
+	if f_from ~= nil and type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if f_to ~= nil and type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	local f_line = value.line
+	if f_line ~= nil and type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_path = value.path
+	if f_path ~= nil and type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_keys = try within(texts(value.keys), ".keys")
+	local f_version = value.version
+	if f_version ~= nil and type(f_version) ~= "number" then
+		return invalid(".version", "expected a number")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_here = value.here
+	if type(f_here) ~= "boolean" then
+		return invalid(".here", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ kind = f_kind, instance = f_instance, offset = f_offset, scene = f_scene, at = f_at, from = f_from, to = f_to, line = f_line, path = f_path, keys = f_keys, version = f_version, label = f_label, here = f_here }))
+end
+
+decodeCommentRow = function(value: unknown): Decoded<CommentRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_account = value.account
+	if type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_time = value.time
+	if type(f_time) ~= "number" then
+		return invalid(".time", "expected a number")
+	end
+	local f_text = value.text
+	if type(f_text) ~= "string" then
+		return invalid(".text", "expected a string")
+	end
+	local f_links = try within(list(value.links, decodeLink), ".links")
+	local f_edited = value.edited
+	if type(f_edited) ~= "boolean" then
+		return invalid(".edited", "expected a boolean")
+	end
+	local f_mine = value.mine
+	if type(f_mine) ~= "boolean" then
+		return invalid(".mine", "expected a boolean")
+	end
+	local f_reactions = try within(list(value.reactions, decodeTally), ".reactions")
+	return Result.ok(table.freeze({ id = f_id, account = f_account, name = f_name, colour = f_colour, time = f_time, text = f_text, links = f_links, edited = f_edited, mine = f_mine, reactions = f_reactions }))
+end
+
+decodeInboxRow = function(value: unknown): Decoded<InboxRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_subject = value.subject
+	if type(f_subject) ~= "string" then
+		return invalid(".subject", "expected a string")
+	end
+	local f_text = value.text
+	if type(f_text) ~= "string" then
+		return invalid(".text", "expected a string")
+	end
+	local f_time = value.time
+	if type(f_time) ~= "number" then
+		return invalid(".time", "expected a number")
+	end
+	local f_read = value.read
+	if type(f_read) ~= "boolean" then
+		return invalid(".read", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, kind = f_kind, subject = f_subject, text = f_text, time = f_time, read = f_read }))
+end
+
+decodeBurst = function(value: unknown): Decoded<Burst>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_participant = value.participant
+	if type(f_participant) ~= "number" then
+		return invalid(".participant", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_emoji = value.emoji
+	if type(f_emoji) ~= "string" then
+		return invalid(".emoji", "expected a string")
+	end
+	local f_at = if value.at == nil then nil else try within(numbers(value.at), ".at")
+	local f_age = value.age
+	if type(f_age) ~= "number" then
+		return invalid(".age", "expected a number")
+	end
+	return Result.ok(table.freeze({ participant = f_participant, name = f_name, colour = f_colour, emoji = f_emoji, at = f_at, age = f_age }))
+end
+
+decodeMember = function(value: unknown): Decoded<Member>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_account = value.account
+	if type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_initials = value.initials
+	if type(f_initials) ~= "string" then
+		return invalid(".initials", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_here = value.here
+	if type(f_here) ~= "boolean" then
+		return invalid(".here", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ account = f_account, name = f_name, initials = f_initials, colour = f_colour, here = f_here }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+CollaborateSocialHost.schema = table.freeze({
+	PinAt = Runtime.Schema.make(function(value: unknown, at: string): Decoded<PinAt>
+		return within(decodePinAt(value), at)
+	end),
+	Social = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Social>
+		return within(decodeSocial(value), at)
+	end),
+	ChatRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ChatRow>
+		return within(decodeChatRow(value), at)
+	end),
+	Link = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Link>
+		return within(decodeLink(value), at)
+	end),
+	Tally = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Tally>
+		return within(decodeTally(value), at)
+	end),
+	ThreadRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ThreadRow>
+		return within(decodeThreadRow(value), at)
+	end),
+	Pin = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Pin>
+		return within(decodePin(value), at)
+	end),
+	CommentRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CommentRow>
+		return within(decodeCommentRow(value), at)
+	end),
+	InboxRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<InboxRow>
+		return within(decodeInboxRow(value), at)
+	end),
+	Burst = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Burst>
+		return within(decodeBurst(value), at)
+	end),
+	Member = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Member>
+		return within(decodeMember(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CollaborateSocialHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<Social, Failure>
+			local answer = transport.call("collaborateSocial.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Social> = within(decodeSocial(answer.value), "collaborateSocial.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		say = function(text: string, replyTo: number?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateSocial.say", { text = text, replyTo = replyTo })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocial.say")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		chat = function(id: number, action: string, text: string?, emoji: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateSocial.chat", { id = id, action = action, text = text, emoji = emoji })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocial.chat")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		older = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateSocial.older", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocial.older")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		read = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateSocial.read", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocial.read")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		comment = function(action: string, thread: number?, comment: number?, text: string?, emoji: string?, resolved: boolean?, pin: PinAt?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateSocial.comment", { action = action, thread = thread, comment = comment, text = text, emoji = emoji, resolved = resolved, pin = pin })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocial.comment")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		react = function(emoji: string, at: { number }?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateSocial.react", { emoji = emoji, at = at })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocial.react")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		inboxRead = function(through: number): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateSocial.inboxRead", { through = through })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocial.inboxRead")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onChanged = function(scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+			transport.subscribe("collaborateSocialChanged", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateSocialChanged")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(CollaborateSocialHost)

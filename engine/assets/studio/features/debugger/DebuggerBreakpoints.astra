@@ -1,0 +1,90 @@
+--!strict
+
+local DebuggerError = require("./DebuggerError")
+local DebuggerHost = require("@studio-internal/host/generated/DebuggerHost")
+local DebuggerState = require("./DebuggerState")
+local Runtime = require("@asterune/runtime")
+
+local Result = Runtime.Result
+
+local DebuggerBreakpoints = {}
+
+type Outcome<T> = DebuggerError.Outcome<T>
+type Unit = Runtime.Unit
+
+export type Edit = { read condition: string?, read hitCount: number?, read log: string?, read enabled: boolean? }
+
+export type Breakpoints = {
+	read toggle: (id: number, line: number) -> Outcome<Unit>,
+	read set: (id: number, line: number, edit: Edit) -> Outcome<Unit>,
+	read remove: (id: number, line: number?) -> Outcome<Unit>,
+	read enable: (id: number, line: number, enabled: boolean) -> Outcome<Unit>,
+	read clear: () -> Outcome<Unit>,
+	read enableAll: (enabled: boolean) -> Outcome<Unit>,
+	read linesShifted: (id: number, from: number, delta: number) -> Outcome<Unit>,
+	read edit: (id: number, line: number) -> (),
+	read doneEditing: () -> (),
+}
+
+export type Ports = {
+	read editBreakpoint: (line: number, mark: DebuggerState.Mark?) -> (),
+}
+
+function DebuggerBreakpoints.create(
+	slice: DebuggerState.Slice, host: DebuggerHost.Client, refresh: () -> Outcome<Unit>, ports: Ports
+): Breakpoints
+	local reader = slice.reader
+
+	local function changed<T>(answer: Runtime.Result<T, DebuggerHost.Failure>): Outcome<Unit>
+		local _ = try answer |> Result.mapError(DebuggerError.host)
+		return refresh()
+	end
+
+	local function set(id: number, line: number, edit: Edit): Outcome<Unit>
+		local enabled = if edit.enabled == nil then true else edit.enabled
+		return changed(host.set(id, line, edit.condition, edit.hitCount, edit.log, enabled))
+	end
+
+	return table.freeze({
+		toggle = function(id: number, line: number): Outcome<Unit>
+			return changed(host.toggle(id, line))
+		end,
+		set = set,
+		remove = function(id: number, line: number?): Outcome<Unit>
+			return changed(host.remove(id, line))
+		end,
+		enable = function(id: number, line: number, enabled: boolean): Outcome<Unit>
+			local mark = reader.marks(id)[line]
+			if not mark then
+				return Result.ok(Result.unit)
+			end
+			return set(id, line, { condition = mark.condition, hitCount = mark.hitCount, log = mark.log, enabled = enabled })
+		end,
+		clear = function(): Outcome<Unit>
+			return changed(host.clear())
+		end,
+		enableAll = function(enabled: boolean): Outcome<Unit>
+			return changed(host.enableAll(enabled))
+		end,
+		linesShifted = function(id: number, from: number, delta: number): Outcome<Unit>
+			if delta == 0 then
+				return Result.ok(Result.unit)
+			end
+			for line in reader.marks(id) do
+				if line >= from then
+					return changed(host.shift(id, from, delta))
+				end
+			end
+			return Result.ok(Result.unit)
+		end,
+		edit = function(id: number, line: number)
+			slice.setEditing({ id = id, line = line })
+			ports.editBreakpoint(line, reader.marks(id)[line])
+		end,
+		doneEditing = function()
+			slice.setEditing(nil)
+		end,
+	})
+end
+
+return table.freeze(DebuggerBreakpoints)

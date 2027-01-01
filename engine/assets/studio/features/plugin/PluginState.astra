@@ -1,0 +1,132 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local PluginError = require("./PluginError")
+
+local PluginState = {}
+
+export type JobStage = "cloning" | "checking" | "done" | "failed" | "current" | "preview"
+export type Form = "new" | "install" | "link"
+export type Job = { read stage: JobStage, read message: string, read id: string? }
+export type Validation = { read kind: "complete", read report: PluginsHost.Validation }
+	| { read kind: "failed", read error: PluginError.Error }
+
+export type Snapshot = {
+	read catalog: PluginsHost.Catalog,
+	read form: Form?,
+	read jobs: { [number]: Job? },
+	read previews: { [string]: PluginsHost.UpdatePreview? },
+	read validations: { [string]: Validation? },
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (scope: Runtime.Scope, changed: (Snapshot) -> ()) -> (),
+	read winner: (id: string) -> PluginsHost.Entry?,
+	read entry: (key: string) -> PluginsHost.Entry?,
+}
+
+export type Slice = {
+	read reader: Reader,
+	read replaceCatalog: (PluginsHost.Catalog) -> (),
+	read setForm: (Form?) -> (),
+	read recordJob: (number, Job) -> (),
+	read setPreview: (string, PluginsHost.UpdatePreview?) -> (),
+	read setValidation: (string, Validation?) -> (),
+}
+
+local EMPTY: Snapshot = table.freeze({
+	catalog = table.freeze({
+		plugins = table.freeze({}),
+		projectDir = "",
+		linked = table.freeze({}),
+	}),
+	jobs = table.freeze({}),
+	previews = table.freeze({}),
+	validations = table.freeze({}),
+})
+
+function PluginState.create(region: Invalidate.Region): Slice
+	local snapshot = EMPTY
+
+	local function replace(
+		catalog: PluginsHost.Catalog,
+		form: Form?,
+		jobs: { [number]: Job? },
+		previews: { [string]: PluginsHost.UpdatePreview? },
+		validations: { [string]: Validation? }
+	)
+		snapshot = table.freeze({
+			catalog = catalog,
+			form = form,
+			jobs = jobs,
+			previews = previews,
+			validations = validations,
+		})
+		region.mark()
+	end
+
+	local reader: Reader = table.freeze({
+		get = function(): Snapshot
+			return snapshot
+		end,
+		subscribe = function(scope: Runtime.Scope, changed: (Snapshot) -> ())
+			region.subscribe(scope, function()
+				changed(snapshot)
+			end)
+		end,
+		winner = function(id: string): PluginsHost.Entry?
+			for _, entry in snapshot.catalog.plugins do
+				if entry.id == id and entry.shadowedBy == nil and entry.activation.kind ~= "invalid" then
+					return entry
+				end
+			end
+			return nil
+		end,
+		entry = function(key: string): PluginsHost.Entry?
+			for _, entry in snapshot.catalog.plugins do
+				if entry.key == key then
+					return entry
+				end
+			end
+			return nil
+		end,
+	})
+
+	return table.freeze({
+		reader = reader,
+		replaceCatalog = function(catalog: PluginsHost.Catalog)
+			replace(catalog, snapshot.form, snapshot.jobs, snapshot.previews, snapshot.validations)
+		end,
+		setForm = function(form: Form?)
+			if snapshot.form ~= form then
+				replace(snapshot.catalog, form, snapshot.jobs, snapshot.previews, snapshot.validations)
+			end
+		end,
+		recordJob = function(serial: number, job: Job)
+			local jobs = table.clone(snapshot.jobs)
+			jobs[serial] = table.freeze(job)
+			replace(snapshot.catalog, snapshot.form, table.freeze(jobs), snapshot.previews, snapshot.validations)
+		end,
+		setPreview = function(id: string, preview: PluginsHost.UpdatePreview?)
+			if snapshot.previews[id] == preview then
+				return
+			end
+			local previews: { [string]: PluginsHost.UpdatePreview? } = table.clone(snapshot.previews)
+			previews[id] = preview
+			replace(snapshot.catalog, snapshot.form, snapshot.jobs, table.freeze(previews), snapshot.validations)
+		end,
+		setValidation = function(id: string, validation: Validation?)
+			if snapshot.validations[id] == validation then
+				return
+			end
+			local validations: { [string]: Validation? } = table.clone(snapshot.validations)
+			validations[id] = validation
+			replace(snapshot.catalog, snapshot.form, snapshot.jobs, snapshot.previews, table.freeze(validations))
+		end,
+	})
+end
+
+return table.freeze(PluginState)

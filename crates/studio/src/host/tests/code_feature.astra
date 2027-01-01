@@ -1,0 +1,135 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Code = require("@studio-internal/features/code/Code")
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+
+local Result = Runtime.Result
+local scope = Runtime.Scope.new("code spec")
+local regions = Invalidate.coordinator()
+local commands = Commands.registry()
+local notices: { Notice.Notice } = {}
+local opened: number? = nil
+local saved = 0
+local moved = 0
+local selected: number? = nil
+local refuseSave = false
+local refuseOpen = false
+local atClient = false
+
+local function unavailable<T>(): Runtime.Result<T, CodeHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+
+local function row(id: number, kind: string, name: string, path: string, depth: number, editable: boolean, parent: boolean, expanded: boolean): CodeHost.Row
+	return { id = id, kind = kind, name = name, path = path, depth = depth, editable = editable, parent = parent, expanded = expanded, folder = nil, side = nil }
+end
+
+local host: CodeHost.Client = {
+	state = function()
+		return Result.ok({
+			rust = true, revision = 1, trusted = true, toolchain = nil, analyzer = nil, analyzerProblem = nil,
+			analyzerOff = nil, checking = nil, installing = nil, installProblem = nil, analysisRole = nil, checkingRoles = nil,
+		})
+	end,
+	tree = function(open, _closed)
+		local server = table.find(open, 3) ~= nil
+		local client = table.find(open, 4) ~= nil
+		local rows: { CodeHost.Row } = {
+			row(1, "package", "game", "game", 0, false, true, true),
+			row(2, "folder", "src", "game/src", 1, false, true, true),
+			row(3, "module", "server.rs", "game/src/server.rs", 2, true, true, server),
+		}
+		if server and not atClient then
+			table.insert(rows, row(5, "module", "loot.rs", "game/src/server/loot.rs", 3, true, false, false))
+		end
+		table.insert(rows, row(4, "module", "client.rs", "game/src/client.rs", 2, true, true, client))
+		if client and atClient then
+			table.insert(rows, row(6, "module", "loot.rs", "game/src/client/loot.rs", 3, true, false, false))
+		end
+		table.insert(rows, row(7, "file", "Cargo.toml", "game/Cargo.toml", 1, true, false, false))
+		return Result.ok({ rows = rows, revision = 1 })
+	end,
+	select = function(id) selected = id return Result.ok(Result.unit) end,
+	moveInto = function(id, parent)
+		assert(id == 5 and parent == 4)
+		moved += 1
+		atClient = true
+		return Result.ok({ id = 6, notFixed = {} })
+	end,
+	delete = unavailable, create = unavailable, folder = unavailable, rename = unavailable,
+	move = unavailable, save = unavailable, find = unavailable, reveal = unavailable,
+	trust = unavailable, distrust = unavailable, install = unavailable, setAnalyzer = unavailable,
+	check = unavailable, setRole = unavailable, checkRoles = unavailable, tests = unavailable, runTests = unavailable,
+}
+local deps: Code.Requires = {
+	host = host,
+	document = {
+		source = function(id): Runtime.Result<DocumentHost.Script?, DocumentHost.Failure>
+			assert(id == 5)
+			return Result.ok({
+				id = id, name = "loot.rs", class = "ModuleScript", source = "", disabled = false,
+				path = "game/src/server/loot.rs", language = "rust", disk = nil, readOnly = nil, builtin = nil,
+			})
+		end,
+		path = function() return Result.ok(nil) end,
+	},
+	commands = commands,
+	region = regions.region("code"),
+	shell = {
+		open = function(id)
+			if refuseOpen then return false end
+			opened = id
+			return true
+		end,
+		save = function()
+			saved += 1
+			if refuseSave then return Result.err({ kind = "SaveFailed" }) end
+			return Result.ok(Result.unit)
+		end,
+		selection = function() return {} end,
+		clearSelection = function() error("nothing to clear") end,
+		close = function() end, go = function() end, showDialog = function() end, showMenu = function() end,
+		revealPanel = function() end, output = function() end,
+		notify = function(notice) table.insert(notices, notice) end,
+	},
+}
+local built = Code.layer.build(deps, scope)
+local start = assert(built.start)
+assert(start().ok)
+local code = built.service
+local first = code.state.get()
+assert(first.tree.root and #first.tree.rows == 4 and code.row(1) == nil)
+local entry = code.row(3)
+assert(entry and entry.kind == "packageEntry")
+assert(code.row(5) == nil)
+assert(commands.available("code.delete", "test", 3).kind == "blocked")
+assert(commands.available("code.newModule", "test", 7).kind == "blocked")
+assert(commands.run("code.expand", "test", 3))
+assert(code.row(5) ~= nil and first.tree.byId[5] == nil)
+assert(commands.run("code.expand", "test", 3))
+assert(commands.run("code.reveal", "test", 5))
+assert(code.state.get().reveal == 5 and selected == 5 and code.row(5) ~= nil)
+assert(commands.run("code.open", "test", 5) and opened == 5)
+refuseOpen = true
+assert(commands.run("code.open", "test", 5) and #notices == 1)
+assert(commands.run("code.delete", "test", 5) and #notices == 2)
+
+local refusal = code.operations.moveInto(5, 5)
+assert(not refusal.ok and refusal.error.kind == "MoveRefused" and refusal.error.reason == "self")
+assert(commands.available("code.moveInto", "test", { id = 5, parent = 7 }).kind == "blocked")
+assert(moved == 0 and saved == 0)
+refuseSave = true
+assert(commands.run("code.moveInto", "test", { id = 5, parent = 4 }))
+assert(moved == 0 and saved == 1 and #notices == 3)
+refuseSave = false
+assert(commands.run("code.moveInto", "test", { id = 5, parent = 4 }))
+assert(moved == 1 and saved == 2 and selected == 6)
+assert(code.row(5) == nil and code.row(6) ~= nil and code.state.get().expansion[4])
+scope:close()
+assert(not commands.has("code.moveInto"))
+print("Code explorer cases passed")

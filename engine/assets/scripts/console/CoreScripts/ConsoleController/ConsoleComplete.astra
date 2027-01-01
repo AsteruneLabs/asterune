@@ -1,0 +1,166 @@
+--!strict
+
+type ConsoleCalls = {
+	read members: (string) -> { { read name: string, read kind: string } },
+	read globals: () -> { string },
+	read peek: (string, string?) -> (boolean, unknown),
+}
+local Console = AstConsole :: ConsoleCalls
+
+local ConsoleComplete = {}
+
+export type Candidate = {
+	text: string,
+	kind: string,
+}
+
+export type Completion = {
+	from: number,
+	partial: string,
+	candidates: { Candidate },
+}
+
+local LIMIT = 40
+
+local KEYWORDS = {
+	"and", "break", "continue", "do", "else", "elseif", "end", "false", "for", "function",
+	"if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+}
+
+local IDENTIFIER = "^[%a_][%w_]*$"
+
+local function add(list: { Candidate }, seen: { [string]: boolean }, text: string, kind: string)
+	if not seen[text] and string.match(text, IDENTIFIER) then
+		seen[text] = true
+		list[#list + 1] = { text = text, kind = kind }
+	end
+end
+
+local function readable(base: string): boolean
+	return string.match(base, "^[%a_][%w_%.]*$") ~= nil and not string.find(base, "..", 1, true)
+end
+
+local function membersOf(value: unknown, method: boolean, list: { Candidate }, seen: { [string]: boolean })
+	if typeof(value) == "Instance" then
+		if not method then
+			for _, child in value:GetChildren() do
+				add(list, seen, child.Name, "child")
+			end
+		end
+		for _, member in Console.members(value.ClassName) do
+			if (member.kind == "method") == method then
+				add(list, seen, member.name, member.kind)
+			end
+		end
+	elseif type(value) == "table" then
+		for key, entry in next, value do
+			local name: unknown = key
+			if type(name) == "string" then
+				local entryKind = if type(entry) == "function" then "function" else "field"
+				if not method or entryKind == "function" then
+					add(list, seen, name, entryKind)
+				end
+			end
+		end
+		local meta: unknown = getmetatable(value)
+		local index = if type(meta) == "table" then rawget(meta, "__index") else nil
+		if type(index) == "table" then
+			for key, entry in next, index do
+				local name: unknown = key
+				if type(name) == "string" and (not method or type(entry) == "function") then
+					add(list, seen, name, if type(entry) == "function" then "method" else "field")
+				end
+			end
+		end
+	elseif type(value) == "string" and method then
+		for key in string do
+			add(list, seen, key, "method")
+		end
+	end
+end
+
+local function rank(candidates: { Candidate }, partial: string): { Candidate }
+	local lower = string.lower(partial)
+	local kept = {}
+	for _, candidate in candidates do
+		local name = string.lower(candidate.text)
+		if string.sub(name, 1, #lower) == lower and candidate.text ~= partial then
+			kept[#kept + 1] = candidate
+		end
+	end
+	table.sort(kept, function(a, b)
+		local exactA = string.sub(a.text, 1, #partial) == partial
+		local exactB = string.sub(b.text, 1, #partial) == partial
+		if exactA ~= exactB then
+			return exactA
+		end
+		if #a.text ~= #b.text and (#a.text <= #partial + 2 or #b.text <= #partial + 2) then
+			return #a.text < #b.text
+		end
+		return string.lower(a.text) < string.lower(b.text)
+	end)
+	while #kept > LIMIT do
+		table.remove(kept)
+	end
+	return kept
+end
+
+function ConsoleComplete.complete(line: string, commands: { string }, side: string?): Completion?
+	local chain = string.match(line, "[%w_%.:]*$") or ""
+	if string.match(chain, "^%d") then
+		return nil
+	end
+	local base, separator, partial = string.match(chain, "^(.*)([%.:])([%w_]*)$")
+	local list: { Candidate } = {}
+	local seen: { [string]: boolean } = {}
+	if not base then
+		partial = chain
+		local before = string.sub(line, 1, #line - #chain)
+		if string.match(before, "^%s*$") then
+			for _, command in commands do
+				add(list, seen, command, "command")
+			end
+		end
+		for _, name in Console.globals() do
+			add(list, seen, name, "global")
+		end
+		for _, keyword in KEYWORDS do
+			add(list, seen, keyword, "keyword")
+		end
+	else
+		if base == "" or not readable(base) then
+			return nil
+		end
+		local ok, value = Console.peek(base, side)
+		if not ok then
+			return nil
+		end
+		pcall(membersOf, value, separator == ":", list, seen)
+	end
+	local prefix = partial or ""
+	local candidates = rank(list, prefix)
+	if #candidates == 0 then
+		return nil
+	end
+	return {
+		from = #line - #prefix + 1,
+		partial = prefix,
+		candidates = candidates,
+	}
+end
+
+function ConsoleComplete.common(candidates: { Candidate }): string
+	local first = candidates[1].text
+	local length = #first
+	for index = 2, #candidates do
+		local other = candidates[index].text
+		local shared = 0
+		while shared < length and string.sub(first, shared + 1, shared + 1) == string.sub(other, shared + 1, shared + 1) do
+			shared += 1
+		end
+		length = shared
+	end
+	return string.sub(first, 1, length)
+end
+
+return ConsoleComplete

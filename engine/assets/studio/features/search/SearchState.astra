@@ -1,0 +1,138 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local SearchModel = require("./SearchModel")
+
+local SearchState = {}
+
+export type Recent = { read key: string, read title: string, read scope: string }
+export type Session = {
+	read kind: "Open",
+	read scope: SearchModel.ScopeId,
+	read text: string,
+	read serial: number,
+	read flat: { SearchModel.Item },
+	read answer: SearchModel.Answer,
+	read highlight: number,
+}
+export type Snapshot = { read kind: "Closed" } | Session
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+	read recent: () -> { Recent },
+}
+export type Slice = {
+	read reader: Reader,
+	read close: () -> (),
+	read replace: (scope: SearchModel.ScopeId, text: string, answer: SearchModel.Answer, highlight: number, remount: boolean) -> (),
+	read highlight: (number) -> (),
+	read restore: (unknown) -> (),
+	read remember: (SearchModel.Item, string) -> { Recent },
+}
+
+local RECENT_LIMIT = 8
+
+function SearchState.create(region: Invalidate.Region): Slice
+	local current: Snapshot = table.freeze({ kind = "Closed" })
+	local history: { Recent } = table.freeze({})
+	local serial = 0
+
+	return table.freeze({
+		reader = table.freeze({
+			get = function(): Snapshot
+				return current
+			end,
+			subscribe = region.subscribe,
+			recent = function(): { Recent }
+				return history
+			end,
+		}),
+		close = function()
+			if current.kind == "Open" then
+				current = table.freeze({ kind = "Closed" })
+				region.mark()
+			end
+		end,
+		replace = function(scope: SearchModel.ScopeId, text: string, answer: SearchModel.Answer, highlight: number, remount: boolean)
+			if remount then
+				serial += 1
+			end
+			local flat: { SearchModel.Item } = {}
+			local sections: { SearchModel.Section } = {}
+			for _, section in answer.sections do
+				if #section.items > 0 then
+					for _, item in section.items do
+						table.insert(flat, table.freeze(item))
+					end
+					table.freeze(section.items)
+					table.insert(sections, table.freeze(section))
+				end
+			end
+			local chosen = flat[highlight]
+			if not chosen or chosen.disabled then
+				highlight = 1
+				for index, item in flat do
+					if not item.disabled then
+						highlight = index
+						break
+					end
+				end
+			end
+			current = table.freeze({
+				kind = "Open", text = text, scope = scope, serial = serial, highlight = highlight,
+				flat = table.freeze(flat),
+				answer = table.freeze({
+					sections = table.freeze(sections), status = answer.status, empty = answer.empty, invalid = answer.invalid,
+				}),
+			})
+			region.mark()
+		end,
+		highlight = function(index: number)
+			local before = current
+			if before.kind == "Open" and before.flat[index] and index ~= before.highlight then
+				current = table.freeze({
+					kind = "Open", text = before.text, scope = before.scope, serial = before.serial,
+					flat = before.flat, answer = before.answer, highlight = index,
+				})
+				region.mark()
+			end
+		end,
+		restore = function(value: unknown)
+			local restored: { Recent } = {}
+			local items = if type(value) == "table" then value.items else nil
+			if type(items) == "table" then
+				for _, item in items do
+					if #restored >= RECENT_LIMIT then
+						break
+					end
+					if type(item) == "table" then
+						local key, title, scope = item.key, item.title, item.scope
+						if type(key) == "string" and type(title) == "string" then
+							table.insert(restored, table.freeze({
+								key = key, title = string.sub(title, 1, 120),
+								scope = if type(scope) == "string" then scope else "commands",
+							}))
+						end
+					end
+				end
+			end
+			history = table.freeze(restored)
+		end,
+		remember = function(item: SearchModel.Item, scope: string): { Recent }
+			local next: { Recent } = { table.freeze({ key = item.key, title = string.sub(item.title, 1, 120), scope = scope }) }
+			for _, entry in history do
+				if #next >= RECENT_LIMIT then
+					break
+				end
+				if entry.key ~= item.key then
+					table.insert(next, entry)
+				end
+			end
+			history = table.freeze(next)
+			return history
+		end,
+	})
+end
+
+return table.freeze(SearchState)

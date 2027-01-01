@@ -1,0 +1,283 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local Runtime = require("@asterune/runtime")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetItem = require("./AssetItem")
+local AssetCatalog = require("./AssetCatalog")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetPreview = require("./AssetPreview")
+local SceneIndex = require("./SceneIndex")
+
+local t = UI.tokens
+
+local AssetDrag = {}
+
+local THRESHOLD = 6
+
+type Item = AssetItem.Item
+export type Target = { read path: string, read host: GuiObject }
+export type Dragger = {
+	item: Item?,
+	x: number,
+	y: number,
+	read targets: { [string]: Target },
+	read changed: Runtime.Signal<>,
+	read onDrop: (Item, string) -> (),
+}
+
+export type Props = {
+	read dragger: Dragger,
+	read rootRef: { read current: GuiObject? },
+}
+
+function AssetDrag.create(scope: Runtime.Scope, onDrop: (Item, string) -> ()): Dragger
+	local dragger: Dragger = {
+		item = nil, x = 0, y = 0, targets = {},
+		changed = Runtime.Signal.new("asset drag"),
+		onDrop = onDrop,
+	}
+	scope:add(function() dragger.changed:Destroy() end)
+	return dragger
+end
+
+function AssetDrag.accepts(item: Item, folder: string): boolean
+	if SceneIndex.readOnly(folder) or SceneIndex.readOnly(item.path) then
+		return false
+	end
+	return folder ~= AssetCatalog.parent(item.path) and not AssetCatalog.within(folder, item.path)
+end
+
+local function inside(host: GuiObject, x: number, y: number): boolean
+	local at, size = host.AbsolutePosition, host.AbsoluteSize
+	return size.X > 0 and x >= at.X and x <= at.X + size.X and y >= at.Y and y <= at.Y + size.Y
+end
+
+function AssetDrag.target(dragger: Dragger): Target?
+	local item = dragger.item
+	if not item then
+		return nil
+	end
+	for _, entry in dragger.targets do
+		if entry.host.Parent ~= nil and inside(entry.host, dragger.x, dragger.y) then
+			return if AssetDrag.accepts(item, entry.path) then entry else nil
+		end
+	end
+	return nil
+end
+
+function AssetDrag.trackTarget<P>(
+	self: Astrux.Self<P>,
+	hostRef: { read current: GuiObject? },
+	read: (P) -> (Dragger?, string, string)
+)
+	type Binding = { read dragger: Dragger, read key: string, read target: Target }
+	local binding: Binding? = nil
+	self.watch(function(props: P): Binding?
+		local dragger, key, path = read(props)
+		local host = hostRef.current
+		if not dragger or not host then
+			binding = nil
+		elseif not binding or binding.dragger ~= dragger or binding.key ~= key
+			or binding.target.path ~= path or binding.target.host ~= host then
+			binding = table.freeze({ dragger = dragger, key = key, target = table.freeze({ path = path, host = host }) })
+		end
+		return binding
+	end, function(current, scope)
+		if not current then return end
+		local targets, key, target = current.dragger.targets, current.key, current.target
+		targets[key] = target
+		scope:add(function()
+			if targets[key] == target then targets[key] = nil end
+		end)
+	end)
+end
+
+export type Source = { start: Vector2? }
+
+local function carried(item: Item, x: number, y: number)
+	if item.kind == "Scene" then
+		local scene = item.scene
+		if not scene.current then
+			UI.drag.begin({
+				kind = "insert",
+				name = scene.name,
+				icon = AssetPreview.sceneGlyph(item),
+				tint = AssetPreview.sceneTint(item),
+				entry = { kind = "scene", id = scene.key, label = scene.name },
+			}, x, y)
+		end
+	elseif item.kind == "File" and not item.asset.problem then
+		local asset = item.asset
+		local look = AssetLooks.kind(asset.kind)
+		UI.drag.begin({
+			kind = "content",
+			name = asset.stem,
+			contentId = asset.contentId,
+			assetKind = asset.kind,
+			lutStrip = AssetCatalog.isLutStrip(asset),
+			icon = look.icon,
+			tint = look.color,
+		}, x, y)
+	end
+end
+
+function AssetDrag.source(origin: Source, dragger: Dragger?, item: AssetItem.Item): CoreUI.Props
+	if not dragger then
+		return {}
+	end
+	return {
+		[Astrux.Event.Pressed] = function(x: number, y: number)
+			origin.start = Vector2.new(x, y)
+			if dragger.item then
+				dragger.item = nil
+				dragger.changed:Fire()
+			end
+		end,
+		[Astrux.Event.PointerMoved] = function(x: number, y: number)
+			local start = origin.start
+			if not start then
+				return
+			end
+			if not dragger.item then
+				if (Vector2.new(x, y) - start).Magnitude < THRESHOLD then
+					return
+				end
+				dragger.item = item
+				carried(item, x, y)
+			end
+			dragger.x = x
+			dragger.y = y
+			UI.drag.move(x, y)
+			dragger.changed:Fire()
+		end,
+		[Astrux.Event.Released] = function()
+			origin.start = nil
+			if not dragger.item or dragger.item.path ~= item.path then
+				UI.drag.cancel()
+				return
+			end
+			local target = AssetDrag.target(dragger)
+			dragger.item = nil
+			dragger.changed:Fire()
+			if target then
+				UI.drag.cancel()
+				local onDrop = dragger.onDrop
+				onDrop(item, target.path)
+			elseif UI.drag.overTarget() then
+				UI.drag.finish()
+			else
+				UI.drag.cancel()
+			end
+		end,
+	}
+end
+
+AssetDrag.Layer = Astrux.component<<Props>>("AssetDrag.Layer", function(self)
+	local tick = self.state(0)
+	self.watch(function(props)
+		return props.dragger
+	end, function(dragger, scope)
+		scope:connect(dragger.changed, function() tick.set(os.clock()) end)
+	end)
+
+	return function(props)
+		local dragger: Dragger = props.dragger
+		tick.get()
+		local item = dragger.item
+		local root: GuiObject? = props.rootRef.current
+		if not item or not root then
+			return UI.Frame({ Name = "AssetDragLayer", Size = UDim2.fromScale(1, 1), CatchesPointer = false })
+		end
+		local origin: Vector2 = root.AbsolutePosition
+		local target = AssetDrag.target(dragger)
+		local look = if item.kind == "Folder" then AssetCatalog.look(nil, item.path, item.style)
+			elseif item.kind == "Scene" then { icon = AssetPreview.sceneGlyph(item), color = AssetPreview.sceneTint(item) }
+			else { icon = AssetLooks.kind(item.asset.kind).icon, color = AssetLooks.kind(item.asset.kind).color }
+		local children: { Astrux.Element? } = {}
+		if target then
+			local at: Vector2 = target.host.AbsolutePosition - origin
+			local size: Vector2 = target.host.AbsoluteSize
+			children[#children + 1] = UI.Frame({
+				key = "target",
+				Name = "AssetDropTarget",
+				Position = UDim2.fromOffset(at.X, at.Y),
+				Size = UDim2.fromOffset(size.X, size.Y),
+				BackgroundColor = t.color.accent,
+				BackgroundTransparency = 0.85,
+				CornerRadius = t.radius.cell,
+				CatchesPointer = false,
+				children = {
+					UI.stroke({
+						key = "edge",
+						color = t.color.accent,
+						opacity = 0.9,
+						thickness = 1.5,
+						align = "inside",
+					}),
+				},
+			})
+		end
+		local into = if target then ` → {AssetCatalog.label(target.path)}` else ""
+		if UI.drag.carried() then
+			return UI.Frame({
+				Name = "AssetDragLayer",
+				Size = UDim2.fromScale(1, 1),
+				ZIndex = 60,
+				CatchesPointer = false,
+				children = { children },
+			})
+		end
+		children[#children + 1] = UI.Frame({
+			key = "ghost",
+			Name = "AssetDragGhost",
+			Position = UDim2.fromOffset(dragger.x - origin.X + 14, dragger.y - origin.Y + 10),
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 26),
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.tight,
+			CatchesPointer = false,
+			children = {
+				UI.shadow({ key = "lift", elevation = "floating" }),
+				UI.stroke({
+					key = "edge",
+					color = if target then t.color.accent else t.color.border,
+					opacity = 0.7,
+					thickness = t.size.hairline,
+					align = "inside",
+				}),
+				UI.stack({ gap = 6, align = "center" }),
+				UI.inset({ x = 8 }),
+				UI.Icon({
+					key = "glyph",
+					name = look.icon,
+					color = look.color,
+					LayoutOrder = 1,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				UI.Text({
+					key = "label",
+					Text = AssetItem.label(item) .. into,
+					TextSize = t.type.caption,
+					FontWeight = t.font.medium,
+					TextColor = t.color.text,
+					LayoutOrder = 2,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+		return UI.Frame({
+			Name = "AssetDragLayer",
+			Size = UDim2.fromScale(1, 1),
+			ZIndex = 60,
+			CatchesPointer = false,
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(AssetDrag)

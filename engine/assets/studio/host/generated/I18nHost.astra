@@ -1,0 +1,445 @@
+--!strict
+
+-- Generated from crates/studio/src/host/i18n_contract.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Loads translations, fallback languages, plural rules and locale-specific formats.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- The interface's language as the shell reads it.
+export type State = {
+	-- Goes up when translations are read again: cached messages go.
+	read generation: number,
+	-- Selected language code or `system`.
+	read preference: string,
+	read locale: string,
+	read name: string,
+	read native: string,
+	read rtl: boolean,
+	read pseudo: boolean,
+	-- The system's language, when Studio knows it.
+	read system: string?,
+	read systemTag: string?,
+	read number: Symbols,
+	-- The date pattern (`MMM d, y, h:mm a`).
+	read date: string,
+	-- Messages the interface font cannot draw.
+	read undrawable: number,
+	read layers: { Layer },
+	read languages: { Language },
+	-- The person's own translations folder.
+	read folder: string?,
+	-- Errors in custom translations.
+	read problems: { string },
+	-- Labels translated when the selection was read, refreshed without a
+	-- document edit when the language changes (Studio's only).
+	read readouts: Readouts?,
+}
+
+-- Locale-specific number formatting.
+export type Symbols = {
+	read decimal: string,
+	read group: string,
+	read minus: string,
+	-- Percent format pattern (`#%`, `# %` or `%#`).
+	read percent: string,
+	-- The size of the group nearest the decimal mark, then of every other.
+	read grouping: { number },
+	-- Digits the integer part needs past the first group before it is
+	-- grouped at all.
+	read minimumGrouping: number,
+	-- The ten digits, zero first, when the language does not use 0-9.
+	read digits: string?,
+}
+
+-- One language of the fallback chain, most wanted first: its messages
+-- (and those under a context) and its CLDR plural rules by category.
+export type Layer = {
+	read language: string,
+	read plural: { [string]: string },
+	read ordinal: { [string]: string },
+	read messages: { [string]: string },
+	read contexts: { [string]: { [string]: string } },
+}
+
+-- A language Studio can be shown in.
+export type Language = {
+	read code: string,
+	read name: string,
+	read native: string,
+	read script: string,
+	read rtl: boolean,
+	read pseudo: boolean,
+	-- True if the UI font supports the language's native name.
+	read renderable: boolean,
+	read translated: number,
+	read total: number,
+}
+
+-- Translated property and insertion labels for the current selection.
+export type Readouts = {
+	read properties: { unknown },
+	read insertRefused: { [string]: string },
+}
+
+export type Folder = {
+	read path: string,
+}
+
+export type Client = {
+	-- The interface's language now.
+	read state: () -> Runtime.Result<State, Failure>,
+	-- Reloads custom translations and returns the active language.
+	read reload: () -> Runtime.Result<State, Failure>,
+	-- Creates and opens the custom translations folder.
+	read folder: () -> Runtime.Result<Folder, Failure>,
+}
+
+local I18nHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function textMap(value: unknown): Decoded<{ [string]: string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local out: { [string]: string } = {}
+	for key, entry in value do
+		if type(key) ~= "string" then
+			return invalid("", "expected string keys")
+		elseif type(entry) ~= "string" then
+			return invalid(`.{key}`, "expected a string")
+		end
+		out[key] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function map<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ [string]: T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local out: { [string]: T } = {}
+	for key, entry in value do
+		if type(key) ~= "string" then
+			return invalid("", "expected string keys")
+		end
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`.{key}{decoded.error.path}`, decoded.error.message)
+		end
+		out[key] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeState: (value: unknown) -> Decoded<State>
+local decodeSymbols: (value: unknown) -> Decoded<Symbols>
+local decodeLayer: (value: unknown) -> Decoded<Layer>
+local decodeLanguage: (value: unknown) -> Decoded<Language>
+local decodeReadouts: (value: unknown) -> Decoded<Readouts>
+local decodeFolder: (value: unknown) -> Decoded<Folder>
+
+decodeState = function(value: unknown): Decoded<State>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_generation = value.generation
+	if type(f_generation) ~= "number" then
+		return invalid(".generation", "expected a number")
+	end
+	local f_preference = value.preference
+	if type(f_preference) ~= "string" then
+		return invalid(".preference", "expected a string")
+	end
+	local f_locale = value.locale
+	if type(f_locale) ~= "string" then
+		return invalid(".locale", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_native = value.native
+	if type(f_native) ~= "string" then
+		return invalid(".native", "expected a string")
+	end
+	local f_rtl = value.rtl
+	if type(f_rtl) ~= "boolean" then
+		return invalid(".rtl", "expected a boolean")
+	end
+	local f_pseudo = value.pseudo
+	if type(f_pseudo) ~= "boolean" then
+		return invalid(".pseudo", "expected a boolean")
+	end
+	local f_system = value.system
+	if f_system ~= nil and type(f_system) ~= "string" then
+		return invalid(".system", "expected a string")
+	end
+	local f_systemTag = value.systemTag
+	if f_systemTag ~= nil and type(f_systemTag) ~= "string" then
+		return invalid(".systemTag", "expected a string")
+	end
+	local f_number = try within(decodeSymbols(value.number), ".number")
+	local f_date = value.date
+	if type(f_date) ~= "string" then
+		return invalid(".date", "expected a string")
+	end
+	local f_undrawable = value.undrawable
+	if type(f_undrawable) ~= "number" then
+		return invalid(".undrawable", "expected a number")
+	end
+	local f_layers = try within(list(value.layers, decodeLayer), ".layers")
+	local f_languages = try within(list(value.languages, decodeLanguage), ".languages")
+	local f_folder = value.folder
+	if f_folder ~= nil and type(f_folder) ~= "string" then
+		return invalid(".folder", "expected a string")
+	end
+	local f_problems = try within(texts(value.problems), ".problems")
+	local f_readouts = if value.readouts == nil then nil else try within(decodeReadouts(value.readouts), ".readouts")
+	return Result.ok(table.freeze({ generation = f_generation, preference = f_preference, locale = f_locale, name = f_name, native = f_native, rtl = f_rtl, pseudo = f_pseudo, system = f_system, systemTag = f_systemTag, number = f_number, date = f_date, undrawable = f_undrawable, layers = f_layers, languages = f_languages, folder = f_folder, problems = f_problems, readouts = f_readouts }))
+end
+
+decodeSymbols = function(value: unknown): Decoded<Symbols>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_decimal = value.decimal
+	if type(f_decimal) ~= "string" then
+		return invalid(".decimal", "expected a string")
+	end
+	local f_group = value.group
+	if type(f_group) ~= "string" then
+		return invalid(".group", "expected a string")
+	end
+	local f_minus = value.minus
+	if type(f_minus) ~= "string" then
+		return invalid(".minus", "expected a string")
+	end
+	local f_percent = value.percent
+	if type(f_percent) ~= "string" then
+		return invalid(".percent", "expected a string")
+	end
+	local f_grouping = try within(numbers(value.grouping), ".grouping")
+	local f_minimumGrouping = value.minimumGrouping
+	if type(f_minimumGrouping) ~= "number" then
+		return invalid(".minimumGrouping", "expected a number")
+	end
+	local f_digits = value.digits
+	if f_digits ~= nil and type(f_digits) ~= "string" then
+		return invalid(".digits", "expected a string")
+	end
+	return Result.ok(table.freeze({ decimal = f_decimal, group = f_group, minus = f_minus, percent = f_percent, grouping = f_grouping, minimumGrouping = f_minimumGrouping, digits = f_digits }))
+end
+
+decodeLayer = function(value: unknown): Decoded<Layer>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_language = value.language
+	if type(f_language) ~= "string" then
+		return invalid(".language", "expected a string")
+	end
+	local f_plural = try within(textMap(value.plural), ".plural")
+	local f_ordinal = try within(textMap(value.ordinal), ".ordinal")
+	local f_messages = try within(textMap(value.messages), ".messages")
+	local f_contexts = try within(map(value.contexts, function(item: unknown): Decoded<{ [string]: string }> return textMap(item) end), ".contexts")
+	return Result.ok(table.freeze({ language = f_language, plural = f_plural, ordinal = f_ordinal, messages = f_messages, contexts = f_contexts }))
+end
+
+decodeLanguage = function(value: unknown): Decoded<Language>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_code = value.code
+	if type(f_code) ~= "string" then
+		return invalid(".code", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_native = value.native
+	if type(f_native) ~= "string" then
+		return invalid(".native", "expected a string")
+	end
+	local f_script = value.script
+	if type(f_script) ~= "string" then
+		return invalid(".script", "expected a string")
+	end
+	local f_rtl = value.rtl
+	if type(f_rtl) ~= "boolean" then
+		return invalid(".rtl", "expected a boolean")
+	end
+	local f_pseudo = value.pseudo
+	if type(f_pseudo) ~= "boolean" then
+		return invalid(".pseudo", "expected a boolean")
+	end
+	local f_renderable = value.renderable
+	if type(f_renderable) ~= "boolean" then
+		return invalid(".renderable", "expected a boolean")
+	end
+	local f_translated = value.translated
+	if type(f_translated) ~= "number" then
+		return invalid(".translated", "expected a number")
+	end
+	local f_total = value.total
+	if type(f_total) ~= "number" then
+		return invalid(".total", "expected a number")
+	end
+	return Result.ok(table.freeze({ code = f_code, name = f_name, native = f_native, script = f_script, rtl = f_rtl, pseudo = f_pseudo, renderable = f_renderable, translated = f_translated, total = f_total }))
+end
+
+decodeReadouts = function(value: unknown): Decoded<Readouts>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_properties = try within(list(value.properties, function(item: unknown): Decoded<unknown> return Result.ok(item) end), ".properties")
+	local f_insertRefused = try within(textMap(value.insertRefused), ".insertRefused")
+	return Result.ok(table.freeze({ properties = f_properties, insertRefused = f_insertRefused }))
+end
+
+decodeFolder = function(value: unknown): Decoded<Folder>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	return Result.ok(table.freeze({ path = f_path }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+I18nHost.schema = table.freeze({
+	State = Runtime.Schema.make(function(value: unknown, at: string): Decoded<State>
+		return within(decodeState(value), at)
+	end),
+	Symbols = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Symbols>
+		return within(decodeSymbols(value), at)
+	end),
+	Layer = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Layer>
+		return within(decodeLayer(value), at)
+	end),
+	Language = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Language>
+		return within(decodeLanguage(value), at)
+	end),
+	Readouts = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Readouts>
+		return within(decodeReadouts(value), at)
+	end),
+	Folder = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Folder>
+		return within(decodeFolder(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function I18nHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("i18n.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "i18n.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		reload = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("i18n.reload", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "i18n.reload")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		folder = function(): Runtime.Result<Folder, Failure>
+			local answer = transport.call("i18n.folder", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Folder> = within(decodeFolder(answer.value), "i18n.folder")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(I18nHost)

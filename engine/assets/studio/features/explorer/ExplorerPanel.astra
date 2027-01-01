@@ -1,0 +1,839 @@
+--!strict
+
+local Document = require("@studio-internal/shell/Document")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Astrux = require("@asterune/astrux")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local CoreUI = require("@asterune/ui")
+local Memo = require("@studio-internal/ui/setup/Memo")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local CodeBanner = require("./CodeBanner")
+local SceneSearch = require("./SceneSearch")
+local Explorer = require("./Explorer")
+local CodeFiles = require("@studio-internal/shell/CodeFiles")
+local ExplorerModeSwitch = require("./ExplorerModeSwitch")
+local tr = UI.tr
+
+local Search = UI.search
+
+local TreeView = require("@studio-internal/ui/TreeView")
+local t = UI.tokens
+local m = UI.metrics
+
+export type Row = {
+	id: number,
+	name: string,
+	class: string,
+	depth: number,
+	icon: string?,
+	tint: Color?,
+	facet: boolean?,
+	rowName: string?,
+	linked: boolean?,
+	inLinked: boolean?,
+	added: boolean?,
+	dimmed: boolean?,
+	brokenLink: boolean?,
+	packageLink: boolean?,
+	error: (boolean | string)?,
+	entities: number?,
+	marks: { number }?,
+	code: boolean?,
+	kind: string?,
+	path: string?,
+	fileName: string?,
+	editable: boolean?,
+	entry: boolean?,
+	folder: boolean?,
+	side: string?,
+	target: number?,
+	expanded: boolean?,
+	dimmed: boolean?,
+	component: string?,
+	owner: number?,
+	enabled: boolean?,
+	detail: string?,
+	aside: string?,
+	badge: string?,
+	people: { TreeView.Dot }?,
+	comments: number?,
+	package: boolean?,
+	copy: boolean?,
+	divider: boolean?,
+	dismiss: string?,
+}
+
+local ExplorerPanel = {}
+
+export type CodeTree = { read root: Row?, read rows: { Row } }
+export type LiveProps = { read key: string?, read Size: UDim2?, read view: Astrux.Element }
+
+export type Actions = {
+	onSearch: ((string) -> ())?,
+	onSearchMenu: ((Instance?) -> ())?,
+	onSelectMatches: ((string?) -> ())?,
+	onSection: ((string) -> ())?,
+	onSelect: ((number, { number }) -> ())?,
+	onActivate: ((number) -> ())?,
+	onCollapseAll: (() -> ())?,
+	onToggle: ((number) -> ())?,
+	onContext: ((number, Instance) -> ())?,
+	onInsert: ((number?, Instance) -> ())?,
+	codeExplorer: (() -> CodeTree)?,
+	onCodeSelect: ((number) -> ())?,
+	onCodeActivate: ((Row) -> ())?,
+	onCodeToggle: ((number, boolean?) -> ())?,
+	onCodeMenu: ((number, Instance) -> ())?,
+	onCodeTrust: (() -> ())?,
+	onCodeInstall: (() -> ())?,
+	codeDragPayload: ((number) -> Drag?)?,
+	onCodeAccepts: ((number, Explorer.Payload) -> boolean)?,
+	onCodeDrop: ((number, Explorer.Payload) -> ())?,
+	onInstanceAccepts: ((number, Explorer.Payload) -> boolean)?,
+	onInstanceDrop: ((number, Explorer.Payload) -> ())?,
+	onComponentSelect: ((number, string) -> ())?,
+	onComponentEnabled: ((number, string, boolean) -> ())?,
+	onComponentContext: ((number, string, Instance) -> ())?,
+	onLiveMode: ((boolean) -> ())?,
+	packagesExplorer: (() -> CodeTree)?,
+	packagesMatches: ((string) -> { Row })?,
+	onPackageSelect: ((number) -> ())?,
+	onPackageToggle: ((number) -> ())?,
+	onPackageActivate: ((number) -> ())?,
+	onPackageMenu: ((number, Instance) -> ())?,
+	onDismiss: ((number) -> ())?,
+}
+
+export type Props = Actions & {
+	key: string?,
+	Size: UDim2?,
+	revision: number?,
+	open: Explorer.Open?,
+	query: string?,
+	reveal: number?,
+	selection: { number }?,
+	marked: { [number]: string }?,
+	people: { [number]: { TreeView.Dot } }?,
+	comments: { [number]: number }?,
+	componentFocus: { DocumentView.ComponentRow }?,
+	componentRows: string?,
+	code: CodeFiles.State?,
+	codeSnapshot: {}?,
+	codeSelected: number?,
+	packagesSnapshot: {}?,
+	packageSelected: number?,
+	playing: boolean?,
+	liveAvailable: boolean?,
+	liveActive: boolean?,
+	liveView: Astrux.Element?,
+	sections: { string }?,
+	section: string?,
+	docked: boolean?,
+}
+
+export type Drag = {
+	read kind: string, read name: string, read id: number?, read owner: number?,
+	read class: string?, read icon: string?, read tint: Color?,
+}
+
+
+local glyphs: { [string]: string } = {}
+local tints: { [string]: Color | false } = {}
+
+local function glyph(class: string): string
+	local found = glyphs[class]
+	if found == nil then
+		found = InsertCatalog.glyph(class, "box")
+		glyphs[class] = found
+	end
+	return found
+end
+
+local function tint(class: string): Color?
+	local found = tints[class]
+	if found == nil then
+		found = InsertCatalog.tint(class) or false
+		tints[class] = found
+	end
+	return if typeof(found) == "Color" then found else nil
+end
+
+local SECTIONS = { "Explorer" }
+
+local held: { key: string?, rows: { Row } } = { key = nil, rows = {} }
+
+local function rowOf(node: Document.TreeRow): Row
+	local beside = node.beside ~= nil
+	local said = node.component ~= nil or beside or (node.depth == 0 and node.class == "World")
+	return {
+		id = node.id,
+		name = node.name,
+		class = node.class,
+		depth = node.depth,
+		icon = if beside then "combine" else node.icon or glyph(node.class),
+		tint = if node.tint then UI.classTint[node.tint] else tint(node.class),
+		detail = if said then node.detail else nil,
+		aside = if said then nil else node.detail,
+		component = node.component,
+		owner = node.owner,
+		enabled = node.enabled,
+		facet = node.component ~= nil,
+		rowName = if node.component then `Component_{node.owner}_{node.component}` else nil,
+		linked = node.linked and not beside,
+		packageLink = node.packageLink,
+		inLinked = node.inLinked,
+		added = node.added,
+		dimmed = node.dimmed,
+		brokenLink = node.brokenLink,
+		error = node.error,
+		entities = node.entities,
+		expanded = node.expanded,
+		dismiss = if beside then tr("project.actions.close_beside") else nil,
+		badge = if node.beside == "unsaved" then "changed" else nil,
+	}
+end
+
+local function flatten(open: { [number]: boolean }, components: string?): { Row }
+	local ids: { number } = {}
+	for id, isOpen in open do
+		if isOpen then
+			ids[#ids + 1] = id
+		end
+	end
+	local answer = Document.tree(ids, held.key, Document.componentRowsOf(components))
+	if answer.key == "" or answer.key == held.key then
+		return held.rows
+	end
+	local rows: { Row }
+	local plan = answer.plan
+	if plan then
+		rows = Document.replay(held.rows, plan, rowOf)
+	else
+		local nodes = answer.rows or {}
+		rows = table.create(#nodes)
+		for index, node in nodes do
+			rows[index] = rowOf(node)
+		end
+	end
+	held.key = answer.key
+	held.rows = rows
+	return rows
+end
+
+type Tree = { rows: { Row }, truncated: boolean, matches: number }
+
+local SCRIPT_SERVICES: { [string]: boolean } = { Server = true, Client = true, Shared = true }
+
+local function withCode(rows: { Row }, code: CodeTree?): { Row }
+	if code == nil or code.root == nil then
+		return rows
+	end
+	local at = #rows + 1
+	for index, row in rows do
+		if row.depth == 0 and SCRIPT_SERVICES[row.class] then
+			at = index + 1
+			while at <= #rows and rows[at].depth > 0 do
+				at += 1
+			end
+		end
+	end
+	local merged: { Row } = table.move(rows, 1, at - 1, 1, table.create(#rows + #code.rows + 1))
+	merged[#merged + 1] = code.root
+	if code.root.expanded then
+		for _, row in code.rows do
+			merged[#merged + 1] = row
+		end
+	end
+	return table.move(rows, at, #rows, #merged + 1, merged)
+end
+
+local function withPackages(rows: { Row }, packages: CodeTree?): { Row }
+	if packages == nil or packages.root == nil then
+		return rows
+	end
+	local merged: { Row } = table.move(rows, 1, #rows, 1, table.create(#rows + #packages.rows + 1))
+	merged[#merged + 1] = packages.root
+	for _, row in packages.rows do
+		merged[#merged + 1] = row
+	end
+	return merged
+end
+
+local function codeMatches(code: CodeTree?, text: string): { Row }
+	if code == nil or text == "" or string.find(text, "%a+:") then
+		return {}
+	end
+	local needle = string.lower(text)
+	local found: { Row } = {}
+	for _, row in code.rows do
+		if row.kind ~= "folder" and string.find(string.lower(row.name), needle, 1, true) then
+			local placed = table.clone(row)
+			placed.depth = 0
+			placed.expanded = nil
+			found[#found + 1] = placed
+		end
+	end
+	return found
+end
+
+local function orderOf(rows: { Row }): { number }
+	local order: { number } = table.create(#rows)
+	for _, row in rows do
+		if not row.divider then
+			order[#order + 1] = row.id
+		end
+	end
+	return order
+end
+
+local DIVIDER = -1
+
+local function withDivider(rows: { Row }): { Row }
+	local at: number? = nil
+	for index, row in rows do
+		if row.depth == 0 and row.class == "World" then
+			at = index + 1
+			break
+		end
+	end
+	if at == nil then
+		return rows
+	end
+	while at <= #rows and rows[at].depth > 0 do
+		at += 1
+	end
+	if at > #rows then
+		return rows
+	end
+	local merged: { Row } = table.move(rows, 1, at - 1, 1, table.create(#rows + 1))
+	merged[#merged + 1] = { id = DIVIDER, name = tr("common.labels.game"), class = "", depth = 0, divider = true }
+	return table.move(rows, at, #rows, #merged + 1, merged)
+end
+
+local MATCH_LIMIT = 500
+
+local function tree(open: { [number]: boolean }, text: string, components: string?): Tree
+	local rows: { Row } = {}
+	local query = Search.parse(text, SceneSearch.KEYS)
+	if query.empty then
+		return { rows = withDivider(flatten(open, components)), truncated = false, matches = 0 }
+	end
+	local found, matches, truncated = SceneSearch.tree(query, MATCH_LIMIT)
+	for index, row in found do
+		rows[index] = {
+			id = row.id,
+			name = row.name,
+			class = row.class,
+			depth = row.depth,
+			icon = row.icon or glyph(row.class),
+			tint = if row.tint then UI.classTint[row.tint] else tint(row.class),
+			dimmed = not row.match,
+			marks = row.marks,
+		}
+	end
+	return { rows = rows, truncated = truncated, matches = matches }
+end
+
+local LiveExplorer = Astrux.view<<LiveProps>>("ExplorerPanel.LiveExplorer", function(props: LiveProps)
+	return UI.Frame({
+		Name = "ExplorerPanel",
+		Size = props.Size or UDim2.fromScale(1, 1),
+		BackgroundColor = t.color.surface,
+		BackgroundTransparency = 0,
+		children = {
+			props.view,
+		},
+	})
+end)
+
+ExplorerPanel.SceneExplorer = Astrux.component<<Props>>("ExplorerPanel.SceneExplorer", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local readHint, report = CoreUI.tooltipTracking(self, rootRef)
+	local readCodeShown = Memo.create<<CodeTree?>>()
+	local readPackagesShown = Memo.create<<CodeTree?>>()
+	local readPackageById = Memo.create<<{ [number]: Row }>>()
+	local readShown = Memo.create<<Tree>>()
+	local readCodeById = Memo.create<<{ [number]: Row }>>()
+	local readFacetById = Memo.create<<{ [number]: Row }>>()
+	local readMarked = Memo.create<<{ Row }>>()
+
+	return function(props: Props)
+		local open: { [number]: boolean } = props.open or {}
+		local query: string = props.query or ""
+		local codeShown = readCodeShown(table.pack( props.code, props.codeSnapshot ), function()
+			return if props.code and props.codeExplorer then props.codeExplorer() else nil
+		end)
+		local packagesShown = readPackagesShown(table.pack( props.packagesSnapshot ), function()
+			return if props.packagesExplorer then props.packagesExplorer() else nil
+		end)
+		local shown = readShown(table.pack( props.revision or 0, open, query, codeShown, packagesShown, props.componentRows, if props.componentRows == "selected" then props.selection else 0 ), function()
+			local found = tree(open, query, props.componentRows)
+			if query == "" then
+				found.rows = withPackages(withCode(found.rows, codeShown), packagesShown)
+			else
+				local matches = codeMatches(codeShown, query)
+				if props.packagesMatches then
+					matches = table.clone(matches)
+					for _, row in props.packagesMatches(query) do
+						matches[#matches + 1] = row
+					end
+				end
+				if #matches > 0 then
+					local rows = table.clone(found.rows)
+					for _,row in matches do
+						rows[#rows + 1] = row
+					end
+					found.rows = rows
+					found.matches += #matches
+				end
+			end
+			return found
+		end)
+		local marked = props.marked
+		local people = props.people
+		local comments = props.comments
+		local rows = readMarked(table.pack( shown.rows, marked, people, comments ), function()
+			if (not marked or next(marked) == nil) and (not people or next(people) == nil) and (not comments or next(comments) == nil) then
+				return shown.rows
+			end
+			local out = table.clone(shown.rows)
+			for index, row in out do
+				local plain = not (row.code or row.package or row.component)
+				local mark = if not plain or row.badge or not marked then nil else marked[row.id]
+				local who = if plain and people then people[row.id] else nil
+				local talk = if plain and comments then comments[row.id] else nil
+				if mark or who or talk then
+					local copy = table.clone(row)
+					if mark then
+						copy.badge = mark
+					end
+					copy.people = who
+					copy.comments = talk
+					out[index] = copy
+				end
+			end
+			return out
+		end)
+		local codeById: { [number]: Row } = readCodeById(table.pack( rows ), function()
+			local byId = {}
+			for _,row in rows do
+				if row.code then
+					byId[row.id] = row
+				end
+			end
+			return byId
+		end)
+		local packageById: { [number]: Row } = readPackageById(table.pack( rows ), function()
+			local byId = {}
+			for _,row in rows do
+				if row.package then
+					byId[row.id] = row
+				end
+			end
+			return byId
+		end)
+		local facetById: { [number]: Row } = readFacetById(table.pack( rows ), function()
+			local byId = {}
+			for _,row in rows do
+				if row.component then
+					byId[row.id] = row
+				end
+			end
+			return byId
+		end)
+		local hint = readHint()
+		local truncated = shown.truncated
+		local matches = shown.matches
+
+		local anyOpen = false
+		for _, row in rows do
+			if row.expanded == true then
+				anyOpen = true
+				break
+			end
+		end
+
+		local selected: { [number]: boolean } = {}
+		local selectionCount = 0
+		local focus: { DocumentView.ComponentRow } = props.componentFocus or {}
+		local owners: { [number]: boolean } = {}
+		if #focus > 0 then
+			for _, row in focus do
+				owners[row.id] = true
+			end
+			for id, row in facetById do
+				for _, focused in focus do
+					if focused.id == row.owner and focused.name == row.component then
+						selected[id] = true
+					end
+				end
+			end
+		end
+		for _, id in (props.selection or {}) do
+			if not selected[id] and not owners[id] then
+				selected[id] = true
+				selectionCount += 1
+			end
+		end
+		if selectionCount == 0 and props.codeSelected and codeById[props.codeSelected] then
+			selected[props.codeSelected] = true
+		end
+		if selectionCount == 0 and props.packageSelected and packageById[props.packageSelected] then
+			selected[props.packageSelected] = true
+		end
+
+		local sections: { string } = props.sections or SECTIONS
+		local section: string = props.section or sections[1]
+		if not table.find(sections, section) then
+			section = sections[1]
+		end
+		local exploring = section == "Explorer"
+		local banner: Astrux.Element? = nil
+		local bannerHeight = 0
+		if exploring and props.code then
+			banner, bannerHeight = CodeBanner.banner({
+				status = props.code,
+				onTrust = props.onCodeTrust,
+				onInstall = props.onCodeInstall,
+			})
+		end
+		local switching = exploring and props.playing == true
+		local barTop = m.tabStrip + (if switching then ExplorerModeSwitch.HEIGHT else 0)
+		local bannerTop = barTop + m.bar + (if query == "" then 0 else m.bar)
+		local treeTop = bannerTop + bannerHeight
+
+		local searchItems: { UI.BarItem } = {
+			{
+				id = "search",
+				kind = "search",
+				name = "ExplorerSearch",
+				search = {
+					boxName = "SearchField",
+					placeholder = tr("shell.actions.search_place"),
+					value = query,
+					delay = 0.08,
+					onChange = props.onSearch,
+					onSubmit = props.onSearch,
+					onMenu = props.onSearchMenu,
+					menuActive = string.find(query, "%a+:") ~= nil,
+					menuHint = tr("shell.messages.filter_kind_class_tag"),
+				},
+			},
+		}
+		local onInsert = props.onInsert
+		if onInsert then
+			searchItems[#searchItems + 1] = {
+				id = "insert",
+				name = "ExplorerInsert",
+				zone = "end",
+				icon = "plus",
+				pinned = true,
+				hint = {
+					label = tr("common.actions.insert_object"),
+					detail = if selectionCount > 0 then tr("shell.messages.inside_selection") else tr("shell.messages.inside_world"),
+				},
+				onActivated = function(anchor: Instance?)
+					if anchor then
+						onInsert(nil, anchor)
+					end
+				end,
+			}
+		end
+		if anyOpen then
+			searchItems[#searchItems + 1] = {
+				id = "collapse",
+				name = "ExplorerCollapseAll",
+				zone = "end",
+				icon = "collapse",
+				hint = { label = tr("shell.actions.collapse_all") },
+				onActivated = props.onCollapseAll,
+			}
+		end
+		local resultItems: { UI.BarItem } = {
+			{
+				id = "count",
+				kind = "readout",
+				name = "ExplorerCount",
+				priority = 90,
+				label = Search.countText(matches, nil, truncated),
+			},
+		}
+		local onSelectMatches = props.onSelectMatches
+		if matches > 0 and onSelectMatches then
+			resultItems[#resultItems + 1] = {
+				id = "select-matches",
+				name = "ExplorerSelectMatches",
+				zone = "end",
+				icon = "select-all",
+				label = tr("common.actions.select_all"),
+				onActivated = function()
+					onSelectMatches(query)
+				end,
+			}
+		end
+
+		return UI.Frame({
+			Name = "ExplorerPanel",
+			Size = props.Size or UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.Tooltip({ key = "tooltip", Name = "ExplorerHint", state = hint, ZIndex = 80 }),
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = sections,
+					value = section,
+					onChange = props.onSection,
+				}),
+				if switching and props.onLiveMode
+					then ExplorerModeSwitch.ModeSwitch({
+						key = "mode",
+						live = false,
+						available = props.liveAvailable == true,
+						onChange = props.onLiveMode,
+						onHint = report,
+					})
+					else nil,
+				if not exploring then nil else UI.PanelBar({
+					key = "bar",
+					Name = "ExplorerSearchRow",
+					Position = UDim2.fromOffset(0, barTop),
+					bare = query ~= "",
+					items = searchItems,
+				}),
+				if not exploring or query == "" then nil else UI.PanelBar({
+					key = "results",
+					Name = "ExplorerResults",
+					role = "context",
+					Position = UDim2.fromOffset(0, barTop + m.bar),
+					items = resultItems,
+				}),
+				if banner
+					then UI.Frame({
+						key = "codeBanner",
+						Name = "CodeBanner",
+						Position = UDim2.fromOffset(0, bannerTop),
+						Size = UDim2.new(1, 0, 0, bannerHeight),
+						children = { banner },
+					})
+					else nil,
+				if not exploring then nil else UI.TreeView({
+					key = "tree",
+					label = tr("shell.labels.explorer"),
+					rows = rows,
+					selected = selected,
+					reveal = props.reveal,
+					onDismiss = props.onDismiss,
+					onSelect = function(id: number)
+						local facet = facetById[id]
+						local package = packageById[id]
+						if package and not package.copy then
+							if props.onPackageSelect then
+								props.onPackageSelect(id)
+							end
+						elseif facet then
+							if props.onComponentSelect and facet.owner and facet.component then
+								props.onComponentSelect(facet.owner, facet.component)
+							end
+						elseif codeById[id] then
+							if props.onCodeSelect then
+								props.onCodeSelect(id)
+							end
+						elseif props.onSelect then
+							props.onSelect(id, orderOf(rows))
+						end
+					end,
+					onActivate = function(id: number)
+						if facetById[id] then
+							return
+						end
+						local package = packageById[id]
+						if package and not package.copy then
+							if props.onPackageActivate then
+								props.onPackageActivate(id)
+							end
+							return
+						end
+						local row = codeById[id]
+						if row then
+							if props.onCodeActivate then
+								props.onCodeActivate(row)
+							end
+						elseif props.onActivate then
+							props.onActivate(id)
+						end
+					end,
+					onToggle = function(id: number)
+						if packageById[id] then
+							if props.onPackageToggle then
+								props.onPackageToggle(id)
+							end
+							return
+						end
+						local facet = facetById[id]
+						if facet then
+							if props.onComponentEnabled and facet.owner and facet.component and facet.enabled ~= nil then
+								props.onComponentEnabled(facet.owner, facet.component, not facet.enabled)
+							end
+							return
+						end
+						local row = codeById[id]
+						if row then
+							if props.onCodeToggle then
+								props.onCodeToggle(id, row.expanded)
+							end
+						elseif props.onToggle then
+							props.onToggle(id)
+						end
+					end,
+					onHover = function(id: number, over: boolean)
+						local package = packageById[id]
+						if codeById[id] or (package and not package.copy) then
+							return
+						end
+						local facet = facetById[id]
+						if not over then
+							DocumentView.setTreeHover(nil, nil)
+						elseif facet then
+							DocumentView.setTreeHover(facet.owner, facet.component)
+						else
+							DocumentView.setTreeHover(id, nil)
+						end
+					end,
+					onContext = function(id: number, anchor: Instance)
+						local package = packageById[id]
+						if package then
+							if package.copy then
+								if props.onSelect then
+									props.onSelect(id, orderOf(rows))
+								end
+							elseif props.onPackageSelect then
+								props.onPackageSelect(id)
+							end
+							if props.onPackageMenu then
+								props.onPackageMenu(id, anchor)
+							end
+							return
+						end
+						local facet = facetById[id]
+						if facet then
+							if props.onComponentContext and facet.owner and facet.component then
+								props.onComponentContext(facet.owner, facet.component, anchor)
+							end
+							return
+						end
+						local row = codeById[id]
+						if row then
+							if props.onCodeSelect then
+								props.onCodeSelect(id)
+							end
+							if props.onCodeMenu then
+								props.onCodeMenu(row.id, anchor)
+							end
+						elseif props.onContext then
+							props.onContext(id, anchor)
+						end
+					end,
+					dropAccepts = function(id: number, payload: Explorer.Payload): boolean
+						if facetById[id] or packageById[id] then
+							return false
+						end
+						local row = codeById[id]
+						if row then
+							return props.onCodeAccepts ~= nil and props.onCodeAccepts(row.id, payload)
+						end
+						return props.onInstanceAccepts ~= nil and props.onInstanceAccepts(id, payload)
+					end,
+					dropOn = function(id: number, payload: Explorer.Payload)
+						local row = codeById[id]
+						if row then
+							if props.onCodeDrop then
+								props.onCodeDrop(row.id, payload)
+							end
+						elseif props.onInstanceDrop then
+							props.onInstanceDrop(id, payload)
+						end
+					end,
+					dragPayload = function(id: number): Drag?
+						local package = packageById[id]
+						if package and not package.copy then
+							return nil
+						end
+						local code = codeById[id]
+						if code then
+							return if props.codeDragPayload then props.codeDragPayload(code.id) else nil
+						end
+						local facet = facetById[id]
+						if facet and facet.component then
+							return {
+								kind = "component",
+								owner = facet.owner,
+								name = facet.component,
+								icon = facet.icon,
+								tint = facet.tint,
+							}
+						end
+						for _, row in rows do
+							if row.id == id then
+								return {
+									kind = "instance",
+									id = row.id,
+									name = row.name,
+									class = row.class,
+									icon = row.icon or glyph(row.class),
+									tint = row.tint or tint(row.class),
+								}
+							end
+						end
+						return nil
+					end,
+					Position = UDim2.fromOffset(0, treeTop),
+					Size = UDim2.new(1, 0, 1, -treeTop),
+				}),
+				if query ~= "" and matches == 0
+					then EmptyState.EmptyState({
+						key = "empty",
+						Name = "SearchEmpty",
+						Position = UDim2.fromOffset(0, treeTop),
+						Size = UDim2.new(1, 0, 1, -treeTop),
+						align = "top",
+						icon = "search",
+						badge = "close",
+						title = tr("common.labels.no_matches"),
+						text = if string.find(query, "%a+:")
+							then tr("shell.messages.no_objects_match_query_place", { query = query })
+							else tr("shell.messages.no_objects_match_query_place_quoted", { query = query }),
+						actions = {
+							{
+								name = "SearchEmptyClear",
+								label = tr("common.actions.clear_search"),
+								kind = "secondary",
+								run = function()
+									if props.onSearch then
+										props.onSearch("")
+									end
+								end,
+							},
+						},
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+ExplorerPanel.SECTIONS = SECTIONS
+
+ExplorerPanel.ExplorerPanel = Astrux.view<<Props>>("ExplorerPanel.ExplorerPanel", function(props: Props)
+	local liveView = props.liveView
+	if props.liveActive and liveView then
+		return LiveExplorer({ Size = props.Size, view = liveView })
+	end
+	return ExplorerPanel.SceneExplorer(props)
+end)
+
+return table.freeze(ExplorerPanel)

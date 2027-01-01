@@ -1,0 +1,622 @@
+--!strict
+
+local DockTree = require("./DockTree")
+local DockGeometry = {}
+
+type Axis = DockTree.Axis
+type Side = DockTree.Side
+type Rect = DockTree.Rect
+type Node = DockTree.Node
+type Stack = DockTree.Stack
+type Layout = DockTree.Layout
+
+export type StackView = {
+	id: string,
+	rect: Rect,
+	panels: { string },
+	active: string,
+	floating: boolean,
+	z: number,
+	side: Side?,
+	stowed: boolean,
+}
+
+export type Splitter = {
+	id: string,
+	split: string,
+	a: number,
+	b: number,
+	axis: Axis,
+	rect: Rect,
+	extents: { [number]: number },
+	mins: { [number]: number },
+	flex: number?,
+	between: { string },
+	edge: Side?,
+}
+
+export type Spacing = { read gap: number, read margin: number, read top: number }
+
+export type Measured = {
+	gap: number,
+	area: { read w: number, read h: number },
+	root: Rect,
+	document: Rect,
+	stacks: { [string]: StackView },
+	docked: { string },
+	floating: { string },
+	splitters: { Splitter },
+	extents: { [string]: Rect },
+	focus: boolean,
+}
+
+export type Target =
+	{ read kind: "tab", read stack: string, read before: string?, read rect: Rect, read caret: Rect? }
+	| { read kind: "split", read stack: string, read side: Side, read extent: number, read rect: Rect }
+	| { read kind: "edge", read side: Side, read extent: number, read rect: Rect }
+	| { read kind: "float", read rect: Rect }
+
+export type Drag = {
+	read mode: "panel" | "stack" | "window",
+	read panel: string?,
+	read source: string,
+	read x: number,
+	read y: number,
+	read grab: { read x: number, read y: number },
+	read size: { read w: number, read h: number },
+	read target: Target?,
+	read hover: string?,
+}
+
+local HEADER = DockTree.HEADER
+local FLOAT_BAR = DockTree.FLOAT_BAR
+local GRAB = DockTree.GRAB
+local TILE = DockTree.TILE
+local DOCUMENT = DockTree.DOCUMENT
+local MIN_STACK = DockTree.MIN_STACK
+local MIN_DOCUMENT = DockTree.MIN_DOCUMENT
+local FLOAT_MIN = DockTree.FLOAT_MIN
+local EXTENT = DockTree.EXTENT
+local AXIS = DockTree.AXIS
+local number = DockTree.number
+local along = DockTree.along
+local keyOf = DockTree.keyOf
+local holdsDocument = DockTree.holdsDocument
+local function edgeOf(axis: Axis, before: Node, after: Node): Side?
+	local first, second = holdsDocument(before), holdsDocument(after)
+	if first == second then
+		return nil
+	end
+	if axis == "x" then
+		return if second then "left" else "right"
+	end
+	return if second then "top" else "bottom"
+end
+
+local EDGE_BAND = 20
+local STACK_BAND = 0.28
+local DOCUMENT_BAND = 0.3
+
+type Available = (panel: string) -> boolean
+
+local function present(node: Node, available: Available): boolean
+	if node.kind == "panel" then
+		return true
+	end
+	if node.kind == "stack" then
+		for _, panel in node.panels do
+			if available(panel.id) then
+				return true
+			end
+		end
+		return false
+	end
+	for _, child in node.children do
+		if present(child, available) then
+			return true
+		end
+	end
+	return false
+end
+
+local function minExtent(node: Node, axis: Axis, available: Available, gap: number): number
+	if node.kind == "panel" then
+		return MIN_DOCUMENT[axis]
+	end
+	if node.kind == "stack" then
+		return MIN_STACK[axis]
+	end
+	local total, most, count = 0, 0, 0
+	for _, child in node.children do
+		if present(child, available) then
+			local extent = minExtent(child, axis, available, gap)
+			total += extent
+			most = math.max(most, extent)
+			count += 1
+		end
+	end
+	if node.axis == axis then
+		return total + gap * math.max(count - 1, 0)
+	end
+	return most
+end
+
+local function visiblePanels(node: Stack, available: Available): { string }
+	local visible: { string } = {}
+	for _, panel in node.panels do
+		if available(panel.id) then
+			visible[#visible + 1] = panel.id
+		end
+	end
+	return visible
+end
+
+local function stackView(node: Stack, rect: Rect, available: Available, floating: boolean, z: number): StackView?
+	local visible = visiblePanels(node, available)
+	if #visible == 0 then
+		return nil
+	end
+	return {
+		id = node.id,
+		rect = rect,
+		panels = visible,
+		active = if table.find(visible, node.active) then node.active else visible[1],
+		floating = floating,
+		z = z,
+		side = nil,
+		stowed = false,
+	}
+end
+
+local function place(node: Node, rect: Rect, out: Measured, available: Available)
+	out.extents[keyOf(node)] = rect
+	if node.kind == "panel" then
+		out.document = rect
+		return
+	end
+	if node.kind == "stack" then
+		local view = stackView(node, rect, available, false, 0)
+		if view then
+			out.stacks[node.id] = view
+			table.insert(out.docked, node.id)
+		end
+		return
+	end
+	local axis: Axis = node.axis
+	local kids: { number } = {}
+	for index, child in node.children do
+		if present(child, available) then
+			kids[#kids + 1] = index
+		end
+	end
+	if #kids == 0 then
+		return
+	end
+	if #kids == 1 then
+		place(node.children[kids[1]], rect, out, available)
+		return
+	end
+	local total = math.max(along(rect, axis) - out.gap * (#kids - 1), 0)
+	local flex: number? = nil
+	local mins: { [number]: number } = {}
+	for _, index in kids do
+		mins[index] = minExtent(node.children[index], axis, available, out.gap)
+		if holdsDocument(node.children[index]) then
+			flex = index
+		end
+	end
+	local sizes: { [number]: number } = {}
+	if flex then
+		local used = 0
+		for _, index in kids do
+			if index ~= flex then
+				sizes[index] = math.max(number(node.sizes[index], EXTENT.left), mins[index])
+				used += sizes[index]
+			end
+		end
+		local room = total - used
+		if room < mins[flex] then
+			local slack = 0
+			for index, size in sizes do
+				slack += size - mins[index]
+			end
+			if slack > 0 then
+				local factor = math.min(1, (mins[flex] - room) / slack)
+				used = 0
+				for index, size in sizes do
+					sizes[index] = size - (size - mins[index]) * factor
+					used += sizes[index]
+				end
+			end
+			room = total - used
+		end
+		sizes[flex] = math.max(room, 0)
+	else
+		local sum = 0
+		for _, index in kids do
+			sum += math.max(number(node.sizes[index], 0), 1)
+		end
+		for _, index in kids do
+			sizes[index] = math.max(number(node.sizes[index], 0), 1) / sum * total
+		end
+	end
+
+	local start = if axis == "x" then rect.x else rect.y
+	local finish = start + along(rect, axis)
+	local exact = start
+	local extents: { [number]: number } = {}
+	local pending: { Splitter } = {}
+	for position, index in kids do
+		local from = math.floor(exact + 0.5)
+		exact += sizes[index]
+		local to = if position == #kids then finish else math.floor(exact + 0.5)
+		extents[index] = to - from
+		local child: Rect = if axis == "x"
+			then { x = from, y = rect.y, w = to - from, h = rect.h }
+			else { x = rect.x, y = from, w = rect.w, h = to - from }
+		place(node.children[index], child, out, available)
+		if position < #kids then
+			local middle = to + out.gap / 2
+			local grab: Rect = if axis == "x"
+				then { x = middle - GRAB / 2, y = rect.y, w = GRAB, h = rect.h }
+				else { x = rect.x, y = middle - GRAB / 2, w = rect.w, h = GRAB }
+			local splitter: Splitter = {
+				id = `{node.id}:{index}`,
+				split = node.id,
+				a = index,
+				b = kids[position + 1],
+				axis = axis,
+				rect = grab,
+				extents = extents,
+				mins = mins,
+				flex = flex,
+				between = { keyOf(node.children[index]), keyOf(node.children[kids[position + 1]]) },
+				edge = edgeOf(axis, node.children[index], node.children[kids[position + 1]]),
+			}
+			pending[#pending + 1] = splitter
+			exact += out.gap
+		end
+	end
+	for _, splitter in pending do
+		table.insert(out.splitters, splitter)
+	end
+end
+
+local function sideOf(rect: Rect, document: Rect): Side
+	if rect.x + rect.w <= document.x + 1 then
+		return "left"
+	end
+	if rect.x >= document.x + document.w - 1 then
+		return "right"
+	end
+	if rect.y + rect.h <= document.y + 1 then
+		return "top"
+	end
+	return "bottom"
+end
+
+DockGeometry.sideOf = sideOf
+
+local function clampWindow(window: Rect, area: { read w: number, read h: number }): Rect
+	local w = math.clamp(window.w, FLOAT_MIN.w, math.max(area.w, FLOAT_MIN.w))
+	local h = math.clamp(window.h, FLOAT_MIN.h, math.max(area.h, FLOAT_MIN.h))
+	return {
+		x = math.floor(math.clamp(window.x, 72 - w, math.max(area.w - 72, 72 - w))),
+		y = math.floor(math.clamp(window.y, 0, math.max(area.h - FLOAT_BAR - HEADER, 0))),
+		w = math.floor(w),
+		h = math.floor(h),
+	}
+end
+
+DockGeometry.clampWindow = clampWindow
+
+function DockGeometry.measure(layout: Layout, area: { read w: number, read h: number }, available: Available, spacing: Spacing): Measured
+	local root: Rect = {
+		x = spacing.margin,
+		y = spacing.top,
+		w = math.max(area.w - spacing.margin * 2, 0),
+		h = math.max(area.h - spacing.top - spacing.margin, 0),
+	}
+	local out: Measured = {
+		gap = spacing.gap,
+		area = area,
+		root = root,
+		document = root,
+		stacks = {},
+		docked = {},
+		floating = {},
+		splitters = {},
+		extents = {},
+		focus = layout.focus == true,
+	}
+	place(layout.root, root, out, available)
+	for _, id in out.docked do
+		local view = out.stacks[id]
+		view.side = sideOf(view.rect, out.document)
+	end
+	if out.focus then
+		for _, id in out.docked do
+			local view = out.stacks[id]
+			local rect = view.rect
+			local shift = if view.side == "left" or view.side == "right" then rect.w * 0.4 else rect.h * 0.4
+			local dx = if view.side == "left" then -shift elseif view.side == "right" then shift else 0
+			local dy = if view.side == "top" then -shift elseif view.side == "bottom" then shift else 0
+			view.rect = { x = rect.x + dx, y = rect.y + dy, w = rect.w, h = rect.h }
+			view.stowed = true
+		end
+		out.document = root
+		out.splitters = {}
+	end
+	for position, window in layout.floating do
+		local view = stackView(window.stack, clampWindow(window, area), available, true, position)
+		if view then
+			out.stacks[view.id] = view
+			table.insert(out.floating, view.id)
+		end
+	end
+	return out
+end
+
+function DockGeometry.content(view: { read floating: boolean, read rect: Rect }): Rect
+	if not view.floating then
+		return view.rect
+	end
+	local rect = view.rect
+	return { x = rect.x, y = rect.y + FLOAT_BAR, w = rect.w, h = math.max(rect.h - FLOAT_BAR, 0) }
+end
+
+function DockGeometry.showing(measured: Measured, panel: string): boolean
+	for _, view in measured.stacks do
+		if view.active == panel and not view.stowed then
+			return true
+		end
+	end
+	return false
+end
+
+
+local function inside(rect: Rect, x: number, y: number): boolean
+	return x >= rect.x and y >= rect.y and x < rect.x + rect.w and y < rect.y + rect.h
+end
+
+DockGeometry.inside = inside
+
+function DockGeometry.compass(rect: Rect): { [Side | "center"]: Rect }
+	local cx = math.floor(rect.x + rect.w / 2)
+	local cy = math.floor(rect.y + rect.h / 2)
+	local half = TILE / 2
+	local step = TILE + 4
+	return {
+		center = { x = cx - half, y = cy - half, w = TILE, h = TILE },
+		left = { x = cx - half - step, y = cy - half, w = TILE, h = TILE },
+		right = { x = cx - half + step, y = cy - half, w = TILE, h = TILE },
+		top = { x = cx - half, y = cy - half - step, w = TILE, h = TILE },
+		bottom = { x = cx - half, y = cy - half + step, w = TILE, h = TILE },
+	}
+end
+
+function DockGeometry.edgeTiles(measured: Measured): { [Side]: Rect }
+	local root = measured.root
+	local cx = math.floor(root.x + root.w / 2 - TILE / 2)
+	local cy = math.floor(root.y + root.h / 2 - TILE / 2)
+	return {
+		left = { x = root.x + 6, y = cy, w = TILE, h = TILE },
+		right = { x = root.x + root.w - TILE - 6, y = cy, w = TILE, h = TILE },
+		top = { x = cx, y = root.y + 6, w = TILE, h = TILE },
+		bottom = { x = cx, y = root.y + root.h - TILE - 6, w = TILE, h = TILE },
+	}
+end
+
+local function part(rect: Rect, side: Side, extent: number): Rect
+	if side == "left" then
+		return { x = rect.x, y = rect.y, w = extent, h = rect.h }
+	elseif side == "right" then
+		return { x = rect.x + rect.w - extent, y = rect.y, w = extent, h = rect.h }
+	elseif side == "top" then
+		return { x = rect.x, y = rect.y, w = rect.w, h = extent }
+	end
+	return { x = rect.x, y = rect.y + rect.h - extent, w = rect.w, h = extent }
+end
+
+local function splitExtent(rect: Rect, side: Side, share: number, gap: number): number
+	local room = along(rect, AXIS[side])
+	local wanted = math.min(EXTENT[side], math.floor(room * share))
+	return math.max(math.min(wanted, room - gap - MIN_STACK[AXIS[side]]), math.min(MIN_STACK[AXIS[side]], room))
+end
+
+local function edgeExtent(measured: Measured, side: Side): number
+	local room = along(measured.root, AXIS[side])
+	return math.floor(math.min(EXTENT[side], room * 0.3))
+end
+
+local function zone(rect: Rect, x: number, y: number, band: number): Side | "center"
+	local nx = (x - rect.x) / math.max(rect.w, 1)
+	local ny = (y - rect.y) / math.max(rect.h, 1)
+	local best: Side = "left"
+	local distance = nx
+	local distances: { [Side]: number } = { right = 1 - nx, top = ny, bottom = 1 - ny }
+	for side, value in distances do
+		if value < distance then
+			best, distance = side, value
+		end
+	end
+	return if distance < band then best else "center"
+end
+
+type TabRect = { panel: string, x: number, w: number }
+
+local function insertion(header: Rect, tabs: { TabRect }?, x: number): (string?, Rect)
+	local caretX = header.x + 8
+	local before: string? = nil
+	if tabs and #tabs > 0 then
+		caretX = tabs[#tabs].x + tabs[#tabs].w
+		for _, tab in tabs do
+			if x < tab.x + tab.w / 2 then
+				before = tab.panel
+				caretX = tab.x
+				break
+			end
+		end
+	end
+	return before, { x = caretX - 1, y = header.y + 8, w = 2, h = HEADER - 16 }
+end
+
+local function floatRect(drag: Drag, measured: Measured): Rect
+	local w = math.clamp(drag.size.w, FLOAT_MIN.w, 520)
+	local h = math.clamp(drag.size.h, FLOAT_MIN.h, 520)
+	local grabX = math.clamp(drag.grab.x, 12, w - 12)
+	local grabY = math.clamp(drag.grab.y, 8, FLOAT_BAR + HEADER - 8)
+	return clampWindow({
+		x = drag.x - grabX,
+		y = drag.y - grabY,
+		w = w,
+		h = h,
+	}, measured.area)
+end
+
+DockGeometry.floatRect = floatRect
+
+local function moves(drag: Drag, measured: Measured, id: string): boolean
+	if id ~= drag.source then
+		return true
+	end
+	if drag.mode ~= "panel" then
+		return false
+	end
+	local view = measured.stacks[id]
+	return view ~= nil and #view.panels > 1
+end
+
+function DockGeometry.target(measured: Measured, drag: Drag, tabs: { [string]: { TabRect } }): (Target?, string?)
+	local x, y = drag.x, drag.y
+	local area = measured.area
+	local windowed = drag.mode == "window"
+
+	if x < 0 or y < 0 or x >= area.w or y >= area.h then
+		if windowed then
+			return nil, nil
+		end
+		return { kind = "float", rect = floatRect(drag, measured) }, nil
+	end
+
+	for side, tile in DockGeometry.edgeTiles(measured) do
+		if inside(tile, x, y) then
+			local extent = edgeExtent(measured, side)
+			return { kind = "edge", side = side, extent = extent, rect = part(measured.root, side, extent) }, nil
+		end
+	end
+	local overHeader = false
+	if not windowed and not measured.focus then
+		for _, id in measured.docked do
+			local view = measured.stacks[id]
+			local content = DockGeometry.content(view)
+			if inside({ x = content.x, y = content.y, w = content.w, h = HEADER }, x, y) then
+				overHeader = true
+				break
+			end
+		end
+	end
+	if not windowed and not overHeader then
+		local root = measured.root
+		local edge: Side? = nil
+		if x < root.x + EDGE_BAND - measured.gap then
+			edge = "left"
+		elseif x > root.x + root.w - EDGE_BAND + measured.gap then
+			edge = "right"
+		elseif y < root.y + EDGE_BAND - measured.gap then
+			edge = "top"
+		elseif y > root.y + root.h - EDGE_BAND + measured.gap then
+			edge = "bottom"
+		end
+		if edge then
+			local extent = edgeExtent(measured, edge)
+			return { kind = "edge", side = edge, extent = extent, rect = part(root, edge, extent) }, nil
+		end
+	end
+
+	local candidates: { string } = {}
+	for index = #measured.floating, 1, -1 do
+		candidates[#candidates + 1] = measured.floating[index]
+	end
+	if not measured.focus then
+		for _, id in measured.docked do
+			candidates[#candidates + 1] = id
+		end
+	end
+
+	for _, id in candidates do
+		local view = measured.stacks[id]
+		if windowed and id == drag.source then
+			continue
+		end
+		local rect = view.rect
+		if not inside(rect, x, y) then
+			continue
+		end
+		local content = DockGeometry.content(view)
+		local header: Rect = { x = content.x, y = content.y, w = content.w, h = HEADER }
+		if inside(header, x, y) then
+			if not moves(drag, measured, id) then
+				return nil, id
+			end
+			local before, caret = insertion(header, tabs[id], x)
+			return { kind = "tab", stack = id, before = before, rect = content, caret = caret }, id
+		end
+		local chosen: (Side | "center")? = nil
+		for side, tile in DockGeometry.compass(content) do
+			if inside(tile, x, y) then
+				chosen = side
+			end
+		end
+		if not chosen and not windowed then
+			chosen = zone(content, x, y, STACK_BAND)
+		end
+		if not chosen then
+			return nil, id
+		end
+		if chosen == "center" then
+			if not moves(drag, measured, id) then
+				return nil, id
+			end
+			return { kind = "tab", stack = id, rect = content }, id
+		end
+		if not moves(drag, measured, id) then
+			return nil, id
+		end
+		local side = chosen
+		local extent = splitExtent(content, side, 0.5, measured.gap)
+		return { kind = "split", stack = id, side = side, extent = extent, rect = part(content, side, extent) }, id
+	end
+
+	local document = measured.document
+	if inside(document, x, y) then
+		local chosen: (Side | "center")? = nil
+		for side, tile in DockGeometry.compass(document) do
+			if inside(tile, x, y) and side ~= "center" then
+				chosen = side
+			end
+		end
+		if not chosen and not windowed then
+			chosen = zone(document, x, y, DOCUMENT_BAND)
+		end
+		if chosen and chosen ~= "center" then
+			local side = chosen
+			local extent = splitExtent(document, side, 0.4, measured.gap)
+			return {
+				kind = "split",
+				stack = DOCUMENT,
+				side = side,
+				extent = extent,
+				rect = part(document, side, extent),
+			}, DOCUMENT
+		end
+		if windowed then
+			return nil, DOCUMENT
+		end
+		return { kind = "float", rect = floatRect(drag, measured) }, DOCUMENT
+	end
+	return nil, nil
+end
+
+
+return table.freeze(DockGeometry)

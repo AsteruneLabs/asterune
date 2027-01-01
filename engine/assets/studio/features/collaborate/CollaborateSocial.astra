@@ -1,0 +1,823 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateSocialHost = require("@studio-internal/host/generated/CollaborateSocialHost")
+local Transport = require("@studio-internal/host/Transport")
+local CommentOverlay = require("@studio-internal/features/viewport/CommentOverlay")
+local Collaborate = require("./Collaborate")
+local CollaboratePresence = require("./CollaboratePresence")
+
+local Layer = Runtime.Layer
+local mark, tr = I18n.mark, I18n.tr
+
+local CollaborateSocial = {}
+
+export type Social = CollaborateSocialHost.Social
+export type ChatRow = CollaborateSocialHost.ChatRow
+export type ThreadRow = CollaborateSocialHost.ThreadRow
+export type CommentRow = CollaborateSocialHost.CommentRow
+export type Pin = CollaborateSocialHost.Pin
+export type PinAt = CollaborateSocialHost.PinAt
+export type InboxRow = CollaborateSocialHost.InboxRow
+export type Member = CollaborateSocialHost.Member
+export type Link = CollaborateSocialHost.Link
+export type Tally = CollaborateSocialHost.Tally
+
+export type Filter = "open" | "mine" | "mentions" | "scene" | "resolved"
+
+export type Starting = { read pin: PinAt, read label: string, read at: { number }? }
+
+export type CollaboratePort = {
+	read state: () -> Collaborate.State?,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read show: (tab: string, person: number?) -> (),
+}
+
+export type PresencePort = {
+	read people: () -> { CollaboratePresence.Person },
+	read under: () -> CollaboratePresence.Under?,
+	read project: (points: { { number } }) -> { { number }? },
+	read setBubble: (text: string?) -> (),
+}
+
+export type Shell = {
+	read selected: () -> number?,
+	read select: (id: number) -> (),
+	read sceneKey: () -> string?,
+	read openScript: (id: number, line: number?) -> (),
+	read lookAt: (point: { number }) -> (),
+	read inspect: (subject: string) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, at: Vector2?) -> (),
+	read pickEmoji: (anchor: Instance?, at: Vector2?, chosen: { [string]: boolean }?, pick: (emoji: string) -> ()) -> (),
+	read openChange: (seq: number) -> (),
+	read overlay: CommentOverlay.Controller,
+	read post: (key: string, title: string, text: string, quiet: boolean, open: () -> ()) -> (),
+	read say: (Notice.Notice) -> (),
+}
+
+export type Requires = {
+	read host: CollaborateSocialHost.Client,
+	read collaborate: CollaboratePort,
+	read presence: PresencePort,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read clock: (() -> number)?,
+}
+
+export type Service = {
+	read tick: (delta: number?) -> (),
+	read state: () -> Social,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read pinsShown: () -> boolean,
+	read showPins: (shown: boolean) -> (),
+	read say: (text: string) -> boolean,
+	read replying: () -> ChatRow?,
+	read replyTo: (id: number?) -> (),
+	read editing: () -> number?,
+	read startEdit: (id: number?) -> (),
+	read saveEdit: (id: number, text: string) -> boolean,
+	read remove: (id: number) -> (),
+	read reactChat: (id: number, emoji: string) -> (),
+	read members: () -> { Member },
+	read selectionLink: () -> string?,
+	read pickEmoji: (anchor: Instance?, chosen: { [string]: boolean }?, pick: (emoji: string) -> ()) -> (),
+	read older: () -> (),
+	read markRead: () -> (),
+	read draft: () -> string,
+	read setDraft: (text: string) -> (),
+	read sent: () -> number,
+	read threads: (filter: Filter) -> { ThreadRow },
+	read filter: () -> Filter,
+	read setFilter: (filter: Filter) -> (),
+	read focused: () -> number?,
+	read openThread: (id: number) -> (),
+	read jump: (pin: Pin) -> (),
+	read starting: () -> Starting?,
+	read startComment: (pin: PinAt?, label: string?) -> (),
+	read underPointer: () -> (PinAt?, string?),
+	read cancelComment: () -> (),
+	read start: (text: string) -> boolean,
+	read reply: (thread: number, text: string) -> boolean,
+	read resolve: (thread: number, resolved: boolean) -> (),
+	read react: (thread: number, comment: number, emoji: string) -> (),
+	read delete: (thread: number, comment: number) -> (),
+	read editingComment: () -> number?,
+	read startCommentEdit: (id: number?) -> (),
+	read editComment: (thread: number, comment: number, text: string) -> boolean,
+	read badges: () -> { [number]: number },
+	read lines: (script: number) -> { [number]: number },
+	read burst: (emoji: string) -> (),
+	read cursorChat: () -> (),
+	read typed: (text: string, done: boolean) -> (),
+	read cancelChat: () -> (),
+	read open: (link: string) -> (),
+}
+
+CollaborateSocial.BUBBLE = 5
+local ASK_EVERY = 0.1
+local EMPTY_LINES: { [number]: number } = table.freeze({})
+
+local EMPTY: Social = table.freeze({
+	me = nil,
+	chat = {},
+	unread = 0,
+	more = false,
+	threads = {},
+	inbox = {},
+	reactions = {},
+	members = {},
+	notices = {},
+	noticeCount = 0,
+})
+
+local function colourOf(hex: string): Color
+	local ok, colour = pcall(Color.fromHex, hex)
+	return if ok then colour else Color.fromRGB(120, 120, 130)
+end
+
+function CollaborateSocial.admits(thread: ThreadRow, filter: Filter, scene: string?): boolean
+	if filter == "resolved" then
+		return thread.resolved
+	end
+	if thread.resolved then
+		return false
+	end
+	if filter == "mine" then
+		if thread.mine then
+			return true
+		end
+		for _, comment in thread.comments do
+			if comment.mine then
+				return true
+			end
+		end
+		return false
+	elseif filter == "mentions" then
+		return thread.mentionsMe
+	elseif filter == "scene" then
+		local pin = thread.pin
+		return (pin.kind == "instance" and pin.here) or (pin.kind == "point" and pin.scene == scene)
+	end
+	return true
+end
+
+function CollaborateSocial.inboxTitle(row: InboxRow): string
+	if row.kind == "mention" then
+		return tr("collaborate.social.inbox_mention")
+	elseif row.kind == "reply" then
+		return tr("collaborate.social.inbox_reply")
+	elseif row.kind == "incomingConflict" then
+		return tr("collaborate.social.inbox_conflict")
+	elseif row.kind == "collaborateTest" then
+		return tr("collaborate.social.inbox_collaborate_test")
+	end
+	return tr("collaborate.social.inbox_access")
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local host, shell, presence = deps.host, deps.shell, deps.presence
+	local clock: () -> number = deps.clock or os.clock
+	local social: Social = EMPTY
+	local dirty, askedAt = true, -math.huge
+	local listeners: { () -> () } = {}
+	local filter: Filter = "open"
+	local focusedThread: number? = nil
+	local starting: Starting? = nil
+	local chatDraft, sentCount = "", 0
+	local replyingTo: number? = nil
+	local editingChat: number? = nil
+	local editingNote: number? = nil
+	local posted: { [number]: boolean } = {}
+	local noticesSeen = -1
+	local composing: { x: number, y: number, serial: number }? = nil
+	local composerSerial = 0
+	local bubbleUntil: number? = nil
+	local lastDrawn = ""
+	local pinsShown = true
+	local badgeCache: { [number]: number } = {}
+	local lineCache: { [number]: { [number]: number } } = {}
+
+	local function recount()
+		local badges: { [number]: number } = {}
+		local lines: { [number]: { [number]: number } } = {}
+		for _, thread in social.threads do
+			local pin = thread.pin
+			local instance = pin.instance
+			if thread.resolved or not instance or not pin.here then
+				continue
+			end
+			if pin.kind == "instance" then
+				badges[instance] = (badges[instance] or 0) + 1
+			elseif pin.kind == "script" and pin.line then
+				local byLine = lines[instance] or {}
+				byLine[pin.line] = (byLine[pin.line] or 0) + 1
+				lines[instance] = byLine
+			end
+		end
+		badgeCache, lineCache = badges, lines
+	end
+
+	local function changed()
+		deps.region.mark()
+		for _, listener in listeners do
+			listener()
+		end
+	end
+
+	local function live(): boolean
+		local state = deps.collaborate.state()
+		return state ~= nil and state.live ~= nil
+	end
+
+	local function failed(result: Runtime.Result<Runtime.Unit, CollaborateSocialHost.Failure>): boolean
+		if result.ok then
+			return false
+		end
+		shell.say(Notice.make(Transport.message(result.error), "warning"))
+		return true
+	end
+
+	host.onChanged(scope, function()
+		dirty = true
+	end)
+	deps.collaborate.subscribe(scope, function()
+		dirty = true
+	end)
+
+	local function findThread(id: number): ThreadRow?
+		for _, thread in social.threads do
+			if thread.id == id then
+				return thread
+			end
+		end
+		return nil
+	end
+
+	local service: Service
+
+	local function lend()
+		for index = #social.inbox, 1, -1 do
+			local row = social.inbox[index]
+			if not posted[row.id] then
+				posted[row.id] = true
+				shell.post(`collaborate:{row.id}`, CollaborateSocial.inboxTitle(row), row.text, row.read, function()
+					local _ = host.inboxRead(row.id)
+					service.open(row.subject)
+				end)
+			end
+		end
+		if noticesSeen < 0 then
+			noticesSeen = social.noticeCount
+		end
+		local fresh = social.noticeCount - noticesSeen
+		if fresh > 0 then
+			for index = math.max(#social.notices - fresh + 1, 1), #social.notices do
+				shell.say(Notice.make(social.notices[index], "info"))
+			end
+			noticesSeen = social.noticeCount
+		end
+	end
+
+	local function ask(now: number)
+		if not dirty or now - askedAt < ASK_EVERY then
+			return
+		end
+		dirty, askedAt = false, now
+		if not live() then
+			if social ~= EMPTY then
+				social = EMPTY
+				recount()
+				changed()
+			end
+			return
+		end
+		local answer = host.state()
+		if answer.ok then
+			social = answer.value
+			recount()
+			lend()
+			changed()
+		end
+	end
+
+	local function initialsOf(name: string): string
+		return string.upper(string.match(name, "^[%z\1-\127\194-\244][\128-\191]*") or "")
+	end
+
+	local function own(): (string?, Color, string?)
+		local state = deps.collaborate.state()
+		local live = if state then state.live else nil
+		if live then
+			for _, who in live.people do
+				if who.me then
+					return who.name, colourOf(who.colour), initialsOf(who.name)
+				end
+			end
+		end
+		return nil, Color.fromRGB(70, 70, 80), nil
+	end
+
+	local function draw()
+		local overlay = shell.overlay
+		if not overlay.comments.mounted() then
+			return
+		end
+		local points: { { number } } = {}
+		local owners: { ThreadRow } = {}
+		local scene = shell.sceneKey()
+		for _, thread in if pinsShown then social.threads else {} do
+			local pin = thread.pin
+			local at = pin.at
+			if thread.resolved or not at then
+				continue
+			end
+			if (pin.kind == "instance" and pin.here) or (pin.kind == "point" and pin.scene == scene) then
+				table.insert(points, at)
+				table.insert(owners, thread)
+			end
+		end
+		local bursts: { CommentOverlay.Burst } = {}
+		local burstPoints: { { number } } = {}
+		local burstOwners: { CollaborateSocialHost.Burst } = {}
+		for _, burst in social.reactions do
+			local at = burst.at
+			if at then
+				table.insert(burstPoints, at)
+				table.insert(burstOwners, burst)
+			end
+		end
+		local all: { { number } } = table.clone(points)
+		for _, point in burstPoints do
+			table.insert(all, point)
+		end
+		local draftAt = if starting then starting.at else nil
+		if draftAt then
+			table.insert(all, draftAt)
+		end
+		local projected = if #all > 0 then presence.project(all) else {}
+		local seen: { { number } } = {}
+		local seenThreads: { ThreadRow } = {}
+		for index, thread in owners do
+			local at: { number }? = projected[index]
+			if at then
+				table.insert(seen, at)
+				table.insert(seenThreads, thread)
+			end
+		end
+		local pins: { CommentOverlay.Pin } = {}
+		for _, group in CommentOverlay.cluster(seen) do
+			local first = seenThreads[group[1]]
+			local at = seen[group[1]]
+			local starter = first.comments[1]
+			table.insert(pins, {
+				id = first.id,
+				x = at[1],
+				y = at[2],
+				count = #group,
+				colour = colourOf(if starter then starter.colour else "#7a7a85"),
+				resolved = first.resolved,
+				label = first.pin.label,
+				author = if starter then starter.name else nil,
+				initials = if starter then initialsOf(starter.name) else nil,
+				excerpt = if starter then starter.text else nil,
+				replies = math.max(#first.comments - 1, 0),
+				mention = first.mentionsMe,
+			})
+		end
+		for index, burst in burstOwners do
+			local at: { number }? = projected[#points + index]
+			if at then
+				table.insert(bursts, {
+					key = `{burst.participant}-{index}-{burst.emoji}`,
+					x = at[1],
+					y = at[2],
+					emoji = burst.emoji,
+					name = burst.name,
+					colour = colourOf(burst.colour),
+					age = burst.age,
+				})
+			end
+		end
+		local myName, myColour, myInitials = own()
+		local composer: CommentOverlay.Composer? = nil
+		if composing then
+			composer = { x = composing.x, y = composing.y, colour = myColour, serial = composing.serial, name = myName }
+		end
+		local draft: CommentOverlay.Draft? = nil
+		local draftSeen: { number }? = if draftAt then projected[#all] else nil
+		if draftSeen then
+			draft = { x = draftSeen[1], y = draftSeen[2], colour = myColour, initials = myInitials }
+		end
+		local drawn: CommentOverlay.Drawn = { pins = pins, bursts = bursts, composer = composer, draft = draft }
+		local signature = CommentOverlay.signature(drawn)
+		if signature ~= lastDrawn then
+			lastDrawn = signature
+			overlay.comments.draw(drawn)
+		end
+	end
+
+	local function underPointer(): (PinAt?, string?)
+		local under = presence.under()
+		if not under then
+			return nil, nil
+		end
+		if under.id then
+			return { kind = "instance", instance = under.id }, nil
+		end
+		return { kind = "point", at = under.point }, shell.sceneKey()
+	end
+
+	local function underPin(): (PinAt?, string?)
+		local selected = shell.selected()
+		if selected then
+			return { kind = "instance", instance = selected }, nil
+		end
+		return underPointer()
+	end
+
+	service = table.freeze({
+		tick = function(_: number?)
+			local now = clock()
+			if bubbleUntil and now >= bubbleUntil then
+				bubbleUntil = nil
+				presence.setBubble(nil)
+			end
+			if #social.reactions > 0 then
+				dirty = true
+			end
+			ask(now)
+			draw()
+		end,
+		state = function(): Social
+			return social
+		end,
+		subscribe = function(listenScope: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			listenScope:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		say = function(text: string): boolean
+			local words = string.gsub(text, "^%s+", "")
+			if words == "" then
+				return false
+			end
+			if failed(host.say(words, replyingTo)) then
+				return false
+			end
+			chatDraft = ""
+			replyingTo = nil
+			sentCount += 1
+			changed()
+			return true
+		end,
+		replying = function(): ChatRow?
+			if not replyingTo then
+				return nil
+			end
+			for _, said in social.chat do
+				if said.id == replyingTo then
+					return said
+				end
+			end
+			return nil
+		end,
+		replyTo = function(id: number?)
+			if id ~= replyingTo then
+				replyingTo = id
+				editingChat = nil
+				changed()
+			end
+		end,
+		editing = function(): number?
+			return editingChat
+		end,
+		startEdit = function(id: number?)
+			if id ~= editingChat then
+				editingChat = id
+				changed()
+			end
+		end,
+		saveEdit = function(id: number, text: string): boolean
+			local words = string.match(text, "^%s*(.-)%s*$") or ""
+			if words == "" then
+				return false
+			end
+			if failed(host.chat(id, "edit", words, nil)) then
+				return false
+			end
+			editingChat = nil
+			changed()
+			return true
+		end,
+		remove = function(id: number)
+			if editingChat == id then
+				editingChat = nil
+			end
+			local _ = failed(host.chat(id, "delete", nil, nil))
+		end,
+		reactChat = function(id: number, emoji: string)
+			local _ = failed(host.chat(id, "react", nil, emoji))
+		end,
+		members = function(): { Member }
+			return social.members
+		end,
+		selectionLink = function(): string?
+			local selected = shell.selected()
+			return if selected then `instance:{selected}` else nil
+		end,
+		pinsShown = function(): boolean
+			return pinsShown
+		end,
+		showPins = function(shown: boolean)
+			if pinsShown ~= shown then
+				pinsShown = shown
+				lastDrawn = ""
+				changed()
+			end
+		end,
+		pickEmoji = function(anchor: Instance?, chosen: { [string]: boolean }?, pick: (emoji: string) -> ())
+			shell.pickEmoji(anchor, nil, chosen, pick)
+		end,
+		older = function()
+			local _ = failed(host.older())
+		end,
+		markRead = function()
+			if social.unread > 0 then
+				local _ = host.read()
+				dirty = true
+			end
+		end,
+		draft = function(): string
+			return chatDraft
+		end,
+		setDraft = function(text: string)
+			chatDraft = text
+		end,
+		sent = function(): number
+			return sentCount
+		end,
+		threads = function(which: Filter): { ThreadRow }
+			local scene = shell.sceneKey()
+			local out: { ThreadRow } = {}
+			for _, thread in social.threads do
+				if CollaborateSocial.admits(thread, which, scene) then
+					table.insert(out, thread)
+				end
+			end
+			table.sort(out, function(a: ThreadRow, b: ThreadRow): boolean
+				local la, lb = a.comments[#a.comments], b.comments[#b.comments]
+				local ta, tb = if la then la.time else 0, if lb then lb.time else 0
+				if ta ~= tb then
+					return ta > tb
+				end
+				return a.id > b.id
+			end)
+			return out
+		end,
+		filter = function(): Filter
+			return filter
+		end,
+		setFilter = function(next: Filter)
+			if next ~= filter then
+				filter = next
+				changed()
+			end
+		end,
+		focused = function(): number?
+			return focusedThread
+		end,
+		openThread = function(id: number)
+			focusedThread = id
+			local thread = findThread(id)
+			if thread and thread.resolved and filter ~= "resolved" then
+				filter = "resolved"
+			elseif thread and not thread.resolved and filter == "resolved" then
+				filter = "open"
+			end
+			deps.collaborate.show("comments", nil)
+			if thread then
+				service.jump(thread.pin)
+			end
+			changed()
+		end,
+		jump = function(pin: Pin)
+			local instance = pin.instance
+			if pin.kind == "instance" and instance and pin.here then
+				shell.select(instance)
+				local at = pin.at
+				if at then
+					shell.lookAt(at)
+				end
+			elseif pin.kind == "point" and pin.at and pin.scene == shell.sceneKey() then
+				shell.lookAt(pin.at)
+			elseif pin.kind == "script" and instance then
+				shell.openScript(instance, pin.line)
+			end
+		end,
+		starting = function(): Starting?
+			return starting
+		end,
+		startComment = function(pin: PinAt?, label: string?)
+			if not live() then
+				return
+			end
+			local where, scene = pin, nil
+			if not where then
+				where, scene = underPin()
+			end
+			if not where then
+				shell.say(Notice.make(tr("collaborate.social.nothing_to_comment"), "warning"))
+				return
+			end
+			local name = label
+			if not name then
+				local instance = where.instance
+				name = if where.kind == "instance" and instance then `instance:{instance}` else scene or where.kind
+			end
+			local under = presence.under()
+			local at = where.at or (if under and (where.instance == nil or under.id == where.instance) then under.point else nil)
+			starting = { pin = where, label = name or "", at = at }
+			deps.collaborate.show("comments", nil)
+			changed()
+		end,
+		underPointer = underPointer,
+		cancelComment = function()
+			if starting then
+				starting = nil
+				changed()
+			end
+		end,
+		start = function(text: string): boolean
+			local at = starting
+			if not at or string.gsub(text, "%s", "") == "" then
+				return false
+			end
+			if failed(host.comment("start", nil, nil, text, nil, nil, at.pin)) then
+				return false
+			end
+			starting = nil
+			changed()
+			return true
+		end,
+		reply = function(thread: number, text: string): boolean
+			if string.gsub(text, "%s", "") == "" then
+				return false
+			end
+			return not failed(host.comment("reply", thread, nil, text, nil, nil, nil))
+		end,
+		resolve = function(thread: number, resolved: boolean)
+			local _ = failed(host.comment("resolve", thread, nil, nil, nil, resolved, nil))
+		end,
+		react = function(thread: number, comment: number, emoji: string)
+			local _ = failed(host.comment("react", thread, comment, nil, emoji, nil, nil))
+		end,
+		delete = function(thread: number, comment: number)
+			local _ = failed(host.comment("delete", thread, comment, nil, nil, nil, nil))
+		end,
+		editingComment = function(): number?
+			return editingNote
+		end,
+		startCommentEdit = function(id: number?)
+			if id ~= editingNote then
+				editingNote = id
+				changed()
+			end
+		end,
+		editComment = function(thread: number, comment: number, text: string): boolean
+			if string.gsub(text, "%s", "") == "" then
+				return false
+			end
+			if failed(host.comment("edit", thread, comment, text, nil, nil, nil)) then
+				return false
+			end
+			editingNote = nil
+			changed()
+			return true
+		end,
+		badges = function(): { [number]: number }
+			return badgeCache
+		end,
+		lines = function(script: number): { [number]: number }
+			return lineCache[script] or EMPTY_LINES
+		end,
+		burst = function(emoji: string)
+			local under = presence.under()
+			local _ = failed(host.react(emoji, if under then under.point else nil))
+			dirty = true
+		end,
+		cursorChat = function()
+			if not live() then
+				return
+			end
+			local under = presence.under()
+			if not under then
+				return
+			end
+			composerSerial += 1
+			composing = { x = under.viewX, y = under.viewY, serial = composerSerial }
+			bubbleUntil = nil
+		end,
+		typed = function(text: string, done: boolean)
+			presence.setBubble(text)
+			if done then
+				composing = nil
+				bubbleUntil = if text ~= "" then clock() + CollaborateSocial.BUBBLE else nil
+				if text == "" then
+					presence.setBubble(nil)
+				end
+			end
+		end,
+		cancelChat = function()
+			composing = nil
+			bubbleUntil = nil
+			presence.setBubble(nil)
+		end,
+		open = function(link: string)
+			local scheme, rest = string.match(link, "^(%a+):(.+)$")
+			local number = if rest then tonumber(rest) else nil
+			if scheme == "comment" and number then
+				service.openThread(number)
+			elseif scheme == "change" and number then
+				shell.openChange(number)
+			elseif scheme == "person" and number then
+				for _, person in presence.people() do
+					if person.account == number then
+						shell.inspect(`participant:{person.id}`)
+						return
+					end
+				end
+				deps.collaborate.show("people", nil)
+			elseif scheme == "chat" then
+				deps.collaborate.show("chat", nil)
+			elseif scheme == "instance" and number then
+				shell.select(number)
+				shell.inspect(link)
+			elseif scheme and rest then
+				shell.inspect(link)
+			end
+		end,
+	})
+
+	local function whenLive(): Commands.Availability
+		if live() then
+			return Commands.ready
+		end
+		return Commands.blocked(mark("collaborate.errors.not_shared"))
+	end
+	local function register(id: string, title: string, icon: string, run: () -> ())
+		deps.commands.register(scope, { id = id, title = title, icon = icon, available = whenLive, run = run }, Commands.nothing)
+	end
+	register("collaborate.comment", mark("collaborate.social.comment_here"), "pin", function()
+		service.startComment(nil, nil)
+	end)
+	register("collaborate.cursorChat", mark("collaborate.social.cursor_chat"), "chat", service.cursorChat)
+	register("collaborate.openChat", mark("collaborate.social.open_chat"), "chat", function()
+		deps.collaborate.show("chat", nil)
+	end)
+	deps.commands.register(scope, {
+		id = "collaborate.reactWith",
+		title = mark("collaborate.social.react"),
+		icon = "sparkle",
+		available = whenLive,
+		run = function(context: Commands.Context<string>)
+			service.burst(context.target)
+		end,
+	}, Commands.decoded(Runtime.Schema.string()))
+	register("collaborate.react", mark("collaborate.social.react"), "sparkle", function()
+		local under = presence.under()
+		shell.pickEmoji(nil, if under then Vector2.new(under.x, under.y) else nil, nil, service.burst)
+	end)
+	deps.commands.register(scope, {
+		id = "collaborate.message",
+		title = mark("collaborate.actions.message"),
+		icon = "chat",
+		available = whenLive,
+		run = function(context: Commands.Context<number>)
+			for _, person in presence.people() do
+				if person.id == context.target then
+					chatDraft = `@{person.name} `
+					sentCount += 1
+				end
+			end
+			deps.collaborate.show("chat", nil)
+			changed()
+		end,
+	}, Commands.decoded(Runtime.Schema.number()))
+	return service
+end
+
+CollaborateSocial.layer = Layer.make("collaborateSocial", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(CollaborateSocial)

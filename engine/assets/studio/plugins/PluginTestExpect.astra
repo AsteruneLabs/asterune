@@ -1,0 +1,236 @@
+--!strict
+
+local PluginTestExpect = {}
+
+function PluginTestExpect.create(isRef: (unknown) -> boolean, fail: (string) -> never): (unknown) -> unknown
+	local function show(value: unknown, depth: number?): string
+		local level = depth or 0
+		if type(value) == "string" then
+			return string.format("%q", value)
+		elseif type(value) == "number" then
+			return if value == math.floor(value) and math.abs(value) < 1e15
+				then string.format("%d", value)
+				else string.format("%.6g", value)
+		elseif typeof(value) == "Vector3" then
+			return string.format("Vector3(%.4g, %.4g, %.4g)", value.X, value.Y, value.Z)
+		elseif typeof(value) == "Vector2" then
+			return string.format("Vector2(%.4g, %.4g)", value.X, value.Y)
+		elseif typeof(value) == "Color" then
+			return string.format("Color(%.3g, %.3g, %.3g)", value.R, value.G, value.B)
+		elseif type(value) == "table" then
+			if isRef(value) then
+				local fullName = value.GetFullName
+				if type(fullName) == "function" then
+					local ok, name = pcall(fullName, value)
+					return `<{if ok then name else "a removed instance"}>`
+				end
+			end
+			if level >= 2 then
+				return "{…}"
+			end
+			local parts = {}
+			local count = 0
+			if #value > 0 then
+				for _, item in ipairs(value) do
+					count += 1
+					if count > 8 then
+						parts[#parts + 1] = "…"
+						break
+					end
+					parts[#parts + 1] = show(item, level + 1)
+				end
+			else
+				local keys = {}
+				for key in value do
+					keys[#keys + 1] = key
+				end
+				table.sort(keys, function(a, b)
+					return tostring(a) < tostring(b)
+				end)
+				for _, key in keys do
+					count += 1
+					if count > 8 then
+						parts[#parts + 1] = "…"
+						break
+					end
+					parts[#parts + 1] = `{tostring(key)} = {show(value[key], level + 1)}`
+				end
+			end
+			return "{ " .. table.concat(parts, ", ") .. " }"
+		end
+		return tostring(value)
+	end
+
+	local function deepEqual(a: unknown, b: unknown, seen: { [unknown]: unknown }): boolean
+		if rawequal(a, b) then
+			return true
+		end
+		if type(a) ~= "table" or type(b) ~= "table" then
+			return a == b
+		end
+		if isRef(a) or isRef(b) then
+			return false
+		end
+		if seen[a] == b then
+			return true
+		end
+		seen[a] = b
+		for key, value in a do
+			if not deepEqual(value, b[key], seen) then
+				return false
+			end
+		end
+		for key in b do
+			if a[key] == nil then
+				return false
+			end
+		end
+		return true
+	end
+
+	local function near(a: unknown, b: unknown, tolerance: number): boolean
+		if type(a) == "number" and type(b) == "number" then
+			return math.abs(a - b) <= tolerance
+		elseif typeof(a) == "Vector3" and typeof(b) == "Vector3" then
+			return (a - b).Magnitude <= tolerance
+		elseif typeof(a) == "Vector2" and typeof(b) == "Vector2" then
+			return (a - b).Magnitude <= tolerance
+		elseif typeof(a) == "Color" and typeof(b) == "Color" then
+			return math.abs(a.R - b.R) <= tolerance and math.abs(a.G - b.G) <= tolerance and math.abs(a.B - b.B) <= tolerance
+		elseif typeof(a) == "Transform" and typeof(b) == "Transform" then
+			local x = { a:GetComponents() }
+			local y = { b:GetComponents() }
+			for index = 1, #x do
+				if math.abs(x[index] - y[index]) > tolerance then
+					return false
+				end
+			end
+			return true
+		end
+		return a == b
+	end
+
+	local function expectation(value: unknown, negated: boolean): unknown
+		local self: { [string]: (...unknown) -> () } = {}
+		local function check(pass: boolean, message: string, negative: string)
+			if negated then
+				pass = not pass
+				message = negative
+			end
+			if not pass then
+				fail(message)
+			end
+		end
+		local methods: { [string]: (...unknown) -> () } = {}
+		function methods.toBe(expected: unknown)
+			check(rawequal(value, expected) or value == expected,
+				`expected {show(value)} to be {show(expected)}`,
+				`expected {show(value)} not to be {show(expected)}`)
+		end
+		function methods.toEqual(expected: unknown)
+			check(deepEqual(value, expected, {}),
+				`expected {show(value)} to equal {show(expected)}`,
+				`expected {show(value)} not to equal {show(expected)}`)
+		end
+		function methods.toBeNear(expected: unknown, tolerance: unknown)
+			local within = if type(tolerance) == "number" then tolerance else 1e-3
+			check(near(value, expected, within),
+				`expected {show(value)} to be within {within} of {show(expected)}`,
+				`expected {show(value)} not to be within {within} of {show(expected)}`)
+		end
+		function methods.toBeTruthy()
+			check(not not value, `expected {show(value)} to be truthy`, `expected {show(value)} to be falsy`)
+		end
+		function methods.toBeFalsy()
+			check(not value, `expected {show(value)} to be falsy`, `expected {show(value)} to be truthy`)
+		end
+		function methods.toBeNil()
+			check(value == nil, `expected {show(value)} to be nil`, "expected a value, got nil")
+		end
+		function methods.toBeA(kind: unknown)
+			if type(kind) ~= "string" then
+				return fail("toBeA takes a class or type name")
+			end
+			local actual = typeof(value)
+			local pass = actual == kind
+			if not pass and isRef(value) and type(value) == "table" then
+				local isA = value.IsA
+				if type(isA) == "function" then
+					local ok, is = pcall(isA, value, kind)
+					pass = ok and is == true
+				end
+				local class = value.ClassName
+				actual = if type(class) == "string" then class else "Instance"
+			end
+			check(pass, `expected a {kind}, got {actual} {show(value)}`, `expected {show(value)} not to be a {kind}`)
+		end
+		function methods.toContain(item: unknown)
+			local pass = false
+			if type(value) == "string" then
+				pass = type(item) == "string" and string.find(value, item, 1, true) ~= nil
+			elseif type(value) == "table" then
+				for _, entry in value do
+					if rawequal(entry, item) or entry == item or deepEqual(entry, item, {}) then
+						pass = true
+						break
+					end
+				end
+			end
+			check(pass, `expected {show(value)} to contain {show(item)}`, `expected {show(value)} not to contain {show(item)}`)
+		end
+		function methods.toHaveLength(length: unknown)
+			local actual = if type(value) == "string" or type(value) == "table" then #value else nil
+			check(actual == length,
+				`expected a length of {length}, got {if actual then tostring(actual) else typeof(value)} ({show(value)})`,
+				`expected a length other than {length}`)
+		end
+		function methods.toMatch(pattern: unknown)
+			if type(pattern) ~= "string" then
+				return fail("toMatch takes an Astra pattern")
+			end
+			local pass = type(value) == "string" and string.find(value, pattern) ~= nil
+			check(pass, `expected {show(value)} to match {show(pattern)}`, `expected {show(value)} not to match {show(pattern)}`)
+		end
+		function methods.toThrow(raw: unknown)
+			if type(value) ~= "function" then
+				return fail(`toThrow expects a function, got {show(value)}`)
+			end
+			local pattern = if type(raw) == "string" then raw else nil
+			local ok, problem = pcall(value)
+			local text = tostring(problem)
+			local pass = not ok and (pattern == nil or string.find(text, pattern, 1, true) ~= nil)
+			local wanted = if pattern then ` containing {show(pattern)}` else ""
+			check(pass,
+				if ok then `expected the function to raise an error{wanted}, but it returned` else `expected an error{wanted}, got {show(text)}`,
+				`expected the function not to raise{wanted}, got {show(text)}`)
+		end
+		function methods.toBeGreaterThan(other: unknown)
+			check(type(value) == "number" and type(other) == "number" and value > other, `expected {show(value)} to be greater than {show(other)}`, `expected {show(value)} not to be greater than {show(other)}`)
+		end
+		function methods.toBeLessThan(other: unknown)
+			check(type(value) == "number" and type(other) == "number" and value < other, `expected {show(value)} to be less than {show(other)}`, `expected {show(value)} not to be less than {show(other)}`)
+		end
+		for name, method in methods do
+			self[name] = function(first: unknown, ...: unknown)
+				if rawequal(first, self) then
+					return method(...)
+				end
+				return method(first, ...)
+			end
+		end
+		return setmetatable(self, {
+			__index = function(_, key: unknown): unknown
+				if key == "never" then
+					return expectation(value, not negated)
+				end
+				error(`expect(…) has no {tostring(key)}; it has toBe, toEqual, toBeNear, toBeTruthy, toBeFalsy, toBeNil, toBeA, toContain, toHaveLength, toMatch, toThrow, toBeGreaterThan, toBeLessThan and never`, 2)
+			end,
+		})
+	end
+
+	return function(value: unknown): unknown
+		return expectation(value, false)
+	end
+end
+
+return table.freeze(PluginTestExpect)

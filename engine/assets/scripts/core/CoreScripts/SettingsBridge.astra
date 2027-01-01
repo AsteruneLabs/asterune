@@ -1,0 +1,223 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Result = Runtime.Result
+
+local EngineUI = game:GetService("EngineUI")
+local UI = game:GetService("UI")
+
+local Preferences = require(script.Parent:WaitForChild("Preferences"))
+local MenuSettings =
+	require(script.Parent:WaitForChild("GameMenuController"):WaitForChild("MenuSettings"))
+
+local SettingsBridge = {}
+
+local GAME_PREFIX = "game_"
+local GAME_KEY_LIMIT = 48
+local GAME_TEXT_LIMIT = 64
+
+type Option = { id: string | number, label: string, hint: string? }
+type Description = {
+	kind: string,
+	title: string,
+	hint: string?,
+	options: { Option }?,
+	min: number?,
+	max: number?,
+	step: number?,
+	numeric: boolean?,
+}
+
+local function describe(): { [string]: Description }
+	local described: { [string]: Description } = {}
+	for _, row in MenuSettings.preferenceRows() do
+		local key = assert(row.key)
+		local options: { Option }? = nil
+		if row.options then
+			local list: { Option } = {}
+			for _, option in row.options do
+				local id: string | number = option.id
+				if row.numeric then
+					id = tonumber(id) or id
+				end
+				table.insert(list, { id = id, label = option.label, hint = option.hint })
+			end
+			options = list
+		end
+		described[key] = {
+			kind = row.kind,
+			title = row.title,
+			hint = row.hint,
+			options = options,
+			min = row.min,
+			max = row.max,
+			step = row.step,
+			numeric = row.numeric,
+		}
+	end
+	return described
+end
+
+local descriptions: { [string]: Description }? = nil
+
+local function descriptionOf(key: string): Description?
+	local current = descriptions or describe()
+	descriptions = current
+	return current[key]
+end
+
+local function copy(value: unknown): unknown
+	if type(value) ~= "table" then
+		return value
+	end
+	local out = {}
+	for key, inner in value do
+		out[key] = copy(inner)
+	end
+	return out
+end
+
+type Refusal =
+	{ read kind: "UnknownSetting", read key: string }
+	| { read kind: "WrongType", read key: string, read expected: string, read received: string }
+	| { read kind: "UnknownChoice", read key: string, read choice: string }
+	| { read kind: "InvalidNumber", read key: string }
+
+local function message(refusal: Refusal): string
+	if refusal.kind == "UnknownSetting" then
+		return `{refusal.key} is not a client setting`
+	elseif refusal.kind == "WrongType" then
+		return `{refusal.key} expects a {refusal.expected}, got {refusal.received}`
+	elseif refusal.kind == "UnknownChoice" then
+		return `{refusal.choice} is not one of {refusal.key}'s choices`
+	elseif refusal.kind == "InvalidNumber" then
+		return `{refusal.key} expects a number`
+	else
+		return Runtime.absurd(refusal)
+	end
+end
+
+local function accept(key: string, value: unknown): Runtime.Result<Preferences.Value, Refusal>
+	local current = Preferences.DEFAULTS[key]
+	if current == nil then
+		return Result.err<<Refusal>>({ kind = "UnknownSetting", key = key })
+	end
+	if (type(value) ~= "boolean" and type(value) ~= "number" and type(value) ~= "string")
+		or type(value) ~= type(current) then
+		return Result.err<<Refusal>>({ kind = "WrongType", key = key, expected = type(current), received = type(value) })
+	end
+	local description = descriptionOf(key)
+	if description and description.options and not description.numeric then
+		for _, option in description.options do
+			if option.id == value then
+				return Result.ok(value)
+			end
+		end
+		return Result.err<<Refusal>>({ kind = "UnknownChoice", key = key, choice = tostring(value) })
+	end
+	if type(value) == "number" then
+		if value ~= value then
+			return Result.err<<Refusal>>({ kind = "InvalidNumber", key = key })
+		end
+		local min = description and description.min
+		local max = description and description.max
+		if min and max then
+			value = math.clamp(value, min, max)
+		end
+	end
+	return Result.ok(value)
+end
+
+local gameValues: { [string]: Preferences.Value } = {}
+
+local function seedGameValues()
+	local stored = EngineUI:GetAttribute("ClientSettings")
+	if type(stored) ~= "string" then
+		return
+	end
+	local ok, record: unknown = pcall(json.decode, stored)
+	if not ok or type(record) ~= "table" then
+		return
+	end
+	for key, value in record do
+		if type(key) == "string" and string.sub(key, 1, #GAME_PREFIX) == GAME_PREFIX
+			and (type(value) == "boolean" or type(value) == "number" or type(value) == "string") then
+			gameValues[string.sub(key, #GAME_PREFIX + 1)] = value
+		end
+	end
+end
+
+local function gameKey(key: unknown): string
+	assert(type(key) == "string", "GameSettings keys are strings")
+	assert(#key > 0 and #key <= GAME_KEY_LIMIT, `GameSettings keys are 1 to {GAME_KEY_LIMIT} characters`)
+	assert(string.match(key, "^[%w_]+$") ~= nil, "GameSettings keys are letters, digits and underscores")
+	return key
+end
+
+function SettingsBridge.start()
+	seedGameValues()
+
+	UI:RegisterGetCore("ClientSettings", function()
+		local values = {}
+		for key in Preferences.DEFAULTS do
+			values[key] = Preferences.get(key)
+		end
+		return values
+	end)
+
+	UI:RegisterSetCore("ClientSettings", function(changes: unknown)
+		assert(type(changes) == "table", "ClientSettings expects a table of settings")
+		local accepted: { [string]: Preferences.Value } = {}
+		for key, value in changes do
+			assert(type(key) == "string", "ClientSettings keys are strings")
+			local result = accept(key, value)
+			if result.ok then
+				accepted[key] = result.value
+			else
+				error(message(result.error), 2)
+			end
+		end
+		for key, value in accepted do
+			Preferences.set(key, value)
+		end
+	end)
+
+	UI:RegisterGetCore("ClientSettingOptions", function()
+		if not descriptions then
+			descriptions = describe()
+		end
+		return copy(descriptions)
+	end)
+
+	UI:RegisterGetCore("GameSettings", function()
+		return copy(gameValues)
+	end)
+
+	UI:RegisterSetCore("GameSettings", function(changes: unknown)
+		assert(type(changes) == "table", "GameSettings expects a table")
+		local accepted: { [string]: Preferences.Value } = {}
+		for key, value in changes do
+			local name = gameKey(key)
+			assert(
+				type(value) == "boolean" or type(value) == "number" or type(value) == "string",
+				"GameSettings values are booleans, numbers or strings"
+			)
+			if type(value) == "number" then
+				assert(value == value and math.abs(value) ~= math.huge, "GameSettings numbers are finite")
+			elseif type(value) == "string" then
+				assert(#value <= GAME_TEXT_LIMIT, `GameSettings text is at most {GAME_TEXT_LIMIT} characters`)
+			end
+			accepted[name] = value
+		end
+		for name, value in accepted do
+			if gameValues[name] ~= value then
+				gameValues[name] = value
+				pcall(function()
+					UI:SetCoreSetting(GAME_PREFIX .. name, value)
+				end)
+			end
+		end
+	end)
+end
+
+return SettingsBridge

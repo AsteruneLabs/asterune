@@ -1,0 +1,298 @@
+--!strict
+
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local I18n = require("@studio-internal/i18n/I18n")
+local PropertyModel = require("@studio-internal/features/properties/PropertyModel")
+local DockTabs = require("@studio-internal/features/layout/DockTabs")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local DocumentView = require("./DocumentView")
+local Project = require("./Project")
+local ImportHost = require("@studio-internal/host/generated/ImportHost")
+local tr = I18n.tr
+
+local Readouts = {}
+
+export type Selection = {
+	read selection: { number },
+	read properties: { PropertyModel.Group }?,
+}
+
+export type Segment = {
+	read id: string,
+	read group: string,
+	read icon: string,
+	read label: string,
+	read note: string?,
+	read accent: boolean?,
+	read clip: boolean?,
+	read tint: Color?,
+}
+
+export type Caret = { read line: number, read column: number }
+
+type Script = { read caretLine: number?, read caretColumn: number?, read dirty: boolean? }
+type Tab = {
+	read id: string, read label: string, read icon: string?,
+	read tint: Color?, read closable: boolean?,
+}
+type Scenes = { read scenes: { Project.Scene }, read editing: Project.Editing? }
+type Counts = { read info: number?, read warnings: number?, read errors: number? }
+
+export type Tabs = {
+	read scripts: { [string]: Script },
+	read tabs: { Tab },
+	read places: Scenes?,
+	read sceneName: string?,
+	read loading: Project.Load?,
+}
+
+function Readouts.propertyRow(state: Selection, name: string): PropertyModel.Property?
+	return PropertyModel.findRow(state.properties, name)
+end
+
+function Readouts.colourRow(state: Selection): PropertyModel.Property?
+	return PropertyModel.findColour(state.properties)
+end
+
+function Readouts.channelColor(value: unknown): Color?
+	if type(value) ~= "table" then
+		return nil
+	end
+	local r, g, b = value[1], value[2], value[3]
+	return if type(r) == "number" and type(g) == "number" and type(b) == "number"
+		then Color.fromRGB(r, g, b)
+		else nil
+end
+
+function Readouts.selectionSegment(state: Selection): Segment
+	local selection: { number } = state.selection
+	if #selection == 0 then
+		return {
+			id = "selection",
+			group = "subject",
+			icon = "cursor",
+			label = tr("common.labels.no_selection"),
+		}
+	end
+	if #selection > 1 then
+		return {
+			id = "selection",
+			group = "subject",
+			icon = "group",
+			accent = true,
+			label = I18n.number(#selection, 0),
+			-- i18n: after the number of selected objects, which is drawn bigger just before it
+			note = tr("shell.nouns.selected", { count = #selection }),
+		}
+	end
+	local classRow = Readouts.propertyRow(state, "ClassName")
+	local class = if classRow and type(classRow.value) == "string" then classRow.value else ""
+	local nameRow = Readouts.propertyRow(state, "Name")
+	local name = if nameRow and type(nameRow.value) == "string" then nameRow.value else ""
+	return {
+		id = "selection",
+		group = "subject",
+		icon = InsertCatalog.glyph(class, "box"),
+		tint = InsertCatalog.tint(class),
+		accent = true,
+		clip = true,
+		label = if name ~= "" then name elseif class ~= "" then class else tr("shell.counts.selected", { count = 1 }),
+		note = if name ~= "" and class ~= "" then class else nil,
+	}
+end
+
+function Readouts.selectionLabel(state: Selection): string
+	local segment = Readouts.selectionSegment(state)
+	return if segment.note then `{segment.label} {segment.note}` else segment.label
+end
+
+function Readouts.caret(script: Script?): Caret?
+	if not script then
+		return nil
+	end
+	return { line = script.caretLine or 1, column = script.caretColumn or 1 }
+end
+
+function Readouts.consoleEmpty(section: string, run: (() -> ())?): EmptyState.Props
+	if section == "Problems" then
+		return {
+			icon = "success",
+			tone = "success",
+			title = tr("common.labels.no_problems"),
+			text = tr("shell.labels.all_scripts_compile_successfully"),
+		}
+	end
+	return {
+		icon = "terminal",
+		title = tr("common.labels.no_output"),
+		text = tr("shell.messages.press_run_display_place_output"),
+		actions = if run
+			then {
+				{
+					name = "OutputEmptyRun",
+					label = tr("common.actions.run"),
+					icon = "play",
+					run = function()
+						run()
+					end,
+				},
+			}
+			else nil,
+	}
+end
+
+function Readouts.editorCounts(authored: Counts?, problems: Counts): Counts
+	local counts = authored or {}
+	local info = counts.info or 0
+	local warnings = (counts.warnings or 0) + (problems.warnings or 0)
+	local errors = (counts.errors or 0) + (problems.errors or 0)
+	return { info = info, warnings = warnings, errors = errors }
+end
+
+function Readouts.tabsWithState(state: Tabs): { DockTabs.Tab }
+	local tabs: { DockTabs.Tab } = {}
+	for index, tab in state.tabs do
+		local script = state.scripts[tab.id]
+		if script and script.dirty then
+			tabs[index] = {
+				id = tab.id,
+				label = tab.label,
+				icon = tab.icon or "box",
+				tint = tab.tint,
+				dirty = true,
+				closable = tab.closable,
+			}
+		elseif tab.id == "workspace" and state.sceneName then
+			tabs[index] = {
+				id = tab.id,
+				label = Readouts.sceneLabel(state.sceneName, state.places),
+				icon = Readouts.sceneGlyph(state.places),
+				busy = state.loading ~= nil,
+				closable = tab.closable,
+			}
+		elseif tab.id == "workspace" then
+			tabs[index] = {
+				id = tab.id,
+				label = tr("common.labels.world"),
+				icon = InsertCatalog.glyph("World", tab.icon),
+				tint = InsertCatalog.tint("World"),
+				busy = state.loading ~= nil,
+				closable = tab.closable,
+			}
+		else
+			tabs[index] = {
+				id = tab.id, label = tab.label, icon = tab.icon or "box",
+				tint = tab.tint, closable = tab.closable,
+			}
+		end
+	end
+	return tabs
+end
+
+function Readouts.glyphOf(scene: Project.Scene): string
+	if scene.start then
+		return "flag"
+	end
+	return if scene.kind == "prefab" then "class/cube" else "class/map-trifold"
+end
+
+function Readouts.sceneGlyph(places: Scenes?): string
+	if places then
+		for _, place in places.scenes do
+			if place.current then
+				return Readouts.glyphOf(place)
+			end
+		end
+	end
+	return "home"
+end
+
+function Readouts.sceneLabel(name: string, places: Scenes?): string
+	local editing = if places then places.editing else nil
+	return if editing then `{name} › {editing.name}` else name
+end
+
+function Readouts.sceneTabs(open: { Project.Scene }, places: Scenes?, loading: Project.Load?): { DockTabs.Tab }
+	local tabs: { DockTabs.Tab } = {}
+	local shown = false
+	for index, scene in open do
+		shown = shown or scene.current
+		tabs[index] = {
+			id = if scene.current then "workspace" else `scene:{scene.key}`,
+			label = if scene.current then Readouts.sceneLabel(scene.name, places) else scene.name,
+			icon = Readouts.glyphOf(scene),
+			dirty = scene.dirty or nil,
+			busy = (loading ~= nil and scene.current) or nil,
+			closable = true,
+		}
+	end
+	return if shown then tabs else {}
+end
+
+function Readouts.sceneKeys(places: Scenes?): { [string]: boolean }
+	local keys: { [string]: boolean } = {}
+	if places then
+		for _, place in places.scenes do
+			keys[place.key] = true
+		end
+	end
+	return keys
+end
+
+function Readouts.gizmoSignature(gizmo: DocumentView.Gizmo?): string
+	if not gizmo then
+		return ""
+	end
+	local function three(values: { number }): string
+		return `{values[1]},{values[2]},{values[3]}`
+	end
+	return `{math.round(gizmo.origin.x)},{math.round(gizmo.origin.y)}|{three(gizmo.position)}|{three(
+		gizmo.rotation
+	)}|{three(gizmo.size)}`
+end
+
+function Readouts.sameImportState(left: ImportHost.Job, right: ImportHost.Job): boolean
+	if left.stage == "idle" then return right.stage == "idle" end
+	if left.stage == "failed" then
+		return right.stage == "failed" and left.path == right.path and left.error == right.error
+	end
+	if left.stage == "reading" then
+		return right.stage == "reading" and left.path == right.path
+	end
+	if right.stage ~= "ready" or left.path ~= right.path then return false end
+	if
+		left.objects ~= right.objects
+		or left.faces ~= right.faces
+		or left.triangles ~= right.triangles
+		or left.rebuiltFrom ~= right.rebuiltFrom
+		or left.rebuiltTo ~= right.rebuiltTo
+		or left.lights ~= right.lights
+		or left.lightsInFile ~= right.lightsInFile
+		or left.surfaceLights ~= right.surfaceLights
+		or left.emissiveMaterials ~= right.emissiveMaterials
+		or left.cameras ~= right.cameras
+		or left.camerasInFile ~= right.camerasInFile
+		or left.sun ~= right.sun
+		or left.sunInFile ~= right.sunInFile
+		or left.environmentMap ~= right.environmentMap
+		or left.environmentInFile ~= right.environmentInFile
+		or #left.warnings ~= #right.warnings
+	then
+		return false
+	end
+	for index, warning in left.warnings do
+		if warning ~= right.warnings[index] then
+			return false
+		end
+	end
+	local before = left.size
+	local after = right.size
+	for axis = 1, 3 do
+		if math.abs((before[axis] or 0) - (after[axis] or 0)) > 1e-3 then
+			return false
+		end
+	end
+	return true
+end
+
+return table.freeze(Readouts)

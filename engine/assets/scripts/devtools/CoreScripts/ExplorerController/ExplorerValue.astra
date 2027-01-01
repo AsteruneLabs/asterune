@@ -1,0 +1,288 @@
+--!strict
+
+local Value = {}
+
+export type Editor = "text" | "switch" | "select" | "read"
+
+function Value.classify(value: unknown): string
+	local kind = typeof(value)
+	return if kind == "vector" then "Vector3" else kind
+end
+
+function Value.enumTypeOf(value: unknown): string?
+	if typeof(value) == "EnumItem" then
+		return tostring(value.EnumType)
+	end
+	return nil
+end
+
+local function number(value: number): string
+	if value ~= value then
+		return "nan"
+	end
+	if value == math.huge or value == -math.huge then
+		return if value > 0 then "inf" else "-inf"
+	end
+	if value == math.floor(value) and math.abs(value) < 1e15 then
+		return string.format("%d", value)
+	end
+	return (string.format("%.3f", value):gsub("0+$", ""):gsub("%.$", ""))
+end
+
+local function numbers(...: number): string
+	local parts = {}
+	for index = 1, select("#", ...) do
+		parts[index] = number(select(index, ...))
+	end
+	return table.concat(parts, ", ")
+end
+
+local function degrees(radians: number): number
+	return radians * 180 / math.pi
+end
+
+function Value.format(value: unknown, kind: string?): string
+	local resolved = kind or Value.classify(value)
+	if value == nil then
+		return "nil"
+	end
+	if resolved == "boolean" then
+		return if value then "true" else "false"
+	elseif resolved == "number" and type(value) == "number" then
+		return number(value)
+	elseif (resolved == "string" or resolved == "Content") and type(value) == "string" then
+		return value
+	elseif resolved == "Vector3" and typeof(value) == "Vector3" then
+		return numbers(value.X, value.Y, value.Z)
+	elseif resolved == "Vector2" and typeof(value) == "Vector2" then
+		return numbers(value.X, value.Y)
+	elseif resolved == "UDim" and typeof(value) == "UDim" then
+		return numbers(value.Scale, value.Offset)
+	elseif resolved == "UDim2" and typeof(value) == "UDim2" then
+		return `\{{number(value.X.Scale)}, {number(value.X.Offset)}}, \{{number(value.Y.Scale)}, {number(value.Y.Offset)}}`
+	elseif resolved == "Color" and typeof(value) == "Color" then
+		return Color.toHex(value)
+	elseif resolved == "EnumItem" and typeof(value) == "EnumItem" then
+		return value.Name
+	elseif resolved == "Transform" and typeof(value) == "Transform" then
+		local position = value.Position
+		local x, y, z = value:ToEulerAnglesXYZ()
+		local turned = math.abs(x) + math.abs(y) + math.abs(z) > 1e-5
+		if not turned then
+			return numbers(position.X, position.Y, position.Z)
+		end
+		return numbers(position.X, position.Y, position.Z, degrees(x), degrees(y), degrees(z))
+	elseif resolved == "NumberRange" and typeof(value) == "NumberRange" then
+		return numbers(value.Min, value.Max)
+	elseif resolved == "Instance" and typeof(value) == "Instance" then
+		local ok, name = pcall(function()
+			return value:GetFullName()
+		end)
+		return if ok then name else "Instance"
+	elseif resolved == "table" then
+		return "{…}"
+	end
+	local ok, text = pcall(tostring, value)
+	return if ok then text else resolved
+end
+
+local TYPED: { [string]: boolean } = {
+	number = true,
+	string = true,
+	Content = true,
+	Vector2 = true,
+	Vector3 = true,
+	UDim = true,
+	UDim2 = true,
+	Color = true,
+	Transform = true,
+	NumberRange = true,
+}
+
+function Value.editor(kind: string?, readOnly: boolean): Editor
+	if readOnly then
+		return "read"
+	end
+	if kind == "boolean" then
+		return "switch"
+	elseif kind == "EnumItem" then
+		return "select"
+	elseif kind ~= nil and TYPED[kind] then
+		return "text"
+	end
+
+	return "read"
+end
+
+local function parseNumbers(text: string, wanted: { number }): { number }?
+	local parts: { number } = {}
+	for piece in string.gmatch(text, "[^,{}%s]+") do
+		local parsed = tonumber(piece)
+		if parsed == nil then
+			return nil
+		end
+		parts[#parts + 1] = parsed
+	end
+	for _, count in wanted do
+		if #parts == count then
+			return parts
+		end
+	end
+	return nil
+end
+
+function Value.parse(text: string, kind: string, current: unknown): (boolean, unknown)
+	if kind == "boolean" then
+		local lowered = string.lower(text)
+		if lowered == "true" or lowered == "1" then
+			return true, true
+		elseif lowered == "false" or lowered == "0" then
+			return true, false
+		end
+		return false, "true or false"
+	elseif kind == "number" then
+		local parsed = tonumber(text)
+		if parsed == nil then
+			return false, "a number"
+		end
+		return true, parsed
+	elseif kind == "string" or kind == "Content" then
+		return true, text
+	elseif kind == "Vector3" then
+		local parts = parseNumbers(text, { 3 })
+		if not parts then
+			return false, "x, y, z"
+		end
+		return true, Vector3.new(parts[1], parts[2], parts[3])
+	elseif kind == "Vector2" then
+		local parts = parseNumbers(text, { 2 })
+		if not parts then
+			return false, "x, y"
+		end
+		return true, Vector2.new(parts[1], parts[2])
+	elseif kind == "UDim" then
+		local parts = parseNumbers(text, { 2 })
+		if not parts then
+			return false, "scale, offset"
+		end
+		return true, UDim.new(parts[1], parts[2])
+	elseif kind == "UDim2" then
+		local parts = parseNumbers(text, { 4 })
+		if not parts then
+			return false, "{sx, ox}, {sy, oy}"
+		end
+		return true, UDim2.new(parts[1], parts[2], parts[3], parts[4])
+	elseif kind == "Color" then
+		local hex = string.match(text, "^#?(%x%x%x%x%x%x)$")
+		if hex then
+			return true, Color.fromHex("#" .. hex)
+		end
+		local parts = parseNumbers(text, { 3 })
+		if not parts then
+			return false, "#RRGGBB, or r, g, b in 0-255"
+		end
+
+		local scaled = math.max(parts[1], parts[2], parts[3]) > 1
+		if scaled then
+			return true, Color.fromRGB(parts[1], parts[2], parts[3])
+		end
+		return true, Color.new(parts[1], parts[2], parts[3])
+	elseif kind == "NumberRange" then
+		local parts = parseNumbers(text, { 1, 2 })
+		if not parts then
+			return false, "min, max"
+		end
+		return true, NumberRange.new(parts[1], parts[#parts])
+	elseif kind == "Transform" then
+		local parts = parseNumbers(text, { 3, 6 })
+		if not parts then
+			return false, "x, y, z (or six numbers, with rotation in degrees)"
+		end
+		local position = Transform.new(parts[1], parts[2], parts[3])
+		if #parts == 6 then
+			local radian = math.pi / 180
+			return true, position * Transform.Angles(parts[4] * radian, parts[5] * radian, parts[6] * radian)
+		end
+
+		if typeof(current) == "Transform" then
+			return true, position * current.Rotation
+		end
+		return true, position
+	end
+	return false, `no editor for {kind}`
+end
+
+Value.BUILTIN_COMPONENTS = {
+	"Geometry",
+	"Renderable",
+	"Collider",
+	"RigidBody",
+	"Trigger",
+	"Climbable",
+	"LodGroup",
+	"Animator",
+	"Volume",
+	"FogVolume",
+	"ReflectionProbe",
+	"LightProbeVolume",
+	"DecalProjector",
+	"EntitySpawner",
+	"ParticleAttractor",
+	"ProximityPrompt",
+}
+
+local DESCRIPTORS: { [string]: Component? } = {
+	Geometry = Geometry,
+	Renderable = Renderable,
+	Collider = Collider,
+	RigidBody = RigidBody,
+	Trigger = Trigger,
+	Climbable = Climbable,
+	LodGroup = LodGroup,
+	Animator = Animator,
+	Volume = Volume,
+	FogVolume = FogVolume,
+	ReflectionProbe = ReflectionProbe,
+	LightProbeVolume = LightProbeVolume,
+	DecalProjector = DecalProjector,
+	EntitySpawner = EntitySpawner,
+	ParticleAttractor = ParticleAttractor,
+	ProximityPrompt = ProximityPrompt,
+}
+
+function Value.builtin(kind: string): Component?
+	return DESCRIPTORS[kind]
+end
+
+local function holder(instance: Instance, name: string): (Instance | ComponentHandle, string)
+	local kind, field = string.match(name, "^(%w+)%.(%w+)$")
+	local descriptor = if kind then DESCRIPTORS[kind] else nil
+	if descriptor and field then
+		local handle = instance:GetComponent(descriptor)
+		assert(handle, "the component was removed")
+		return handle, field
+	end
+	return instance, name
+end
+
+function Value.read(instance: Instance, name: string): (boolean, unknown)
+	return pcall(function()
+		local owner, key = holder(instance, name)
+		return owner[key]
+	end)
+end
+
+function Value.write(instance: Instance, name: string, value: unknown): (boolean, string?)
+	local ok, err = pcall(function()
+		local owner, key = holder(instance, name)
+		owner[key] = value
+	end)
+	if ok then
+		return true, nil
+	end
+
+	local message = tostring(err):gsub("^.-:%d+: ", "")
+	return false, message
+end
+
+return Value

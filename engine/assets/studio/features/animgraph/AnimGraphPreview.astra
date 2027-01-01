@@ -1,0 +1,112 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraphState = require("./AnimGraphState")
+local AnimGraphError = require("./AnimGraphError")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local ScopedPaint = require("@studio-internal/ui/ScopedPaint")
+
+local Result = Runtime.Result
+
+local AnimGraphPreview = {}
+
+export type Ports = {
+	read stopClip: () -> (),
+	read refresh: (boolean?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read isOpen: () -> boolean,
+	read rail: Invalidate.Region,
+	read notify: (AnimGraphError.Error) -> (),
+}
+
+export type Preview = {
+	read drives: (number?) -> boolean,
+	read start: (number?) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read stop: () -> AnimGraphError.Outcome<Runtime.Unit>,
+	read action: (AnimGraphHost.PreviewAction) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read tick: (number) -> (),
+	read paint: ScopedPaint.Reader<AnimGraphHost.Debug?>,
+	read debug: () -> AnimGraphHost.Debug?,
+}
+
+local RAIL_REFRESH = 0.12
+
+function AnimGraphPreview.create(state: AnimGraphState.Reader, host: AnimGraphHost.Client, ports: Ports): Preview
+	local debug: AnimGraphHost.Debug? = nil
+	local railTime = 0
+	local paint = ScopedPaint.create<<AnimGraphHost.Debug?>>()
+
+	local function present(frame: AnimGraphHost.Debug?)
+		debug = frame
+		paint.emit(frame)
+		ports.rail.mark()
+	end
+
+	local function start(rig: number?): AnimGraphError.Outcome<Runtime.Unit>
+		local model = state.model()
+		if model.open == nil then
+			return Result.err({ kind = "noGraph" })
+		end
+		ports.stopClip()
+		local frame = try host.preview({ action = "start", rig = rig or model.rig }) |> Result.mapError(AnimGraphError.host)
+		present(frame)
+		return ports.refresh(true)
+	end
+
+	local function stop(): AnimGraphError.Outcome<Runtime.Unit>
+		try host.preview({ action = "stop" }) |> Result.mapError(AnimGraphError.host)
+		present(nil)
+		return ports.refresh(true)
+	end
+
+	local function tick(dt: number)
+		if state.model().preview == nil then return end
+		if not ports.isOpen() then
+			local stopped = stop()
+			if not stopped.ok then ports.notify(stopped.error) end
+			return
+		end
+		local frame = host.preview({ action = "step", dt = dt })
+		if not frame.ok then
+			ports.notify(AnimGraphError.host(frame.error))
+			local stopped = stop()
+			if not stopped.ok then ports.notify(stopped.error) end
+			return
+		end
+		if frame.value == nil then
+			present(nil)
+			local refreshed = ports.refresh(true)
+			if not refreshed.ok then ports.notify(refreshed.error) end
+			return
+		end
+		debug = frame.value
+		paint.emit(debug)
+		railTime += dt
+		if railTime >= RAIL_REFRESH then
+			railTime = 0
+			ports.rail.mark()
+		end
+	end
+
+	return table.freeze({
+		drives = function(rig: number?): boolean
+			local current = state.model().preview
+			return current ~= nil and current.rig == rig
+		end,
+		start = start,
+		stop = stop,
+		action = function(request: AnimGraphHost.PreviewAction): AnimGraphError.Outcome<Runtime.Unit>
+			if state.model().preview == nil then
+				return Result.err({ kind = "noGraph" })
+			end
+			local frame = try host.preview(request) |> Result.mapError(AnimGraphError.host)
+			present(frame)
+			return ports.refresh(true)
+		end,
+		tick = tick,
+		paint = paint.reader,
+		debug = function(): AnimGraphHost.Debug? return debug end,
+	})
+end
+
+return table.freeze(AnimGraphPreview)

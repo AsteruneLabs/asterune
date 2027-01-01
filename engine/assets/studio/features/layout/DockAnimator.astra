@@ -1,0 +1,361 @@
+--!strict
+
+local Time = game:GetService("Time")
+
+local Runtime = require("@asterune/runtime")
+local DockTree = require("./DockTree")
+
+local DockAnimator = {}
+
+export type Rect = DockTree.Rect
+
+export type Goal = {
+	rect: Rect,
+	alpha: number?,
+	duration: number?,
+	after: string?,
+}
+
+type Item = {
+	instance: GuiObject?,
+	from: Rect,
+	fromAlpha: number,
+	to: Rect,
+	toAlpha: number,
+	shown: Rect,
+	alpha: number,
+	elapsed: number,
+	duration: number,
+	settled: boolean,
+	seen: number,
+	applied: string?,
+	ghost: boolean?,
+}
+
+export type Derived = (shown: { [string]: Rect }) -> Rect?
+
+export type Animator = {
+	bind: (self: Animator, key: string) -> (Instance?) -> (),
+	frame: (
+		self: Animator,
+		goals: { [string]: Goal },
+		motion: string?,
+		origins: { [string]: Rect }?,
+		serial: number?
+	) -> (),
+	derive: (self: Animator, key: string, derived: Derived) -> (Instance?) -> (),
+	ghosts: (self: Animator) -> { string },
+	shown: (self: Animator, key: string) -> Rect?,
+	busy: (self: Animator) -> boolean,
+}
+
+DockAnimator.GLIDE = 0.3
+DockAnimator.QUICK = 0.16
+DockAnimator.EXIT = 0.22
+
+local function ease(t: number): number
+	local inverse = 1 - math.clamp(t, 0, 1)
+	return 1 - inverse * inverse * inverse * inverse * inverse
+end
+
+local function lerp(a: number, b: number, t: number): number
+	return a + (b - a) * t
+end
+
+local function mix(a: Rect, b: Rect, t: number): Rect
+	return { x = lerp(a.x, b.x, t), y = lerp(a.y, b.y, t), w = lerp(a.w, b.w, t), h = lerp(a.h, b.h, t) }
+end
+
+local function same(a: Rect, b: Rect): boolean
+	return math.abs(a.x - b.x) < 0.5
+		and math.abs(a.y - b.y) < 0.5
+		and math.abs(a.w - b.w) < 0.5
+		and math.abs(a.h - b.h) < 0.5
+end
+
+local function write(instance: GuiObject?, rect: Rect, alpha: number?, applied: string?): string?
+	if not instance then
+		return applied
+	end
+	local x, y = math.floor(rect.x + 0.5), math.floor(rect.y + 0.5)
+	local w, h = math.max(math.floor(rect.w + 0.5), 0), math.max(math.floor(rect.h + 0.5), 0)
+	local opacity = if alpha then math.floor(math.clamp(alpha, 0, 1) * 1000 + 0.5) / 1000 else 1
+	local signature = `{x},{y},{w},{h},{opacity}`
+	if signature == applied then
+		return applied
+	end
+	instance.Position = UDim2.fromOffset(x, y)
+	instance.Size = UDim2.fromOffset(w, h)
+	if alpha then
+		instance.Opacity = opacity
+		instance.Visible = opacity > 0.002
+	end
+	return signature
+end
+
+function DockAnimator.create(scope: Runtime.Scope): Animator
+	local items: { [string]: Item } = {}
+	local instances: { [string]: GuiObject } = {}
+	local applied: number? = nil
+	local binders: { [string]: (Instance?) -> () } = {}
+	local derived: { [string]: { instance: GuiObject?, derive: Derived, applied: string? } } = {}
+	local derivedBinders: { [string]: (Instance?) -> () } = {}
+	local generation = 0
+
+	local function shownRects(): { [string]: Rect }
+		local rects: { [string]: Rect } = {}
+		for key, item in items do
+			rects[key] = item.shown
+		end
+		return rects
+	end
+
+	local function paintDerived()
+		if next(derived) == nil then
+			return
+		end
+		local rects = shownRects()
+		for _, entry in derived do
+			if entry.instance then
+				local rect = entry.derive(rects)
+				if rect then
+					entry.applied = write(entry.instance, rect, nil, entry.applied)
+				end
+			end
+		end
+	end
+
+	local function step(delta: number?)
+		local dt = if type(delta) == "number" and delta > 0 then math.min(delta, 0.1) else 1 / 60
+		local moved = false
+		for _, item in items do
+			if item.settled then
+				continue
+			end
+			item.elapsed += dt
+			local t = if item.duration > 0 then item.elapsed / item.duration else 1
+			local k = ease(t)
+			item.shown = mix(item.from, item.to, k)
+			local fade = if item.toAlpha < item.fromAlpha then ease(t * 1.8) else k
+			item.alpha = lerp(item.fromAlpha, item.toAlpha, fade)
+			if t >= 1 then
+				item.shown = item.to
+				item.alpha = item.toAlpha
+				item.settled = true
+			end
+			item.applied = write(item.instance, item.shown, item.alpha, item.applied)
+			moved = true
+		end
+		if moved then
+			paintDerived()
+		end
+	end
+
+	local animator = {}
+
+	function animator:bind(key: string): (Instance?) -> ()
+		local existing = binders[key]
+		if existing then
+			return existing
+		end
+		local binder = function(instance: Instance?)
+			local item = items[key]
+			if not instance or not instance:IsA("GuiObject") then
+				instances[key] = nil
+				if item then
+					item.instance = nil
+					item.applied = nil
+				end
+				return
+			end
+			instances[key] = instance
+			if item then
+				item.instance = instance
+				item.applied = write(instance, item.shown, item.alpha, nil)
+			else
+				instance.Visible = false
+			end
+		end
+		binders[key] = binder
+		return binder
+	end
+
+	function animator:derive(key: string, derive: Derived): (Instance?) -> ()
+		local entry = derived[key]
+		if entry then
+			entry.derive = derive
+		else
+			entry = { instance = nil, derive = derive, applied = nil }
+			derived[key] = entry
+		end
+		local existing = derivedBinders[key]
+		if existing then
+			return existing
+		end
+		local binder = function(instance: Instance?)
+			local current = derived[key]
+			if not current then
+				return
+			end
+			local frame = if instance and instance:IsA("GuiObject") then instance else nil
+			current.instance = frame
+			current.applied = nil
+			if frame then
+				local rect = current.derive(shownRects())
+				if rect then
+					current.applied = write(frame, rect, nil, nil)
+				end
+			end
+		end
+		derivedBinders[key] = binder
+		return binder
+	end
+
+	function animator:frame(goals: { [string]: Goal }, motion: string?, origins: { [string]: Rect }?, serial: number?)
+		generation += 1
+		local snap = motion == "snap"
+		local fresh_origins = origins ~= nil and serial ~= applied
+		if fresh_origins then
+			applied = serial
+		end
+		for key, goal in goals do
+			local alpha = goal.alpha or 1
+			local item = items[key]
+			local duration = goal.duration or DockAnimator.GLIDE
+			local restart = if fresh_origins and origins then origins[key] else nil
+			if restart and item and not item.ghost then
+				item.from = restart
+				item.shown = restart
+				item.fromAlpha = math.min(alpha, 0.35)
+				item.alpha = item.fromAlpha
+				item.to = goal.rect
+				item.toAlpha = alpha
+				item.elapsed = 0
+				item.duration = duration
+				item.settled = false
+				item.seen = generation
+				item.applied = write(item.instance, item.shown, item.alpha, item.applied)
+				continue
+			end
+			if item and not item.ghost and item.seen == generation - 1 then
+				item.seen = generation
+				if same(item.to, goal.rect) and math.abs(item.toAlpha - alpha) < 0.001 then
+					continue
+				end
+				if snap then
+					item.from, item.to, item.shown = goal.rect, goal.rect, goal.rect
+					item.fromAlpha, item.toAlpha, item.alpha = alpha, alpha, alpha
+					item.settled = true
+					item.applied = write(item.instance, item.shown, item.alpha, item.applied)
+				else
+					item.from = item.shown
+					item.fromAlpha = item.alpha
+					item.to = goal.rect
+					item.toAlpha = alpha
+					item.elapsed = 0
+					item.duration = duration
+					item.settled = false
+				end
+				continue
+			end
+			local origin = restart
+			local fresh: Item
+			if snap and not origin then
+				fresh = {
+					instance = instances[key],
+					from = goal.rect,
+					fromAlpha = alpha,
+					to = goal.rect,
+					toAlpha = alpha,
+					shown = goal.rect,
+					alpha = alpha,
+					elapsed = 0,
+					duration = 0,
+					settled = true,
+					seen = generation,
+					applied = nil,
+				}
+			else
+				local after = goal.after
+				local before = if after and not origin then items[after] else nil
+				local start = origin or (if before then before.shown else goal.rect)
+				local startAlpha = if origin then math.min(alpha, 0.35) elseif before then before.alpha else 0
+				fresh = {
+					instance = instances[key],
+					from = start,
+					fromAlpha = startAlpha,
+					to = goal.rect,
+					toAlpha = alpha,
+					shown = start,
+					alpha = startAlpha,
+					elapsed = 0,
+					duration = duration,
+					settled = false,
+					seen = generation,
+					applied = nil,
+				}
+			end
+			items[key] = fresh
+			fresh.applied = write(fresh.instance, fresh.shown, fresh.alpha, nil)
+		end
+		for key, item in items do
+			if item.ghost then
+				if item.settled then
+					items[key] = nil
+				end
+			elseif item.seen ~= generation then
+				items[key] = nil
+				if not snap and string.sub(key, 1, 5) == "card:" and item.alpha > 0.05 then
+					local rect = item.shown
+					local inset = math.min(rect.w, rect.h) * 0.04
+					items["ghost:" .. string.sub(key, 6)] = {
+						instance = nil,
+						from = rect,
+						fromAlpha = item.alpha,
+						to = { x = rect.x + inset, y = rect.y + inset, w = rect.w - inset * 2, h = rect.h - inset * 2 },
+						toAlpha = 0,
+						shown = rect,
+						alpha = item.alpha,
+						elapsed = 0,
+						duration = DockAnimator.EXIT,
+						settled = false,
+						seen = generation,
+						applied = nil,
+						ghost = true,
+					}
+				end
+			end
+		end
+		paintDerived()
+	end
+
+	function animator:ghosts(): { string }
+		local found: { string } = {}
+		for key, item in items do
+			if item.ghost and not item.settled then
+				found[#found + 1] = string.sub(key, 7)
+			end
+		end
+		table.sort(found)
+		return found
+	end
+
+	function animator:shown(key: string): Rect?
+		local item = items[key]
+		return if item then item.shown else nil
+	end
+
+	function animator:busy(): boolean
+		for _, item in items do
+			if not item.settled then
+				return true
+			end
+		end
+		return false
+	end
+
+	scope:connect(Time.Render, step)
+	return animator
+end
+
+return table.freeze(DockAnimator)

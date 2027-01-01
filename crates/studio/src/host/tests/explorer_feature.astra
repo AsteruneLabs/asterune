@@ -1,0 +1,168 @@
+--!strict
+
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Runtime = require("@asterune/runtime")
+local Explorer = require("@studio-internal/features/explorer/Explorer")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Selection = require("@studio-internal/features/selection/Selection")
+local SelectionHost = require("@studio-internal/host/generated/SelectionHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local held: { number } = {}
+local transport = Transport.over({
+	call = function(method: string, payload: unknown): (boolean, unknown)
+		if method == "document.selection" then
+			return true, { ids = table.clone(held), componentFocus = {} }
+		elseif method == "document.select" then
+			local ids = if type(payload) == "table" then payload.ids else nil
+			local next: { number } = {}
+			if type(ids) == "table" then
+				for _, id in ids do
+					if type(id) == "number" then
+						table.insert(next, id)
+					end
+				end
+			end
+			held = next
+			return true, { ids = table.clone(held), componentFocus = {} }
+		end
+		error(`no {method}`)
+	end,
+	poll = function(): { unknown }
+		return {}
+	end,
+})
+
+local parents: { [number]: number } = { [2] = 1, [3] = 1, [4] = 3 }
+local keys = { ctrl = false, shift = false }
+local armed = false
+local picked: { number } = {}
+local commands: { string } = {}
+local panels: { string } = {}
+local opened: { number } = {}
+
+local scope = Runtime.Scope.new("explorer test")
+local invalidate = Invalidate.coordinator()
+local selection = Selection.layer.build({ host = SelectionHost.client(transport), region = invalidate.region("selection") }, scope)
+local built = Explorer.layer.build({
+	selection = selection.service,
+	region = invalidate.region("shell"),
+	notify = function() end,
+	shell = {
+		document = {
+			ancestors = function(ids: { number }): { number }
+				local out: { number } = {}
+				for _, id in ids do
+					local above = parents[id]
+					while above do
+						table.insert(out, above)
+						above = parents[above]
+					end
+				end
+				return out
+			end,
+			children = function(id: number): { { read id: number } }
+				local out: { { read id: number } } = {}
+				for child, parent in parents do
+					if parent == id then
+						table.insert(out, { id = child })
+					end
+				end
+				return out
+			end,
+			path = function(id: number): string?
+				return if id == 1 then "Server" else nil
+			end,
+			selectable = function(): { number }
+				return { 1, 2, 3, 4 }
+			end,
+			command = function(edit: DocumentHost.Command)
+				table.insert(commands, edit.command)
+			end,
+		},
+		held = function(): { read ctrl: boolean, read shift: boolean }
+			return keys
+		end,
+		referencePick = {
+			armed = function(): boolean
+				return armed
+			end,
+			clicked = function(id: number)
+				table.insert(picked, id)
+			end,
+		},
+		opens = {
+			sequence = function(_id: number): boolean
+				return false
+			end,
+			script = function(id: number): boolean
+				if id == 4 then
+					table.insert(opened, id)
+					return true
+				end
+				return false
+			end,
+		},
+		moveModule = function(_module: number, _side: string) end,
+		insertInto = function(_entry: unknown, _id: number) end,
+		useAsset = function(_content: string, _ids: { number }) end,
+		revealPanel = function(name: string)
+			table.insert(panels, name)
+		end,
+		showMenu = function(_entries: { Explorer.MenuEntry }, _anchor: Instance?) end,
+		searchAnchor = function(): Instance?
+			return nil
+		end,
+	},
+}, scope)
+local explorer = built.service
+local order = { 1, 2, 3, 4 }
+local function chosen(): string
+	return table.concat(held, ",")
+end
+
+explorer.selectRow(2, order)
+assert(chosen() == "2", "a click chooses the row")
+keys.shift = true
+explorer.selectRow(4, order)
+assert(chosen() == "2,3,4", `Shift chooses the range ({chosen()})`)
+keys.shift, keys.ctrl = false, true
+explorer.selectRow(3, order)
+assert(chosen() == "2,4", "Ctrl takes a chosen row away")
+keys.ctrl = false
+
+armed = true
+explorer.selectRow(1, order)
+assert(picked[1] == 1 and chosen() == "2,4", "an armed reference pick takes the click")
+armed = false
+
+invalidate.flush()
+explorer.reveal({ 4 })
+local view = explorer.view()
+assert(view.open[3] and view.open[1] and view.reveal == 4, "reveal opens the rows above and scrolls to it")
+assert(chosen() == "4" and panels[1] == "Explorer", "and chooses it, bringing the Explorer forward")
+assert(invalidate.flush() >= 1, "the shell is told")
+
+explorer.search("is:script")
+explorer.reveal({ 2 }, true)
+assert(explorer.view().reveal == 4, "a quiet reveal waits while a search is shown")
+
+local parked = explorer.park()
+explorer.restore(nil)
+assert(explorer.view().query == "" and next(explorer.view().open) == nil, "a fresh place starts closed")
+explorer.restore(parked)
+assert(explorer.view().query == "is:script" and explorer.view().open[3], "and a place comes back as it was")
+
+assert(explorer.dropAccepts(1, { kind = "code" }), "a module goes onto Server")
+assert(not explorer.dropAccepts(3, { kind = "instance", id = 1 }), "an instance does not go inside what it holds")
+assert(explorer.dropAccepts(2, { kind = "instance", id = 4 }), "but into another")
+explorer.drop(2, { kind = "instance", id = 4 })
+assert(commands[#commands] == "reparent", "and is reparented")
+
+explorer.activate(4)
+assert(opened[1] == 4, "activating a script opens it")
+explorer.activate(3)
+assert(not explorer.view().open[3], "activating a row that holds others toggles it")
+
+scope:close()
+print("explorer feature: cases passed")

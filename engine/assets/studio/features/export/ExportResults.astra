@@ -1,0 +1,469 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Kit = require("@studio-internal/features/settings/SettingsKit")
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local Model = require("./ExportDialogModel")
+local ExportViewParts = require("./ExportViewParts")
+local ExportChecks = require("./ExportChecks")
+local SettingsSpecs = require("@studio-internal/features/settings/SettingsSpecs")
+
+local t = UI.tokens
+local tr = UI.tr
+
+local frame = ExportViewParts.frame
+local text = ExportViewParts.text
+local formatBytes = ExportViewParts.formatBytes
+local badges = ExportViewParts.badges
+local targetLabel = ExportViewParts.targetLabel
+local configurationLabel = ExportViewParts.configurationLabel
+local breakdownBar = ExportViewParts.breakdownBar
+local line = ExportViewParts.line
+local tool = ExportViewParts.tool
+local leaf = ExportViewParts.leaf
+local custom = ExportViewParts.custom
+local sections = ExportViewParts.sections
+local order = ExportViewParts.order
+
+local findingsCard = ExportChecks.findingsCard
+
+export type Props = Model.Props
+
+type Finding = ExportChecks.Finding
+
+local function reportBody(props: Props, order: number): { Astrux.Element? }
+	local report = props.report
+	if not report then
+		return {}
+	end
+	local data = report
+	local content = data.content
+	local protection = content.protection
+	local volume = content.volume
+	local cooking = content.cooking
+	local rows: { SettingsSpecs.Spec } = {}
+	local function fact(id: string, title: string, value: (string | number)?)
+		if value == nil or value == "" then
+			return
+		end
+		rows[#rows + 1] = { id = id, kind = "fact", title = title, detail = tostring(value) }
+	end
+	fact("buildId", tr("export.actions.build_id"), data.buildId)
+	fact("builtAt", tr("export.labels.built_at"), data.builtAt)
+	fact("configuration", tr("export.labels.configuration"), configurationLabel(data.profile.configuration))
+	fact("engine", tr("export.labels.engine"), if data.engine then `{data.engine.version} ({data.engine.commit})` else nil)
+	fact("template", tr("export.labels.player_template"), data.template.engineVersion)
+	if volume then
+		fact("volume", tr("export.labels.volume"), tr("export.messages.volume_summary", {
+			entries = volume.entries or 0,
+			size = formatBytes(volume.storedBytes),
+			raw = formatBytes(volume.rawBytes),
+		}))
+	end
+	fact("scripts", tr("export.labels.compiled_scripts"), if (protection.compiledScripts or 0) > 0 then tr("export.messages.scripts_compiled_count", { count = protection.compiledScripts }) else nil)
+	fact("sealed", tr("export.labels.project_key"), protection.sealedWith)
+	if cooking then
+		fact("cooking", tr("export.labels.compression"), tr("export.messages.cooking_summary", {
+			textures = cooking.texturesCompressed or 0,
+			sounds = cooking.soundsEncoded or 0,
+			materials = cooking.materialsCompiled or 0,
+		}))
+	end
+	local files: { Astrux.Element? } = {}
+	for index, file in data.outputs or {} do
+		if index > 40 then
+			break
+		end
+		files[#files + 1] = line(`file{index}`, index, file.path, formatBytes(file.bytes), nil, { mono = true })
+	end
+	return {
+		frame({
+			key = "report",
+			Name = "ReportFiles",
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+		}, {
+			UI.stack({ flow = "column", gap = 22, align = "stretch" }),
+			frame({ key = "back", LayoutOrder = 1, Size = UDim2.new(1, 0, 0, UI.TOOL_BUTTON) }, {
+				UI.stack({ gap = 8, align = "center" }),
+				tool("ExportReportBack", tr("export.actions.back"), "chevron-left", props.onCloseReport),
+			}),
+			frame({ key = "facts", LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, Kit.section({
+				id = "reportFacts",
+				title = tr("export.actions.build_report"),
+				rows = rows,
+			}, 1, {})),
+			if volume
+				then frame({ key = "bar", LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, {
+					breakdownBar("breakdown", 1, volume.breakdown),
+				})
+				else nil,
+			frame({ key = "files", LayoutOrder = 4, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, {
+				UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+				Kit.caption("caption", tr("export.labels.files"), 1, tostring(#(data.outputs or {}))),
+				Kit.card("list", 2, files),
+			}),
+		}),
+	}
+end
+
+local function when(stamp: string?): string
+	if not stamp then
+		return ""
+	end
+	local day, time = string.match(stamp, "^(%d+%-%d+%-%d+)T(%d+:%d+)")
+	return if day then `{day} · {time}` else stamp
+end
+
+local function folderLabel(state: ExportHost.State): string
+	return if state.downloads then tr("common.actions.download") else tr("common.actions.show_folder")
+end
+
+local function folderIcon(state: ExportHost.State): string
+	return if state.downloads then "download" else "folder"
+end
+
+local function playTool(props: Props, name: string, target: string, path: string, gone: boolean?): Astrux.Element?
+	if target ~= "web" or props.state.downloads then
+		return nil
+	end
+	return tool(name, tr("export.actions.open_in_browser"), "open-external", function()
+		local onPlay = props.onPlay
+		if onPlay then
+			onPlay(path)
+		end
+	end, gone)
+end
+
+local function historyPage(props: Props): { Astrux.Element? }
+	if props.report then
+		return reportBody(props, 1)
+	end
+	local state = props.state
+	local history = state.history or {}
+	if #history == 0 then
+		return {
+			frame({ key = "none", LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 280) }, {
+				UI.emptyState({
+					key = "empty",
+					Name = "ExportNoHistory",
+					icon = "clock",
+					title = tr("export.labels.no_builds_yet"),
+					text = tr("export.messages.no_builds_yet_detail"),
+					density = "compact",
+				}),
+			}),
+		}
+	end
+	local runs: { { key: string, entries: { ExportHost.HistoryEntry } } } = {}
+	for _, entry in history do
+		local key = `{when(entry.builtAt)}\0{entry.version or ""}\0{entry.configuration or ""}`
+		local run = runs[#runs]
+		if not run or run.key ~= key then
+			run = { key = key, entries = {} }
+			runs[#runs + 1] = run
+		end
+		table.insert(run.entries, entry)
+	end
+	local rank: { [string]: number } = {}
+	for index, target in state.targets or {} do
+		rank[target.key] = index
+	end
+	local body, push = sections()
+	for runIndex, run in runs do
+		table.sort(run.entries, function(a, b)
+			return (rank[a.target] or 99) < (rank[b.target] or 99)
+		end)
+		local head = run.entries[1]
+		local total = 0
+		local warned = 0
+		local rows: { Astrux.Element? } = {}
+		for index, entry in run.entries do
+			warned = math.max(warned, entry.warnings or 0)
+			total += entry.bytes or 0
+			local tags: { ExportViewParts.Tag } = {}
+			if entry.sealed then
+				tags[#tags + 1] = { label = tr("export.labels.sealed"), tone = "success" }
+			end
+			if not entry.exists then
+				tags[#tags + 1] = { label = tr("export.labels.removed"), tone = "neutral" }
+			end
+			rows[#rows + 1] = line(`b{index}`, index, entry.label, tr("export.messages.history_build", {
+				size = formatBytes(entry.bytes),
+				build = entry.buildId or "",
+			}), {
+				badges("tags", 1, tags),
+				playTool(props, `ExportHistoryPlay_{runIndex}_{index}`, entry.target, entry.product, not entry.exists),
+				tool(`ExportHistoryShow_{runIndex}_{index}`, tr("common.actions.show"), "folder", function()
+					local onReveal = props.onReveal
+					if onReveal then
+						onReveal(entry.product)
+					end
+				end, not entry.exists),
+				tool(`ExportHistoryReport_{runIndex}_{index}`, tr("export.actions.build_report"), nil, function()
+					local onReport = props.onReport
+					if onReport then
+						onReport(entry.report)
+					end
+				end),
+			}, { Name = `ExportHistory_{runIndex}_{index}` })
+		end
+		push(custom(
+			`run-{runIndex}`,
+			order(body),
+			tr("export.labels.history_run", {
+				version = head.version or "",
+				configuration = configurationLabel(head.configuration),
+			}),
+			if warned > 0
+				then `{when(head.builtAt)} · {formatBytes(total)} · {tr("export.counts.warnings", { count = warned })}`
+				else `{when(head.builtAt)} · {formatBytes(total)}`,
+			function()
+				return Kit.card("builds", 1, rows, { Name = "ExportHistoryRun" })
+			end
+		))
+	end
+	return body
+end
+
+local STEPS = {
+	{ id = "preparing", label = UI.mark("export.labels.step_prepare") },
+	{ id = "cook", label = UI.mark("export.labels.step_cook") },
+	{ id = "pack", label = UI.mark("export.labels.step_pack") },
+}
+
+local function busyBody(props: Props): { Astrux.Element? }
+	local busy = props.busy
+	if not busy then
+		return {}
+	end
+	local state = props.state
+	local stepIndex = 1
+	if busy.step == "cook" then
+		stepIndex = 2
+	elseif busy.step == "pack" then
+		stepIndex = 3
+	elseif busy.step == "target" then
+		stepIndex = 4
+	end
+	local rows: { Astrux.Element? } = {}
+	local order = 0
+	local function stepRow(id: string, label: string, status: string, detail: string?)
+		order += 1
+		local icon = if status == "done" then "success" elseif status == "now" then "spinner" else "info"
+		local colour = if status == "done" then t.color.success elseif status == "now" then t.color.accentText else t.color.textSubtle
+		rows[#rows + 1] = line(id, order, label, detail, nil, {
+			Name = `ExportStep_{id}`,
+			icon = icon,
+			leading = if status == "now"
+				then UI.Spinner({ key = "spin", size = 16, Position = UDim2.fromOffset(0, 1) })
+				elseif status == "later" then frame({
+					key = "dot",
+					Name = "ExportStepPending",
+					Position = UDim2.fromOffset(5, 6),
+					Size = UDim2.fromOffset(6, 6),
+					BackgroundColor = t.color.textSubtle,
+					BackgroundTransparency = 0.4,
+					CornerRadius = 3,
+				})
+				else nil,
+			iconColor = colour,
+			titleColor = if status == "later" then t.color.textSubtle else t.color.text,
+		})
+	end
+	for index, step in STEPS do
+		local status = if index < stepIndex then "done" elseif index == stepIndex then "now" else "later"
+		stepRow(step.id, tr(step.label), status)
+	end
+	local finished = {}
+	for _, key in busy.finished or {} do
+		finished[key] = true
+	end
+	for _, key in busy.targets or {} do
+		local status = if finished[key] then "done" elseif busy.current == key then "now" else "later"
+		if stepIndex < 4 then
+			status = "later"
+		end
+		stepRow(`target-{key}`, targetLabel(state, key), status, if busy.current == key then tr("export.labels.step_assemble") else nil)
+	end
+	local total = math.max(1, #(busy.targets or {}) + #STEPS)
+	local done = math.min(stepIndex - 1, #STEPS)
+	if stepIndex >= 4 then
+		for _ in busy.finished or {} do
+			done += 1
+		end
+	end
+	return {
+		frame({ key = "progress", Name = "ExportProgress", LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, {
+			UI.stack({ flow = "column", gap = 22, align = "stretch" }),
+			Kit.hero({
+				key = "busy",
+				name = "ExportBusyTitle",
+				icon = "export",
+				title = tr("export.labels.exporting_name", { name = state.name or "" }),
+				detail = tr("export.messages.exporting_detail"),
+				below = frame({ key = "bar", Size = UDim2.new(1, 0, 0, 18) }, {
+					UI.inset({ x = Kit.PAD, bottom = 14 }),
+					UI.Progress({ key = "progress", state = { kind = "determinate", value = done / total }, Size = UDim2.fromScale(1, 1) }),
+				}),
+			}, 1),
+			frame({ key = "steps", LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, {
+				UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+				Kit.caption("caption", tr("export.labels.steps"), 1),
+				Kit.card("list", 2, rows, { Name = "ExportSteps" }),
+			}),
+		}),
+	}
+end
+
+local function productRow(props: Props, entry: ExportHost.Product, index: number, label: string): Astrux.Element
+	local protection = entry.protection
+	local volume = entry.volume
+	local tags: { ExportViewParts.Tag } = {}
+	if volume and volume.sealed then
+		tags[#tags + 1] = { label = tr("export.labels.sealed"), tone = "success" }
+	end
+	if protection and protection.playerLocked then
+		tags[#tags + 1] = { label = tr("export.labels.locked"), tone = "success" }
+	end
+	if volume and volume.embedded then
+		tags[#tags + 1] = { label = tr("export.labels.single_file"), tone = "info" }
+	end
+	if entry.signed then
+		tags[#tags + 1] = { label = tr("export.labels.signed"), tone = "success" }
+	end
+	local detail = leaf(entry.path)
+	if string.sub(detail, -4) == ".app" then
+		local folder = string.sub(entry.path, 1, #entry.path - #detail - 1)
+		detail = `{leaf(folder)}/{detail}`
+	end
+	if #(entry.packages or {}) > 0 then
+		local archives = {}
+		for _, path in entry.packages do
+			archives[#archives + 1] = leaf(path)
+		end
+		detail = `{detail} · {table.concat(archives, ", ")}`
+	end
+	return line(entry.target, index, label, detail, {
+		badges("tags", 1, tags),
+		text({
+			key = "size",
+			Name = "ExportResultSize",
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 0, 20),
+			Text = formatBytes(entry.bytes),
+			TextColor = t.color.textSoft,
+			FontWeight = t.font.semibold,
+		}),
+		playTool(props, `ExportPlay_{entry.target}`, entry.target, entry.path),
+		if props.state.downloads then nil else tool(`ExportReveal_{entry.target}`, tr("common.actions.show"), "folder", function()
+			local onReveal = props.onReveal
+			if onReveal then
+				onReveal(entry.path)
+			end
+		end),
+		tool(`ExportReport_{entry.target}`, tr("export.actions.build_report"), nil, function()
+			local onReport = props.onReport
+			if onReport then
+				onReport(entry.report)
+			end
+		end),
+	}, { Name = `ExportResult_{entry.target}` })
+end
+
+local function resultBody(props: Props): { Astrux.Element? }
+	if props.report then
+		return reportBody(props, 1)
+	end
+	local outcome = props.outcome
+	if not outcome then
+		return {}
+	end
+	local state = props.state
+	local written: { ExportHost.Product } = outcome.written
+	local skipped = outcome.skipped or {}
+	local total = 0
+	for _, entry in written do
+		total += entry.bytes or 0
+	end
+	local body, push = sections()
+	local partial = #skipped > 0
+	local first = written[1]
+	local volume = if first then first.volume else nil
+	local bar = breakdownBar("breakdown", 1, if volume then volume.breakdown else nil)
+	push(Kit.hero({
+		key = "done",
+		name = "ExportDone",
+		icon = if partial then "warning" else "success",
+		title = if partial
+			then tr("export.labels.exported_some", { count = #written, total = #written + #skipped })
+			else tr("export.actions.export_complete"),
+		detail = tr("export.messages.export_done_summary", {
+			count = #written,
+			configuration = configurationLabel(if first then first.configuration else nil),
+			size = formatBytes(total),
+		}),
+		trailing = {
+			tool("ExportShowFolder", folderLabel(state), folderIcon(state), function()
+				local onReveal = props.onReveal
+				if onReveal then
+					onReveal(outcome.directory)
+				end
+			end),
+		},
+		below = if bar
+			then frame({ key = "bar", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, {
+				UI.inset({ x = Kit.PAD, bottom = 14 }),
+				bar,
+			})
+			else nil,
+	}, order(body)))
+
+	local rows: { Astrux.Element? } = {}
+	for index, entry in written do
+		rows[#rows + 1] = productRow(props, entry, index, targetLabel(state, entry.target))
+	end
+	for index, entry in skipped do
+		rows[#rows + 1] = line(`skipped-{entry.target}`, #written + index, targetLabel(state, entry.target), entry.reason, nil, {
+			Name = `ExportSkipped_{entry.target}`,
+			icon = "error",
+			iconColor = t.color.danger,
+			detailColor = t.color.danger,
+			wrap = true,
+		})
+	end
+	push(frame({
+		key = "products",
+		Name = "ExportResults",
+		LayoutOrder = order(body),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+	}, {
+		UI.stack({ flow = "column", gap = 8, align = "stretch" }),
+		Kit.caption("caption", tr("export.labels.platforms"), 1),
+		Kit.card("list", 2, rows, { Name = "ExportResultList" }),
+	}))
+	if #(outcome.warnings or {}) > 0 then
+		local findings: { Finding } = {}
+		for _, finding in outcome.warnings do
+			findings[#findings + 1] = {
+				severity = finding.severity,
+				text = finding.message,
+				repair = if finding.repair ~= "" then finding.repair else nil,
+				targets = if finding.target then { finding.target } else {},
+			}
+		end
+		push(custom("warnings", order(body), tr("export.counts.warnings", { count = #findings }), nil, function()
+			return findingsCard("list", 1, state, findings)
+		end))
+	end
+	return body
+end
+
+return table.freeze({
+	historyPage = historyPage,
+	busyBody = busyBody,
+	resultBody = resultBody,
+})

@@ -1,0 +1,416 @@
+--!strict
+
+-- Generated from crates/studio/src/host/lighting.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Configures and tracks probe and lightmap bakes. Probe captures run in the viewport and lightmaps bake on the CPU.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local InstanceId = require("../ids/InstanceId")
+local TaskId = require("../ids/TaskId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type InstanceId = InstanceId.InstanceId
+export type TaskId = TaskId.TaskId
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- Target of a bake or clear operation.
+export type Scope = "all" | "selected" | "stale" | "ids"
+
+-- Selects which bake to use when an object has both types.
+export type BakeComponent = "LightProbeVolume" | "ReflectionProbe"
+
+-- A bake that started.
+export type Started = {
+	read task: TaskId,
+}
+
+-- Current lightmap bake status.
+export type LightmapStatus = {
+	-- `Enum.BakeState`: 0 not baked, 2 baked, 3 stale.
+	read state: number,
+	-- Why it is stale or not baked (`inputs`, `missing`, `wrong_kind`),
+	-- or empty.
+	read reason: string,
+	read pages: number,
+	-- Objects the lightmaps cover.
+	read objects: number,
+	read pageSize: number,
+	-- The bake's decoded size in bytes.
+	read bytes: number,
+	-- "Preview" or "Production", when baked.
+	read quality: string,
+}
+
+-- Bake status and lighting options for this place.
+export type Summary = {
+	read statuses: { BakeStatus },
+	read baked: number,
+	read stale: number,
+	read notBaked: number,
+	read baking: boolean,
+	-- The bake under way.
+	read task: TaskId?,
+	read autoBake: boolean,
+	-- "Preview" or "Production".
+	read quality: string,
+	-- The place's lightmaps (nil without a Lightmaps component).
+	read lightmaps: LightmapStatus?,
+}
+
+-- Bake status for a single volume or reflection probe.
+export type BakeStatus = {
+	read id: InstanceId,
+	read component: BakeComponent,
+	-- `Enum.BakeState`: 0 not baked, 1 baking, 2 baked, 3 stale.
+	read state: number,
+	-- Probes (a volume) or cube faces' texels (a reflection probe).
+	read probes: number,
+	-- The bake's decoded size in bytes, when there is one.
+	read bytes: number,
+	-- Why it is stale or not baked (`resized`, `inputs`, `wrong_kind`,
+	-- `missing`), or empty.
+	read reason: string,
+	-- "Preview" or "Production", when baked.
+	read quality: string,
+	-- A bake under way: how far, 0 to 1.
+	read progress: number,
+}
+
+export type Client = {
+	-- Bakes what `scope` names (a bake under way is replaced): its task.
+	read bake: (scope: Scope, ids: { InstanceId }?, component: BakeComponent?, quality: string?) -> Runtime.Result<Started, Failure>,
+	-- Stops the bake under way.
+	read cancel: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Clears the bakes in `scope` in one undo step and returns the count. Defaults to the selection.
+	read clear: (scope: Scope?, ids: { InstanceId }?, component: BakeComponent?) -> Runtime.Result<number, Failure>,
+	-- Bakes the place's lightmaps (its Lighting's Lightmaps component; a lightmap bake under way is replaced): its task.
+	read bakeLightmaps: (quality: string?) -> Runtime.Result<Started, Failure>,
+	-- Puts each page of the place's lightmaps among the 2D view's images: their sources (generated://lightmaps/<page>).
+	read viewLightmaps: () -> Runtime.Result<{ string }, Failure>,
+	-- Returns lightmap status or nil if the place has no Lightmaps component.
+	read lightmapStatus: () -> Runtime.Result<LightmapStatus?, Failure>,
+	-- Returns bake status and options.
+	read status: () -> Runtime.Result<Summary, Failure>,
+	-- Changes Auto bake or the quality: where bakes stand after.
+	read setOptions: (autoBake: boolean?, quality: string?) -> Runtime.Result<Summary, Failure>,
+	-- Reports bake status whenever it changes.
+	read onStatus: (scope: Runtime.Scope, handler: (Summary) -> ()) -> (),
+}
+
+local LightingHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function number(value: unknown): Decoded<number>
+	if type(value) == "number" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a number")
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeScope: (value: unknown) -> Decoded<Scope>
+local decodeBakeComponent: (value: unknown) -> Decoded<BakeComponent>
+local decodeStarted: (value: unknown) -> Decoded<Started>
+local decodeLightmapStatus: (value: unknown) -> Decoded<LightmapStatus>
+local decodeSummary: (value: unknown) -> Decoded<Summary>
+local decodeBakeStatus: (value: unknown) -> Decoded<BakeStatus>
+
+local ScopeValues: { [string]: Scope } = table.freeze({ ["all"] = "all", ["selected"] = "selected", ["stale"] = "stale", ["ids"] = "ids" })
+decodeScope = function(value: unknown): Decoded<Scope>
+	local found = if type(value) == "string" then ScopeValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+local BakeComponentValues: { [string]: BakeComponent } = table.freeze({ ["LightProbeVolume"] = "LightProbeVolume", ["ReflectionProbe"] = "ReflectionProbe" })
+decodeBakeComponent = function(value: unknown): Decoded<BakeComponent>
+	local found = if type(value) == "string" then BakeComponentValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeStarted = function(value: unknown): Decoded<Started>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_task = try within(TaskId.decode(value.task, ""), ".task")
+	return Result.ok(table.freeze({ task = f_task }))
+end
+
+decodeLightmapStatus = function(value: unknown): Decoded<LightmapStatus>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_state = value.state
+	if type(f_state) ~= "number" then
+		return invalid(".state", "expected a number")
+	end
+	local f_reason = value.reason
+	if type(f_reason) ~= "string" then
+		return invalid(".reason", "expected a string")
+	end
+	local f_pages = value.pages
+	if type(f_pages) ~= "number" then
+		return invalid(".pages", "expected a number")
+	end
+	local f_objects = value.objects
+	if type(f_objects) ~= "number" then
+		return invalid(".objects", "expected a number")
+	end
+	local f_pageSize = value.pageSize
+	if type(f_pageSize) ~= "number" then
+		return invalid(".pageSize", "expected a number")
+	end
+	local f_bytes = value.bytes
+	if type(f_bytes) ~= "number" then
+		return invalid(".bytes", "expected a number")
+	end
+	local f_quality = value.quality
+	if type(f_quality) ~= "string" then
+		return invalid(".quality", "expected a string")
+	end
+	return Result.ok(table.freeze({ state = f_state, reason = f_reason, pages = f_pages, objects = f_objects, pageSize = f_pageSize, bytes = f_bytes, quality = f_quality }))
+end
+
+decodeSummary = function(value: unknown): Decoded<Summary>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_statuses = try within(list(value.statuses, decodeBakeStatus), ".statuses")
+	local f_baked = value.baked
+	if type(f_baked) ~= "number" then
+		return invalid(".baked", "expected a number")
+	end
+	local f_stale = value.stale
+	if type(f_stale) ~= "number" then
+		return invalid(".stale", "expected a number")
+	end
+	local f_notBaked = value.notBaked
+	if type(f_notBaked) ~= "number" then
+		return invalid(".notBaked", "expected a number")
+	end
+	local f_baking = value.baking
+	if type(f_baking) ~= "boolean" then
+		return invalid(".baking", "expected a boolean")
+	end
+	local f_task = if value.task == nil then nil else try within(TaskId.decode(value.task, ""), ".task")
+	local f_autoBake = value.autoBake
+	if type(f_autoBake) ~= "boolean" then
+		return invalid(".autoBake", "expected a boolean")
+	end
+	local f_quality = value.quality
+	if type(f_quality) ~= "string" then
+		return invalid(".quality", "expected a string")
+	end
+	local f_lightmaps = if value.lightmaps == nil then nil else try within(decodeLightmapStatus(value.lightmaps), ".lightmaps")
+	return Result.ok(table.freeze({ statuses = f_statuses, baked = f_baked, stale = f_stale, notBaked = f_notBaked, baking = f_baking, task = f_task, autoBake = f_autoBake, quality = f_quality, lightmaps = f_lightmaps }))
+end
+
+decodeBakeStatus = function(value: unknown): Decoded<BakeStatus>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_component = try within(decodeBakeComponent(value.component), ".component")
+	local f_state = value.state
+	if type(f_state) ~= "number" then
+		return invalid(".state", "expected a number")
+	end
+	local f_probes = value.probes
+	if type(f_probes) ~= "number" then
+		return invalid(".probes", "expected a number")
+	end
+	local f_bytes = value.bytes
+	if type(f_bytes) ~= "number" then
+		return invalid(".bytes", "expected a number")
+	end
+	local f_reason = value.reason
+	if type(f_reason) ~= "string" then
+		return invalid(".reason", "expected a string")
+	end
+	local f_quality = value.quality
+	if type(f_quality) ~= "string" then
+		return invalid(".quality", "expected a string")
+	end
+	local f_progress = value.progress
+	if type(f_progress) ~= "number" then
+		return invalid(".progress", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id, component = f_component, state = f_state, probes = f_probes, bytes = f_bytes, reason = f_reason, quality = f_quality, progress = f_progress }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+LightingHost.schema = table.freeze({
+	Scope = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Scope>
+		return within(decodeScope(value), at)
+	end),
+	BakeComponent = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BakeComponent>
+		return within(decodeBakeComponent(value), at)
+	end),
+	Started = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Started>
+		return within(decodeStarted(value), at)
+	end),
+	LightmapStatus = Runtime.Schema.make(function(value: unknown, at: string): Decoded<LightmapStatus>
+		return within(decodeLightmapStatus(value), at)
+	end),
+	Summary = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Summary>
+		return within(decodeSummary(value), at)
+	end),
+	BakeStatus = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BakeStatus>
+		return within(decodeBakeStatus(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function LightingHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		bake = function(scope: Scope, ids: { InstanceId }?, component: BakeComponent?, quality: string?): Runtime.Result<Started, Failure>
+			local answer = transport.call("lighting.bake", { scope = scope, ids = ids, component = component, quality = quality })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Started> = within(decodeStarted(answer.value), "lighting.bake")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		cancel = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("lighting.cancel", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "lighting.cancel")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		clear = function(scope: Scope?, ids: { InstanceId }?, component: BakeComponent?): Runtime.Result<number, Failure>
+			local answer = transport.call("lighting.clear", { scope = scope, ids = ids, component = component })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<number> = within(number(answer.value), "lighting.clear")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		bakeLightmaps = function(quality: string?): Runtime.Result<Started, Failure>
+			local answer = transport.call("lighting.bakeLightmaps", { quality = quality })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Started> = within(decodeStarted(answer.value), "lighting.bakeLightmaps")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		viewLightmaps = function(): Runtime.Result<{ string }, Failure>
+			local answer = transport.call("lighting.viewLightmaps", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ string }> = within(texts(answer.value), "lighting.viewLightmaps")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		lightmapStatus = function(): Runtime.Result<LightmapStatus?, Failure>
+			local answer = transport.call("lighting.lightmapStatus", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<LightmapStatus?> = within(optional(answer.value, decodeLightmapStatus), "lighting.lightmapStatus")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		status = function(): Runtime.Result<Summary, Failure>
+			local answer = transport.call("lighting.status", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Summary> = within(decodeSummary(answer.value), "lighting.status")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setOptions = function(autoBake: boolean?, quality: string?): Runtime.Result<Summary, Failure>
+			local answer = transport.call("lighting.setOptions", { autoBake = autoBake, quality = quality })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Summary> = within(decodeSummary(answer.value), "lighting.setOptions")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onStatus = function(scope: Runtime.Scope, handler: (Summary) -> ())
+			transport.subscribe("lightingStatus", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Summary> = within(decodeSummary(event), "lightingStatus")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(LightingHost)

@@ -1,0 +1,1201 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UIRef = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local Canvas = require("@studio-internal/ui/Canvas")
+local Geometry = require("./GraphGeometry")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local GraphPaint = require("./GraphPaint")
+local CanvasKit = require("@studio-internal/ui/canvas/CanvasKit")
+local CanvasMinimap = require("@studio-internal/ui/canvas/CanvasMinimap")
+
+local t = UI.tokens
+local ink = GraphPaint.ink
+
+local NodeCanvas = {}
+
+export type Port = { read name: string, read label: string? }
+
+export type Node = {
+	read id: string,
+	read title: string,
+	read subtitle: string?,
+	read at: { number },
+	read color: Color,
+	read inputs: { Port },
+	read output: boolean,
+	read body: ((zoom: number, width: number) -> Astrux.Element)?,
+	read bodyHeight: number?,
+	read issue: string?,
+}
+
+export type Wire = { read from: string, read to: string, read input: string }
+
+export type MenuTarget = {
+	read kind: "node" | "wire" | "canvas",
+	read id: string?,
+	read input: string?,
+	read at: { number },
+}
+
+export type Move = { read id: string, read at: { number } }
+
+export type Props = {
+	read key: string?,
+	read nodes: { Node },
+	read wires: { Wire },
+	read selected: { [string]: boolean },
+	read fitKey: string,
+	read held: () -> { read shift: boolean, read ctrl: boolean },
+	read report: UIRef.Report?,
+	read onSelect: (ids: { string }, additive: boolean) -> (),
+	read onMove: (moves: { Move }) -> (),
+	read onConnect: (from: string, to: string, input: string) -> (),
+	read onDisconnect: (to: string, input: string) -> (),
+	read onMenu: (target: MenuTarget, screen: Vector2) -> (),
+	read onOpen: ((id: string) -> ())?,
+	read onDropWire: ((from: string, at: { number }, screen: Vector2) -> ())?,
+	read onAddAt: ((at: { number }, screen: Vector2) -> ())?,
+	read onSplice: ((move: Move, wire: Wire) -> ())?,
+	read acceptsDrop: ((DragDrop.Payload) -> boolean)?,
+	read onDropItem: ((payload: DragDrop.Payload, at: { number }) -> ())?,
+	read dropHint: ((DragDrop.Payload) -> string?)?,
+}
+
+NodeCanvas.WIDTH = 168
+NodeCanvas.HEADER = 32
+NodeCanvas.ROW = 22
+NodeCanvas.GRID = 24
+NodeCanvas.GAP = 4
+NodeCanvas.PAD = 8
+local GAP, PAD = NodeCanvas.GAP, NodeCanvas.PAD
+local MIN_ZOOM, MAX_ZOOM = 0.2, 2.5
+local PORT = 4.5
+local CARD_RADIUS = t.radius.sheet
+local REACH = 10
+local MAGNET = 26
+local DOUBLE_CLICK = 0.35
+local EDGE = 36
+local EDGE_SPEED = 900
+
+local function rowsOf(node: Node): number
+	return math.max(#node.inputs, 1)
+end
+
+function NodeCanvas.size(node: Node): (number, number)
+	local body = node.bodyHeight
+	local h = NodeCanvas.HEADER + GAP + rowsOf(node) * NodeCanvas.ROW
+	h += if body then body + PAD + 2 else PAD
+	return NodeCanvas.WIDTH, h
+end
+
+type Placed = { node: Node, box: Geometry.Box }
+type Snap = { id: string, input: string? }
+type Drag =
+	{ kind: "wire", from: string?, to: string?, input: string?, x: number, y: number, moved: boolean }
+	| { kind: "move", id: string, ids: { string }, x: number, y: number, moved: boolean }
+	| { kind: "pan" | "marquee", x: number, y: number, lx: number, ly: number, moved: boolean }
+type Hover = { node: string?, port: Snap?, wire: Wire? }
+
+local function inputPoint(box: Geometry.Box, zoom: number, index: number): (number, number)
+	return box.x, box.y + (NodeCanvas.HEADER + GAP + (index - 0.5) * NodeCanvas.ROW) * zoom
+end
+
+local function outputPoint(box: Geometry.Box, zoom: number): (number, number)
+	return box.x + box.w, box.y + (NodeCanvas.HEADER + GAP + 0.5 * NodeCanvas.ROW) * zoom
+end
+
+local function sameWire(a: Wire?, b: Wire?): boolean
+	if a == nil or b == nil then
+		return a == b
+	end
+	return a.from == b.from and a.to == b.to and a.input == b.input
+end
+
+local function sameSnap(a: Snap?, b: Snap?): boolean
+	if a == nil or b == nil then
+		return a == b
+	end
+	return a.id == b.id and a.input == b.input
+end
+
+local function wireColor(color: Color): Color
+	return color:Lerp(t.color.textSoft, 0.18)
+end
+
+NodeCanvas.Canvas = Astrux.component<<Props>>("NodeCanvas.Canvas", function(self)
+	local view: { camera: Geometry.Camera } = { camera = { x = 0, y = 0, zoom = 1 } }
+	local redraws = self.state(0)
+	local paintRef: { current: (() -> ())? } = { current = nil }
+	local portsRef: { current: (() -> ())? } = { current = nil }
+	local cardsRef = Astrux.ref<<GuiObject>>()
+	local goal: { camera: Geometry.Camera?, anchor: CanvasKit.Anchor? } = { camera = nil, anchor = nil }
+	local offsetState = self.state<<{ number }?>>(nil)
+	local minimapState = self.state(false)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local readSize = Measure.size(self, hostRef)
+	local liveRef = Astrux.ref<<GuiObject>>()
+	local livePool = Astrux.ref<<Canvas.Pool>>()
+	local press = Astrux.ref<<Drag>>()
+	local hover: { current: Hover } = { current = {} }
+	local pointer = { x = 0, y = 0, armed = false }
+	local fitted = { key = "", width = 0, height = 0, kept = false }
+	local lastClick = { at = 0, id = "" }
+	local latest: {
+		placed: { Placed },
+		byId: { [string]: Placed },
+		camera: Geometry.Camera,
+		width: number,
+		height: number,
+		paths: { [Wire]: { Geometry.Point } },
+		origin: { number },
+		drawnZoom: number,
+		shift: { number },
+	} = {
+		placed = {},
+		byId = {},
+		camera = { x = 0, y = 0, zoom = 1 },
+		width = 0,
+		height = 0,
+		paths = {},
+		origin = { 0, 0 },
+		drawnZoom = 1,
+		shift = { 0, 0, 1 },
+	}
+
+	local paintLive: () -> ()
+	local layerScale: Scale? = nil
+
+	local function glide(camera: Geometry.Camera): boolean
+		local w, h = latest.width, latest.height
+		local cards, scale = cardsRef.current, layerScale
+		if w <= 0 or minimapState.get() or not (cards and scale) then
+			return false
+		end
+		local ox, oy = Geometry.toScreen(camera, w, h, 0, 0)
+		local k = camera.zoom / latest.drawnZoom
+		local px = math.floor(ox - latest.origin[1] * k + 0.5)
+		local py = math.floor(oy - latest.origin[2] * k + 0.5)
+		local was = latest.shift
+		local ratio = k / was[3]
+		latest.camera = camera
+		if px ~= was[1] or py ~= was[2] or ratio ~= 1 then
+			latest.shift = { px, py, k }
+			for _, entry in latest.placed do
+				local box = entry.box
+				box.x = px + (box.x - was[1]) * ratio
+				box.y = py + (box.y - was[2]) * ratio
+				box.w *= ratio
+				box.h *= ratio
+			end
+			table.clear(latest.paths)
+			cards.Position = UDim2.fromOffset(px, py)
+			scale.Value = k
+		end
+		for _, painter in { paintRef.current, portsRef.current } do
+			if painter then
+				painter()
+			end
+		end
+		paintLive()
+		return true
+	end
+
+	local function moveTo(camera: Geometry.Camera)
+		view.camera = camera
+		if not glide(camera) then
+			redraws.set(redraws.get() + 1)
+		end
+	end
+
+	local function setCamera(camera: Geometry.Camera, eased: boolean?, anchor: CanvasKit.Anchor?)
+		fitted.kept = false
+		if eased then
+			goal.camera, goal.anchor = camera, anchor
+			return
+		end
+		goal.camera, goal.anchor = nil, nil
+		moveTo(camera)
+	end
+	local cancelGesture: () -> ()
+
+	self.scope:connect(game:GetService("Time").Render, function(delta: number?)
+		local dt = math.clamp(delta or 1 / 60, 0, 0.1)
+		local target = goal.camera
+		if target then
+			local camera, arrived = CanvasKit.ease(view.camera, target, dt, goal.anchor)
+			if arrived then
+				goal.camera, goal.anchor = nil, nil
+			end
+			moveTo(camera)
+		elseif latest.width > 0 and view.camera.zoom ~= latest.drawnZoom then
+			redraws.set(redraws.get() + 1)
+		end
+		local drag = press.current
+		if drag and drag.moved and drag.kind ~= "pan" and pointer.armed and latest.width > 0 then
+			local function push(at: number, size: number): number
+				if at < EDGE then
+					return -(1 - math.max(at, 0) / EDGE)
+				elseif at > size - EDGE then
+					return 1 - math.max(size - at, 0) / EDGE
+				end
+				return 0
+			end
+			local vx = push(pointer.x, latest.width) * EDGE_SPEED * dt
+			local vy = push(pointer.y, latest.height) * EDGE_SPEED * dt
+			if vx ~= 0 or vy ~= 0 then
+				local camera = latest.camera
+				setCamera({ x = camera.x + vx / camera.zoom, y = camera.y + vy / camera.zoom, zoom = camera.zoom })
+				drag.x -= vx
+				drag.y -= vy
+				if drag.kind == "move" then
+					offsetState.set({ (pointer.x - drag.x) / camera.zoom, (pointer.y - drag.y) / camera.zoom })
+				end
+			end
+		end
+	end)
+
+	local function localPoint(x: number, y: number): (number, number)
+		local host = hostRef.current
+		if not host then
+			return x, y
+		end
+		return x - host.AbsolutePosition.X, y - host.AbsolutePosition.Y
+	end
+
+	self.watch(function()
+		return hostRef.current
+	end, function(host, scope)
+		if not host then
+			return
+		end
+		DragDrop.registerTarget(scope, host, function(payload: DragDrop.Payload): boolean
+			local accepts = self.props().acceptsDrop
+			return accepts ~= nil and accepts(payload)
+		end, function(payload: DragDrop.Payload)
+			local onDrop = self.props().onDropItem
+			if onDrop then
+				local at = DragDrop.pointer()
+				local lx, ly = localPoint(at.X, at.Y)
+				local gx, gy = Geometry.toGraph(latest.camera, latest.width, latest.height, lx, ly)
+				onDrop(payload, { gx, gy })
+			end
+		end, nil, function(payload: DragDrop.Payload): string?
+			local hint = self.props().dropHint
+			return if hint then hint(payload) else nil
+		end)
+	end)
+
+	local function nodeAt(x: number, y: number): Placed?
+		for index = #latest.placed, 1, -1 do
+			local placed = latest.placed[index]
+			if Geometry.inside(placed.box, x, y) then
+				return placed
+			end
+		end
+		return nil
+	end
+
+	local function portAt(x: number, y: number): (Placed?, string?)
+		local zoom = latest.camera.zoom
+		local reach = math.max(REACH * zoom, 7)
+		for index = #latest.placed, 1, -1 do
+			local placed = latest.placed[index]
+			if placed.node.output then
+				local px, py = outputPoint(placed.box, zoom)
+				if (x - px) ^ 2 + (y - py) ^ 2 <= reach ^ 2 then
+					return placed, nil
+				end
+			end
+			for at, port in placed.node.inputs do
+				local px, py = inputPoint(placed.box, zoom, at)
+				if (x - px) ^ 2 + (y - py) ^ 2 <= reach ^ 2 then
+					return placed, port.name
+				end
+			end
+		end
+		return nil, nil
+	end
+
+	local function wireInto(to: string, input: string): Wire?
+		for _, wire in self.props().wires do
+			if wire.to == to and wire.input == input then
+				return wire
+			end
+		end
+		return nil
+	end
+
+	local function wiredAt(id: string): boolean
+		for _, wire in self.props().wires do
+			if wire.to == id or wire.from == id then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function wirePoints(wire: Wire): { Geometry.Point }?
+		local known = latest.paths[wire]
+		if known then
+			return known
+		end
+		local from, to = latest.byId[wire.from], latest.byId[wire.to]
+		if not from or not to then
+			return nil
+		end
+		local zoom = latest.camera.zoom
+		local x1, y1 = outputPoint(from.box, zoom)
+		for at, port in to.node.inputs do
+			if port.name == wire.input then
+				local x2, y2 = inputPoint(to.box, zoom, at)
+				local points = Geometry.wire(x1, y1, x2, y2)
+				latest.paths[wire] = points
+				return points
+			end
+		end
+		return nil
+	end
+
+	local function wireAt(x: number, y: number, skip: string?, reach: number?): Wire?
+		local best, nearest = nil, reach or math.max(6, 4 * latest.camera.zoom)
+		for _, wire in self.props().wires do
+			if skip and (wire.from == skip or wire.to == skip) then
+				continue
+			end
+			local points = wirePoints(wire)
+			if points then
+				local distance = Geometry.polylineDistance(x, y, points)
+				if distance < nearest then
+					best, nearest = wire, distance
+				end
+			end
+		end
+		return best
+	end
+
+	local function landing(drag: Drag, x: number, y: number): Snap?
+		if drag.kind ~= "wire" then
+			return nil
+		end
+		local zoom = latest.camera.zoom
+		local backward = drag.from == nil
+		local source = drag.from or drag.to
+		local best: Snap? = nil
+		local nearest = MAGNET
+		for _, placed in latest.placed do
+			local node = placed.node
+			if node.id == source then
+				continue
+			end
+			if backward then
+				if node.output then
+					local px, py = outputPoint(placed.box, zoom)
+					local distance = math.sqrt((x - px) ^ 2 + (y - py) ^ 2)
+					if distance < nearest then
+						best, nearest = { id = node.id }, distance
+					end
+				end
+			else
+				for at, port in node.inputs do
+					local px, py = inputPoint(placed.box, zoom, at)
+					local distance = math.sqrt((x - px) ^ 2 + (y - py) ^ 2)
+					if distance < nearest then
+						best, nearest = { id = node.id, input = port.name }, distance
+					end
+				end
+			end
+		end
+		if best then
+			return best
+		end
+		local card = nodeAt(x, y)
+		if not card or card.node.id == source then
+			return nil
+		end
+		if backward then
+			return if card.node.output then { id = card.node.id } else nil
+		end
+		for _, port in card.node.inputs do
+			if not wireInto(card.node.id, port.name) then
+				return { id = card.node.id, input = port.name }
+			end
+		end
+		local first = card.node.inputs[1]
+		return if first then { id = card.node.id, input = first.name } else nil
+	end
+
+	local function portPoint(snap: Snap): (number?, number?)
+		local placed = latest.byId[snap.id]
+		if not placed then
+			return nil, nil
+		end
+		local zoom = latest.camera.zoom
+		if snap.input == nil then
+			return outputPoint(placed.box, zoom)
+		end
+		for at, port in placed.node.inputs do
+			if port.name == snap.input then
+				return inputPoint(placed.box, zoom, at)
+			end
+		end
+		return nil, nil
+	end
+
+	local function spliceTarget(): (Placed?, Wire?)
+		local drag = press.current
+		local props = self.props()
+		if not (drag and drag.kind == "move" and drag.moved and #drag.ids == 1 and props.onSplice) then
+			return nil, nil
+		end
+		local placed = latest.byId[drag.id]
+		if not placed or not placed.node.output or #placed.node.inputs == 0 or wiredAt(drag.id) then
+			return nil, nil
+		end
+		local box = placed.box
+		local wire = wireAt(box.x + box.w / 2, box.y + box.h / 2, drag.id, math.max(box.h * 0.25, 8))
+		if not wire then
+			return nil, nil
+		end
+		return placed, wire
+	end
+
+	local function paintPorts(brush: Canvas.Brush, entry: Placed)
+		local zoom = latest.camera.zoom
+		local r = math.max(PORT * zoom ^ 0.6, 3)
+		local node, box = entry.node, entry.box
+		for at, port in node.inputs do
+			local px, py = inputPoint(box, zoom, at)
+			local wire = wireInto(node.id, port.name)
+			local from = if wire then latest.byId[wire.from] else nil
+			GraphPaint.port(brush, px, py, r, if from then wireColor(from.node.color) else t.color.textMuted, wire ~= nil)
+		end
+		if node.output then
+			local px, py = outputPoint(box, zoom)
+			GraphPaint.port(brush, px, py, r, wireColor(node.color), true)
+		end
+		if node.issue then
+			local d = math.max(7 * zoom, 4)
+			local cx, cy = box.x + box.w - 12 * zoom, box.y + NodeCanvas.HEADER * zoom / 2
+			brush:rect(cx - d, cy - d, d * 2, d * 2, ink(t.color.warning, 0.25), 0, d)
+			brush:rect(cx - d / 2, cy - d / 2, d, d, t.color.warning, 0, d / 2)
+		end
+	end
+
+	local function ringCard(brush: Canvas.Brush, entry: Placed, color: Color, strength: number)
+		local box = entry.box
+		local radius = math.max(CARD_RADIUS * latest.camera.zoom, 4)
+		brush:ring(box.x - 3, box.y - 3, box.w + 6, box.h + 6, ink(color, strength), 0, 1.5, radius + 3)
+		brush:z(3)
+		paintPorts(brush, entry)
+	end
+
+	paintLive = function()
+		local layer = liveRef.current
+		if not layer then
+			return
+		end
+		local pool = livePool.current
+		if not pool or pool.layer ~= layer then
+			pool = UI.canvasPool(layer)
+			livePool.current = pool
+		end
+		UI.paintCanvas(pool, function(brush)
+			local zoom = latest.camera.zoom
+			local thickness = math.clamp(2 * zoom ^ 0.5, 1.5, 3)
+			local r = math.max(PORT * zoom ^ 0.6, 3)
+			local drag = press.current
+			if drag and drag.kind == "wire" then
+				local source = latest.byId[drag.from or drag.to or ""]
+				if not source then
+					return
+				end
+				local sx, sy
+				if drag.from then
+					sx, sy = outputPoint(source.box, zoom)
+				else
+					sx, sy = portPoint({ id = source.node.id, input = drag.input })
+				end
+				if not (sx and sy) then
+					return
+				end
+				local snap = landing(drag, pointer.x, pointer.y)
+				local ex, ey = pointer.x, pointer.y
+				local target = if snap then latest.byId[snap.id] else nil
+				if snap then
+					local px, py = portPoint(snap)
+					if px and py then
+						ex, ey = px, py
+					end
+				end
+				if target then
+					ringCard(brush, target, t.color.accent, 0.5)
+				end
+				local color = wireColor(source.node.color)
+				local points = if drag.from then Geometry.wire(sx, sy, ex, ey) else Geometry.wire(ex, ey, sx, sy)
+				local lit = snap ~= nil
+				local stroke = if lit then t.color.accent else color
+				brush:z(2)
+				GraphPaint.stroke(brush, points, thickness, stroke)
+				brush:z(3)
+				GraphPaint.port(brush, sx, sy, r, color, true, true)
+				if lit then
+					GraphPaint.port(brush, ex, ey, r, t.color.accent, true, true)
+				else
+					brush:rect(ex - r * 0.8, ey - r * 0.8, r * 1.6, r * 1.6, stroke, 0, r * 0.8)
+				end
+				return
+			end
+			if drag and drag.kind == "marquee" and drag.moved then
+				local box = CanvasKit.marquee(drag.x, drag.y, drag.lx, drag.ly)
+				brush:rect(box.x, box.y, box.w, box.h, t.color.accent, 0.9, 4)
+				brush:ring(box.x, box.y, box.w, box.h, t.color.accent, 0.25, 1, 4)
+				return
+			end
+			if drag and drag.kind == "move" then
+				local placed, wire = spliceTarget()
+				local points = if wire then wirePoints(wire) else nil
+				if placed and points then
+					brush:z(2)
+					GraphPaint.stroke(brush, points, thickness, t.color.accent)
+					ringCard(brush, placed, t.color.accent, 0.5)
+				end
+				return
+			end
+			if drag then
+				return
+			end
+			local current = hover.current
+			local wire = current.wire
+			local points = if wire then wirePoints(wire) else nil
+			if wire and points then
+				local from = latest.byId[wire.from]
+				local color = if from then wireColor(from.node.color) else t.color.accent
+				brush:z(2)
+				GraphPaint.stroke(brush, points, thickness + 0.5, color:Lerp(t.color.text, 0.25))
+			end
+			brush:z(3)
+			local node = if current.node then latest.byId[current.node] else nil
+			if node and not self.props().selected[node.node.id] then
+				ringCard(brush, node, t.color.textMuted, 0.45)
+			end
+			local port = current.port
+			if port then
+				local px, py = portPoint(port)
+				local placed = latest.byId[port.id]
+				if px and py and placed then
+					brush:z(4)
+					GraphPaint.port(brush, px, py, r, wireColor(placed.node.color), true, true)
+				end
+			end
+		end)
+	end
+
+	local function boxesOf(chosen: { [string]: boolean }?): { Geometry.Box }
+		local boxes: { Geometry.Box } = {}
+		for _, node in self.props().nodes do
+			if not chosen or chosen[node.id] then
+				local w, h = NodeCanvas.size(node)
+				table.insert(boxes, { x = node.at[1], y = node.at[2], w = w, h = h })
+			end
+		end
+		return boxes
+	end
+
+	local kit: CanvasKit.Handlers = {
+		frameSelection = function()
+			setCamera(CanvasKit.frame(boxesOf(), boxesOf(self.props().selected), latest.width, latest.height, MIN_ZOOM, 1), true)
+		end,
+		frameAll = function()
+			setCamera(CanvasKit.frame(boxesOf(), nil, latest.width, latest.height, MIN_ZOOM, 1), true)
+		end,
+		toggleMinimap = function()
+			minimapState.set(not minimapState.get())
+		end,
+	}
+
+	cancelGesture = function()
+		local drag = press.current
+		press.current = nil
+		if drag and drag.kind == "move" then
+			offsetState.set(nil)
+		end
+		paintLive()
+	end
+
+	local function hold()
+		CanvasKit.hold(cancelGesture)
+	end
+
+	local function release()
+		CanvasKit.release(cancelGesture)
+	end
+
+	self.scope:add(function()
+		CanvasKit.leave(kit)
+		release()
+	end)
+
+	self.afterDraw(function()
+		local cards = cardsRef.current
+		if cards then
+			cards.Position = UDim2.fromOffset(0, 0)
+			local scale = layerScale
+			if not scale then
+				local made: Scale = cards:AddComponent(Scale, { Value = 1 })
+				layerScale = made
+			else
+				scale.Value = 1
+			end
+		end
+		paintLive()
+	end)
+
+	local function setHover(next: Hover)
+		local current = hover.current
+		if next.node == current.node and sameSnap(next.port, current.port) and sameWire(next.wire, current.wire) then
+			return
+		end
+		hover.current = next
+		paintLive()
+	end
+
+	local function track(lx: number, ly: number)
+		local placed, input = portAt(lx, ly)
+		if placed then
+			setHover({ node = placed.node.id, port = { id = placed.node.id, input = input } })
+			return
+		end
+		local card = nodeAt(lx, ly)
+		if card then
+			setHover({ node = card.node.id })
+			return
+		end
+		setHover({ wire = wireAt(lx, ly) })
+	end
+
+	local function zoomAt(lx: number, ly: number, factor: number)
+		local camera = latest.camera
+		local from = goal.camera or camera
+		local zoom = math.clamp(from.zoom * factor, MIN_ZOOM, MAX_ZOOM)
+		local w, h = latest.width, latest.height
+		local gx, gy = Geometry.toGraph(camera, w, h, lx, ly)
+		local target = { x = gx - (lx - w / 2) / zoom, y = gy - (ly - h / 2) / zoom, zoom = zoom }
+		setCamera(target, true, { gx = gx, gy = gy, sx = lx, sy = ly, width = w, height = h })
+	end
+
+	local function screenOf(lx: number, ly: number): Vector2
+		local host = hostRef.current
+		local origin = if host then host.AbsolutePosition else Vector2.zero
+		return origin + Vector2.new(lx, ly)
+	end
+
+	local handlers: { [unknown]: unknown } = {
+		[Astrux.Event.Pressed] = function(x: number, y: number)
+			local props = self.props()
+			local lx, ly = localPoint(x, y)
+			pointer.x, pointer.y = lx, ly
+			pointer.armed = false
+			local placed, input = portAt(lx, ly)
+			if placed and input == nil then
+				press.current = { kind = "wire", from = placed.node.id, x = lx, y = ly, moved = false }
+				hold()
+				paintLive()
+				return
+			end
+			if placed and input then
+				local wire = wireInto(placed.node.id, input)
+				if wire then
+					props.onDisconnect(wire.to, wire.input)
+					press.current = { kind = "wire", from = wire.from, x = lx, y = ly, moved = false }
+				else
+					press.current = { kind = "wire", to = placed.node.id, input = input, x = lx, y = ly, moved = false }
+				end
+				hold()
+				paintLive()
+				return
+			end
+			local node = nodeAt(lx, ly)
+			local held = props.held()
+			if node then
+				local id = node.node.id
+				local additive = held.shift or held.ctrl
+				if additive or not props.selected[id] then
+					props.onSelect({ id }, additive)
+				end
+				local ids: { string } = { id }
+				if props.selected[id] and not additive then
+					ids = {}
+					for chosen in props.selected do
+						table.insert(ids, chosen)
+					end
+				end
+				press.current = { kind = "move", id = id, ids = ids, x = lx, y = ly, moved = false }
+				hold()
+				return
+			end
+			local gesture = CanvasKit.ground("left", held.shift)
+			press.current = { kind = gesture, x = lx, y = ly, lx = lx, ly = ly, moved = false }
+			if gesture == "marquee" then
+				hold()
+			end
+		end,
+		[Astrux.Event.PointerMoved] = function(x: number, y: number)
+			local lx, ly = localPoint(x, y)
+			pointer.x, pointer.y = lx, ly
+			if lx > EDGE and ly > EDGE and lx < latest.width - EDGE and ly < latest.height - EDGE then
+				pointer.armed = true
+			end
+			CanvasKit.hover(kit)
+			local drag = press.current
+			if not drag then
+				track(lx, ly)
+				return
+			end
+			if not drag.moved and (math.abs(lx - drag.x) > CanvasKit.SLOP or math.abs(ly - drag.y) > CanvasKit.SLOP) then
+				drag.moved = true
+			end
+			if drag.kind == "wire" then
+				paintLive()
+				return
+			end
+			if not drag.moved then
+				return
+			end
+			local camera = latest.camera
+			if drag.kind == "move" then
+				offsetState.set({ (lx - drag.x) / camera.zoom, (ly - drag.y) / camera.zoom })
+				paintLive()
+			elseif drag.kind == "pan" then
+				setCamera(CanvasKit.pan(camera, lx - drag.lx, ly - drag.ly))
+				drag.lx, drag.ly = lx, ly
+			else
+				drag.lx, drag.ly = lx, ly
+				paintLive()
+			end
+		end,
+		[Astrux.Event.Released] = function(x: number, y: number)
+			local props = self.props()
+			local drag = press.current
+			if not drag then
+				return
+			end
+			local lx, ly = localPoint(x, y)
+			pointer.x, pointer.y = lx, ly
+			if drag.kind == "wire" then
+				local snap = landing(drag, lx, ly)
+				press.current = nil
+				release()
+				if drag.from and snap and snap.input then
+					props.onConnect(drag.from, snap.id, snap.input)
+				elseif drag.to and drag.input and snap and snap.input == nil then
+					props.onConnect(snap.id, drag.to, drag.input)
+				elseif drag.from and drag.moved and not nodeAt(lx, ly) and props.onDropWire then
+					local gx, gy = Geometry.toGraph(latest.camera, latest.width, latest.height, lx, ly)
+					props.onDropWire(drag.from, { gx, gy }, screenOf(lx, ly))
+				end
+				paintLive()
+				return
+			end
+			if drag.kind == "move" then
+				local spliced, wire = spliceTarget()
+				press.current = nil
+				release()
+				local offset = offsetState.get()
+				offsetState.set(nil)
+				if drag.moved and offset then
+					local moves: { Move } = {}
+					for _, id in drag.ids do
+						local placed = latest.byId[id]
+						if placed then
+							table.insert(moves, {
+								id = id,
+								at = {
+									Geometry.snap(placed.node.at[1] + offset[1], NodeCanvas.GRID / 2),
+									Geometry.snap(placed.node.at[2] + offset[2], NodeCanvas.GRID / 2),
+								},
+							})
+						end
+					end
+					if spliced and wire and props.onSplice and #moves == 1 then
+						props.onSplice(moves[1], wire)
+					else
+						props.onMove(moves)
+					end
+					paintLive()
+					return
+				end
+				local now = os.clock()
+				if now - lastClick.at < DOUBLE_CLICK and lastClick.id == drag.id and props.onOpen then
+					props.onOpen(drag.id)
+				elseif not (props.held().shift or props.held().ctrl) then
+					props.onSelect({ drag.id }, false)
+				end
+				lastClick.at, lastClick.id = now, drag.id
+				return
+			end
+			press.current = nil
+			release()
+			if drag.kind == "marquee" then
+				if drag.moved then
+					local box = CanvasKit.marquee(drag.x, drag.y, drag.lx, drag.ly)
+					local ids: { string } = {}
+					for _, placed in latest.placed do
+						if Geometry.overlaps(placed.box, box) then
+							table.insert(ids, placed.node.id)
+						end
+					end
+					props.onSelect(ids, true)
+				end
+				paintLive()
+				return
+			end
+			if not drag.moved then
+				local now = os.clock()
+				if now - lastClick.at < DOUBLE_CLICK and lastClick.id == "" and props.onAddAt then
+					local gx, gy = Geometry.toGraph(latest.camera, latest.width, latest.height, lx, ly)
+					local half = NodeCanvas.GRID / 2
+					props.onAddAt({ Geometry.snap(gx, half), Geometry.snap(gy, half) }, screenOf(lx, ly))
+					lastClick.at = 0
+				else
+					props.onSelect({}, false)
+					lastClick.at, lastClick.id = now, ""
+				end
+			end
+		end,
+		[Astrux.Event.MouseWheelForward] = function(x: number, y: number)
+			local lx, ly = localPoint(x, y)
+			zoomAt(lx, ly, CanvasKit.WHEEL)
+		end,
+		[Astrux.Event.MouseWheelBackward] = function(x: number, y: number)
+			local lx, ly = localPoint(x, y)
+			zoomAt(lx, ly, 1 / CanvasKit.WHEEL)
+		end,
+		[Astrux.Event.PointerEntered] = function()
+			CanvasKit.hover(kit)
+		end,
+		[Astrux.Event.PointerExited] = function()
+			CanvasKit.leave(kit)
+			if not press.current then
+				setHover({})
+			end
+		end,
+		[Astrux.Event.InputEnded] = function(input: InputObject)
+			local drag = press.current
+			if input.UserInputType == Enum.UserInputType.MouseButton3 and drag and drag.kind == "pan" then
+				press.current = nil
+			end
+		end,
+		[Astrux.Event.InputBegan] = function(input: InputObject)
+			if input.UserInputType == Enum.UserInputType.MouseButton3 then
+				local lx, ly = localPoint(input.Position.X, input.Position.Y)
+				press.current = { kind = CanvasKit.ground("middle", false), x = lx, y = ly, lx = lx, ly = ly, moved = false }
+				return
+			end
+			if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+				return
+			end
+			local props = self.props()
+			local lx, ly = localPoint(input.Position.X, input.Position.Y)
+			local gx, gy = Geometry.toGraph(latest.camera, latest.width, latest.height, lx, ly)
+			local screen = Vector2.new(input.Position.X, input.Position.Y)
+			local node = nodeAt(lx, ly)
+			if node then
+				if not props.selected[node.node.id] then
+					props.onSelect({ node.node.id }, false)
+				end
+				props.onMenu({ kind = "node", id = node.node.id, at = { gx, gy } }, screen)
+				return
+			end
+			local wire = wireAt(lx, ly)
+			if wire then
+				props.onMenu({ kind = "wire", id = wire.to, input = wire.input, at = { gx, gy } }, screen)
+				return
+			end
+			props.onMenu({ kind = "canvas", at = { gx, gy } }, screen)
+		end,
+	}
+
+	return function(props: Props)
+		local size = readSize()
+		local width, height = size.X, size.Y
+		local resized = fitted.kept and (math.abs(fitted.width - width) >= 1 or math.abs(fitted.height - height) >= 1)
+		if width > 0 and (fitted.key ~= props.fitKey or fitted.width == 0 or resized) then
+			local first = fitted.width == 0 or resized
+			fitted.key, fitted.width, fitted.height = props.fitKey, width, height
+			local boxes: { Geometry.Box } = {}
+			for _, node in props.nodes do
+				local w, h = NodeCanvas.size(node)
+				table.insert(boxes, { x = node.at[1], y = node.at[2], w = w, h = h })
+			end
+			local framed = Geometry.fit(boxes, width, height, MIN_ZOOM, 1)
+			if first then
+				goal.camera, goal.anchor = nil, nil
+				view.camera = framed
+			else
+				goal.camera, goal.anchor = framed, nil
+			end
+			fitted.kept = true
+		end
+		redraws.get()
+		local camera = view.camera
+		local offset = offsetState.get()
+		local moving = press.current
+		local placed: { Placed } = {}
+		local byId: { [string]: Placed } = {}
+		local half = NodeCanvas.GRID / 2
+		for _, node in props.nodes do
+			local gx, gy = node.at[1], node.at[2]
+			if offset and moving and moving.kind == "move" and table.find(moving.ids, node.id) then
+				gx = Geometry.snap(gx + offset[1], half)
+				gy = Geometry.snap(gy + offset[2], half)
+			end
+			local w, h = NodeCanvas.size(node)
+			local sx, sy = Geometry.toScreen(camera, width, height, gx, gy)
+			local entry = { node = node, box = { x = sx, y = sy, w = w * camera.zoom, h = h * camera.zoom } }
+			table.insert(placed, entry)
+			byId[node.id] = entry
+		end
+		local ox, oy = Geometry.toScreen(camera, width, height, 0, 0)
+		latest = {
+			placed = placed,
+			byId = byId,
+			camera = camera,
+			width = width,
+			height = height,
+			paths = {},
+			origin = { ox, oy },
+			drawnZoom = camera.zoom,
+			shift = { 0, 0, 1 },
+		}
+
+		local zoom = camera.zoom
+		local ease = zoom ^ 0.45
+		local titleSize = math.max(math.floor(12.5 * ease + 0.5), 8)
+		local small = math.max(math.floor(10.5 * ease + 0.5), 7)
+		local radius = math.max(CARD_RADIUS * zoom, 4)
+		local legible = zoom >= 0.5
+		local cards: { Astrux.Element } = {}
+		for _, entry in placed do
+			local node, box = entry.node, entry.box
+			local selected = props.selected[node.id] == true
+			local tint = node.color
+			local subtitle = if legible then node.subtitle else nil
+			local children: { Astrux.Element } = {
+				UI.stroke({
+					key = "edge",
+					color = if selected then t.color.accent elseif node.issue then t.color.warning else t.color.cardEdge,
+					opacity = 1,
+					thickness = if selected then 1.5 else 1,
+					align = "inside",
+				}),
+				UI.lip({ key = "lip", strength = 0.6 }),
+				UI.Frame({
+					key = "header",
+					Name = "NodeHeader",
+					Size = UDim2.new(1, 0, 0, NodeCanvas.HEADER * zoom),
+					BackgroundTransparency = 1,
+					CatchesPointer = false,
+					children = {
+						UI.Frame({
+							key = "rule",
+							Name = "NodeRule",
+							AnchorPoint = Vector2.new(0, 1),
+							Position = UDim2.new(0, 2, 1, 0),
+							Size = UDim2.new(1, -4, 0, 1),
+							BackgroundColor = t.color.cardEdge,
+							BackgroundTransparency = 0,
+							CatchesPointer = false,
+						}),
+						UI.Frame({
+							key = "dot",
+							Name = "NodeDot",
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.new(0, 14 * zoom, 0.5, 0),
+							Size = UDim2.fromOffset(math.max(7 * zoom, 4), math.max(7 * zoom, 4)),
+							BackgroundColor = tint,
+							BackgroundTransparency = 0,
+							CornerRadius = t.radius.pill,
+							CatchesPointer = false,
+						}),
+						UI.Text({
+							key = "title",
+							Name = "NodeTitle",
+							Text = node.title,
+							TextSize = titleSize,
+							FontWeight = t.font.semibold,
+							TextColor = t.color.text,
+							Position = UDim2.fromOffset(26 * zoom, 0),
+							Size = UDim2.new(if subtitle then 0.62 else 1, -(if subtitle then 26 else 36) * zoom, 1, 0),
+							TextYAlignment = Enum.TextYAlignment.Center,
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							CatchesPointer = false,
+						}),
+						if subtitle
+							then UI.Text({
+								key = "subtitle",
+								Name = "NodeSubtitle",
+								Text = subtitle,
+								TextSize = small,
+								FontWeight = t.font.medium,
+								TextColor = t.color.textMuted,
+								TextXAlignment = Enum.TextXAlignment.Right,
+								AnchorPoint = Vector2.new(1, 0),
+								Position = UDim2.new(1, -12 * zoom, 0, 0),
+								Size = UDim2.new(0.38, -4 * zoom, 1, 0),
+								TextYAlignment = Enum.TextYAlignment.Center,
+								TextTruncate = Enum.TextTruncate.AtEnd,
+								CatchesPointer = false,
+							})
+							else nil,
+					},
+				}),
+			}
+			for at, port in (if legible then node.inputs else {}) do
+				table.insert(children, UI.Text({
+					key = `in:{port.name}`,
+					Name = `Input_{port.name}`,
+					Text = port.label or port.name,
+					TextSize = small,
+					TextColor = if wireInto(node.id, port.name) then t.color.textSoft else t.color.textMuted,
+					Position = UDim2.fromOffset(14 * zoom, (NodeCanvas.HEADER + GAP + (at - 1) * NodeCanvas.ROW) * zoom),
+					Size = UDim2.new(1, -28 * zoom, 0, NodeCanvas.ROW * zoom),
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					CatchesPointer = false,
+				}))
+			end
+			local body = node.body
+			if body and node.bodyHeight then
+				local top = (NodeCanvas.HEADER + GAP + rowsOf(node) * NodeCanvas.ROW + 2) * zoom
+				table.insert(children, UI.Frame({
+					key = "body",
+					Name = "NodeBody",
+					Position = UDim2.fromOffset(PAD * zoom, top),
+					Size = UDim2.new(1, -2 * PAD * zoom, 0, node.bodyHeight * zoom),
+					BackgroundColor = t.color.well,
+					BackgroundTransparency = 0,
+					CornerRadius = math.max(6 * zoom, 2),
+					ClipsDescendants = true,
+					CatchesPointer = false,
+					children = {
+						body(zoom, box.w - 2 * PAD * zoom),
+						UI.stroke({ key = "edge", color = t.color.cardEdge, opacity = 1, thickness = 1, align = "inside" }),
+					},
+				}))
+			end
+			table.insert(cards, UI.Frame({
+				key = `node:{node.id}`,
+				Name = `Node_{node.id}`,
+				Position = UDim2.fromOffset(math.floor(box.x + 0.5), math.floor(box.y + 0.5)),
+				Size = UDim2.fromOffset(math.floor(box.w + 0.5), math.floor(box.h + 0.5)),
+				BackgroundColor = t.color.card,
+				BackgroundTransparency = 0,
+				CornerRadius = radius,
+				ClipsDescendants = true,
+				CatchesPointer = false,
+				children = children,
+			}))
+		end
+
+		local paint = function(brush: Canvas.Brush)
+			local thickness = math.clamp(2 * latest.camera.zoom ^ 0.5, 1.5, 3)
+			GraphPaint.grid(brush, latest.camera, width, height, NodeCanvas.GRID)
+			brush:z(2)
+			local lit: { Wire } = {}
+			for _, wire in props.wires do
+				local points = wirePoints(wire)
+				local from, to = byId[wire.from], byId[wire.to]
+				if not (points and from and to) then
+					continue
+				end
+				if props.selected[wire.from] or props.selected[wire.to] then
+					table.insert(lit, wire)
+				else
+					GraphPaint.stroke(brush, points, thickness, ink(wireColor(from.node.color), 0.75))
+				end
+			end
+			brush:z(3)
+			for _, wire in lit do
+				local points = wirePoints(wire)
+				local from = byId[wire.from]
+				if points and from then
+					GraphPaint.stroke(brush, points, thickness, wireColor(from.node.color):Lerp(t.color.text, 0.3))
+				end
+			end
+		end
+		local ports = function(brush: Canvas.Brush)
+			for _, entry in placed do
+				paintPorts(brush, entry)
+			end
+		end
+
+		return UI.Frame({
+			key = props.key,
+			Name = "NodeCanvas",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			ClipsDescendants = true,
+			[Astrux.Ref] = hostRef,
+			children = {
+				if width > 0
+					then UI.Canvas({
+						key = "paint",
+						Name = "NodePaint",
+						Size = UDim2.fromScale(1, 1),
+						width = width,
+						height = height,
+						CatchesPointer = true,
+						hostProps = handlers,
+						paint = paint,
+						painter = paintRef,
+					})
+					else nil,
+				UI.Frame({
+					key = "cards",
+					Name = "NodeCards",
+					Size = UDim2.fromScale(1, 1),
+					CatchesPointer = false,
+					ZIndex = 2,
+					[Astrux.Ref] = cardsRef,
+					children = cards,
+				}),
+				if width > 0
+					then UI.Canvas({
+						key = "ports",
+						Name = "NodePorts",
+						Size = UDim2.fromScale(1, 1),
+						width = width,
+						height = height,
+						CatchesPointer = false,
+						ZIndex = 3,
+						paint = ports,
+						painter = portsRef,
+					})
+					else nil,
+				UI.Frame({
+					key = "live",
+					Name = "NodeLive",
+					Size = UDim2.fromScale(1, 1),
+					CatchesPointer = false,
+					ZIndex = 4,
+					[Astrux.Ref] = liveRef,
+				}),
+				if minimapState.get() and width > 0
+					then CanvasMinimap({
+						key = "minimap",
+						map = CanvasKit.minimap(boxesOf(), camera, width, height),
+						onCentre = function(x: number, y: number)
+							setCamera({ x = x, y = y, zoom = latest.camera.zoom }, true)
+						end,
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+return table.freeze(NodeCanvas)

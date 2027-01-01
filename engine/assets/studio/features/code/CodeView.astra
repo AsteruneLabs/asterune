@@ -1,0 +1,216 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local UI = require("@studio-internal/ui/StudioUI")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local CodeCommands = require("./CodeCommands")
+local CodeRows = require("./CodeRows")
+local CodeState = require("./CodeState")
+local CodeTree = require("./CodeTree")
+
+local CodeView = {}
+local tr = I18n.tr
+
+export type Row = {
+	id: number, name: string, class: string, depth: number,
+	icon: string?, tint: Color?, expanded: boolean?, dimmed: boolean?,
+	kind: string?, code: boolean?, rowName: string?,
+}
+export type Tree = { read root: Row?, read rows: { Row } }
+export type Crumb = { read label: string, read icon: string?, read tint: Color? }
+export type Drag = { read kind: "code", read id: number, read name: string, read icon: string?, read tint: Color? }
+export type Property = {
+	read name: string, read value: string, read readOnly: boolean,
+	read label: string?, read doc: string?, read action: { read id: string, read label: string }?,
+}
+export type Group = { read name: string, read properties: { Property } }
+export type Subject = { read groups: { Group }, read icon: string?, read tint: Color? }
+
+local SIDE_LABEL = table.freeze({ shared = "Shared", client = "Client", server = "Server" })
+local MENU_NAMES = table.freeze({
+	["code.open"] = "code-open", ["code.newModule"] = "code-new",
+	["code.testRow"] = "code-run-tests", ["code.newFolder"] = "code-new-folder",
+	["code.cut"] = "code-cut", ["code.rename"] = "code-rename",
+	["code.delete"] = "code-delete", ["code.showInFolder"] = "code-reveal",
+})
+local ROLES = table.freeze({ "offline", "client", "server" })
+
+function CodeView.row(row: CodeRows.Row, depth: number, cut: number?): Row
+	local name, class, path = "", "", ""
+	if row.kind == "root" then
+		name, class = tr("editor.labels.code"), "Code"
+	else
+		path = row.file.path
+		name = row.file.name
+		if row.kind == "module" or row.kind == "packageEntry" then
+			name = string.match(name, "^(.*)%.rs$") or name
+			if name == "mod" then
+				name = string.match(path, "([^/]+)/mod%.rs$") or name
+			end
+			class = if row.kind == "packageEntry" then "Script" elseif row.layout == "namespace" then "Folder" else "ModuleScript"
+		elseif row.kind == "folder" or row.kind == "package" then
+			class = "Folder"
+		else
+			class = "File"
+			if path == "Cargo.toml" then name = tr("editor.labels.workspace_manifest") end
+		end
+	end
+	local icon = if class ~= "File" then InsertCatalog.glyph(class, if class == "Code" then "code" else "box")
+		elseif name == "Cargo.toml" or name == "Cargo.lock" or path == "Cargo.toml" then InsertCatalog.glyph("CodeManifest")
+		elseif name == "build.rs" then InsertCatalog.glyph("CodeBuildScript") else InsertCatalog.glyph("CodeFile")
+	return {
+		id = row.id, name = name, class = class, depth = depth, icon = icon,
+		tint = if class == "File" then UI.classTint.system else InsertCatalog.tint(class),
+		expanded = CodeRows.expanded(row), kind = row.kind, code = true,
+		dimmed = if cut == row.id then true else nil,
+		rowName = if row.kind == "root" then "CodeRoot" else "Code_" .. path,
+	}
+end
+
+function CodeView.tree(snapshot: CodeState.Snapshot): Tree
+	local rows: { Row } = {}
+	for _, node in snapshot.tree.rows do
+		table.insert(rows, CodeView.row(node.row, node.depth, snapshot.cut))
+	end
+	local root = snapshot.tree.root
+	return { root = if root then CodeView.row(root, 0) else nil, rows = rows }
+end
+
+function CodeView.crumbs(tree: CodeTree.Tree, id: number): { Crumb }?
+	local row = CodeTree.find(tree, id)
+	if not row then return nil end
+	local crumbs: { Crumb } = {}
+	while row do
+		local shown = CodeView.row(row, 0)
+		table.insert(crumbs, 1, { label = shown.name, icon = shown.icon, tint = shown.tint })
+		local node = tree.byId[row.id]
+		row = if node then CodeTree.find(tree, node.parent) else nil
+	end
+	return crumbs
+end
+
+local function runsOn(side: CodeRows.Side): string
+	return if side == "server" then tr("editor.labels.runs_on_server")
+		elseif side == "client" then tr("editor.labels.runs_on_client")
+		else tr("editor.labels.runs_on_every_side")
+end
+
+function CodeView.properties(tree: CodeTree.Tree, row: CodeRows.Row, source: DocumentHost.Script?): Subject
+	local shown = CodeView.row(row, 0)
+	local node = tree.byId[row.id]
+	local holder = if node then CodeTree.find(tree, node.parent) else nil
+	local instance: { Property } = {
+		{ name = "ClassName", value = shown.class, readOnly = true },
+		{ name = "Name", value = shown.name, readOnly = not CodeRows.mutable(row) },
+		{ name = "Parent", value = if holder then CodeView.row(holder, 0).name else "", readOnly = true },
+	}
+	local data: { Property } = {}
+	if CodeRows.editable(row) then
+		local text = if source then source.source else ""
+		local _, breaks = string.gsub(text, "\n", "")
+		local lines = if text == "" then 0 else breaks + (if string.sub(text, -1) == "\n" then 0 else 1)
+		table.insert(data, {
+			name = "Source", label = tr("editor.labels.lines"), value = tostring(lines), readOnly = true,
+			action = { id = "code.open", label = tr("editor.actions.edit_source") },
+		})
+		table.insert(data, {
+			name = "Problems", label = tr("common.labels.problems"), value = tr("editor.labels.no_problems_short"), readOnly = true,
+		})
+	end
+	local file = CodeRows.file(row)
+	table.insert(data, {
+		name = "Path", label = tr("editor.labels.path"), value = if file then file.path else "", readOnly = true,
+		action = if file then { id = "code.showInFolder", label = tr("editor.actions.reveal") } else nil,
+	})
+	if CodeRows.container(row) then
+		table.insert(data, {
+			name = "NewModule", label = tr("editor.labels.modules"), value = "", readOnly = true,
+			action = { id = "code.newModule", label = tr("editor.actions.new_module") },
+		})
+	end
+	local groups: { Group } = {
+		{ name = "Instance", properties = instance },
+		{ name = "Data", properties = data },
+	}
+	if row.kind == "module" or row.kind == "packageEntry" then
+		local side = row.side
+		if side then
+			table.insert(groups, {
+				name = "Behavior",
+				properties = {{ name = "RunsOn", value = runsOn(side), readOnly = true, doc = tr("editor.messages.runs_on_doc") }},
+			})
+		end
+	end
+	return { icon = shown.icon, tint = shown.tint, groups = groups }
+end
+
+local function entry(registry: Commands.Registry, id: string, target: number?, label: string?): MenuEntry.Entry?
+	if not registry.has(id) then
+		return nil
+	end
+	return MenuEntry.command(registry, id, target, { key = MENU_NAMES[id], label = label })
+end
+
+function CodeView.menu(registry: Commands.Registry, id: number): { MenuEntry.Entry }
+	local entries: { MenuEntry.Entry } = {}
+	local function add(command: string, label: string?)
+		if registry.available(command, "menu", id).kind == "ready" then
+			local item = entry(registry, command, id, label)
+			if item then table.insert(entries, item) end
+		end
+	end
+	add("code.open")
+	add("code.newModule")
+	add("code.testRow")
+	add("code.newFolder")
+	table.insert(entries, MenuEntry.separator("code-sep-1"))
+	add("code.cut")
+	for _, side in CodeCommands.sides do
+		add("code.move." .. side, tr("editor.actions.move_to_side", { side = SIDE_LABEL[side] }))
+	end
+	table.insert(entries, MenuEntry.separator("code-sep-2"))
+	add("code.rename")
+	add("code.delete")
+	add("code.showInFolder")
+	return entries
+end
+
+function CodeView.roleMenu(registry: Commands.Registry, status: CodeHost.State): { MenuEntry.Entry }
+	local entries: { MenuEntry.Entry } = {}
+	for _, role in ROLES do
+		local item = entry(registry, "code.role." .. role, nil, nil)
+		if item then
+			item.icon = if role == (status.analysisRole or "offline") then "check" else nil
+			table.insert(entries, item)
+		end
+	end
+	table.insert(entries, MenuEntry.separator("code-role-sep"))
+	local check = entry(registry, "code.checkRoles", nil, nil)
+	if check then table.insert(entries, check) end
+	return entries
+end
+
+function CodeView.modeLabel(status: CodeHost.State?): string
+	if status then
+		local analyzer = status.analyzer
+		if status.installing then
+			return tr("editor.messages.rust_installing")
+		elseif analyzer and analyzer.problem then
+			return tr("editor.messages.rust_analyzer_problem")
+		elseif analyzer and not analyzer.ready then
+			return tr("editor.messages.rust_indexing")
+		elseif analyzer then
+			local role = status.analysisRole
+			return if role and role ~= "offline" then `rust · {role}` else "rust"
+		elseif status.checking then
+			return tr("editor.messages.rust_checking")
+		end
+	end
+	return tr("editor.messages.rust_on_save")
+end
+
+return table.freeze(CodeView)

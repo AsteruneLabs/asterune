@@ -1,0 +1,408 @@
+--!strict
+
+local ColorPicker = require("@studio-internal/features/pickers/ColorPicker")
+local FoliageHost = require("@studio-internal/host/generated/FoliageHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local MenuList = require("@studio-internal/ui/MenuList")
+local Runtime = require("@asterune/runtime")
+local Settings = require("./FoliageSettings")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Types = require("./FoliageTypes")
+
+local tr = StudioUI.tr
+
+local FoliageTypeEditing = {}
+
+export type Editing = {
+	read settings: () -> FoliageHost.TypeSettings?,
+	read cancelDraft: () -> (),
+	read chooseType: (index: number) -> (),
+	read paint: () -> (),
+	read create: () -> (),
+	read addType: (preset: string) -> (),
+	read openAdd: (anchor: Instance?) -> (),
+	read duplicateType: (index: number) -> (),
+	read removeType: (index: number) -> (),
+	read openTypeMenu: (index: number, anchor: Instance?, at: Vector2?) -> (),
+	read patch: (patch: FoliageHost.TypePatch, phase: string?) -> (),
+	read patchPart: (index: number, patch: Types.PartPatch, phase: string?) -> (),
+	read commit: () -> (),
+	read addPart: () -> (),
+	read removePart: (index: number) -> (),
+	read togglePart: (index: number) -> (),
+	read toggleGroup: (name: string) -> (),
+	read pickColour: (part: number, anchor: Instance?) -> (),
+	read openTemplates: (anchor: Instance?, field: string?) -> (),
+	read tick: () -> (),
+	read drafting: () -> boolean,
+}
+
+local LIVE_EVERY = 0.12
+local SETTLE = 0.4
+local MAX_PARTS = 4
+
+local function failure<T>(reply: Runtime.Result<T, FoliageHost.Failure>): FoliageHost.Failure?
+	return if reply.ok then nil else reply.error
+end
+
+function FoliageTypeEditing.create(context: Types.Context): Editing
+	local shell, host, model = context.shell, context.host, context.model
+	local current, chosen, typeAt = context.current, context.chosen, context.typeAt
+	local live: Types.Live? = nil
+
+	local function cancelDraft()
+		live = nil
+		model.draft = nil
+	end
+
+	local function settings(): FoliageHost.TypeSettings?
+		local draft = model.draft
+		if draft and draft.index == chosen() then
+			return draft.settings
+		end
+		local kind = typeAt(chosen())
+		return if kind then kind.settings else nil
+	end
+
+	local function chooseType(index: number)
+		if index == chosen() then
+			return
+		end
+		cancelDraft()
+		shell.setBrushKind(index)
+		context.redraw()
+	end
+
+	local function paint()
+		if shell.command() ~= "Terrain" then
+			shell.setCommand("Terrain")
+		end
+		local entry = current()
+		if entry and model.id then
+			shell.select({ InstanceId.encode(entry.id) })
+		end
+		shell.armPaint()
+		context.redraw()
+	end
+
+	local function create()
+		context.setFailure(failure(host.create()))
+		context.changed()
+	end
+
+	local function added(index: number?, problem: FoliageHost.Failure?)
+		context.setFailure(problem)
+		context.refresh()
+		if index then
+			cancelDraft()
+			shell.setBrushKind(index)
+		end
+		shell.onTypesChanged()
+		context.redraw()
+	end
+
+	local function addType(preset: string)
+		local entry = current()
+		if not entry then
+			return
+		end
+		local reply = host.addType(entry.id, preset)
+		added(if reply.ok then reply.value.index else nil, failure(reply))
+	end
+
+	local function openAdd(anchor: Instance?)
+		local info = model.info
+		local selected = info and info.model
+		local function preset(id: string, label: string, icon: string, kind: string): MenuList.Entry
+			return {
+				id = id,
+				label = label,
+				icon = icon,
+				run = function() context.commands.run("foliage.addType", "menu", kind) end,
+			}
+		end
+		shell.showMenu({
+			preset("foliage-add-tree", tr("terrain.labels.foliage_preset_tree"), "class/tree-evergreen", "Tree"),
+			preset("foliage-add-bush", tr("terrain.labels.foliage_preset_bush"), "class/plant", "Bush"),
+			preset("foliage-add-rock", tr("terrain.labels.foliage_preset_rock"), "class/cube", "Rock"),
+			{ id = "foliage-add-sep" },
+			{
+				id = "foliage-add-model",
+				label = if selected
+					then tr("terrain.actions.foliage_from_model_name", { name = selected.name })
+					else tr("terrain.actions.foliage_from_selected_object"),
+				icon = "class/cube-focus",
+				disabled = selected == nil,
+				run = if selected then function() context.commands.run("foliage.addType", "menu", "Model") end else nil,
+			},
+		}, anchor)
+	end
+
+	local function duplicateType(index: number)
+		local entry = current()
+		if not entry then
+			return
+		end
+		local reply = host.duplicateType(entry.id, index)
+		added(if reply.ok then reply.value.index else nil, failure(reply))
+	end
+
+	local function removeType(index: number)
+		local entry = current()
+		local kind = typeAt(index)
+		if not (entry and kind) then
+			return
+		end
+		local reply = host.removeType(entry.id, index)
+		local removed = if reply.ok then reply.value.removed else nil
+		context.setFailure(failure(reply))
+		if removed then
+			cancelDraft()
+			shell.showRemoved(tr("terrain.messages.foliage_type_deleted", { name = kind.name, count = removed }), function()
+				shell.undo()
+				context.changed()
+			end)
+			if chosen() >= index and chosen() > 0 then
+				shell.setBrushKind(chosen() - 1)
+			end
+		end
+		context.changed()
+	end
+
+	local function openTypeMenu(index: number, anchor: Instance?, at: Vector2?)
+		local entry = current()
+		local kind = typeAt(index)
+		if not (entry and kind) then
+			return
+		end
+		local many = #(entry.types or {}) > 1
+		shell.showMenu({
+			{
+				id = "foliage-type-paint",
+				label = tr("terrain.actions.paint_with_type"),
+				icon = "class/sparkle",
+				run = function()
+					chooseType(index)
+					paint()
+				end,
+			},
+			{
+				id = "foliage-type-duplicate",
+				label = tr("common.actions.duplicate"),
+				icon = "copy",
+				run = function()
+					context.commands.run("foliage.duplicateType", "menu", { id = entry.id, index = index })
+				end,
+			},
+			{ id = "foliage-type-sep" },
+			{
+				id = "foliage-type-delete",
+				label = if (kind.count or 0) > 0
+					then tr("terrain.actions.delete_type_and_placements", { count = kind.count })
+					else tr("common.actions.delete"),
+				icon = "class/trash",
+				disabled = not many,
+				run = if many
+					then function()
+						context.commands.run("foliage.removeType", "menu", { id = entry.id, index = index })
+					end
+					else nil,
+			},
+		}, anchor, at)
+	end
+
+	local function send(id: FoliageHost.InstanceId, index: number, patch: FoliageHost.TypePatch, coalesce: boolean)
+		context.setFailure(failure(host.patchType(id, index, patch, coalesce)))
+	end
+
+	local function patch(changes: FoliageHost.TypePatch, phase: string?)
+		local index = chosen()
+		local entry = current()
+		local base = settings()
+		if not (entry and base) then
+			return
+		end
+		local previous = live
+		local same = previous and previous.id == entry.id and previous.index == index
+		local older: FoliageHost.TypePatch = if same and previous then previous.patch else {}
+		local combined = Settings.merge(older, changes)
+		if phase == "live" then
+			model.draft = { index = index, settings = Settings.apply(base, changes) }
+			live = {
+				id = entry.id,
+				index = index,
+				patch = combined,
+				at = if same and previous then previous.at else context.now() - LIVE_EVERY,
+				changed = context.now(),
+			}
+			context.redraw()
+			return
+		end
+		send(entry.id, index, combined, phase == "commit")
+		cancelDraft()
+		context.changed()
+	end
+
+	local function patchPart(index: number, changes: Types.PartPatch, phase: string?)
+		local shown = settings()
+		local part = shown and shown.shapes[index]
+		if not (shown and part) then
+			return
+		end
+		local parts = table.clone(shown.shapes)
+		parts[index] = Settings.part(part, changes)
+		patch({ shapes = parts }, phase)
+	end
+
+	local function commit()
+		local draft = live
+		if not draft then
+			return
+		end
+		send(draft.id, draft.index, draft.patch, true)
+		cancelDraft()
+		context.changed()
+	end
+
+	local function addPart()
+		local shown = settings()
+		if not shown then
+			return
+		end
+		local parts = table.clone(shown.shapes)
+		if #parts >= MAX_PARTS then
+			return
+		end
+		local last = parts[#parts]
+		local part: FoliageHost.Part = if last then {
+			shape = last.shape, shapeName = last.shapeName, color = last.color,
+			size = last.size, turn = last.turn, rotation = last.rotation, sways = last.sways,
+			offset = { last.offset[1], last.offset[2] + last.size[2] * 0.5, last.offset[3] },
+		} else {
+			shape = 0, shapeName = "Block", color = { 0.3, 0.5, 0.2 },
+			size = { 1, 1, 1 }, offset = { 0, 0.5, 0 }, turn = { 0, 0, 0 },
+			rotation = { 0, 0, 0, 1 }, sways = false,
+		}
+		parts[#parts + 1] = part
+		model.openPart = #parts
+		patch({ shapes = parts })
+	end
+
+	local function removePart(index: number)
+		local shown = settings()
+		if not shown or #(shown.shapes or {}) <= 1 then
+			return
+		end
+		local parts = table.clone(shown.shapes)
+		table.remove(parts, index)
+		model.openPart = math.clamp(model.openPart, 1, #parts)
+		patch({ shapes = parts })
+	end
+
+	local function pickColour(part: number, anchor: Instance?)
+		local shown = settings()
+		local source = shown and shown.shapes and shown.shapes[part]
+		if not (shown and source and anchor) then
+			return
+		end
+		local start = Color.new(source.color[1], source.color[2], source.color[3])
+		local name = shown.name
+		StudioUI.openPopover(shell.layer, {
+			anchor = anchor,
+			size = ColorPicker.size(),
+			placement = "below",
+			alignEnd = true,
+			render = function()
+				return ColorPicker.ColorPicker({
+					color = start,
+					subject = tr("terrain.labels.foliage_shape_subject", { name = name, part = part }),
+					onChange = function(channels: { number })
+						patchPart(part, { color = { channels[1] / 255, channels[2] / 255, channels[3] / 255 } }, "live")
+					end,
+					onDismiss = function()
+						StudioUI.closePopover(shell.layer)
+						commit()
+					end,
+				})
+			end,
+		})
+	end
+
+	local function openTemplates(anchor: Instance?, field: string?)
+		local info = model.info
+		local shown = settings()
+		if not (info and shown) then
+			return
+		end
+		local mesh = field == "mesh"
+		local value = if mesh then shown.mesh else shown.template
+		local entries: { MenuList.Entry } = {
+			{
+				id = "template-none",
+				label = if mesh then tr("terrain.labels.foliage_mesh_shapes") else tr("terrain.labels.no_template"),
+				checked = value == "",
+				run = function()
+					patch(if mesh then { mesh = "" } else { template = "" })
+				end,
+			},
+		}
+		if info.model then
+			entries[#entries + 1] = { id = "template-sep" }
+		end
+		for index, path in info.templates or {} do
+			entries[#entries + 1] = {
+				id = `template-{index}`,
+				label = path,
+				icon = "class/cube-focus",
+				checked = value == path,
+				run = function()
+					patch(if mesh then { mesh = path } else { template = path })
+				end,
+			}
+		end
+		shell.showMenu(entries, anchor)
+	end
+
+	return table.freeze({
+		settings = settings,
+		cancelDraft = cancelDraft,
+		chooseType = chooseType,
+		paint = paint,
+		create = create,
+		addType = addType,
+		openAdd = openAdd,
+		duplicateType = duplicateType,
+		removeType = removeType,
+		openTypeMenu = openTypeMenu,
+		patch = patch,
+		patchPart = patchPart,
+		commit = commit,
+		addPart = addPart,
+		removePart = removePart,
+		togglePart = function(index: number)
+			model.openPart = if model.openPart == index then 0 else index
+			context.redraw()
+		end,
+		toggleGroup = function(name: string)
+			model.closed[name] = not model.closed[name]
+			context.redraw()
+		end,
+		pickColour = pickColour,
+		openTemplates = openTemplates,
+		tick = function()
+			local pending = live
+			if not pending then
+				return
+			end
+			if context.now() - pending.changed >= SETTLE then
+				commit()
+			elseif context.now() - pending.at >= LIVE_EVERY then
+				pending.at = context.now()
+				send(pending.id, pending.index, pending.patch, true)
+			end
+		end,
+		drafting = function(): boolean return model.draft ~= nil end,
+	})
+end
+
+return table.freeze(FoliageTypeEditing)

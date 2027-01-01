@@ -1,0 +1,179 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local UpdatesHost = require("@studio-internal/host/generated/UpdatesHost")
+local Updates = require("@studio-internal/features/updates/Updates")
+local UpdatesNews = require("@studio-internal/features/updates/UpdatesNews")
+
+local Result = Runtime.Result
+
+type Harness = {
+	scope: Runtime.Scope,
+	updates: Updates.Service,
+	clock: { value: number },
+	phase: { value: UpdatesHost.UpdatePhase },
+	asked: { value: number },
+}
+
+local function status(phase: UpdatesHost.UpdatePhase): UpdatesHost.Status
+	return {
+		label = "26.1 Beta 1",
+		version = "26.1.0-beta.1",
+		channel = "beta",
+		commit = "0000000",
+		sdk = "26.1",
+		mode = "notify",
+		decidedBy = "settings",
+		unavailable = nil,
+		install = "folder",
+		manager = nil,
+		phase = phase,
+		checkedAt = nil,
+		error = nil,
+		rollback = nil,
+		busy = false,
+		channels = {},
+	}
+end
+
+local AVAILABLE: UpdatesHost.UpdatePhase = {
+	kind = "available",
+	version = "26.1.0-beta.2",
+	label = "26.1 Beta 2",
+	notes = "## Beta 2",
+	notesUrl = nil,
+	inPlace = true,
+}
+local READY: UpdatesHost.UpdatePhase = { kind = "ready", version = "26.1.0-beta.2", rollback = false }
+
+local function harness(): Harness
+	local scope = Runtime.Scope.new("updates test")
+	local clock = { value = 0 }
+	local phase = { value = AVAILABLE }
+	local asked = { value = 0 }
+	local host: UpdatesHost.Client = {
+		status = function(): Runtime.Result<UpdatesHost.Status, UpdatesHost.Failure>
+			asked.value += 1
+			return Result.ok(status(phase.value))
+		end,
+		check = function(): Runtime.Result<Runtime.Unit, UpdatesHost.Failure>
+			return Result.ok(Runtime.unit)
+		end,
+		download = function(): Runtime.Result<Runtime.Unit, UpdatesHost.Failure>
+			return Result.ok(Runtime.unit)
+		end,
+		restart = function(_: boolean): Runtime.Result<Runtime.Unit, UpdatesHost.Failure>
+			return Result.ok(Runtime.unit)
+		end,
+		rollBack = function(): Runtime.Result<Runtime.Unit, UpdatesHost.Failure>
+			return Result.ok(Runtime.unit)
+		end,
+		whatsNew = function(): Runtime.Result<UpdatesHost.WhatsNew?, UpdatesHost.Failure>
+			return Result.ok(nil)
+		end,
+		seenWhatsNew = function(): Runtime.Result<Runtime.Unit, UpdatesHost.Failure>
+			return Result.ok(Runtime.unit)
+		end,
+	}
+	local updates = Updates.create({
+		host = host,
+		now = function(): number
+			return clock.value
+		end,
+		close = function() end,
+	}, scope)
+	return { scope = scope, updates = updates, clock = clock, phase = phase, asked = asked }
+end
+
+local function second(h: Harness)
+	h.clock.value += 1
+	h.updates.tick()
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["a download finished on the host's own time shows within a second"] = function()
+	local h = harness()
+	local first = h.updates.status()
+	assert(first and first.phase.kind == "available", "an update is on offer")
+	assert(h.updates.download() == nil, "Update is taken")
+	second(h)
+	h.phase.value = READY
+	second(h)
+	local now = h.updates.status()
+	assert(now and now.phase.kind == "ready", "ready a second after the host was, not at the next half minute")
+	h.scope:close()
+end
+
+cases["at rest the host is asked every half minute"] = function()
+	local h = harness()
+	local _ = h.updates.status()
+	local before = h.asked.value
+	for _ = 1, 29 do
+		second(h)
+	end
+	assert(h.asked.value == before, "not asked in between")
+	second(h)
+	assert(h.asked.value == before + 1, "asked at thirty seconds")
+	h.scope:close()
+end
+
+cases["following an action stops after a while"] = function()
+	local h = harness()
+	assert(h.updates.check() == nil, "Check now is taken")
+	for _ = 1, 15 do
+		second(h)
+	end
+	local before = h.asked.value
+	for _ = 1, 10 do
+		second(h)
+	end
+	assert(h.asked.value == before, "back to resting once nothing came of it")
+	h.scope:close()
+end
+
+cases["the inbox says Restart now once the update is ready"] = function()
+	local h = harness()
+	local posted: { Inbox.Spec } = {}
+	UpdatesNews.start({
+		updates = h.updates,
+		inbox = {
+			post = function(spec: Inbox.Spec): string
+				table.insert(posted, spec)
+				return spec.key or ""
+			end,
+			withdraw = function(_: string) end,
+		},
+		openSettings = function(_: string) end,
+		fail = function(text: string)
+			error(text)
+		end,
+	}, h.scope)
+	assert(#posted == 1 and posted[1].tone == "info", "the offer is told")
+	assert(h.updates.download() == nil, "Update is taken")
+	h.phase.value = READY
+	second(h)
+	assert(#posted == 2, "the ready update is told at once")
+	local ready = posted[2]
+	assert(ready.key == posted[1].key, "in the offer's own entry")
+	assert(ready.linger == false, "its toast stays until it is answered")
+	local actions = ready.actions or {}
+	assert(actions[1] and actions[1].primary, "Restart now leads")
+	h.scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`updates feature: {#names} cases passed`)

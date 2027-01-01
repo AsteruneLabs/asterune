@@ -1,0 +1,296 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local CollaborateHistoryHost = require("@studio-internal/host/generated/CollaborateHistoryHost")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local CollaborateHistory = require("@studio-internal/features/collaborate/CollaborateHistory")
+
+local Result = Runtime.Result
+
+local now = 1000
+local function clock(): number
+	return now
+end
+
+type View = CollaborateHistoryHost.HistoryView
+
+local function burst(first: number, last: number, account: number, name: string, labels: { CollaborateHistoryHost.Label }?): CollaborateHistoryHost.Row
+	return {
+		firstSeq = first,
+		lastSeq = last,
+		account = account,
+		name = name,
+		colour = "#e5484d",
+		start = first * 1000,
+		last = last * 1000,
+		labels = labels or { { label = "Move", count = 1 } },
+		instances = { 40 + first },
+		records = 1,
+		ops = 1,
+		agent = false,
+	}
+end
+
+local function view(rows: { CollaborateHistoryHost.Row }, versions: { CollaborateHistoryHost.VersionRow }?, more: boolean?): View
+	return { rows = rows, versions = versions or {}, more = more == true, asking = false, filter = {}, pasts = {} }
+end
+
+local beforeBea: CollaborateHistoryHost.VersionRow = { id = 1, name = "Before Bea", seq = 7, who = "Ana", time = 7000 }
+local early: CollaborateHistoryHost.VersionRow = { id = 2, name = "Blockout", seq = 2, who = "Ana", time = 2000 }
+
+local held: View = view({})
+local asked = 0
+local pages: { boolean } = {}
+local filters: { string } = {}
+local savedNames: { string } = {}
+local restores: { { seq: number, records: { string }?, label: string } } = {}
+local lineAsks = 0
+local revertFetches = 1
+local reverts: { string } = {}
+local previews: { number } = {}
+local changedHandler: ((Runtime.Unit) -> ())? = nil
+
+local host: CollaborateHistoryHost.Client = {
+	state = function()
+		asked += 1
+		return Result.ok(held)
+	end,
+	ask = function(older: boolean?)
+		table.insert(pages, older == true)
+		return Result.ok(Runtime.unit)
+	end,
+	filter = function(account: number?, instance: number?)
+		table.insert(filters, `{account or "-"}/{instance or "-"}`)
+		return Result.ok(Runtime.unit)
+	end,
+	saveVersion = function(name: string)
+		table.insert(savedNames, name)
+		return Result.ok(Runtime.unit)
+	end,
+	blame = function(_id: number)
+		return Result.ok(nil)
+	end,
+	lines = function(_id: number)
+		lineAsks += 1
+		return Result.ok({
+			{ line = 1, account = 1, name = "Ana Lima", colour = "#3b82f6" },
+			{ line = 2, account = 2, name = "bea", colour = "#e5484d" },
+			{ line = 3, account = nil, name = "", colour = "#888888" },
+		})
+	end,
+	version = function(seq: number)
+		return Result.ok({ seq = seq, state = "fetching", error = nil, tree = {}, others = {} })
+	end,
+	restore = function(seq: number, records: { string }?, label: string)
+		table.insert(restores, { seq = seq, records = records, label = label })
+		return Result.ok({ objects = 1, others = 0 })
+	end,
+	revert = function(firstSeq: number, lastSeq: number, label: string)
+		table.insert(reverts, `{firstSeq}-{lastSeq}`)
+		if revertFetches > 0 then
+			revertFetches -= 1
+			return Result.ok({ state = "fetching", objects = 0, others = 0, kept = {} })
+		end
+		return Result.ok({ state = "done", objects = 1, others = 0, kept = { "Lamp name" } })
+	end,
+	preview = function(seq: number?)
+		table.insert(previews, seq or 0)
+		return Result.ok({ seq = seq or 0, state = "ready", error = nil })
+	end,
+	onChanged = function(_scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+		changedHandler = handler
+	end,
+}
+
+local function heard()
+	local handler = changedHandler
+	assert(handler, "the history host can say it changed")
+	handler(Runtime.unit)
+end
+
+local isLive = false
+local liveState: CollaborateHost.CollaborateState = {
+	revision = 1,
+	servers = {
+		{
+			url = "http://collaborate/",
+			providers = {},
+			account = { id = 1, name = "Ana", initials = "A", colour = "#e5484d", role = "admin" },
+			projects = {},
+			members = {},
+			invites = {},
+		},
+	},
+	busy = {},
+	canShare = false,
+	live = { server = "http://collaborate", project = "castle", status = "live", waiting = 0, workspace = "main", people = {}, clashes = {}, refused = {} },
+}
+local shown: { string } = {}
+local collaborateListener: (() -> ())? = nil
+local collaborate: CollaborateHistory.CollaboratePort = {
+	state = function(): Collaborate.State?
+		return if isLive then liveState else nil
+	end,
+	subscribe = function(_scope: Runtime.Scope, listener: () -> ())
+		collaborateListener = listener
+	end,
+	show = function(tab: string, _person: number?)
+		table.insert(shown, tab)
+	end,
+}
+local function collaborateChanged()
+	local listener = collaborateListener
+	assert(listener, "Collaborate can say it changed")
+	listener()
+end
+
+local selected: number? = nil
+local script: number? = nil
+local socialMe: number? = nil
+local selections: { string } = {}
+local notices: { string } = {}
+local redraws = 0
+local scope = Runtime.Scope.new("collaborate history spec")
+local commands = Commands.registry()
+local service = CollaborateHistory.layer.build({
+	host = host,
+	collaborate = collaborate,
+	commands = commands,
+	region = { name = "spec", mark = function() end, subscribe = function(_s: Runtime.Scope, _l: () -> ()) end },
+	clock = clock,
+	shell = {
+		me = function(): number?
+			return socialMe
+		end,
+		selected = function(): number?
+			return selected
+		end,
+		select = function(ids: { number })
+			table.insert(selections, table.concat(ids, ","))
+		end,
+		inspect = function(subject: string)
+			table.insert(shown, subject)
+		end,
+		script = function(): number?
+			return script
+		end,
+		say = function(notice: Notice.Notice)
+			table.insert(notices, notice.text)
+		end,
+		redraw = function()
+			redraws += 1
+		end,
+		showMenu = function() end,
+	},
+}, scope).service
+
+local function tick(seconds: number?)
+	now += seconds or 0.2
+	service.tick(0.2)
+end
+
+tick()
+assert(asked == 0, "not live: the host is not asked")
+
+isLive = true
+collaborateChanged()
+tick()
+assert(asked == 1, `asked once on going live, not {asked}`)
+service.watch()
+service.watch()
+assert(#pages == 1 and pages[1] == false, "the newest page, asked for once")
+tick()
+assert(asked == 1, "nothing changed: not asked again")
+
+held = view({
+	burst(8, 10, 2, "Bea", { { label = "Move", count = 3 }, { label = "Rename", count = 1 } }),
+	burst(4, 5, 1, "Ana"),
+}, { beforeBea, { id = 3, name = "Lit", seq = 10, who = "Bea", time = 10000 }, early }, true)
+heard()
+tick()
+local order: { string } = {}
+for _, entry in service.entries() do
+	table.insert(order, `{entry.kind}@{entry.seq}`)
+end
+assert(table.concat(order, " ") == "version@10 burst@10 version@7 burst@5", table.concat(order, " "))
+local first = service.entries()[2]
+assert(first.kind == "burst" and CollaborateHistory.summary(first.row) == "Move ×3, Rename", "labels with their counts")
+service.highlight(first.row)
+assert(selections[#selections] == "48", "pressing a burst selects what it touched")
+service.older()
+assert(pages[#pages] == true, "Older asks for the next page")
+
+service.setWho("me")
+assert(filters[#filters] == "1/-" and service.who() == "me", "mine")
+service.setWho("object")
+assert(#filters == 1 and service.who() == "me", "no selection: not filtered")
+assert(#notices == 1, "and told why")
+selected = 41
+service.setWho("object")
+assert(filters[#filters] == "-/41" and service.who() == "object", "the selected object")
+
+service.setDraft("  Before lighting ")
+assert(service.saveVersion(service.draft()))
+assert(savedNames[1] == "Before lighting" and service.draft() == "", "saved trimmed, the field emptied")
+assert(not service.saveVersion("   ") and #savedNames == 1, "an empty name saves nothing")
+
+assert(service.versionName(7) == "Before Bea", "a saved version's name")
+assert(service.versionName(3) == "collaborate.history.after_entry", "a bare seq")
+service.restore(7, nil, nil)
+assert(restores[1].seq == 7 and restores[1].records == nil and restores[1].label ~= "", "everything")
+service.restore(7, { "00000000000000ab" }, "Crate")
+local records = restores[2].records
+assert(records and #records == 1 and records[1] == "00000000000000ab", "only that object")
+assert(notices[#notices] == restores[2].label, "what was done is said")
+service.showVersion(7)
+assert(shown[#shown] == "version:7", "a version opens as its Inspector page")
+
+local told = #notices
+service.undoBurst(first.row)
+assert(table.concat(reverts, ",") == "8-10", "its seqs, asked for")
+assert(#notices == told, "nothing said while fetching")
+tick()
+assert(#reverts == 1, "not asked again until something comes")
+heard()
+tick()
+assert(table.concat(reverts, ",") == "8-10,8-10", "asked again once heard")
+assert(#notices == told + 1, "done: said once")
+heard()
+tick()
+assert(#reverts == 2, "and not again")
+
+service.preview(10)
+assert(previews[#previews] == 10, "previewing after the burst")
+service.preview(nil)
+assert(previews[#previews] == 0, "closed")
+service.restoreTo(5)
+assert(restores[#restores].seq == 5 and restores[#restores].records == nil, "Restore to here brings back everything as of then")
+
+assert(commands.available("collaborate.blameLines", "menu", nil).kind == "blocked", "no script shown: not available")
+script = 9
+assert(service.lines(9) == nil, "off at first")
+assert(commands.run("collaborate.blameLines", "menu", nil), "the command runs")
+local marks = service.lines(9)
+assert(marks, "on")
+assert(marks[1].text == "AL" and marks[2].text == "B" and marks[3] == nil, "initials; nobody's line unmarked")
+local asksBefore = lineAsks
+tick(0.6)
+assert(lineAsks == asksBefore + 1, "read again while shown (others type)")
+service.toggleLines(9)
+assert(service.lines(9) == nil, "off again")
+tick(0.6)
+assert(lineAsks == asksBefore + 1, "not read while hidden")
+
+assert(commands.run("collaborate.saveVersion", "menu", nil))
+assert(shown[#shown] == "history", "Save version… opens History")
+
+isLive = false
+collaborateChanged()
+tick()
+assert(#service.entries() == 0, "not live: nothing held")
+assert(commands.available("collaborate.history", "menu", nil).kind == "blocked", "not live: not available")
+
+print("collaborate history feature: cases passed")

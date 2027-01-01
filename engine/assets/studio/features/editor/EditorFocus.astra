@@ -1,0 +1,244 @@
+--!strict
+
+local EditorBuffer = require("./EditorBuffer")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local Runtime = require("@asterune/runtime")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local TabsState = require("./TabsState")
+local UIService = game:GetService("UI")
+
+type Session = EditorSessions.Session
+
+local EditorFocus = {}
+
+export type Dismissal = "all" | "edit" | "move"
+
+local BLINK = 0.53
+
+export type Service = {
+	read focus: () -> (),
+	read blur: () -> (),
+	read focused: () -> boolean,
+	read hasFocus: () -> boolean,
+	read touch: (Session) -> (),
+	read revision: () -> number,
+	read edited: (Session) -> (),
+	read moved: (Session) -> (),
+	read closePopups: () -> (),
+	read onDismiss: (Runtime.Scope, (Dismissal) -> ()) -> (),
+	read caretOn: (number) -> boolean,
+	read drawn: (boolean) -> (),
+	read tickBlink: (number) -> (),
+	read reset: () -> (),
+	read pointerDown: (number, number) -> (),
+	read surfaceKey: (Enum.KeyCode, { read Ctrl: boolean, read Shift: boolean, read Alt: boolean }) -> boolean,
+	read claimed: (string) -> boolean,
+}
+
+local CLAIMED: { [Enum.KeyCode]: string } = {
+	[Enum.KeyCode.Tab] = "Tab",
+	[Enum.KeyCode.Up] = "ArrowUp",
+	[Enum.KeyCode.Down] = "ArrowDown",
+	[Enum.KeyCode.Left] = "ArrowLeft",
+	[Enum.KeyCode.Right] = "ArrowRight",
+	[Enum.KeyCode.Home] = "Home",
+	[Enum.KeyCode.End] = "End",
+	[Enum.KeyCode.PageUp] = "PageUp",
+	[Enum.KeyCode.PageDown] = "PageDown",
+	[Enum.KeyCode.Return] = "Enter",
+	[Enum.KeyCode.KeypadEnter] = "NumpadEnter",
+	[Enum.KeyCode.Space] = "Space",
+}
+
+function EditorFocus.create(
+	shell: EditorPorts.Shell,
+	viewport: EditorViewport.Service,
+	scope: Runtime.Scope
+): Service
+	local function tabs(): TabsState.Snapshot
+		return shell.tabs()
+	end
+	local current = viewport.current
+	local redraw = viewport.redraw
+	local revealCaret = viewport.revealCaret
+	local hostFrame = viewport.hostFrame
+	local ownsFocus = false
+	local revision = 0
+	local blinkFrom = os.clock()
+	local lastCaretOn = true
+	local dismissed: Runtime.Signal<Dismissal> = Runtime.Signal.new("Editor focus")
+	scope:add(function()
+		dismissed:Destroy()
+	end)
+
+	local function surface(): GuiObject?
+		local host = hostFrame()
+		local found = if host then host:FindFirstChild("CodeSurface", true) else nil
+		return if found and found:IsA("GuiObject") then found else nil
+	end
+
+	local function focus()
+		if not ownsFocus then
+			ownsFocus = true
+			blinkFrom = os.clock()
+			redraw()
+		end
+		local own = surface()
+		local now = UIService.FocusedObject
+		local host = hostFrame()
+		if own and not (now and host and (now == host or now:IsDescendantOf(host))) then
+			UIService.FocusedObject = own
+		end
+	end
+
+	local function blur()
+		if ownsFocus then
+			ownsFocus = false
+			revision += 1
+			dismissed:Fire("all")
+			redraw()
+		end
+	end
+
+	local function canHandleKeys(): boolean
+		return ownsFocus and current() ~= nil and tabs().tab ~= "workspace" and not shell.covered()
+	end
+
+	local function touch(_session: Session)
+		revision += 1
+		blinkFrom = os.clock()
+		redraw()
+	end
+
+	local function edited(session: Session)
+		local shifts = EditorBuffer.takeShifts(session.buffer)
+		if #shifts > 0 and EditorLanguage.isScript(session) then
+			for _, moved in shifts do
+				shell.debugger.linesShifted(session.id, moved.from, moved.delta)
+			end
+		end
+		touch(session)
+		revealCaret(session)
+		dismissed:Fire("edit")
+	end
+
+	local function moved(session: Session)
+		touch(session)
+		revealCaret(session)
+		dismissed:Fire("move")
+	end
+	local function pointerDown(x: number, y: number)
+		local host = hostFrame()
+		if not host or not ownsFocus then
+			return
+		end
+		local origin = host.AbsolutePosition
+		local extent = host.AbsoluteSize
+		local inside = x >= origin.X and y >= origin.Y and x <= origin.X + extent.X and y <= origin.Y + extent.Y
+		if not inside then
+			blur()
+		end
+	end
+
+	scope:connect(UIService:GetPropertyChangedSignal("FocusedObject"), function()
+		local now = UIService.FocusedObject
+		if not now then
+			return
+		end
+		local host = hostFrame()
+		if host and now:IsDescendantOf(host) then
+			if now.Name == "CodeSurface" and not ownsFocus and current() ~= nil then
+				ownsFocus = true
+				blinkFrom = os.clock()
+				redraw()
+			end
+		elseif ownsFocus then
+			blur()
+		end
+	end)
+
+	local claims: { string } = {}
+
+	local function surfaceKey(code: Enum.KeyCode, modifiers: { read Ctrl: boolean, read Shift: boolean, read Alt: boolean }): boolean
+		local name = CLAIMED[code]
+		if not name or not canHandleKeys() then
+			return false
+		end
+		if code == Enum.KeyCode.Tab and not modifiers.Ctrl
+			and shell.preferences().editorSettings.tabMovesFocus == true then
+			return false
+		end
+		if #claims >= 32 then
+			table.remove(claims, 1)
+		end
+		claims[#claims + 1] = name
+		return true
+	end
+
+	local function claimed(key: string): boolean
+		local at = table.find(claims, key)
+		if at then
+			table.remove(claims, at)
+		end
+		return at ~= nil
+	end
+
+	local function closePopups()
+		dismissed:Fire("all")
+	end
+
+	local function onDismiss(scope: Runtime.Scope, listener: (Dismissal) -> ())
+		scope:connect(dismissed, listener)
+	end
+
+	local function hasFocus(): boolean
+		return ownsFocus
+	end
+
+	local function caretOn(now: number): boolean
+		return ownsFocus and (
+			(shell.preferences().editorSettings.caretBlink == false)
+			or ((now - blinkFrom) % (BLINK * 2)) < BLINK
+		)
+	end
+
+	local function drawn(on: boolean)
+		lastCaretOn = on
+	end
+
+	local function tickBlink(now: number)
+		if caretOn(now) ~= lastCaretOn then
+			redraw()
+		end
+	end
+
+	local function reset()
+		ownsFocus = false
+	end
+
+	return table.freeze({
+		focus = focus,
+		blur = blur,
+		focused = canHandleKeys,
+		hasFocus = hasFocus,
+		touch = touch,
+		revision = function(): number
+			return revision
+		end,
+		edited = edited,
+		moved = moved,
+		closePopups = closePopups,
+		onDismiss = onDismiss,
+		caretOn = caretOn,
+		drawn = drawn,
+		tickBlink = tickBlink,
+		reset = reset,
+		pointerDown = pointerDown,
+		surfaceKey = surfaceKey,
+		claimed = claimed,
+	})
+end
+
+return table.freeze(EditorFocus)

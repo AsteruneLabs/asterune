@@ -1,0 +1,101 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+
+local ShortcutState = {}
+
+export type Chord = { read kind: "Unbound" } | { read kind: "Key", read code: string }
+export type Binding = {
+	read chord: Chord,
+	read command: string,
+	read context: "Studio" | "Anywhere",
+}
+
+export type Conflict = {
+	read chord: string,
+	read commands: { string },
+}
+
+export type Snapshot = {
+	read studio: { [string]: string },
+	read anywhere: { [string]: string },
+	read conflicts: { Conflict },
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+}
+
+export type Slice = {
+	read reader: Reader,
+	read replace: ({ Binding }) -> (),
+}
+
+function ShortcutState.chord(code: string): Chord
+	if code == "" then
+		return table.freeze({ kind = "Unbound" })
+	end
+	return table.freeze({ kind = "Key", code = code })
+end
+
+local function compile(bindings: { Binding }): Snapshot
+	local studio: { [string]: string } = {}
+	local anywhere: { [string]: string } = {}
+	local holders: { [string]: { string } } = {}
+	local collisions: { string } = {}
+	for _, binding in bindings do
+		local chord = binding.chord
+		if chord.kind == "Key" then
+			local code = chord.code
+			local command = binding.command
+			studio[code] = command
+			if binding.context == "Anywhere" then
+				anywhere[code] = command
+			end
+			local previous = holders[code]
+			if previous then
+				table.insert(previous, command)
+				if #previous == 2 then
+					table.insert(collisions, code)
+				end
+			else
+				holders[code] = { command }
+			end
+		elseif chord.kind ~= "Unbound" then
+			Runtime.absurd(chord)
+		end
+	end
+	local conflicts: { Conflict } = {}
+	for _, code in collisions do
+		table.insert(conflicts, table.freeze({
+			chord = code,
+			commands = table.freeze(holders[code]),
+		}))
+	end
+	return table.freeze({
+		studio = table.freeze(studio),
+		anywhere = table.freeze(anywhere),
+		conflicts = table.freeze(conflicts),
+	})
+end
+
+function ShortcutState.create(region: Invalidate.Region, bindings: { Binding }): Slice
+	local current = compile(bindings)
+	local reader: Reader = table.freeze({
+		get = function(): Snapshot
+			return current
+		end,
+		subscribe = region.subscribe,
+	})
+	return table.freeze({
+		reader = reader,
+		replace = function(next: { Binding })
+			current = compile(next)
+			region.mark()
+		end,
+	})
+end
+
+return table.freeze(ShortcutState)

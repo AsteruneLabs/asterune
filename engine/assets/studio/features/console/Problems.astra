@@ -1,0 +1,164 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local ProblemsState = require("./ProblemsState")
+local ProblemsCommands = require("./ProblemsCommands")
+local ProblemsError = require("./ProblemsError")
+
+local Problems = {}
+local Result = Runtime.Result
+
+export type Entry = ProblemsState.Entry
+export type Requires = {
+	read host: {
+		read problems: (budget: number?, since: string?) -> Runtime.Result<LanguageHost.Problems, LanguageHost.Failure>,
+		read fixProblem: (number, string) -> Runtime.Result<LanguageHost.FixApplied, LanguageHost.Failure>,
+		read excerpt: (number, number, number, number) -> Runtime.Result<LanguageHost.Excerpt?, LanguageHost.Failure>,
+	},
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+	read notify: (Notice.Notice) -> (),
+	read copy: (string) -> Runtime.Result<Runtime.Unit, DesktopHost.Failure>,
+	read write: (SettingsHost.Edit) -> Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>,
+	read revision: () -> number,
+	read now: () -> number,
+	read reveal: () -> (),
+	read navigate: (Entry) -> (),
+}
+export type Service = {
+	read state: ProblemsState.Reader,
+	read actions: ProblemsCommands.Actions,
+	read refresh: () -> (),
+	read fresh: () -> (),
+	read changed: () -> (),
+	read tick: () -> (),
+	read restore: (unknown) -> (),
+	read excerpt: (id: number, line: number) -> Runtime.Result<LanguageHost.Excerpt?, ProblemsError.Error>,
+}
+
+type Effect = Runtime.Result<Runtime.Unit, ProblemsError.Error>
+
+local function same(left: LanguageHost.Problems, right: LanguageHost.Problems): boolean
+	return left.errors == right.errors and left.warnings == right.warnings and left.infos == right.infos
+		and left.hints == right.hints and left.checked == right.checked and Runtime.Equal.deep(left.scripts, right.scripts)
+end
+
+local BUDGET_MS = 4
+
+Problems.layer = Runtime.Layer.make("problems", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = ProblemsState.create(deps.region)
+	local revision = -1
+	local digest: string? = nil
+	local checkedAt = 0
+	local polledAt = 0
+
+	local again = false
+
+	local function refresh(): Effect
+		revision = deps.revision()
+		local report = try deps.host.problems(BUDGET_MS, digest) |> Result.mapError(ProblemsError.language)
+		again = report.pending == true
+		if report.same == true then
+			return Result.ok(Result.unit)
+		end
+		digest = report.digest
+		local previous = state.reader.get().problems
+		if not same(previous, report) then
+			state.replace(report)
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function remember(): Effect
+		local current = state.reader.get()
+		try deps.write({
+			kind = "object", key = "problems.settings",
+			value = { severities = current.severities, group = current.group },
+		}) |> Result.mapError(function(cause): ProblemsError.Error
+			return table.freeze({ kind = "Preferences", cause = cause })
+		end)
+		return Result.ok(Result.unit)
+	end
+
+	local function fix(target: ProblemsCommands.Fix): Effect
+		local entry = state.reader.find(target.key)
+		if entry then
+			for _, offered in entry.problem.fixes or {} do
+				if offered.id == target.id then
+					try deps.host.fixProblem(entry.group.id, target.id) |> Result.mapError(ProblemsError.language)
+					return refresh()
+				end
+			end
+		end
+		return Result.err(table.freeze({ kind = "MissingProblem" }))
+	end
+
+	local actions = ProblemsCommands.register(deps.commands, scope, {
+		state = state, refresh = refresh, reveal = deps.reveal, navigate = deps.navigate,
+		fix = fix, remember = remember, notify = deps.notify,
+		copy = function(text: string): Effect
+			return deps.copy(text) |> Result.mapError(function(cause): ProblemsError.Error
+				return table.freeze({ kind = "Clipboard", cause = cause })
+			end)
+		end,
+	})
+
+	local function fresh()
+		if revision ~= deps.revision() then
+			actions.refresh()
+		end
+	end
+
+	return {
+		service = table.freeze({
+			state = state.reader,
+			actions = actions,
+			refresh = actions.refresh,
+			fresh = fresh,
+			changed = function()
+				local now = deps.now()
+				if now - checkedAt >= 0.25 then
+					checkedAt = now
+					actions.refresh()
+				end
+			end,
+			tick = function()
+				local now = deps.now()
+				if again then
+					again = false
+					actions.refresh()
+				elseif now - polledAt >= 1.5 then
+					polledAt = now
+					fresh()
+				end
+			end,
+			restore = function(saved: unknown)
+				if type(saved) ~= "table" then
+					return
+				end
+				local severities = table.clone(state.reader.get().severities)
+				local persisted = saved.severities
+				if type(persisted) == "table" then
+					for _, severity in { "error", "warning", "info", "hint" } do
+						local value = persisted[severity]
+						if type(value) == "boolean" then
+							severities[severity] = value
+						end
+					end
+				end
+				state.restore({ severities = severities, group = if saved.group == "rule" then "rule" else "script" })
+			end,
+			excerpt = function(id: number, line: number): Runtime.Result<LanguageHost.Excerpt?, ProblemsError.Error>
+				return deps.host.excerpt(id, line, 2, 2) |> Result.mapError(ProblemsError.language)
+			end,
+		}),
+	}
+end)
+
+return table.freeze(Problems)

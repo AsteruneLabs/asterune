@@ -1,0 +1,410 @@
+--!strict
+
+local Time = game:GetService("Time")
+
+local AssetsReads = require("./AssetsReads")
+local AssetItem = require("./AssetItem")
+local AssetLibrary = require("@studio-internal/shell/AssetLibrary")
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetCatalog = require("./AssetCatalog")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetPreview = require("./AssetPreview")
+local AssetTile = require("./AssetTile")
+
+local t = UI.tokens
+local tr = UI.tr
+
+type Item = AssetCatalog.Item
+
+export type Audition = { read path: string, read started: number, read seconds: number? }
+
+export type Props = {
+	read reads: AssetsReads.Reader, read key: string, read item: Item?, read held: AssetLibrary.Listing?,
+	read folder: string?, read width: number, read height: number,
+	read shape: string, read onShape: (string) -> (), read audition: Audition?,
+	read revision: number, read assetsRevision: number, read onPlay: (AssetItem.File) -> (), read report: CoreUI.Report?,
+}
+
+export type ShapeProps = {
+	read key: string, read shape: string, read onShape: (string) -> (), read report: CoreUI.Report?,
+}
+
+export type PlayProps = { read key: string, read playing: boolean, read order: number, read run: () -> () }
+
+local function clock<P>(self: Astrux.Self<P>, read: (P) -> boolean): () -> number
+	local tick = self.state(0)
+	self.watch(read, function(running, scope)
+		if not running then
+			return
+		end
+		local last = 0
+		scope:connect(Time.Render, function()
+			local now = os.clock()
+			if now - last >= 1 / 30 then
+				last = now
+				tick.set(now)
+			end
+		end)
+	end)
+	return tick.get
+end
+
+local function light(color: Color?, origin: Vector2?, strength: number?): Astrux.Element
+	return UI.gradient({
+		key = "light",
+		sweep = "radial",
+		origin = origin or Vector2.new(0.5, 0.35),
+		reach = 1,
+		stops = {
+			{ At = 0, Color = color or t.color.white, Opacity = strength or 0.12 },
+			{ At = 1, Color = color or t.color.white, Opacity = 0 },
+		},
+	})
+end
+
+local function stageWell(height: number, fill: Color, children: { Astrux.Element? }): Astrux.Element
+	local content: { Astrux.Element? } = {
+		UI.stroke({
+			key = "edge",
+			color = t.color.border,
+			opacity = 0.35,
+			thickness = t.size.hairline,
+			align = "inside",
+		}),
+	}
+	for _, child in children do
+		content[#content + 1] = child
+	end
+	return UI.Frame({
+		key = "stage",
+		Name = "DetailsStage",
+		Size = UDim2.new(1, 0, 0, height),
+		BackgroundColor = fill,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.cell,
+		ClipsDescendants = true,
+		children = { content },
+	})
+end
+
+local function overlay(key: string, text: string, anchor: Vector2, position: UDim2): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = "StageLabel",
+		AnchorPoint = anchor,
+		Position = position,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 18),
+		BackgroundColor = Color.new(0, 0, 0),
+		BackgroundTransparency = 0.45,
+		CornerRadius = 5,
+		CatchesPointer = false,
+		children = {
+			UI.inset({ x = 6 }),
+			UI.Text({
+				key = "label",
+				Text = text,
+				TextSize = t.type.micro,
+				FontWeight = t.font.medium,
+				TextColor = t.color.textSoft,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local ShapeSwitch = Astrux.view<<ShapeProps>>("AssetDetailsStage.ShapeSwitch", function(props)
+	local cells: { Astrux.Element? } = { UI.stack({ gap = 2, align = "center" }), UI.inset(2) }
+	for index, shape in AssetPreview.SHAPES do
+		cells[#cells + 1] = UI.ToolButton({
+			key = shape.id,
+			Name = `SwatchShape_{shape.id}`,
+			icon = shape.icon,
+			active = props.shape == shape.id,
+			size = 22,
+			LayoutOrder = index,
+			onActivated = function()
+				local onShape = props.onShape
+				onShape(shape.id)
+			end,
+			onHint = props.report,
+			hint = { label = shape.label },
+		})
+	end
+	return UI.Frame({
+		key = "shapes",
+		Name = "SwatchShapes",
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -6, 1, -6),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 26),
+		BackgroundColor = Color.new(0, 0, 0),
+		BackgroundTransparency = 0.45,
+		CornerRadius = t.radius.tight,
+		children = { cells },
+	})
+end)
+
+local function clockText(value: number, span: number): string
+	if span < 10 then
+		return string.format("%.1fs", value)
+	end
+	return AssetLibrary.durationText(value)
+end
+
+local PlayButton = Astrux.view<<PlayProps>>("AssetDetailsStage.PlayButton", function(props)
+	local playing: boolean = props.playing == true
+	return UI.Pressable({
+		key = props.key,
+		Name = "AssetPlay",
+		LayoutOrder = props.order,
+		Size = UDim2.fromOffset(28, 28),
+		CornerRadius = t.radius.pill,
+		onActivated = props.run,
+		paint = function(state)
+			return {
+				BackgroundColor = if state.pressed
+					then t.color.actionPressed
+					elseif UI.hot(state) then t.color.actionHover
+					else t.color.action,
+				BackgroundTransparency = 0,
+			}
+		end,
+		deps = { playing },
+		children = {
+			UI.shadow({ key = "lift", blur = 10, opacity = 0.4, cast = Vector2.new(0, 2) }),
+			UI.Icon({
+				key = "glyph",
+				Name = "PlayGlyph",
+				name = if playing then "stop" else "play",
+				color = t.color.actionInk,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.new(0.5, if playing then 0 else 1, 0.5, 0),
+				Size = UDim2.fromOffset(13, 13),
+			}),
+		},
+	})
+end)
+
+local Stage = Astrux.view<<Props>>("AssetDetailsStage.Stage", function(props)
+	local item: Item? = props.item
+	local width: number = props.width
+	local height: number = props.height
+	local compact = height < 120
+	if not item or item.kind == "Folder" then
+		local path: string = if item then item.path else (props.folder or "")
+		local look = if path == ""
+			then { icon = "assets", color = t.color.accentText, soft = AssetLooks.soft(t.color.accentText) }
+			else AssetCatalog.look(props.held, path)
+		return stageWell(height, look.soft, {
+			AssetTile.FolderArt({
+				key = "art",
+				Name = "DetailsFolder",
+				look = look,
+				box = math.min(width, height),
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromScale(1, 1),
+			}),
+		})
+	end
+	if item.kind == "Scene" then
+		local picked = item.scene
+		local tint = AssetPreview.sceneTint(item)
+		local picture = picked.picture
+		if picture then
+			return stageWell(height, t.color.well, {
+				Astrux.h("ImageLabel", {
+					key = "picture",
+					Name = "DetailsPicture",
+					Size = UDim2.fromScale(1, 1),
+					BackgroundTransparency = 1,
+					Image = picture,
+					ScaleType = Enum.ScaleType.Crop,
+					CatchesPointer = false,
+				}),
+			})
+		end
+		local shot = if AssetPreview.drawn(picked) then props.reads.preview(picked, props.revision) else nil
+		if shot and #shot.objects > 0 then
+			return stageWell(height, t.color.well, {
+				light(nil, nil, 0.1),
+				AssetPreview.Scene({
+					key = "scene",
+					Name = "DetailsPreview",
+					shot = shot,
+					orbit = true,
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(width - 2, height - 2),
+				}),
+				if shot.total > #shot.objects
+					then overlay(
+						"partial",
+						tr("assets.messages.showing_shown_total_objects", { shown = #shot.objects, total = shot.total }),
+						Vector2.new(0, 1),
+						UDim2.new(0, 6, 1, -6)
+					)
+					else nil,
+			})
+		end
+		return stageWell(height, AssetLooks.soft(tint), {
+			light(tint),
+			UI.Icon({
+				key = "glyph",
+				Name = "StageGlyph",
+				name = AssetPreview.sceneGlyph(item),
+				color = tint,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(44, 44),
+			}),
+		})
+	end
+	local picked = item.asset
+	if picked.problem then
+		return stageWell(height, t.color.warningSoft, {
+			UI.Icon({
+				key = "glyph",
+				Name = "StageGlyph",
+				name = "warning",
+				color = t.color.warning,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(32, 32),
+			}),
+		})
+	end
+	local kind = AssetLooks.kind(picked.kind)
+	if picked.kind == "image" then
+		return stageWell(height, t.color.well, {
+			light(nil, nil, 0.06),
+			AssetPreview.Picture({
+				key = "picture",
+				Name = "DetailsPicture",
+				item = picked,
+				box = width - 20,
+				height = height - 20,
+				enlarge = true,
+				bare = true,
+				Position = UDim2.fromScale(0.5, 0.5),
+			}),
+			if picked.width and picked.height and not compact
+				then overlay("size", `{picked.width} × {picked.height}`, Vector2.new(0, 1), UDim2.new(0, 6, 1, -6))
+				else nil,
+		})
+	elseif picked.kind == "video" then
+		return stageWell(height, t.color.well, {
+			AssetPreview.Still({
+				key = "still",
+				Name = "DetailsStill",
+				item = picked,
+				box = width - 20,
+				height = height - 20,
+				Position = UDim2.fromScale(0.5, 0.5),
+			}),
+			if picked.width and picked.height and not compact
+				then overlay("size", `{picked.width} × {picked.height}`, Vector2.new(0, 1), UDim2.new(0, 6, 1, -6))
+				else nil,
+		})
+	elseif picked.kind == "material" then
+		return stageWell(height, AssetLooks.soft(kind.color), {
+			light(kind.color, nil, 0.16),
+			AssetPreview.Swatch({
+				key = "swatch",
+				Name = "DetailsSwatch",
+				item = picked,
+				shape = props.shape,
+				orbit = true,
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(width - 2, height - 2),
+			}),
+			if not compact
+				then ShapeSwitch({
+					key = "shapes",
+					shape = props.shape,
+					onShape = props.onShape,
+					report = props.report,
+				})
+				else nil,
+			if picked.base and not compact
+				then overlay("base", picked.base, Vector2.new(0, 1), UDim2.new(0, 6, 1, -10))
+				else nil,
+		})
+	end
+	if picked.kind ~= "audio" then
+		return stageWell(height, AssetLooks.soft(kind.color), {
+			light(kind.color, Vector2.new(0.5, 0.4), 0.14),
+			UI.Icon({
+				key = "glyph",
+				Name = "DetailsGlyph",
+				name = kind.icon,
+				color = kind.color,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(48, 48),
+			}),
+		})
+	end
+	local seconds: number = picked.seconds or 0
+	local audition = props.audition
+	local playing = audition ~= nil and audition.path == picked.path
+	local elapsed = if audition and playing then math.clamp(os.clock() - audition.started, 0, math.max(seconds, 0)) else 0
+	local played = if playing and seconds > 0 then elapsed / seconds else nil
+	local transport = if compact then 0 else 40
+	return stageWell(height, AssetLooks.soft(kind.color), {
+		light(kind.color, Vector2.new(0.5, 0.4), 0.12),
+		AssetPreview.Waveform({
+			key = "wave",
+			sample = props.reads.waveform,
+			Name = "DetailsWaveform",
+			path = picked.path,
+			revision = props.assetsRevision,
+			bars = math.clamp(math.floor((width - 28) / 5), 16, 72),
+			width = width - 28,
+			height = math.max(20, height - transport - 28),
+			played = played,
+			dim = playing,
+			tint = kind.color,
+			Position = UDim2.new(0.5, 0, 0, (height - transport) / 2),
+		}),
+		UI.Frame({
+			key = "transport",
+			Name = "AudioTransport",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.new(0, 8, 1, -8),
+			Size = UDim2.new(1, -16, 0, 28),
+			children = {
+				UI.stack({ gap = 8, align = "center" }),
+				PlayButton({
+					key = "play",
+					playing = playing,
+					order = 1,
+					run = function()
+						local onPlay = props.onPlay
+						onPlay(item)
+					end,
+				}),
+				if not compact
+					then UI.Text({
+						key = "time",
+						Name = "AudioTime",
+						Text = `{clockText(elapsed, seconds)} / {clockText(seconds, seconds)}`,
+						TextSize = t.type.caption,
+						FontWeight = t.font.medium,
+						TextColor = if playing then t.color.text else t.color.textMuted,
+						LayoutOrder = 2,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					})
+					else nil,
+			},
+		}),
+	})
+end)
+
+return table.freeze({ Stage = Stage, clock = clock })

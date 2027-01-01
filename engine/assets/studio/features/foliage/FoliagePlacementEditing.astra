@@ -1,0 +1,181 @@
+--!strict
+
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local FoliageHost = require("@studio-internal/host/generated/FoliageHost")
+local MenuList = require("@studio-internal/ui/MenuList")
+local Runtime = require("@asterune/runtime")
+local Types = require("./FoliageTypes")
+
+local FoliagePlacementEditing = {}
+
+export type Placing = {
+	read onPicked: (Types.Pick?) -> (),
+	read clearPick: () -> (),
+	read editPlacement: (op: string, value: number, phase: string?) -> (),
+	read commitPlacement: () -> (),
+	read deletePicked: () -> boolean,
+	read openPlacementTypes: (anchor: Instance?) -> (),
+	read framePicked: () -> (),
+	read refreshPlacement: () -> (),
+	read tick: () -> (),
+}
+
+local SETTLE = 0.4
+
+local function failure<T>(reply: Runtime.Result<T, FoliageHost.Failure>): FoliageHost.Failure?
+	return if reply.ok then nil else reply.error
+end
+
+function FoliagePlacementEditing.create(context: Types.Context, picker: { read cancelDraft: () -> () }): Placing
+	local shell, host, model = context.shell, context.host, context.model
+	local changedAt = 0
+
+	local function refreshPlacement()
+		local where = model.picked and model.picked.foliage
+		if not where then
+			model.placement = nil
+			return
+		end
+		local reply = host.placement(where.id, where.cell, where.row)
+		model.placement = if reply.ok then reply.value else nil
+	end
+
+	local function onPicked(entity: Types.Pick?)
+		context.selectInstance(entity)
+		refreshPlacement()
+		local where = entity and entity.foliage
+		if where then
+			picker.cancelDraft()
+			if where.kind ~= context.chosen() then
+				shell.setBrushKind(where.kind)
+			end
+			if model.info == nil then
+				context.refresh()
+			end
+			if not context.showing() then
+				context.show()
+			end
+		elseif entity then
+			shell.showEntities()
+		end
+		context.redraw()
+	end
+
+	local function forget()
+		model.picked = nil
+		model.placement = nil
+		DocumentView.markEntity(nil)
+		shell.setPicked(nil)
+	end
+
+	local function clearPick()
+		forget()
+		context.setFailure(failure(host.clearPick()))
+		context.redraw()
+	end
+
+	local function editPlacement(op: string, value: number, phase: string?)
+		local picked = model.picked
+		local where = picked and picked.foliage
+		local placement = model.placement
+		if not (picked and where and placement) then
+			return
+		end
+		if phase == "live" then
+			model.placement = Types.withPlacementValue(placement, op, value)
+			model.pendingPlacement = { op = op, value = value }
+			changedAt = context.now()
+			context.redraw()
+			return
+		end
+		local reply = host.editPlacement(where.id, where.cell, where.row, op, value)
+		local found = reply.ok and reply.value.found
+		context.setFailure(failure(reply))
+		model.pendingPlacement = nil
+		if op == "kind" and found then
+			shell.setBrushKind(value)
+		end
+		context.changed()
+		local now = DocumentView.inspectEntity(picked.index, picked.generation)
+		if now then
+			model.picked = now
+			DocumentView.markEntity(now.bounds)
+			shell.setPicked(now)
+		end
+		context.redraw()
+	end
+
+	local function commitPlacement()
+		local pending = model.pendingPlacement
+		if pending then
+			editPlacement(pending.op, pending.value, nil)
+		end
+	end
+
+	local function deletePicked(): boolean
+		local where = model.picked and model.picked.foliage
+		if not where then
+			return false
+		end
+		local reply = host.editPlacement(where.id, where.cell, where.row, "delete")
+		local found = reply.ok and reply.value.found
+		context.setFailure(failure(reply))
+		forget()
+		context.changed()
+		return found
+	end
+
+	local function openPlacementTypes(anchor: Instance?)
+		local entry = context.current()
+		local placement = model.placement
+		if not (entry and placement) then
+			return
+		end
+		local entries: { MenuList.Entry } = {}
+		for _, kind in entry.types or {} do
+			entries[#entries + 1] = {
+				id = `placement-type-{kind.index}`,
+				label = kind.name,
+				checked = kind.index == placement.kind,
+				run = function()
+					editPlacement("kind", kind.index, nil)
+				end,
+			}
+		end
+		shell.showMenu(entries, anchor)
+	end
+
+	local function framePicked()
+		local bounds = model.picked and model.picked.bounds
+		if not bounds then
+			return
+		end
+		local centre, size = bounds.centre, bounds.size
+		local reach = math.max(size[1], size[2], size[3]) * 0.75 + 1
+		DocumentView.terrainFrame(
+			{ centre[1] - reach, centre[2] - reach, centre[3] - reach },
+			{ centre[1] + reach, centre[2] + reach, centre[3] + reach }
+		)
+	end
+
+	return table.freeze({
+		onPicked = onPicked,
+		clearPick = clearPick,
+		editPlacement = editPlacement,
+		commitPlacement = commitPlacement,
+		deletePicked = deletePicked,
+		openPlacementTypes = openPlacementTypes,
+		framePicked = framePicked,
+		refreshPlacement = refreshPlacement,
+		tick = function()
+			if model.picked and shell.hasSelection() then
+				clearPick()
+			end
+			if model.pendingPlacement and context.now() - changedAt >= SETTLE then
+				commitPlacement()
+			end
+		end,
+	})
+end
+
+return table.freeze(FoliagePlacementEditing)

@@ -1,0 +1,497 @@
+--!strict
+
+local Search = require("@studio-internal/ui/Search")
+local ReferenceSearch = require("./ReferenceSearch")
+local Astrux = require("@asterune/astrux")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local tr = UI.tr
+
+local h = Astrux.h
+local t = UI.tokens
+
+local ReferencePicker = {}
+
+export type Instance_ = ReferenceSearch.Instance_
+export type Asset = ReferenceSearch.Asset
+export type Builtin = ReferenceSearch.Builtin
+export type Choice = ReferenceSearch.Choice
+
+export type Target = { read id: number?, read class: string?, read source: string?, read kind: string? }
+export type Look = { read icon: string, read color: Color, read picture: boolean? }
+export type Content = {
+	read candidates: ReferenceSearch.Candidates?,
+	read clearable: boolean?,
+	read create: { read label: string, read icon: string? }?,
+	read builtinsTitle: string?,
+}
+export type Props = Content & {
+	read kind: string?,
+	read title: string?,
+	read takes: string?,
+	read current: Target?,
+	read value: unknown,
+	read onPick: (Choice) -> (),
+	read onTry: ((Choice?) -> ())?,
+	read onDismiss: (() -> ())?,
+}
+
+
+local hovered: string? = nil
+
+local WIDTH = 340
+local HEIGHT = 420
+local ROW = 30
+local CAPTION = 26
+local LIMIT = 120
+
+local BUILTIN_LOOKS: { [string]: { icon: string, color: Color, picture: boolean } } = {
+	image = { icon = "gallery", color = Color.fromHex("#6FA8FF"), picture = true },
+	normalMap = { icon = "gallery", color = Color.fromHex("#8F9BFF"), picture = true },
+	surfaceMap = { icon = "gallery", color = Color.fromHex("#9AA3B5"), picture = true },
+	particle = { icon = "sparkle", color = Color.fromHex("#F2C14E"), picture = true },
+	cookie = { icon = "light", color = Color.fromHex("#F2C14E"), picture = true },
+	lightProfile = { icon = "spot-light", color = Color.fromHex("#F4A259"), picture = false },
+	colorGrade = { icon = "palette", color = Color.fromHex("#A48BFF"), picture = false },
+	volumeTexture = { icon = "class/cloud-fog", color = Color.fromHex("#9DACC1"), picture = false },
+}
+
+
+function ReferencePicker.looks(kind: string, target: Target?): { icon: string, color: Color, picture: boolean }
+	if kind == "ref" then
+		local class = if target then target.class else nil
+		return {
+			icon = if class then InsertCatalog.glyph(class) else "link",
+			color = (if class then InsertCatalog.tint(class) else nil) or t.color.textMuted,
+			picture = false,
+		}
+	end
+	if target and target.source == "builtin" then
+		return BUILTIN_LOOKS[target.kind or ""] or { icon = "gallery", color = t.color.textMuted, picture = false }
+	end
+	local kind = if target then target.kind else nil
+	local look = AssetLooks.kind(kind)
+	return { icon = look.icon, color = look.color, picture = AssetLooks.pictured(kind) }
+end
+
+function ReferencePicker.glyph(key: string, look: Look, contentId: string?, order: number?): Astrux.Element
+	local size = UI.metrics.row - 6
+	if look.picture and contentId and contentId ~= "" then
+		return UI.Frame({
+			key = key,
+			Name = "ReferenceThumb",
+			LayoutOrder = order,
+			Size = UDim2.fromOffset(size, size),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			CornerRadius = 3,
+			CatchesPointer = false,
+			children = {
+				h("ImageLabel", {
+					key = "picture",
+					Size = UDim2.fromScale(1, 1),
+					BackgroundTransparency = 1,
+					Image = contentId,
+					ScaleType = Enum.ScaleType.Crop,
+					CornerRadius = 3,
+				}),
+			},
+		})
+	end
+	return UI.Frame({
+		key = key,
+		Name = "ReferenceGlyph",
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(size, size),
+		CatchesPointer = false,
+		children = {
+			UI.Icon({
+				key = "icon",
+				name = look.icon,
+				color = look.color,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			}),
+		},
+	})
+end
+
+local function headHeight(): number
+	return t.space.md + 18 + t.space.xs + 16 + t.space.sm + UI.metrics.search.height + t.space.sm
+end
+
+function ReferencePicker.size(props: Content?): Vector2
+	if not props then
+		return Vector2.new(WIDTH, HEIGHT)
+	end
+	local candidates: ReferenceSearch.Candidates = props.candidates or {}
+	local rows = (if props.clearable then 1 else 0) + (if props.create then 1 else 0)
+	local sections = 0
+	for _, list in { candidates.instances, candidates.assets, candidates.builtins } do
+		if list and #list > 0 then
+			sections += 1
+			rows += math.min(#list, LIMIT)
+		end
+	end
+	local body = rows * ROW + sections * CAPTION + t.space.sm
+	if rows == 0 then
+		body = ROW * 3
+	end
+	return Vector2.new(WIDTH, math.clamp(headHeight() + body, 200, HEIGHT))
+end
+
+local function caption(key: string, text: string, count: number?): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = "PickerSection",
+		Size = UDim2.new(1, 0, 0, CAPTION),
+		children = {
+			UI.stack({ gap = t.space.xs, align = "end" }),
+			UI.inset({ x = t.space.sm, bottom = 4 }),
+			UI.Label({
+				key = "title",
+				Text = text,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 0, 14),
+			}),
+			if count
+				then UI.Text({
+					key = "count",
+					Text = UI.I18n.number(count),
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 0, 14),
+				})
+				else nil,
+		},
+	})
+end
+
+local function row(
+	key: string,
+	name: string,
+	label: string,
+	detail: string?,
+	glyph: Astrux.Element,
+	chosen: boolean,
+	onActivated: () -> (),
+	muted: boolean?,
+	hover: ((boolean) -> ())?
+): Astrux.Element
+	return UI.Pressable({
+		key = key,
+		Name = name,
+		Size = UDim2.new(1, 0, 0, ROW),
+		CornerRadius = t.radius.tight,
+		onActivated = onActivated,
+		onHover = if hover then function() hover(true) end else nil,
+		onHoverEnd = if hover then function() hover(false) end else nil,
+		paint = function(state)
+			return UI.fill(state, if chosen then "selected" else "plain")
+		end,
+		deps = { chosen },
+		children = {
+			UI.stack({ gap = t.space.sm, align = "center" }),
+			UI.inset({ x = t.space.sm }),
+			glyph,
+			UI.Text({
+				key = "label",
+				Name = "PickLabel",
+				LayoutOrder = 2,
+				Text = label,
+				TextSize = t.type.body,
+				FontWeight = if chosen then t.font.medium else t.font.regular,
+				TextColor = if muted then t.color.textMuted else t.color.text,
+				AutomaticSize = if detail and detail ~= "" then Enum.AutomaticSize.X else nil,
+				Grow = if detail and detail ~= "" then nil else 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				children = {
+					if detail and detail ~= "" then UI.limit({ key = "limit", maxWidth = 170 }) else nil,
+				},
+			}),
+			if detail and detail ~= ""
+				then UI.Text({
+					key = "detail",
+					Name = "PickDetail",
+					LayoutOrder = 3,
+					Text = detail,
+					TextSize = t.type.caption,
+					TextColor = t.color.textSubtle,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				})
+				else nil,
+			if chosen
+				then UI.Icon({
+					key = "check",
+					name = "check",
+					color = t.color.accent,
+					LayoutOrder = 4,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				})
+				else nil,
+		},
+	})
+end
+
+local function parentOf(path: string): string
+	return string.match(path, "^(.*)%.[^%.]+$") or ""
+end
+
+local render = Astrux.component<<Props>>("ReferencePicker.render", function(self)
+	local queryState = self.state("")
+
+	return function(props)
+		local kind: string = props.kind or "ref"
+		local query = queryState.get()
+		local parsed = Search.parse(query)
+		local current = props.current
+		local candidates: ReferenceSearch.Candidates = props.candidates or {}
+		local onPick: (Choice) -> () = props.onPick
+		local onTry = props.onTry
+		local function trying(key: string, choice: Choice): ((boolean) -> ())?
+			if not onTry then return nil end
+			return function(entering: boolean)
+				if entering then
+					hovered = key
+					onTry(choice)
+				elseif hovered == key then
+					hovered = nil
+					onTry(nil)
+				end
+			end
+		end
+
+		local list: { Astrux.Element? } = { UI.stack({ flow = "column", gap = 0 }) }
+		local height = 0
+		local function add(element: Astrux.Element, tall: number)
+			list[#list + 1] = element
+			height += tall
+		end
+
+		if parsed.empty then
+			if props.clearable then
+				add(
+					row(
+						"none",
+						"Pick_None",
+						tr("properties.references.none"),
+						nil,
+						ReferencePicker.glyph("glyph", { icon = "close", color = t.color.textSubtle }, nil, 1),
+						current == nil,
+						function()
+							onPick({ kind = "none" })
+						end,
+						true
+					),
+					ROW
+				)
+			end
+			local create = props.create
+			if create then
+				add(
+					row(
+						"create",
+						"Pick_Create",
+						create.label,
+						nil,
+						ReferencePicker.glyph("glyph", { icon = create.icon or "plus", color = t.color.accent }, nil, 1),
+						false,
+						function()
+							onPick({ kind = "create" })
+						end
+					),
+					ROW
+				)
+			end
+		end
+
+		local shown = 0
+		local hidden = 0
+		local function section<T>(id: string, title: string, items: { T }, draw: (T, number) -> Astrux.Element)
+			local count = #items
+			if count == 0 then
+				return
+			end
+			add(caption(`section-{id}`, title, count), CAPTION)
+			for index, item in items do
+				if shown >= LIMIT then
+					hidden += count - index + 1
+					break
+				end
+				shown += 1
+				add(draw(item, index), ROW)
+			end
+		end
+
+		if kind == "ref" then
+			local instances = ReferenceSearch.instances(candidates, parsed)
+			section("place", tr("properties.references.in_place"), instances, function(item: Instance_, index: number)
+				local look = ReferencePicker.looks("ref", item)
+				return row(
+					`instance-{index}`,
+					`Pick_{item.name}`,
+					item.name,
+					parentOf(item.path),
+					ReferencePicker.glyph("glyph", look, nil, 1),
+					current ~= nil and current.id == item.id,
+					function()
+						onPick({ kind = "instance", id = item.id })
+					end,
+					nil,
+					trying(`instance-{item.id}`, { kind = "instance", id = item.id })
+				)
+			end)
+		else
+			local value = props.value
+			local assets = ReferenceSearch.assets(candidates, parsed)
+			local builtins = ReferenceSearch.builtins(candidates, parsed)
+			section("assets", tr("properties.references.project_assets"), assets, function(item: Asset, index: number)
+				local look = ReferencePicker.looks("content", { source = "project", kind = item.kind })
+				return row(
+					`asset-{index}`,
+					`Pick_{item.name}`,
+					item.name,
+					item.folder,
+					ReferencePicker.glyph("glyph", look, item.contentId, 1),
+					value == item.contentId,
+					function()
+						onPick({ kind = "content", contentId = item.contentId })
+					end,
+					nil,
+					trying(`content-{item.contentId}`, { kind = "content", contentId = item.contentId })
+				)
+			end)
+			section("builtin", props.builtinsTitle or tr("properties.references.built_in"), builtins, function(item: Builtin, index: number)
+				local look = ReferencePicker.looks("content", { source = "builtin", kind = item.kind })
+				return row(
+					`builtin-{index}`,
+					`Pick_{item.name}`,
+					item.name,
+					nil,
+					ReferencePicker.glyph("glyph", look, item.id, 1),
+					value == item.id,
+					function()
+						onPick({ kind = "content", contentId = item.id })
+					end,
+					nil,
+					trying(`content-{item.id}`, { kind = "content", contentId = item.id })
+				)
+			end)
+		end
+
+		if shown == 0 and not parsed.empty then
+			local empty = {
+				icon = "search",
+				badge = "close",
+				title = tr("properties.references.no_matches"),
+			}
+			local tall = UI.measureEmpty(empty, WIDTH - 24, "compact") + t.space.lg
+			local element: EmptyState.Props = {
+				key = "empty", Name = "PickerEmpty", density = "compact", Size = UDim2.new(1, 0, 0, tall),
+				icon = empty.icon, badge = empty.badge, title = empty.title,
+			}
+			add(UI.emptyState(element), tall)
+		elseif hidden > 0 then
+			add(
+				UI.Text({
+					key = "more",
+					Name = "PickerMore",
+					Text = tr("properties.references.more", { count = hidden }),
+					TextSize = t.type.caption,
+					TextColor = t.color.textSubtle,
+					Size = UDim2.new(1, 0, 0, ROW),
+					TextXAlignment = Enum.TextXAlignment.Center,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				ROW
+			)
+		end
+
+		local top = headHeight()
+		return UI.Panel({
+			Name = "ReferencePicker",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surfaceRaised,
+			CornerRadius = t.radius.panel,
+			elevation = "raised",
+			children = {
+				UI.Frame({
+					key = "head",
+					Name = "PickerHead",
+					Size = UDim2.new(1, 0, 0, top),
+					children = {
+						UI.stack({ flow = "column", gap = t.space.xs, align = "stretch" }),
+						UI.inset({ x = t.space.md, top = t.space.md }),
+						UI.Text({
+							key = "title",
+							Name = "PickerTitle",
+							Text = props.title or "",
+							TextSize = t.type.body,
+							FontWeight = t.font.semibold,
+							TextColor = t.color.text,
+							Size = UDim2.new(1, 0, 0, 18),
+							TextTruncate = Enum.TextTruncate.AtEnd,
+						}),
+						UI.Text({
+							key = "takes",
+							Name = "PickerTakes",
+							Text = props.takes or "",
+							TextSize = t.type.caption,
+							TextColor = t.color.textSubtle,
+							Size = UDim2.new(1, 0, 0, 16),
+							TextTruncate = Enum.TextTruncate.AtEnd,
+						}),
+						UI.SearchField({
+							key = "search",
+							Name = "ReferenceSearchField",
+							boxName = "ReferenceSearch",
+							value = "",
+							placeholder = tr("properties.references.search"),
+							autoFocus = true,
+							count = if parsed.empty then nil else shown + hidden,
+							Size = UDim2.new(1, 0, 0, UI.metrics.search.height),
+							onChange = queryState.set,
+							onSubmit = function(text: string)
+								queryState.set(text)
+								local first = ReferenceSearch.first(kind, candidates, text)
+								if first then
+									onPick(first)
+								end
+							end,
+						}),
+					},
+				}),
+				UI.ScrollArea({
+					key = "list",
+					Name = "ReferenceList",
+					Position = UDim2.fromOffset(0, top),
+					Size = UDim2.new(1, 0, 1, -top),
+					CanvasSize = UDim2.new(1, 0, 0, height + t.space.sm),
+					children = {
+						UI.Frame({
+							key = "rows",
+							Name = "ReferenceRows",
+							Size = UDim2.new(1, 0, 0, height),
+							children = { list },
+						}),
+						UI.inset({ key = "pad", x = t.space.xs }),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+ReferencePicker.ReferencePicker = render
+
+return table.freeze(ReferencePicker)

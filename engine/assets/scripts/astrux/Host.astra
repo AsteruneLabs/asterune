@@ -1,0 +1,377 @@
+--!strict
+
+
+local Runtime = require("@asterune/runtime")
+local Elements = require("./Element")
+local Symbols = require("./Symbols")
+
+type Attachment = Elements.Attachment
+type Fiber = Elements.Fiber
+type HostNode = Elements.HostNode
+type Props = Elements.Props
+
+local Host = {}
+
+local componentKinds: { [string]: Component? } = {}
+local descriptors: { Component } = {
+	Layout,
+	Padding,
+	Scale,
+	SizeLimit,
+	TextSizeLimit,
+	AspectRatio,
+	Corner,
+	Stroke,
+	Outline,
+	Gradient,
+	Shadow,
+	InnerShadow,
+	Backdrop,
+	Effect,
+}
+for _, descriptor in descriptors do
+	componentKinds[tostring(descriptor)] = descriptor
+end
+
+local kindNames: { [Component]: string } = setmetatable({}, { __mode = "k" })
+local function nameOf(kind: Component): string
+	local name = kindNames[kind]
+	if not name then
+		name = tostring(kind)
+		kindNames[kind] = name
+	end
+	return name
+end
+
+local claims: { [Instance]: { [string]: Fiber? }? } = {}
+local passes: { [Instance]: number? } = {}
+local drawn = 0
+setmetatable(claims, { __mode = "k" })
+setmetatable(passes, { __mode = "k" })
+
+local DEFAULT_PROPERTIES: { [string]: unknown } = {
+	Active = false,
+	AutoButtonColor = true,
+	BackgroundTransparency = 0,
+	BorderSizePixel = 1,
+	ClipsDescendants = false,
+	Text = "",
+	Visible = true,
+}
+
+function Host.beginChildren(owner: Instance)
+	drawn += 1
+	passes[owner] = drawn
+end
+
+function Host.componentKind(elementType: Elements.PrimitiveType): Component?
+	if typeof(elementType) == "Component" then
+		return elementType
+	elseif type(elementType) == "string" then
+		return componentKinds[elementType]
+	end
+	return nil
+end
+
+local function isProperty(key: string): boolean
+	return key ~= "children" and key ~= "key"
+end
+
+local function isField(key: string): boolean
+	return isProperty(key) and key ~= "Name"
+end
+
+local function setRef(ref: unknown, value: unknown)
+	if type(ref) == "function" then
+		ref(value)
+	elseif type(ref) == "table" then
+		ref.current = value
+	end
+end
+
+local function clearRef(ref: unknown)
+	if ref ~= nil then
+		local ok, problem: unknown = pcall(setRef, ref, nil)
+		if not ok then
+			warn(`Astrux ref cleanup failed: {problem}`)
+		end
+	end
+end
+
+local function updateRef(previous: Props, nextProps: Props, value: unknown)
+	local oldRef = previous[Symbols.Ref]
+	local nextRef = nextProps[Symbols.Ref]
+	if oldRef ~= nextRef then
+		setRef(oldRef, nil)
+		setRef(nextRef, value)
+	end
+end
+
+local WAS_NIL = table.freeze({})
+
+local function restoreProperty(node: HostNode, key: string)
+	local captured = node.defaults[key]
+	if captured ~= nil then
+		node.instance[key] = if captured == WAS_NIL then nil else captured
+	else
+		local fallback = DEFAULT_PROPERTIES[key]
+		if fallback ~= nil then
+			node.instance[key] = fallback
+		end
+	end
+end
+
+local function readProperty(instance: Instance, key: string): unknown
+	return instance[key]
+end
+
+local function writeProperty(instance: Instance, key: string, value: unknown)
+	instance[key] = value
+end
+
+local function writeField(handle: ComponentHandle, field: string, value: unknown)
+	handle[field] = value
+end
+
+local function setProperty(node: HostNode, key: string, value: unknown)
+	local instance = node.instance
+	if node.defaults[key] == nil then
+		local ok, initial = pcall(readProperty, instance, key)
+		if ok then
+			node.defaults[key] = if initial == nil then WAS_NIL else initial
+		end
+	end
+	local ok, problem: unknown = pcall(writeProperty, instance, key, value)
+	if not ok then
+		error(`Astrux could not set {instance.ClassName}.{key}: {problem}`, 0)
+	end
+end
+
+local function updateComponentProp(instance: Instance, kind: Component, previous: unknown, fields: Props)
+	local handle = instance:GetComponent(kind)
+	if handle and type(previous) == "table" then
+		for field in previous do
+			if fields[field] == nil then
+				instance:RemoveComponent(kind)
+				handle = nil
+				break
+			end
+		end
+	end
+
+	if handle then
+		for field, value in fields do
+			assert(type(field) == "string", "Astrux component fields must have string names")
+			local current: unknown = handle[field]
+			if current ~= value then
+				handle[field] = value
+			end
+		end
+	else
+		local values: { [string]: unknown } = {}
+		for field, value in fields do
+			assert(type(field) == "string", "Astrux component fields must have string names")
+			values[field] = value
+		end
+		instance:AddComponent(kind, values)
+	end
+end
+
+local function eventScope(node: HostNode): Runtime.Scope
+	local current = node.events
+	if current then
+		return current
+	end
+	local scope = Runtime.Scope.new("Astrux host events")
+	node.events = scope
+	return scope
+end
+
+local function applyProps(node: HostNode, nextProps: Props)
+	local instance = node.instance
+	local previous = node.props
+	if previous == nextProps then
+		return
+	end
+	node.props = nextProps
+
+	for key in previous do
+		if nextProps[key] ~= nil then
+			continue
+		end
+		if type(key) == "string" and isProperty(key) then
+			restoreProperty(node, key)
+		elseif typeof(key) == "Component" and instance:HasComponent(key) then
+			instance:RemoveComponent(key)
+		end
+		if node.keyHandler and type(key) == "table" and key.__astruxKind == "Event" and key.name == "KeyDown" then
+			node.keyHandler = nil
+			if instance:IsA("GuiObject") then
+				instance.OnKey = nil
+			end
+		end
+		local connection = node.connections[key]
+		if connection then
+			node.connections[key] = nil
+			connection:Disconnect()
+			local events = node.events
+			if events then
+				events:remove(connection)
+			end
+		end
+	end
+
+	for key, value in nextProps do
+		if previous[key] == value then
+			continue
+		elseif type(key) == "string" then
+			if isProperty(key) then
+				setProperty(node, key, value)
+			end
+		elseif typeof(key) == "Component" then
+			if type(value) == "table" then
+				updateComponentProp(instance, key, previous[key], value)
+			end
+		elseif type(key) == "table" and node.connections[key] == nil then
+			local name = key.name
+			if type(name) == "string" and key.__astruxKind == "Change" then
+				node.connections[key] = eventScope(node):connect(instance:GetPropertyChangedSignal(name), function()
+					local observer = node.props[key]
+					if type(observer) == "function" then
+						observer(instance)
+					end
+				end)
+			elseif name == "KeyDown" and key.__astruxKind == "Event" then
+				assert(instance:IsA("GuiObject"), `Astrux: {instance.ClassName} hears no keys`)
+				instance.OnKey = function(keyCode: Enum.KeyCode, modifiers: { Ctrl: boolean, Shift: boolean, Alt: boolean }): boolean
+					local handler = node.props[key]
+					return type(handler) == "function" and handler(keyCode, modifiers) == true
+				end
+				node.keyHandler = true
+			elseif type(name) == "string" and key.__astruxKind == "Event" then
+				local signal: unknown = instance[name]
+				assert(typeof(signal) == "AstScriptSignal", `Astrux: {instance.ClassName}.{name} is not an event`)
+				node.connections[key] = eventScope(node):connect(signal, function(...: unknown)
+					local handler = node.props[key]
+					if type(handler) == "function" then
+						handler(...)
+					end
+				end)
+			end
+		end
+	end
+
+	updateRef(previous, nextProps, instance)
+end
+
+function Host.drawInstance(fiber: Fiber, class: string, props: Props): Instance
+	local node = fiber.node
+	if not node then
+		local instance = Instance.new(class)
+		node = { instance = instance, connections = {}, defaults = {}, props = {} }
+		fiber.node = node
+		local name = props.Name
+		instance.Name = if type(name) == "string" then name else tostring(fiber.key)
+		instance.Parent = fiber.host
+	end
+	applyProps(node, props)
+	return node.instance
+end
+
+local function claim(owner: Instance, kind: Component, fiber: Fiber): boolean
+	local held: { [string]: Fiber? } = claims[owner] or {}
+	claims[owner] = held
+	local name = nameOf(kind)
+	local other = held[name]
+	held[name] = fiber
+	if other and other ~= fiber and not other.dead then
+		local attachment = other.attachment
+		if attachment then
+			local pass = passes[owner]
+			if pass and attachment.pass == pass then
+				held[name] = other
+				error(`Astrux: {owner:GetFullName()} is given two {name} components; an element has one of each`, 0)
+			end
+			other.attachment = nil
+			setRef(attachment.props[Symbols.Ref], nil)
+			return true
+		end
+	end
+	return false
+end
+
+local function droppedField(previous: Props, nextProps: Props): boolean
+	for field in previous do
+		if type(field) == "string" and isField(field) and nextProps[field] == nil then
+			return true
+		end
+	end
+	return false
+end
+
+function Host.drawComponent(fiber: Fiber, kind: Component, props: Props)
+	local owner = fiber.host
+	local before = fiber.attachment
+	local previous: Props = if before then before.props else {}
+	local reset = claim(owner, kind, fiber) or droppedField(previous, props)
+	if reset and owner:HasComponent(kind) then
+		owner:RemoveComponent(kind)
+	end
+	local current = if before and not reset then before.handle else owner:GetComponent(kind)
+	local handle = current or owner:AddComponent(kind)
+	fiber.attachment = { kind = kind, handle = handle, pass = passes[owner], props = props }
+
+	for field, value in props do
+		if type(field) == "string" and isField(field) and (reset or not current or previous[field] ~= value) then
+			local ok, problem: unknown = pcall(writeField, handle, field, value)
+			if not ok then
+				error(`Astrux could not set {kind}.{field}: {problem}`, 0)
+			end
+		end
+	end
+
+	if previous[Symbols.Ref] ~= props[Symbols.Ref] then
+		setRef(previous[Symbols.Ref], nil)
+	end
+	setRef(props[Symbols.Ref], handle)
+end
+
+local function removeAttachment(owner: Instance, attachment: Attachment, fiber: Fiber)
+	local kind = attachment.kind
+	local held = claims[owner]
+	local name = nameOf(kind)
+	if held and held[name] == fiber then
+		held[name] = nil
+	end
+	pcall(function()
+		if owner:HasComponent(kind) then
+			owner:RemoveComponent(kind)
+		end
+	end)
+	clearRef(attachment.props[Symbols.Ref])
+end
+
+function Host.unmount(fiber: Fiber)
+	local attachment = fiber.attachment
+	if attachment then
+		fiber.attachment = nil
+		removeAttachment(fiber.host, attachment, fiber)
+	end
+	local node = fiber.node
+	if node then
+		fiber.node = nil
+		local events = node.events
+		if events then
+			events:close()
+		end
+		clearRef(node.props[Symbols.Ref])
+		local ok, problem: unknown = pcall(function()
+			node.instance:Destroy()
+		end)
+		if not ok and not string.find(tostring(problem), "Instance is destroyed", 1, true) then
+			warn(`Astrux instance cleanup failed: {problem}`)
+		end
+	end
+end
+
+return table.freeze(Host)

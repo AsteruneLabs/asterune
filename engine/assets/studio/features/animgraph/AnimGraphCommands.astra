@@ -1,0 +1,313 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraphState = require("./AnimGraphState")
+local AnimGraphError = require("./AnimGraphError")
+local GraphLooks = require("./GraphLooks")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local AnimGraphMenus = require("./AnimGraphMenus")
+local AnimGraphTargets = require("./AnimGraphTargets")
+local AnimGraphEdits = require("./AnimGraphEdits")
+local AnimGraphNavigation = require("./AnimGraphNavigation")
+local AnimGraphPreview = require("./AnimGraphPreview")
+local AnimGraphSession = require("./AnimGraphSession")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local ScopedPaint = require("@studio-internal/ui/ScopedPaint")
+
+local Result = Runtime.Result
+
+local AnimGraphCommands = {}
+
+type Held = { read ctrl: boolean, read shift: boolean, read alt: boolean }
+export type KeyEvent = { read key: string?, read consumed: boolean?, read ctrl: boolean?, read alt: boolean? }
+
+export type Panel = AnimGraphEdits.Edits & AnimGraphNavigation.Navigation & {
+	read state: AnimGraphState.Reader,
+	read rail: Invalidate.Region,
+	read paint: ScopedPaint.Reader<AnimGraphHost.Debug?>,
+	read held: () -> Held,
+	read model: () -> AnimGraphHost.Model,
+	read view: () -> AnimGraphState.View,
+	read showing: () -> boolean,
+	read showClips: () -> (),
+	read editClip: (name: string?, stateName: string?) -> (),
+	read selectInstance: (id: number?) -> (),
+	read notice: (AnimGraphError.Error?) -> (),
+	read openGraph: (id: number?) -> (),
+	read create: (template: string) -> (),
+	read previewing: () -> boolean,
+	read startPreview: (rig: number?) -> (),
+	read stopPreview: () -> (),
+	read togglePreview: () -> (),
+	read previewAction: (request: AnimGraphHost.PreviewAction) -> (),
+	read crossFade: (stateName: string) -> (),
+	read playPause: () -> (),
+	read debug: () -> AnimGraphHost.Debug?,
+	read openMenu: (menu: AnimGraphMenus.Menu, anchor: Instance?, at: Vector2?) -> (),
+	read setHovered: (hovered: boolean) -> (),
+}
+
+export type Bindings = { read panel: Panel, read onKey: (KeyEvent) -> boolean }
+
+function AnimGraphCommands.register(scope: Runtime.Scope, registry: Commands.Registry,
+	slice: AnimGraphState.Slice, shell: AnimGraphSession.Shell, session: AnimGraphSession.Session,
+	navigation: AnimGraphNavigation.Navigation, preview: AnimGraphPreview.Preview,
+	edits: AnimGraphEdits.Edits, rail: Invalidate.Region
+): Bindings
+	local model, view = slice.reader.model, slice.reader.view
+	local hovered = false
+	local function report<T>(answer: AnimGraphError.Outcome<T>)
+		slice.setNotice(if answer.ok then nil else answer.error)
+	end
+	local function open(): boolean return model().open ~= nil end
+	local function showingGraph(): boolean return open() and session.showing() end
+	local function always(): boolean return true end
+	local function nothing(id: string, title: string, icon: string, check: () -> boolean, run: () -> ())
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(_: Commands.Context<nil>): Commands.Availability
+				return if check() then Commands.ready else Commands.blocked(I18n.mark("animgraph.actions.open_animation_graph"))
+			end,
+			run = function(_: Commands.Context<nil>) run() end,
+		}, Commands.nothing)
+	end
+
+	local function togglePreview()
+		if model().preview then report(preview.stop()) else report(preview.start(nil)) end
+	end
+	local function playPause()
+		local active = model().preview
+		if active then
+			report(preview.action({ action = "pause", paused = active.playing }))
+		else
+			report(preview.start(nil))
+		end
+	end
+	local function crossFade(stateName: string, layer: string?): AnimGraphError.Outcome<Runtime.Unit>
+		if not model().preview then try preview.start(nil) end
+		return preview.action({ action = "crossFade", state = stateName, layer = layer or view().layer, fade = 0.2 })
+	end
+
+	nothing("animgraph.show", I18n.mark("common.labels.graph"), "class/tree-structure", always,
+		function() report(session.show()) end)
+	nothing("animgraph.showClips", I18n.mark("animgraph.actions.pose_clips"), "timeline", always, session.showClips)
+	nothing("animgraph.preview", I18n.mark("animgraph.labels.preview_rig"), "play", open, togglePreview)
+	nothing("animgraph.playPause", I18n.mark("shortcuts.actions.play_pause_animation"), "play", showingGraph, playPause)
+	nothing("animgraph.frame", I18n.mark("common.actions.fit"), "fullscreen", showingGraph, navigation.frame)
+	nothing("animgraph.duplicate", I18n.mark("common.actions.duplicate"), "copy", showingGraph, edits.duplicateSelection)
+	nothing("animgraph.delete", I18n.mark("common.actions.delete"), "trash", function()
+		local kind = view().selection.kind
+		return showingGraph() and (kind == "transition" or kind == "parameter" or next(view().states) ~= nil)
+	end, function() edits.deleteSelection() end)
+	nothing("animgraph.arrange", I18n.mark("animgraph.actions.auto_layout"), "layout", showingGraph, edits.arrange)
+
+
+	local function on<T>(id: string, title: string, icon: string, schema: Runtime.Schema<T>, check: () -> boolean, act: (T) -> ())
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(_: Commands.Context<T>): Commands.Availability
+				return if check() then Commands.ready else Commands.blocked(I18n.mark("animgraph.actions.open_animation_graph"))
+			end,
+			run = function(ctx: Commands.Context<T>) act(ctx.target) end,
+		}, Commands.decoded(schema))
+	end
+
+	local function useClip(target: AnimGraphTargets.UseClip)
+		local source = target.clip
+		local name: string
+		if source.kind == "stock" then
+			name = AnimGraphTargets.stockName(source.id)
+			if not edits.addStockClip(source.id, name).ok then return end
+		else
+			name = source.name
+		end
+		local use = target.use
+		if use.kind == "state" then
+			edits.apply({
+				op = "setMotionField",
+				path = { layer = view().layer, state = use.state, steps = {} },
+				field = { kind = "clip", value = name },
+			})
+		elseif use.kind == "newState" then
+			edits.sceneState({ kind = "clip", clip = name }, use.at, name)
+		elseif use.kind == "addPoint" then
+			local answer = edits.motionEdit(function(path: AnimGraphHost.MotionPath): AnimGraphHost.Edit
+				return { op = "addPoint", path = path, clip = name }
+			end)
+			if answer.ok and answer.value.kind == "index" then navigation.selectPoint(answer.value.index + 1) end
+		elseif use.kind == "point" then
+			local index = use.index - 1
+			edits.applyMotion(function(path: AnimGraphHost.MotionPath): AnimGraphHost.Edit
+				return { op = "setPoint", path = path, index = index, clip = name }
+			end)
+		elseif use.kind == "library" then
+		else
+			Runtime.absurd(use)
+		end
+	end
+
+	local function addState(target: AnimGraphTargets.AddState)
+		local placed = edits.addState(target.motion, target.at, target.name)
+		local kind = target.motion.kind
+		if placed.ok and (kind == "blend1d" or kind == "blend2d") then
+			navigation.drill(view().layer, placed.value, {})
+		end
+	end
+
+	local function moveTransition(target: AnimGraphTargets.Move)
+		local moved = edits.edit({ op = "moveTransition", layer = view().layer, index = target.index - 1, to = target.to - 1 })
+		if moved.ok then navigation.select({ kind = "transition", index = target.to }) end
+	end
+
+	local function previewAction(request: AnimGraphHost.PreviewAction)
+		report(preview.action(request))
+		if request.action == "speed" then slice.setSpeed(request.speed) end
+	end
+
+	local schema = AnimGraphHost.schema
+	on("animgraph.edit", I18n.mark("animgraph.actions.edit_graph"), "edit", schema.Edit, open, function(edit: AnimGraphHost.Edit)
+		edits.apply(edit)
+	end)
+	on("animgraph.open", I18n.mark("animgraph.actions.open_graph"), "class/tree-structure", AnimGraphTargets.id, always, function(id: number)
+		report(session.open(id))
+	end)
+	nothing("animgraph.close", I18n.mark("animgraph.actions.close_graph"), "close", open, function() report(session.open(nil)) end)
+	on("animgraph.create", I18n.mark("common.actions.new_graph"), "plus", AnimGraphTargets.name, always, function(template: string)
+		report(session.create(template, nil))
+	end)
+	on("animgraph.rename", I18n.mark("common.actions.rename_label"), "rename", AnimGraphTargets.rename, open, edits.rename)
+	on("animgraph.addParameter", I18n.mark("animgraph.actions.add_parameter"), "plus", schema.ParameterKind, open, edits.addParameter)
+	on("animgraph.useClip", I18n.mark("animgraph.actions.use_clip"), "class/film-strip", AnimGraphTargets.useClip, open, useClip)
+	on("animgraph.addState", I18n.mark("animgraph.actions.add_state"), "plus", AnimGraphTargets.addState, open, addState)
+	on("animgraph.wire", I18n.mark("animgraph.actions.add_transition"), "class/arrow-right", AnimGraphTargets.wire, open,
+		function(target: AnimGraphTargets.Wire) edits.wire(target.from, target.to) end)
+	on("animgraph.moveTransition", I18n.mark("animgraph.actions.move_transition"), "chevron-up", AnimGraphTargets.move, open, moveTransition)
+	on("animgraph.setEntry", I18n.mark("animgraph.actions.set_layer_start_state"), "class/flag-pennant", AnimGraphTargets.name, open, edits.setEntry)
+	on("animgraph.crossFade", I18n.mark("animgraph.actions.play_preview"), "play", AnimGraphTargets.name, open,
+		function(stateName: string) report(crossFade(stateName, nil)) end)
+	on("animgraph.openBlend", I18n.mark("animgraph.actions.open_blend"), "open-external", AnimGraphTargets.name, open,
+		function(stateName: string) navigation.drill(view().layer, stateName, {}) end)
+	on("animgraph.startPreview", I18n.mark("animgraph.actions.preview_on_rig"), "play", AnimGraphTargets.id, open,
+		function(rig: number) report(preview.start(rig)) end)
+	nothing("animgraph.stopPreview", I18n.mark("common.actions.stop_preview"), "stop", open, function() report(preview.stop()) end)
+	on("animgraph.previewAction", I18n.mark("animgraph.actions.steer_preview"), "play", schema.PreviewAction, open, previewAction)
+
+	local function run(id: string): () -> ()
+		return function() registry.run(id, "view", nil) end
+	end
+
+	local panel: Panel
+	panel = table.freeze({
+		select = navigation.select,
+		selectStates = navigation.selectStates,
+		clearSelection = navigation.clearSelection,
+		selectedStates = navigation.selectedStates,
+		setLayer = navigation.setLayer,
+		camera = navigation.camera,
+		measure = navigation.measure,
+		setCamera = navigation.setCamera,
+		zoomBy = navigation.zoomBy,
+		easeCamera = navigation.easeCamera,
+		onCamera = navigation.onCamera,
+		pan = navigation.pan,
+		drill = navigation.drill,
+		leaveDrill = navigation.leaveDrill,
+		drillMotion = navigation.drillMotion,
+		selectPoint = navigation.selectPoint,
+		graph = navigation.graph,
+		layerDef = navigation.layerDef,
+		stateDef = navigation.stateDef,
+		settle = navigation.settle,
+		resetCameras = navigation.resetCameras,
+		addStockClip = edits.addStockClip,
+		edit = edits.edit,
+		motionEdit = edits.motionEdit,
+		layer = edits.layer,
+		addState = edits.addState,
+		apply = edits.apply,
+		applyMotion = edits.applyMotion,
+		sceneState = edits.sceneState,
+		moveStates = edits.moveStates,
+		wire = function(from: string?, to: string) registry.run("animgraph.wire", "view", { from = from, to = to }) end,
+		setEntry = function(name: string) registry.run("animgraph.setEntry", "view", name) end,
+		rename = function(target: AnimGraphState.Rename) registry.run("animgraph.rename", "view", target) end,
+		renaming = edits.renaming,
+		finishRename = edits.finishRename,
+		addParameter = function(kind: AnimGraphHost.ParameterKind) registry.run("animgraph.addParameter", "view", kind) end,
+		setValue = edits.setValue,
+		fire = edits.fire,
+		value = edits.value,
+		field = edits.field,
+		state = slice.reader,
+		rail = rail,
+		paint = preview.paint,
+		model = model,
+		view = view,
+		showing = session.showing,
+		held = function(): Held return shell.held end,
+		notice = slice.setNotice,
+		selectInstance = function(id: number?) if id then shell.select({ id }) end end,
+		showClips = run("animgraph.showClips"),
+		create = function(template: string) registry.run("animgraph.create", "view", template) end,
+		openGraph = function(id: number?)
+			if id then registry.run("animgraph.open", "view", id) else registry.run("animgraph.close", "view", nil) end
+		end,
+		editClip = function(clip: string?, stateName: string?) report(session.editClip(clip, stateName)) end,
+		previewing = function(): boolean return model().preview ~= nil end,
+		startPreview = function(rig: number?)
+			if rig then registry.run("animgraph.startPreview", "view", rig) else report(preview.start(nil)) end
+		end,
+		stopPreview = function() registry.run("animgraph.stopPreview", "view", nil) end,
+		previewAction = function(request: AnimGraphHost.PreviewAction) registry.run("animgraph.previewAction", "view", request) end,
+		togglePreview = run("animgraph.preview"),
+		playPause = run("animgraph.playPause"),
+		crossFade = function(stateName: string) registry.run("animgraph.crossFade", "view", stateName) end,
+		debug = preview.debug,
+		setHovered = function(value: boolean) hovered = value end,
+		frame = run("animgraph.frame"),
+		arrange = run("animgraph.arrange"),
+		duplicateSelection = run("animgraph.duplicate"),
+		deleteSelection = function(): boolean return registry.run("animgraph.delete", "view", nil) end,
+		openMenu = function(menu: AnimGraphMenus.Menu, anchor: Instance?, at: Vector2?)
+			local shown = view()
+			shell.showMenu(AnimGraphMenus.entries(registry, menu, { model = model(), layer = shown.layer, speed = shown.speed }), anchor, at)
+		end,
+	})
+
+	local function onKey(event: KeyEvent): boolean
+		if not (hovered and showingGraph()) or event.consumed == true then return false end
+		local key = event.key
+		if event.ctrl and key == "KeyD" then
+			return registry.run("animgraph.duplicate", "shortcut", nil)
+		elseif event.ctrl or event.alt then
+			return false
+		elseif key == "Delete" or key == "Backspace" then
+			return registry.run("animgraph.delete", "shortcut", nil)
+		elseif key == "KeyF" then
+			return registry.run("animgraph.frame", "shortcut", nil)
+		elseif key == "Space" then
+			return registry.run("animgraph.playPause", "shortcut", nil)
+		elseif key == "F2" then
+			local selection = view().selection
+			if selection.kind == "state" or selection.kind == "parameter" then
+				edits.rename({ kind = selection.kind, name = selection.name })
+				return true
+			end
+		elseif key == "Escape" then
+			if view().drill then
+				navigation.leaveDrill()
+				return true
+			elseif view().selection.kind ~= "graph" then
+				navigation.clearSelection()
+				return true
+			end
+		end
+		return false
+	end
+
+	return table.freeze({ panel = panel, onKey = onKey })
+end
+
+return table.freeze(AnimGraphCommands)

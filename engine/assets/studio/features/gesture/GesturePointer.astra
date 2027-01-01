@@ -1,0 +1,335 @@
+--!strict
+
+local Document = require("@studio-internal/shell/Document")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Marquee = require("@studio-internal/features/viewport/Marquee")
+local ViewportGizmo = require("@studio-internal/features/viewport/ViewportGizmo")
+
+local Runtime = require("@asterune/runtime")
+
+local GestureState = require("./GestureState")
+
+local GesturePointer = {}
+
+export type Input = {
+	read gizmo: DocumentView.Gizmo?,
+	read tool: string,
+	read localAxes: boolean,
+	read collisions: boolean,
+	read surfaceSnap: boolean,
+	read snap: number,
+	read referencePick: boolean,
+	read meshEditing: boolean,
+	read selection: { number },
+	read viewport: DocumentView.Rect,
+}
+
+type Pointer = {
+	read pressed: (number, number) -> boolean,
+	read moved: (number, number) -> boolean,
+	read released: () -> boolean,
+}
+
+export type Shell = {
+	read edit: (Document.Command) -> (),
+	read input: () -> Input,
+	read held: { read ctrl: boolean, read shift: boolean, read alt: boolean },
+	read setGizmo: (string?, string?) -> (),
+	read setReadout: (string?) -> (),
+	read setMarquee: (Marquee.Box?) -> (),
+	read pickMeshElement: (number, number, boolean) -> boolean,
+	read plugin: Pointer,
+	read terrain: Pointer,
+	read curve: Pointer,
+	read fracture: Pointer,
+	read select: ({ number }) -> (),
+}
+
+export type Service = Gestures
+
+export type Gestures = {
+	read beginGizmo: (handle: string, tool: string?, x: number?, y: number?) -> boolean,
+	read dragGizmo: (handle: string, x: number, y: number) -> (),
+	read endGizmo: () -> (),
+	read pressed: (x: number, y: number) -> (),
+	read moved: (x: number, y: number) -> (),
+	read released: () -> (),
+}
+
+function GesturePointer.create(shell: Shell, scope: Runtime.Scope, state: GestureState.Slice): Service
+	local held = shell.held
+	local read = state.reader.get
+
+	local function beginGizmo(handle: string, tool: string?, x: number?, y: number?): boolean
+		local input = shell.input()
+		local gizmo = input.gizmo
+		if not gizmo then
+			return false
+		end
+		Document.beginTransform(tool or input.tool)
+		state.begin({
+			handle = handle,
+			tool = tool or input.tool,
+			pivot = gizmo,
+			objects = Document.transforms(),
+			startX = x,
+			startY = y,
+			raw = 0,
+		})
+		shell.setGizmo(handle, nil)
+		return true
+	end
+
+	local function applyEdits(edits: { DocumentView.PartEdit })
+		local positions: { Document.TransformEdit } = {}
+		local rotations: { Document.TransformEdit } = {}
+		local sizes: { Document.TransformEdit } = {}
+		for _, edit in edits do
+			local size = edit.size
+			if size then
+				sizes[#sizes + 1] = {
+					id = edit.id,
+					value = {
+						math.max(size[1], 0.05),
+						math.max(size[2], 0.05),
+						math.max(size[3], 0.05),
+					},
+				}
+			end
+			if edit.position then
+				positions[#positions + 1] = { id = edit.id, value = edit.position }
+			end
+			if edit.rotation then
+				rotations[#rotations + 1] = { id = edit.id, value = edit.rotation }
+			end
+		end
+		if #sizes > 0 then
+			Document.transform("Size", sizes)
+		end
+		if #positions > 0 then
+			Document.transform("Position", positions)
+		end
+		if #rotations > 0 then
+			Document.transform("Rotation", rotations)
+		end
+	end
+
+	local function dragGizmo(_handle: string, x: number, y: number)
+		local current = read().drag
+		if not current or #current.objects == 0 then
+			return
+		end
+		local tool = DocumentView.toolOf(current.tool)
+		if not tool then
+			return
+		end
+		local input = shell.input()
+		local edit = DocumentView.gizmoDrag({
+			tool = tool,
+			handle = current.handle,
+			localAxes = input.localAxes,
+			snap = input.snap,
+			invertSnap = held.ctrl,
+			position = current.pivot.position,
+			rotation = current.pivot.rotation,
+			size = current.pivot.size,
+			objects = current.objects,
+			collide = if held.shift then not input.collisions else input.collisions,
+			x = x,
+			y = y,
+			startX = current.startX,
+			startY = current.startY,
+			previous = current.raw,
+		})
+		if not edit then
+			return
+		end
+		if edit.raw then
+			state.step(edit.raw)
+		end
+		applyEdits(edit.edits or {})
+		shell.setReadout(ViewportGizmo.readout(current.tool, edit.amount, edit.secondary))
+	end
+
+	local function endGizmo()
+		Document.endTransform()
+		state.finish()
+		shell.setGizmo(nil, nil)
+	end
+
+	local function beginGui(handle: string, x: number, y: number, hit: number?): boolean
+		if not DocumentView.guiBegin(handle, x, y, hit) then
+			return false
+		end
+		Document.beginTransform(if handle == "Move" then "Move" else "Resize")
+		return true
+	end
+
+	local function dragGui(x: number, y: number)
+		local moved = DocumentView.guiDrag(x, y, not held.ctrl, held.shift == true)
+		if moved and #moved.edits > 0 then
+			shell.edit({ command = "guiTransform", edits = moved.edits })
+		end
+	end
+
+	local function endGui()
+		DocumentView.guiEnd()
+		Document.endTransform()
+	end
+
+	local DRAG_THRESHOLD = 4
+
+	local function viewportPressed(x: number, y: number)
+		local input = shell.input()
+		state.capture({ kind = "Idle" })
+		if input.referencePick or shell.plugin.pressed(x, y) or shell.terrain.pressed(x, y) then
+			return
+		end
+		if shell.curve.pressed(x, y) then
+			state.capture({ kind = "Curve" })
+			return
+		end
+		if shell.fracture.pressed(x, y) then
+			state.capture({ kind = "Fracture" })
+			return
+		end
+		local guiHandle = DocumentView.guiHandleAt(x, y)
+		if guiHandle and beginGui(guiHandle.name, x, y, nil) then
+			state.capture({ kind = "GuiPressed", x = x, y = y })
+			return
+		end
+		local handle = if input.gizmo then DocumentView.gizmoPick(x, y) else nil
+		if handle == "Screen" and input.tool == "Move" then
+			state.capture({ kind = "Pressed", x = x, y = y, hit = input.selection[1] })
+		elseif handle and beginGizmo(handle, nil, x, y) then
+			state.capture({ kind = "GizmoPressed", x = x, y = y })
+		elseif not input.meshEditing or not shell.pickMeshElement(x, y, held.ctrl or held.shift) then
+			state.capture({ kind = "Pressed", x = x, y = y, hit = DocumentView.pickAt(x, y) })
+		end
+	end
+
+	local function viewportMoved(x: number, y: number)
+		local current = read().capture
+		local input = shell.input()
+		if current.kind == "Idle" then
+			if not shell.plugin.moved(x, y) then
+				shell.terrain.moved(x, y)
+			end
+			return
+		elseif current.kind == "Pressed" then
+			local dx, dy = x - current.x, y - current.y
+			if math.abs(dx) < DRAG_THRESHOLD and math.abs(dy) < DRAG_THRESHOLD then
+				return
+			end
+			local hit = current.hit
+			if hit and #input.selection > 0 then
+				local surface = if held.shift then not input.surfaceSnap else input.surfaceSnap
+				if beginGui("Move", current.x, current.y, hit) then
+					state.capture({ kind = "GuiDragging" })
+				elseif surface and DocumentView.beginDrag(current.x, current.y) then
+					Document.beginTransform("Move")
+					state.capture({ kind = "Surface" })
+				elseif beginGizmo("Screen", "Move", current.x, current.y) then
+					state.capture({ kind = "GizmoDragging", x = current.x, y = current.y })
+				else
+					return
+				end
+			else
+				state.capture({ kind = "Marquee", x = current.x, y = current.y, toX = x, toY = y })
+			end
+			viewportMoved(x, y)
+		elseif current.kind == "Curve" then
+			shell.curve.moved(x, y)
+		elseif current.kind == "Fracture" then
+			shell.fracture.moved(x, y)
+		elseif current.kind == "Surface" then
+			local moved = DocumentView.dragTo(x, y, input.snap)
+			if moved then
+				applyEdits(moved.edits)
+				shell.setReadout(ViewportGizmo.readout("Move", moved.amount, nil))
+			end
+		elseif current.kind == "GuiPressed" then
+			if math.abs(x - current.x) >= 1 or math.abs(y - current.y) >= 1 then
+				state.capture({ kind = "GuiDragging" })
+				dragGui(x, y)
+			end
+		elseif current.kind == "GuiDragging" then
+			dragGui(x, y)
+		elseif current.kind == "GizmoPressed" then
+			local dx, dy = x - current.x, y - current.y
+			if math.abs(dx) >= 1 or math.abs(dy) >= 1 then
+				state.capture({ kind = "GizmoDragging", x = current.x, y = current.y })
+				dragGizmo("", dx, dy)
+			end
+		elseif current.kind == "GizmoDragging" then
+			dragGizmo("", x - current.x, y - current.y)
+		elseif current.kind == "Marquee" then
+			state.capture({ kind = "Marquee", x = current.x, y = current.y, toX = x, toY = y })
+			local hole = input.viewport
+			shell.setMarquee(Marquee.box(current.x - hole.x, current.y - hole.y, x - hole.x, y - hole.y))
+		else
+			Runtime.absurd(current)
+		end
+	end
+
+	local function release(selectMarquee: boolean)
+		local current = read().capture
+		state.capture({ kind = "Idle" })
+		if current.kind == "Idle" then
+			if selectMarquee and not shell.plugin.released() then
+				shell.terrain.released()
+			end
+		elseif current.kind == "Curve" then
+			shell.curve.released()
+		elseif current.kind == "Fracture" then
+			shell.fracture.released()
+		elseif current.kind == "Surface" then
+			DocumentView.endDrag()
+			Document.endTransform()
+			shell.setReadout(nil)
+		elseif current.kind == "GizmoPressed" or current.kind == "GizmoDragging" then
+			endGizmo()
+		elseif current.kind == "GuiPressed" or current.kind == "GuiDragging" then
+			endGui()
+		elseif current.kind == "Marquee" then
+			shell.setMarquee(nil)
+			if selectMarquee then
+				local box = Marquee.box(current.x, current.y, current.toX, current.toY)
+				local caught = DocumentView.marquee(box.x, box.y, box.width, box.height)
+				if held.ctrl or held.shift then
+					local selected = table.clone(shell.input().selection)
+					local seen: { [number]: boolean } = {}
+					for _, id in selected do
+						seen[id] = true
+					end
+					for _, id in caught do
+						if not seen[id] then
+							table.insert(selected, id)
+						end
+					end
+					shell.select(selected)
+				else
+					shell.select(caught)
+				end
+			end
+		end
+	end
+
+	scope:add(function()
+		release(false)
+		if read().drag then
+			endGizmo()
+		end
+	end)
+
+	return table.freeze({
+		beginGizmo = beginGizmo,
+		dragGizmo = dragGizmo,
+		endGizmo = endGizmo,
+		pressed = viewportPressed,
+		moved = viewportMoved,
+		released = function() release(true) end,
+	})
+end
+
+return table.freeze(GesturePointer)

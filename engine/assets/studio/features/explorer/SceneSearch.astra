@@ -1,0 +1,306 @@
+--!strict
+
+local Document = require("@studio-internal/shell/Document")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+
+local Search = require("@studio-internal/ui/Search")
+
+local SceneSearch = {}
+
+export type Row = Document.IndexRow
+
+SceneSearch.KEYS = {
+	class = "class",
+	c = "class",
+	tag = "tag",
+	t = "tag",
+	has = "has",
+	is = "is",
+	["in"] = "in",
+	under = "in",
+	name = "name",
+}
+
+SceneSearch.KINDS = {
+	"script",
+	"shape",
+	"group",
+	"empty",
+	"body",
+	"collider",
+	"trigger",
+	"ui",
+	"folder",
+	"light",
+	"audio",
+	"effect",
+	"physics",
+	"value",
+	"service",
+	"game",
+	"tagged",
+}
+
+local SCRIPTS: { [string]: boolean } = { Script = true, ModuleScript = true, System = true }
+local ALIASES: { [string]: string } = { sound = "audio", gui = "ui", character = "people", scripts = "script", shapes = "shape", groups = "group", bodies = "body", colliders = "collider", triggers = "trigger" }
+local TRAITS: { [string]: boolean } = { shape = true, group = true, empty = true, body = true, collider = true, trigger = true, ui = true }
+
+local held: { rows: { Row }, byId: { [number]: Row }, stamp: string? } = { rows = {}, byId = {}, stamp = nil }
+
+local function keep(row: Row): Row
+	return row
+end
+
+function SceneSearch.rows(): { Row }
+	local answer = Document.index(held.stamp)
+	if not answer or answer.same or not (answer.rows or answer.plan) then
+		return held.rows
+	end
+	local rows: { Row } = if answer.plan
+		then Document.replay(held.rows, answer.plan, keep)
+		else answer.rows or {}
+	local byId: { [number]: Row } = {}
+	for _, row in rows do
+		byId[row.id] = row
+	end
+	held = { rows = rows, byId = byId, stamp = answer.stamp }
+	return held.rows
+end
+
+function SceneSearch.row(id: number): Row?
+	SceneSearch.rows()
+	return held.byId[id]
+end
+
+function SceneSearch.isScript(class: string): boolean
+	return SCRIPTS[class] == true
+end
+
+function SceneSearch.trail(id: number): { string }
+	local names: { string } = {}
+	local row = held.byId[id]
+	local parent = if row then row.parent else 0
+	local guard = 0
+	while parent ~= 0 and guard < 256 do
+		local above = held.byId[parent]
+		if not above then
+			break
+		end
+		table.insert(names, 1, above.name)
+		parent = above.parent
+		guard += 1
+	end
+	return names
+end
+
+function SceneSearch.path(id: number): string
+	local names = SceneSearch.trail(id)
+	local row = held.byId[id]
+	if row then
+		names[#names + 1] = row.name
+	end
+	return table.concat(names, ".")
+end
+
+local function anyFits(list: { string }?, value: string): boolean
+	for _, entry in list or {} do
+		if string.lower(entry) == value then
+			return true
+		end
+	end
+	return false
+end
+
+local function isKind(row: Row, kind: string): boolean
+	kind = ALIASES[kind] or kind
+	if kind == "script" then
+		return SCRIPTS[row.class] == true
+	elseif TRAITS[kind] then
+		return anyFits(row.is, kind)
+	elseif kind == "folder" then
+		return row.class == "Folder"
+	elseif kind == "service" then
+		return row.depth == 0
+	elseif kind == "game" then
+		return row.shared == true
+	elseif kind == "tagged" then
+		return row.tags ~= nil and #row.tags > 0
+	end
+	return InsertCatalog.kind(row.class) == kind
+end
+
+
+local function under(row: Row, value: string): boolean
+	local parent = row.parent
+	local guard = 0
+	while parent ~= 0 and guard < 256 do
+		local above = held.byId[parent]
+		if not above then
+			return false
+		end
+		if string.find(string.lower(above.name), value, 1, true) then
+			return true
+		end
+		parent = above.parent
+		guard += 1
+	end
+	return false
+end
+
+function SceneSearch.passes(query: Search.Query, row: Row): boolean
+	if #query.filters == 0 then
+		return true
+	end
+	return Search.passes(query, "class", function(value)
+		return string.lower(row.class) == value
+	end, true)
+		and Search.passes(query, "tag", function(value)
+			return anyFits(row.tags, value)
+		end)
+		and Search.passes(query, "has", function(value)
+			return anyFits(row.components, value)
+		end)
+		and Search.passes(query, "is", function(value)
+			return isKind(row, value)
+		end, true)
+		and Search.passes(query, "in", function(value)
+			return under(row, value)
+		end)
+		and Search.passes(query, "name", function(value)
+			return string.lower(row.name) == value
+		end)
+end
+
+export type Found = { row: Row, score: number, marks: { number }? }
+
+function SceneSearch.find(query: Search.Query, limit: number?): ({ Found }, number)
+	local found: { Found } = {}
+	local words = #query.terms > 0 or #query.excluded > 0
+	for index, row in SceneSearch.rows() do
+		if not SceneSearch.passes(query, row) then
+			continue
+		end
+		if not words then
+			found[#found + 1] = { row = row, score = -index }
+			continue
+		end
+		local score, marks = Search.match(query, { row.name, row.class })
+		if score then
+			found[#found + 1] = { row = row, score = score, marks = if marks then marks[1] else nil }
+		end
+	end
+	local total = #found
+	if words then
+		table.sort(found, function(a, b)
+			if a.score ~= b.score then
+				return a.score > b.score
+			end
+			return a.row.depth < b.row.depth
+		end)
+	end
+	if limit and #found > limit then
+		local kept: { Found } = table.create(limit)
+		table.move(found, 1, limit, 1, kept)
+		found = kept
+	end
+	return found, total
+end
+
+export type TreeRow = {
+	id: number,
+	name: string,
+	class: string,
+	depth: number,
+	match: boolean,
+	shared: boolean?,
+	marks: { number }?,
+	icon: string?,
+	tint: string?,
+}
+
+function SceneSearch.tree(query: Search.Query, limit: number): ({ TreeRow }, number, boolean)
+	local rows = SceneSearch.rows()
+	local words = #query.terms > 0 or #query.excluded > 0
+	local out: { TreeRow } = {}
+	local emitted: { [number]: boolean } = {}
+	local matches = 0
+	local truncated = false
+	for _, row in rows do
+		if not SceneSearch.passes(query, row) then
+			continue
+		end
+		local marks: { number }? = nil
+		if words then
+			local score, fieldMarks = Search.match(query, { row.name, row.class })
+			if not score then
+				continue
+			end
+			marks = if fieldMarks then fieldMarks[1] else nil
+		end
+		if matches >= limit then
+			truncated = true
+			break
+		end
+		matches += 1
+		local chain: { Row } = {}
+		local parent = row.parent
+		local guard = 0
+		while parent ~= 0 and not emitted[parent] and guard < 256 do
+			local above = held.byId[parent]
+			if not above then
+				break
+			end
+			table.insert(chain, 1, above)
+			parent = above.parent
+			guard += 1
+		end
+		for _, above in chain do
+			emitted[above.id] = true
+			out[#out + 1] = {
+				id = above.id,
+				name = above.name,
+				class = above.class,
+				depth = above.depth,
+				match = false,
+				shared = above.shared,
+				icon = above.icon,
+				tint = above.tint,
+			}
+		end
+		if emitted[row.id] then
+			for index = #out, 1, -1 do
+				if out[index].id == row.id then
+					out[index].match = true
+					out[index].marks = marks
+					break
+				end
+			end
+		else
+			emitted[row.id] = true
+			out[#out + 1] = {
+				id = row.id,
+				name = row.name,
+				class = row.class,
+				depth = row.depth,
+				match = true,
+				shared = row.shared,
+				marks = marks,
+				icon = row.icon,
+				tint = row.tint,
+			}
+		end
+	end
+	return out, matches, truncated
+end
+
+function SceneSearch.ids(query: Search.Query): { number }
+	local found = SceneSearch.find(query)
+	local ids: { number } = table.create(#found)
+	for index, entry in found do
+		ids[index] = entry.row.id
+	end
+	return ids
+end
+
+return table.freeze(SceneSearch)

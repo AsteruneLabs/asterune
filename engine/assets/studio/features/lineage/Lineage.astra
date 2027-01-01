@@ -1,0 +1,249 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local LineageHost = require("@studio-internal/host/generated/LineageHost")
+local Transport = require("@studio-internal/host/Transport")
+local Notice = require("@studio-internal/shell/Notice")
+local Subject = require("@studio-internal/shell/Subject")
+
+local Layer = Runtime.Layer
+local mark, tr = I18n.mark, I18n.tr
+
+local Lineage = {}
+
+export type Link = LineageHost.Link
+export type Derived = LineageHost.Derived
+export type Info = LineageHost.Lineage
+export type Freshness = "fresh" | "stale" | "building" | "broken" | ""
+
+export type Requires = {
+	read host: LineageHost.Client,
+	read commands: Commands.Registry,
+	read notify: (Notice.Notice) -> (),
+	read outline: (stale: { number }, derived: { number }) -> (),
+}
+
+export type Service = {
+	read of: (subject: string) -> Info?,
+	read freshness: (subject: string) -> Freshness,
+	read stale: () -> { Link },
+	read isStale: (subject: string) -> boolean,
+	read derived: () -> { [number]: Derived },
+	read marks: () -> { [number]: string },
+	read fixes: (command: string, subject: string?) -> boolean,
+	read showing: () -> boolean,
+	read show: (on: boolean) -> (),
+	read refresh: (subjects: { string }?) -> (),
+	read changed: () -> (),
+	read staleChanged: () -> (),
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+}
+
+function Lineage.freshness(value: string): Freshness
+	if value == "fresh" or value == "stale" or value == "building" or value == "broken" then
+		return value
+	end
+	return ""
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local known: { [string]: Info | false } = {}
+	local staleList: { Link }? = nil
+	local staleSet: { [string]: boolean }? = nil
+	local derivedMap: { [number]: Derived }? = nil
+	local staleDigest: string? = nil
+	local derivedDigest: string? = nil
+	local marksMap: { [number]: string }? = nil
+	local showing = false
+	local listeners: { () -> () } = {}
+
+	local function of(subject: string): Info?
+		local held = known[subject]
+		if held ~= nil then
+			return held or nil
+		end
+		local answer = deps.host.of(subject)
+		local info = if answer.ok then answer.value else nil
+		known[subject] = info or false
+		return info
+	end
+
+	local function stale(): { Link }
+		if staleList then
+			return staleList
+		end
+		local digest = deps.host.digest()
+		local answer = deps.host.stale()
+		local list = if answer.ok then answer.value else {}
+		staleList = list
+		staleDigest = if digest.ok and answer.ok then digest.value.stale else nil
+		return list
+	end
+
+	local function isStale(subject: string): boolean
+		local set = staleSet
+		if not set then
+			local made: { [string]: boolean } = {}
+			for _, link in stale() do
+				made[link.subject] = true
+			end
+			staleSet = made
+			set = made
+		end
+		return set[subject] == true
+	end
+
+	local function derived(): { [number]: Derived }
+		local held = derivedMap
+		if held then
+			return held
+		end
+		local digest = deps.host.digest()
+		local answer = deps.host.derived()
+		derivedDigest = if digest.ok and answer.ok then digest.value.derived else nil
+		local made: { [number]: Derived } = {}
+		for _, entry in if answer.ok then answer.value else {} do
+			made[entry.id] = entry
+		end
+		derivedMap = made
+		return made
+	end
+
+	local function marks(): { [number]: string }
+		local held = marksMap
+		if held then
+			return held
+		end
+		local made: { [number]: string } = {}
+		for id in derived() do
+			made[id] = "derived"
+		end
+		for _, link in stale() do
+			local id = Subject.instanceId(link.subject)
+			if id then
+				made[id] = "stale"
+			end
+		end
+		marksMap = made
+		return made
+	end
+
+	local function outline()
+		local stale: { number }, made: { number } = {}, {}
+		if showing then
+			for id, mark in marks() do
+				table.insert(if mark == "stale" then stale else made, id)
+			end
+			table.sort(stale)
+			table.sort(made)
+		end
+		deps.outline(stale, made)
+	end
+
+	local function changed()
+		table.clear(known)
+		local digest = if staleList or derivedMap then deps.host.digest() else nil
+		local now = if digest and digest.ok then digest.value else nil
+		local keepStale = now ~= nil and staleList ~= nil and staleDigest == now.stale
+		local keepDerived = now ~= nil and derivedMap ~= nil and derivedDigest == now.derived
+		if not keepStale then
+			staleList = nil
+			staleSet = nil
+			staleDigest = nil
+		end
+		if not keepDerived then
+			derivedMap = nil
+			derivedDigest = nil
+		end
+		if not (keepStale and keepDerived) then
+			marksMap = nil
+			if showing then
+				outline()
+			end
+		end
+		for _, listener in table.clone(listeners) do
+			listener()
+		end
+	end
+
+	local function staleChanged()
+		local was = staleList
+		if not was then
+			changed()
+			return
+		end
+		local answer = deps.host.stale()
+		if answer.ok and Runtime.Equal.deep(answer.value, was) then
+			return
+		end
+		changed()
+	end
+
+	local function refresh(subjects: { string }?)
+		local answer = deps.host.refresh(subjects)
+		if not answer.ok then
+			deps.notify(Notice.make(Transport.message(answer.error), "warning"))
+		elseif answer.value.queued == 0 then
+			deps.notify(Notice.make(tr("lineage.messages.up_to_date"), "info"))
+		end
+		changed()
+	end
+
+	Commands.action(deps.commands, scope, {
+		id = "lineage.refresh", title = mark("lineage.actions.bring_up_to_date"), icon = "sync",
+	}, function()
+		refresh(nil)
+	end)
+
+	return table.freeze({
+		of = of,
+		freshness = function(subject: string): Freshness
+			local info = of(subject)
+			return if info then Lineage.freshness(info.freshness) else ""
+		end,
+		stale = stale,
+		isStale = isStale,
+		derived = derived,
+		marks = marks,
+		showing = function(): boolean
+			return showing
+		end,
+		show = function(on: boolean)
+			if showing ~= on then
+				showing = on
+				outline()
+				for _, listener in table.clone(listeners) do
+					listener()
+				end
+			end
+		end,
+		fixes = function(command: string, subject: string?): boolean
+			if command == "lineage.refresh" then
+				return #stale() > 0
+			elseif command == "lighting.bake" then
+				return subject ~= nil and isStale(subject)
+			end
+			return false
+		end,
+		refresh = refresh,
+		changed = changed,
+		staleChanged = staleChanged,
+		subscribe = function(lifetime: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			lifetime:add(function()
+				local index = table.find(listeners, listener)
+				if index then
+					table.remove(listeners, index)
+				end
+			end)
+		end,
+	})
+end
+
+Lineage.layer = Layer.make("lineage", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Lineage)

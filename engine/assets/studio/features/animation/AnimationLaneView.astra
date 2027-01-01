@@ -1,0 +1,1072 @@
+--!strict
+
+
+local Astrux = require("@asterune/astrux")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local CoreUI = require("@asterune/ui")
+local Text = game:GetService("Text")
+local UI = require("@studio-internal/ui/StudioUI")
+local Drawing = require("./AnimationLaneDrawing")
+local Scale = require("./AnimationScale")
+local Parts = require("./AnimationParts")
+local AnimationTrackRow = require("./AnimationTrackRow")
+local tr = UI.tr
+
+local UIRef = require("@asterune/ui")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local Animation = require("./Animation")
+local AnimationMenus = require("./AnimationMenus")
+
+type Element = Astrux.Element
+
+export type Props = {
+	state: AnimationHost.State,
+	fps: number,
+	time: number,
+	selectedKeys: { [number]: boolean },
+	height: number,
+	onHint: UIRef.Report,
+	filter: string,
+	view: Animation.Window,
+	width: number?,
+	onSelectAll: () -> (),
+	onClipContext: (Vector2) -> (),
+	onAddEvent: ((number?) -> ())?,
+	selectedEvent: number?,
+	selectedTrack: string?,
+	onTrack: (string) -> (),
+	onTrackContext: (string, Vector2) -> (),
+	onTrackMute: (string, boolean) -> (),
+	onTrackLock: (string, boolean) -> (),
+	onTrackSolo: (string) -> (),
+	snap: boolean,
+	onPan: ((number) -> ())?,
+	selectedCount: number,
+	onScrub: (number) -> (),
+	onEventContext: ((AnimationMenus.EventHit, Vector2) -> ())?,
+	onLaneContext: (AnimationMenus.LaneHit, Vector2) -> (),
+	onEditEvent: ((number) -> ())?,
+	onSelectEvent: ((number?) -> ())?,
+	onSelectKey: (number?) -> (),
+	onMoveKeys: (number, number) -> (),
+	onMoveEvent: ((number, number) -> ())?,
+	onSelectMany: ({ number }) -> (),
+	onFilter: (string) -> (),
+	onRulerContext: (number, Vector2) -> (),
+	onZoomAt: ((number, number) -> ())?,
+	live: Animation.Live,
+	key: string?,
+}
+
+local t = UI.tokens
+local m = UI.metrics
+
+local TRACKS = Scale.TRACKS
+local RULE = Scale.RULE
+local ROW = Scale.ROW
+local RULER = Scale.RULER
+local OVERVIEW = Scale.OVERVIEW
+local INSET = Scale.INSET
+local KEY = Scale.KEY
+local LANE_INSET = Scale.LANE_INSET
+local KEY_GRAB = Scale.KEY_GRAB
+local BAND_SLOP = Scale.BAND_SLOP
+local MIN_VIEW = Scale.MIN_VIEW
+
+local Key = Parts.Key
+local Span = Parts.Span
+local TrackRow = AnimationTrackRow.TrackRow
+
+local AnimationLaneView = {}
+type Bin = { slot: number, selected: boolean }
+type Band = { fromTime: number, toTime: number, fromLane: number, toLane: number }
+type KeyDrag = { kind: "point", target: "event" | "key", id: number, from: number, to: number?, moved: boolean }
+type BandDrag = { kind: "band", fromX: number, dragged: boolean?, fromTime: number, toTime: number, fromLane: number, toLane: number }
+type Drag = KeyDrag | BandDrag | { kind: "overview" } | { kind: "scrub" }
+
+
+local EVENT = Color.fromHex("#F2B544")
+local EVENT_LANE = 1
+local FIRST_TRACK = 2
+local DOUBLE_CLICK = 0.35
+
+
+local function lowerBound<T>(entries: { T & { read time: number } }, time: number): number
+	local low, high = 1, #entries + 1
+	while low < high do
+		local mid = math.floor((low + high) / 2)
+		if entries[mid].time < time then
+			low = mid + 1
+		else
+			high = mid
+		end
+	end
+	return low
+end
+
+
+local function diamond(items: { Element }, bins: { [number]: Bin }, x: number, props: Parts.KeyProps)
+	local column = math.floor(x / (KEY / 2))
+	local existing = bins[column]
+	if existing and (not props.selected or existing.selected) then
+		return
+	end
+	local slot = if existing then existing.slot else #items + 1
+	items[slot] = Key(props)
+	bins[column] = { slot = slot, selected = props.selected == true }
+end
+
+local Timeline = Astrux.component<<Props>>("AnimationLaneView.Timeline", function(self)
+	local windowState = self.state(Vector2.new(0, self.props().height))
+	local bandState = self.state<<Band?>>(nil)
+	local dragTargetRef = Astrux.ref<<GuiObject>>()
+	local playheadRef = Astrux.ref<<GuiObject>>()
+	local gripRef = Astrux.ref<<GuiObject>>()
+	local frameRef = Astrux.ref<<TextLabel>>()
+	local keyedRefs: { current: { [number]: GuiObject? } } = { current = {} }
+	local scrollRef = Astrux.ref<<ScrollingFrame>>()
+	local lanesRef = Astrux.ref<<GuiObject>>()
+	local overviewRef = Astrux.ref<<GuiObject>>()
+	local drag = Astrux.ref<<Drag>>()
+	local lastClick = Astrux.ref<<{ id: number, at: number }>>()
+	local hintForOverviewHint: CoreUI.TooltipHint? = nil
+	local reportForOverviewHint: CoreUI.Report? = nil
+	local overviewHint, overviewHintEnd = UI.hinting(self, function()
+		return hintForOverviewHint, reportForOverviewHint
+	end, overviewRef)
+	CoreUI.LayoutReads.watch(self.scope, function()
+		local scroll = scrollRef.current
+		if not scroll then
+			return nil
+		end
+		local now = Vector2.new(scroll.CanvasPosition.Y, scroll.AbsoluteSize.Y)
+		local last = windowState.get()
+		if math.abs(now.X - last.X) >= ROW * 2 or math.abs(now.Y - last.Y) >= 1 then
+			return function()
+				windowState.set(now)
+			end
+		end
+		return nil
+	end)
+
+	local paintPlayback: ((number) -> ())? = nil
+	self.watch(function(props: Props)
+		return props.live
+	end, function(live, scope)
+		live.subscribe(scope, function(at: number)
+			local paint = paintPlayback
+			if paint then
+				paint(at)
+			end
+		end)
+	end)
+
+	return function(props: Props)
+		local state = props.state
+		local fps: number = props.fps or 30
+		local time: number = props.time or 0
+		local allTracks: { AnimationHost.Track } = state.tracks or {}
+		local selectedKeys: { [number]: boolean } = props.selectedKeys or {}
+		local height: number = props.height
+		local report = props.onHint
+		local window = windowState.get()
+		local firstLane = math.max(math.floor(window.X / ROW) - 4, 0)
+		local lastLane = math.ceil((window.X + window.Y) / ROW) + 4
+		hintForOverviewHint = {
+			label = tr("animation.messages.drag_scroll_clip_timeline"),
+		}
+		reportForOverviewHint = report
+		local band = bandState.get()
+
+		local filter: string = props.filter or ""
+		local query = UI.search.parse(filter)
+		local tracks: { AnimationHost.Track } = {}
+		if query.empty then
+			tracks = allTracks
+		else
+			for _, track in allTracks do
+				if UI.search.match(query, { track.name }) then
+					tracks[#tracks + 1] = track
+				end
+			end
+		end
+
+		local length: number = state.length or 0
+		local viewStart, viewSpan = Scale.window(props.view, length)
+		local whole = Scale.fitted(length)
+		local lanesWidth = math.max((props.width or 900) - (INSET * 2 + TRACKS + RULE) - 2, 120)
+		local pps = Scale.scale(lanesWidth - LANE_INSET * 2, viewSpan)
+		local zoomed = viewSpan < whole - 1e-6
+
+		local function atTime(at: number): number
+			return (at - viewStart) * pps
+		end
+		local function timeAt(x: number): number
+			return math.max(x / math.max(pps, 1) + viewStart, 0)
+		end
+
+		local lanes: { Element } = {}
+		local rows: { Element } = {}
+		local summary: { AnimationHost.Marker } = state.markers or {}
+		local events: { AnimationHost.ClipEvent } = state.events or {}
+
+		rows[#rows + 1] = UI.Pressable({
+			key = "summary-row",
+			Name = "TrackSummary",
+			Position = UDim2.fromOffset(0, 0),
+			Size = UDim2.new(1, 0, 0, ROW),
+			onActivated = props.onSelectAll,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType == Enum.UserInputType.MouseButton2 then
+					props.onClipContext(Vector2.new(input.Position.X, input.Position.Y))
+				end
+			end,
+			paint = function(inner)
+				return UI.fill(inner, "lit")
+			end,
+			children = {
+				UI.Text({
+					key = "name",
+					Name = "TrackSummaryName",
+					Position = UDim2.fromOffset(10, 0),
+					Size = UDim2.new(1, -58, 1, 0),
+					Text = tr("animation.labels.all_keyframes"),
+					TextSize = t.type.caption,
+					TextColor = t.color.textSoft,
+					FontWeight = t.font.medium,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					CatchesPointer = false,
+				}),
+				UI.Text({
+					key = "count",
+					Name = "TrackSummaryCount",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -8, 0, 0),
+					Size = UDim2.fromOffset(44, ROW),
+					Text = UI.I18n.number(#summary, 0),
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+				}),
+			},
+		})
+
+		local summaryKeys: { Element } = {}
+		local summaryBins: { [number]: Bin } = {}
+		for index = lowerBound(summary, viewStart - KEY / pps), #summary do
+			local marker: AnimationHost.Marker = summary[index]
+			local x = atTime(marker.time)
+			if x > lanesWidth + KEY then
+				break
+			end
+			diamond(summaryKeys, summaryBins, x, {
+				key = `summary-{index}`,
+				Name = "SummaryKey",
+				selected = selectedKeys[marker.id] == true,
+				Position = UDim2.new(0, LANE_INSET + x, 0.5, 0),
+			})
+			if marker.name ~= "Keyframe" then
+				local nextMarker: AnimationHost.Marker? = summary[index + 1]
+				local room = if nextMarker
+					then atTime(nextMarker.time) - x - KEY - 3
+					else lanesWidth - x
+				if room < 16 then
+					continue
+				end
+				summaryKeys[#summaryKeys + 1] = UI.Text({
+					key = `cue-{index}`,
+					Name = "KeyframeCue",
+					Position = UDim2.new(0, LANE_INSET + x + KEY, 0, 1),
+					Size = UDim2.fromOffset(math.min(room, 92), ROW - 2),
+					Text = marker.name,
+					TextSize = t.type.micro,
+					TextColor = t.color.accentText,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					CatchesPointer = false,
+				})
+			end
+		end
+		lanes[#lanes + 1] = UI.Frame({
+			key = "summary-lane",
+			Name = "LaneSummary",
+			Position = UDim2.fromOffset(0, 0),
+			Size = UDim2.new(1, 0, 0, ROW),
+			BackgroundColor = t.color.surfaceHover,
+			BackgroundTransparency = 0.85,
+			CatchesPointer = false,
+			children = { summaryKeys },
+		})
+
+		rows[#rows + 1] = UI.Frame({
+			key = "events-row",
+			Name = "TrackEvents",
+			Position = UDim2.fromOffset(0, EVENT_LANE * ROW),
+			Size = UDim2.new(1, 0, 0, ROW),
+			BackgroundColor = EVENT,
+			BackgroundTransparency = 0.93,
+			children = {
+				UI.Icon({
+					key = "glyph",
+					name = "class/flag-pennant",
+					color = EVENT,
+					AnchorPoint = Vector2.new(0, 0.5),
+					Position = UDim2.new(0, 10, 0.5, 0),
+					Size = UDim2.fromOffset(12, 12),
+					CatchesPointer = false,
+				}),
+				UI.Text({
+					key = "name",
+					Name = "TrackEventsName",
+					Position = UDim2.fromOffset(28, 0),
+					Size = UDim2.new(1, -80, 1, 0),
+					Text = tr("common.labels.events"),
+					TextSize = t.type.caption,
+					TextColor = t.color.textSoft,
+					FontWeight = t.font.medium,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+				}),
+				UI.Text({
+					key = "count",
+					Name = "TrackEventsCount",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -30, 0, 0),
+					Size = UDim2.fromOffset(24, ROW),
+					Text = if #events > 0 then tostring(#events) else "",
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+				}),
+				UI.ToolButton({
+					key = "add",
+					Name = "AnimationAddEvent",
+					AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, -4, 0.5, 0),
+					size = ROW - 4,
+					icon = "plus",
+					hint = { label = tr("common.actions.add_event"), detail = tr("animation.messages.playhead_available_scripts_through_get_marker_reached") },
+					onHint = report,
+					onActivated = function()
+						if props.onAddEvent then
+							props.onAddEvent(nil)
+						end
+					end,
+				}),
+			},
+		})
+
+		lanes[#lanes + 1] = Drawing.events(events, props.selectedEvent, atTime, lanesWidth)
+
+		local onFrame = 0.5 / math.max(fps, 1)
+
+		for index, track in tracks do
+			local lane = index + FIRST_TRACK - 1
+			if lane < firstLane or lane > lastLane then
+				continue
+			end
+			local top = (index + FIRST_TRACK - 1) * ROW
+			local nearest = track.keys[lowerBound(track.keys, time - onFrame)]
+			local keyedHere = nearest ~= nil and nearest.time <= time + onFrame
+			rows[#rows + 1] = TrackRow({
+				key = `track-{index}`,
+				track = track,
+				top = top,
+				keyedHere = keyedHere,
+				keyedRef = function(instance: Instance?)
+					keyedRefs.current[index] = if instance and instance:IsA("GuiObject") then instance else nil
+				end,
+				selected = props.selectedTrack == track.name,
+				onActivated = function()
+					props.onTrack(track.name)
+				end,
+				onContext = function(at: Vector2)
+					props.onTrackContext(track.name, at)
+				end,
+				onHint = report,
+				onMute = function()
+					props.onTrackMute(track.name, not track.muted)
+				end,
+				onLock = function()
+					props.onTrackLock(track.name, not track.locked)
+				end,
+				onSolo = function()
+					props.onTrackSolo(track.name)
+				end,
+			})
+			local marks: { Element } = {}
+			local bins: { [number]: Bin } = {}
+			local firstKey = lowerBound(track.keys, viewStart - KEY / pps)
+			local lastKey = lowerBound(track.keys, viewStart + (lanesWidth + KEY) / pps)
+			local span: { key: number, left: number, right: number, style: number }? = nil
+			local function finishSpan()
+				if span then
+					marks[#marks + 1] = Span({
+						key = `span-{span.key}`,
+						from = span.left,
+						width = span.right - span.left,
+						style = span.style,
+					})
+					span = nil
+				end
+			end
+			for at = math.max(firstKey - 1, 1), math.min(lastKey, #track.keys - 1) do
+				local from = track.keys[at]
+				local to = track.keys[at + 1]
+				local left = LANE_INSET + atTime(from.time)
+				local right = LANE_INSET + atTime(to.time)
+				if right >= 0 and left <= lanesWidth then
+					left = math.max(left, -4)
+					right = math.min(right, lanesWidth + 4)
+					if span and span.style == to.easingStyle and math.abs(span.right - left) < 0.01 then
+						span.right = right
+					else
+						finishSpan()
+						span = { key = at, left = left, right = right, style = to.easingStyle }
+					end
+				end
+			end
+			finishSpan()
+			for at = firstKey, math.min(lastKey, #track.keys) do
+				local entry = track.keys[at]
+				local x = atTime(entry.time)
+				if x >= -KEY and x <= lanesWidth + KEY then
+					diamond(marks, bins, x, {
+						key = `key-{at}`,
+						Name = "TrackKey",
+						selected = selectedKeys[entry.keyframe] == true,
+						color = if track.muted or track.locked then t.color.textSubtle else nil,
+						Position = UDim2.new(0, LANE_INSET + x, 0.5, 0),
+					})
+				end
+			end
+			lanes[#lanes + 1] = UI.Frame({
+				key = `lane-{index}`,
+				Name = `Lane_{track.name}`,
+				Position = UDim2.fromOffset(0, top),
+				Size = UDim2.new(1, 0, 0, ROW),
+				BackgroundColor = if props.selectedTrack == track.name then t.color.accentSoft else t.color.surfaceHover,
+				BackgroundTransparency = if props.selectedTrack == track.name
+					then 0.55
+					elseif index % 2 == 0 then 0.94
+					else 1,
+				CatchesPointer = false,
+				children = { marks },
+			})
+		end
+
+		if band then
+			local fromLane = math.max(math.min(band.fromLane, band.toLane), 0)
+			local toLane = math.max(band.fromLane, band.toLane)
+			local left = math.min(atTime(band.fromTime), atTime(band.toTime))
+			local width = math.abs(atTime(band.toTime) - atTime(band.fromTime))
+			lanes[#lanes + 1] = UI.Frame({
+				key = "band",
+				Name = "TimelineBand",
+				Position = UDim2.fromOffset(LANE_INSET + left, fromLane * ROW),
+				Size = UDim2.fromOffset(math.max(width, 1), math.max(toLane - fromLane + 1, 1) * ROW),
+				BackgroundColor = t.color.accent,
+				BackgroundTransparency = 0.82,
+				CornerRadius = t.radius.tight,
+				CatchesPointer = false,
+				ZIndex = 2,
+				children = {
+					UI.stroke({ key = "edge", color = t.color.accent, opacity = 0.35, thickness = t.size.hairline, align = "inside" }),
+				},
+			})
+		end
+
+		local ticks = Drawing.ticks(viewStart, viewSpan, fps, pps, atTime, lanesWidth)
+
+		local function snapped(value: number): number
+			if not props.snap then
+				return value
+			end
+			return math.max(math.floor(value * fps + 0.5) / fps, 0)
+		end
+
+		local function pan(x: number)
+			local strip = overviewRef.current
+			if not strip or not props.onPan then
+				return
+			end
+			local width = math.max(strip.AbsoluteSize.X, 1)
+			local fraction = math.clamp((x - strip.AbsolutePosition.X) / width, 0, 1)
+			props.onPan(math.clamp(fraction * whole - viewSpan / 2, 0, math.max(whole - viewSpan, 0)))
+		end
+
+		local function hit(x: number, y: number): (number, number, number?)
+			local host = lanesRef.current
+			if not host then
+				return 0, 0, nil
+			end
+			local origin = host.AbsolutePosition
+			local when = timeAt(x - origin.X - LANE_INSET)
+			local lane = math.floor((y - origin.Y) / ROW)
+			local grab = KEY_GRAB / math.max(pps, 1)
+			local best: number? = nil
+			local bestDistance = grab
+			local function consider(keyTime: number, id: number)
+				local distance = math.abs(keyTime - when)
+				if distance <= bestDistance then
+					bestDistance = distance
+					best = id
+				end
+			end
+			if lane <= 0 then
+				for index = lowerBound(summary, when - grab), #summary do
+					local marker: AnimationHost.Marker = summary[index]
+					if marker.time > when + grab then
+						break
+					end
+					consider(marker.time, marker.id)
+				end
+			elseif lane >= FIRST_TRACK then
+				local track = tracks[lane - FIRST_TRACK + 1]
+				if track and not track.locked then
+					for index = lowerBound(track.keys, when - grab), #track.keys do
+						local entry = track.keys[index]
+						if entry.time > when + grab then
+							break
+						end
+						consider(entry.time, entry.keyframe)
+					end
+				end
+			end
+			return when, lane, best
+		end
+
+		local function hitEvent(x: number): (number, number?)
+			local host = lanesRef.current
+			if not host then
+				return 0, nil
+			end
+			local when = timeAt(x - host.AbsolutePosition.X - LANE_INSET)
+			local grab = KEY_GRAB / math.max(pps, 1)
+			local best: number? = nil
+			local bestDistance = grab
+			for index = lowerBound(events, when - grab), #events do
+				local event = events[index]
+				if event.time > when + grab then
+					break
+				end
+				local distance = math.abs(event.time - when)
+				if distance < bestDistance or (distance <= bestDistance and event.id == props.selectedEvent) then
+					bestDistance = distance
+					best = event.id
+				end
+			end
+			return when, best
+		end
+
+		local function inBand(box: Band): { number }
+			local found: { number } = {}
+			local seen: { [number]: boolean } = {}
+			local fromTime = math.min(box.fromTime, box.toTime)
+			local toTime = math.max(box.fromTime, box.toTime)
+			local fromLane = math.min(box.fromLane, box.toLane)
+			local toLane = math.max(box.fromLane, box.toLane)
+			local function include(id: number, time: number)
+				if time >= fromTime and time <= toTime and not seen[id] then
+					seen[id] = true
+					found[#found + 1] = id
+				end
+			end
+			for lane = fromLane, toLane do
+				if lane <= 0 then
+					for _, marker in summary do
+						include(marker.id, marker.time)
+					end
+				elseif lane ~= EVENT_LANE then
+					local row = tracks[lane - FIRST_TRACK + 1]
+					if row and not row.locked then
+						for _, entry in row.keys do
+							include(entry.keyframe, entry.time)
+						end
+					end
+				end
+			end
+			return found
+		end
+
+		local lanesLeft = TRACKS + RULE
+		local zero = lanesLeft + LANE_INSET
+		local selecting = (props.selectedCount or 0) > 0
+		local wellTop = m.tabStrip + 2 * m.bar + INSET
+		local wellHeight = height - wellTop - (if selecting then m.bar else INSET)
+		local playheadX = atTime(time)
+		local canvasHeight = (#tracks + FIRST_TRACK) * ROW
+		local gridHeight = wellHeight - RULER - (if zoomed then OVERVIEW else 0)
+
+		local function previewDrag(to: number, kind: string)
+			local target = dragTargetRef.current
+			if target then
+				target.Position = UDim2.fromOffset(zero + atTime(to), 0)
+				target.BackgroundColor = if kind == "event" then EVENT else t.color.accent
+				target.Visible = true
+			end
+			props.onScrub(to)
+		end
+
+		local grid = UI.ScrollArea({
+			key = "grid",
+			Name = "AnimationGrid",
+			[Astrux.Ref] = scrollRef,
+			Position = UDim2.fromOffset(0, RULER),
+			Size = UDim2.new(1, 0, 0, math.max(gridHeight, ROW)),
+			CanvasSize = UDim2.new(1, 0, 0, canvasHeight),
+			children = {
+				UI.Frame({
+					key = "columns",
+					Name = "AnimationColumns",
+					Size = UDim2.new(1, 0, 0, canvasHeight),
+					BackgroundTransparency = 1,
+					children = {
+						UI.Frame({
+							key = "rows",
+							Name = "TrackRows",
+							Size = UDim2.fromOffset(TRACKS, canvasHeight),
+							BackgroundColor = UI.studio.ground,
+							BackgroundTransparency = 0,
+							children = { rows },
+						}),
+						UI.Frame({
+							key = "rule",
+							Name = "TrackRule",
+							Position = UDim2.fromOffset(TRACKS, 0),
+							Size = UDim2.fromOffset(RULE, canvasHeight),
+							BackgroundColor = t.color.border,
+							BackgroundTransparency = 0,
+							CatchesPointer = false,
+						}),
+						UI.Pressable({
+							key = "lanes",
+							Name = "AnimationTimeline",
+							Position = UDim2.fromOffset(lanesLeft, 0),
+							Size = UDim2.new(1, -lanesLeft, 0, canvasHeight),
+							[Astrux.Ref] = lanesRef,
+							paint = function()
+								return { BackgroundTransparency = 1 }
+							end,
+							[Astrux.Event.InputBegan] = function(input: InputObject)
+								if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+									return
+								end
+								local host = lanesRef.current
+								if not host then
+									return
+								end
+								local origin = host.AbsolutePosition
+								local when = timeAt(input.Position.X - origin.X - LANE_INSET)
+								local lane = math.floor((input.Position.Y - origin.Y) / ROW)
+								local at = Vector2.new(input.Position.X, input.Position.Y)
+								if lane == EVENT_LANE then
+									local _, event = hitEvent(input.Position.X)
+									if props.onEventContext then
+										props.onEventContext({ time = when, event = event }, at)
+									end
+									return
+								end
+								local _, _, key = hit(input.Position.X, input.Position.Y)
+								local track = tracks[lane - FIRST_TRACK + 1]
+								props.onLaneContext(
+									{ time = when, lane = lane, key = key, track = if lane >= FIRST_TRACK and track then track.name else nil },
+									at
+								)
+							end,
+							[Astrux.Event.Pressed] = function(x: number, y: number)
+								local when, lane, key = hit(x, y)
+								if lane == EVENT_LANE then
+									local _, event = hitEvent(x)
+									if event then
+										local now = os.clock()
+										local last = lastClick.current
+										lastClick.current = { id = event, at = now }
+										if last and last.id == event and now - last.at <= DOUBLE_CLICK then
+											lastClick.current = nil
+											if props.onEditEvent then
+												props.onEditEvent(event)
+											end
+											return
+										end
+										if props.onSelectEvent and props.selectedEvent ~= event then
+											props.onSelectEvent(event)
+										end
+										drag.current = { kind = "point", target = "event", id = event, from = when, moved = false }
+										return
+									end
+								end
+								if key then
+									if not selectedKeys[key] then
+										props.onSelectKey(key)
+									end
+									drag.current = { kind = "point", target = "key", id = key, from = when, moved = false }
+								else
+									drag.current = {
+										kind = "band",
+										fromX = x,
+										fromTime = when,
+										fromLane = lane,
+										toTime = when,
+										toLane = lane,
+									}
+								end
+							end,
+							[Astrux.Event.PointerMoved] = function(x: number, y: number)
+								local held = drag.current
+								if not held then
+									return
+								end
+								local when, lane = hit(x, y)
+								if held.kind == "point" then
+									local to = snapped(when)
+									if held.to == to or (not held.moved and math.abs(to - snapped(held.from)) < 1e-6) then
+										return
+									end
+									held.moved = true
+									held.to = to
+									previewDrag(to, held.target)
+								elseif held.kind == "band" then
+									held.toTime = when
+									held.toLane = lane
+									if math.abs(x - held.fromX) >= BAND_SLOP or lane ~= held.fromLane then
+										held.dragged = true
+										bandState.set({
+											fromTime = held.fromTime,
+											toTime = when,
+											fromLane = held.fromLane,
+											toLane = lane,
+										})
+									end
+								end
+							end,
+							[Astrux.Event.Released] = function()
+								local held = drag.current
+								drag.current = nil
+								if dragTargetRef.current then
+									dragTargetRef.current.Visible = false
+								end
+								bandState.set(nil)
+								if held and held.kind == "point" and held.moved and held.to then
+									if held.target == "key" then
+										props.onMoveKeys(held.id, held.to)
+									elseif held.target == "event" and props.onMoveEvent then
+										props.onMoveEvent(held.id, held.to)
+									end
+								end
+								if not held or held.kind ~= "band" then
+									return
+								end
+								if held.dragged then
+									props.onSelectMany(inBand(held))
+								else
+									props.onSelectMany({})
+									props.onScrub(snapped(held.fromTime))
+								end
+							end,
+							children = { lanes },
+						}),
+					},
+				}),
+			},
+		})
+
+		local well: { Element } = {
+			UI.Frame({
+				key = "drag-target",
+				Name = "TimelineDragTarget",
+				[Astrux.Ref] = dragTargetRef,
+				Visible = false,
+				Size = UDim2.new(0, 2, 1, 0),
+				BackgroundColor = t.color.accent,
+				BackgroundTransparency = 0.3,
+				CatchesPointer = false,
+				ZIndex = 4,
+			}),
+			UI.stroke({ key = "edge", color = t.color.border, opacity = 0.5, thickness = t.size.hairline, align = "inside" }),
+			UI.Frame({
+				key = "tail",
+				Name = "TimelineTail",
+				Position = UDim2.fromOffset(zero + math.max(atTime(length), 0), 0),
+				Size = UDim2.new(1, -(zero + math.max(atTime(length), 0)), 1, 0),
+				BackgroundColor = Color.new(0, 0, 0),
+				BackgroundTransparency = 0.55,
+				CatchesPointer = false,
+			}),
+			UI.Frame({
+				key = "ruler-gutter",
+				Name = "RulerGutter",
+				Size = UDim2.fromOffset(TRACKS, RULER),
+				BackgroundColor = UI.studio.ground,
+				BackgroundTransparency = 0,
+				children = {
+					SearchInput.SearchField({
+						key = "filter",
+						Name = "AnimationFilterWell",
+						boxName = "AnimationFilter",
+						placeholder = tr("animation.labels.filter_tracks"),
+						value = filter,
+						delay = 0.1,
+						size = "sm",
+						count = if query.empty then nil else `{#tracks}/{#allTracks}`,
+						Position = UDim2.fromOffset(4, 2),
+						Size = UDim2.fromOffset(TRACKS - 8, RULER - 4),
+						onChange = props.onFilter,
+						onSubmit = props.onFilter,
+					}),
+				},
+			}),
+			UI.Frame({
+				key = "ruler-rule",
+				Name = "RulerRule",
+				Position = UDim2.fromOffset(TRACKS, 0),
+				Size = UDim2.fromOffset(RULE, RULER),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0,
+				CatchesPointer = false,
+			}),
+			UI.Pressable({
+				key = "ruler",
+				Name = "TimelineRuler",
+				Position = UDim2.fromOffset(zero, 0),
+				Size = UDim2.new(1, -zero, 0, RULER),
+				paint = function()
+					return { BackgroundTransparency = 1 }
+				end,
+				[Astrux.Event.InputBegan] = function(input: InputObject)
+					if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+						return
+					end
+					local host = lanesRef.current
+					if not host then
+						return
+					end
+					local origin = host.AbsolutePosition
+					props.onRulerContext(
+						timeAt(input.Position.X - origin.X - LANE_INSET),
+						Vector2.new(input.Position.X, input.Position.Y)
+					)
+				end,
+				[Astrux.Event.MouseWheelForward] = function(x: number, _y: number)
+					local host = lanesRef.current
+					if host and props.onZoomAt then
+						props.onZoomAt(timeAt(x - host.AbsolutePosition.X - LANE_INSET), 0.8)
+					end
+				end,
+				[Astrux.Event.MouseWheelBackward] = function(x: number, _y: number)
+					local host = lanesRef.current
+					if host and props.onZoomAt then
+						props.onZoomAt(timeAt(x - host.AbsolutePosition.X - LANE_INSET), 1.25)
+					end
+				end,
+				[Astrux.Event.Pressed] = function(x: number, _y: number)
+					local host = lanesRef.current
+					if not host then
+						return
+					end
+					drag.current = { kind = "scrub" }
+					props.onScrub(snapped(timeAt(x - host.AbsolutePosition.X - LANE_INSET)))
+				end,
+				[Astrux.Event.PointerMoved] = function(x: number, _y: number)
+					local held = drag.current
+					local host = lanesRef.current
+					if not held or held.kind ~= "scrub" or not host then
+						return
+					end
+					props.onScrub(snapped(timeAt(x - host.AbsolutePosition.X - LANE_INSET)))
+				end,
+				[Astrux.Event.Released] = function()
+					drag.current = nil
+				end,
+				children = { ticks },
+			}),
+			grid,
+		}
+
+		well[#well + 1] = UI.Frame({
+			key = "end",
+			Name = "TimelineEnd",
+			Position = UDim2.fromOffset(zero + math.max(atTime(length), 0), 0),
+			Size = UDim2.new(0, 1, 1, 0),
+			BackgroundColor = t.color.borderStrong,
+			BackgroundTransparency = 0.35,
+			CatchesPointer = false,
+			ZIndex = 2,
+		})
+
+		do
+			well[#well + 1] = UI.Frame({
+				key = "playhead",
+				Name = "AnimationPlayhead",
+				[Astrux.Ref] = playheadRef,
+				Visible = playheadX >= -1 and playheadX <= lanesWidth + 1,
+				Position = UDim2.fromOffset(zero + playheadX, 0),
+				Size = UDim2.new(0, 1, 1, 0),
+				BackgroundColor = t.color.accent,
+				BackgroundTransparency = 0,
+				CatchesPointer = false,
+				ZIndex = 3,
+				children = {
+					UI.Frame({
+						key = "grip",
+						Name = "PlayheadGrip",
+						[Astrux.Ref] = gripRef,
+						AnchorPoint = Vector2.new(
+							if playheadX < 20 then 0 elseif playheadX > lanesWidth - 20 then 1 else 0.5,
+							0
+						),
+						Position = UDim2.new(0.5, 0, 0, 1),
+						Size = UDim2.fromOffset(34, RULER - 6),
+						BackgroundColor = t.color.accent,
+						BackgroundTransparency = 0,
+						CornerRadius = t.radius.tight,
+						CatchesPointer = false,
+						children = {
+							UI.Text({
+								key = "frame",
+								Name = "PlayheadFrame",
+								[Astrux.Ref] = frameRef,
+								Size = UDim2.fromScale(1, 1),
+								-- i18n: "f" for frame, before a frame number
+								Text = tr("animation.messages.f_frame", { frame = math.floor(time * fps + 0.5) }),
+								TextSize = t.type.micro,
+								-- i18n: "f" for frame, before a frame number
+								TextColor = t.color.actionInk,
+								FontWeight = t.font.semibold,
+								TextXAlignment = Enum.TextXAlignment.Center,
+								TextYAlignment = Enum.TextYAlignment.Center,
+								CatchesPointer = false,
+							}),
+						},
+					}),
+				},
+			})
+		end
+
+		if zoomed then
+			local fraction = viewSpan / math.max(whole, MIN_VIEW)
+			local offset = viewStart / math.max(whole, MIN_VIEW)
+			well[#well + 1] = UI.Pressable({
+				key = "overview",
+				Name = "TimelineOverview",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.new(0, zero, 1, -1),
+				Size = UDim2.new(1, -zero - 2, 0, OVERVIEW),
+				CornerRadius = t.radius.pill,
+				ZIndex = 2,
+				[Astrux.Ref] = overviewRef,
+				onHover = overviewHint,
+				onHoverEnd = overviewHintEnd,
+				paint = function(inner)
+					return {
+						BackgroundColor = t.color.well,
+						BackgroundTransparency = if inner.pressed then 0 elseif inner.hovered then 0.2 else 0.4,
+					}
+				end,
+				[Astrux.Event.Pressed] = function(x: number, _y: number)
+					drag.current = { kind = "overview" }
+					pan(x)
+				end,
+				[Astrux.Event.PointerMoved] = function(x: number, _y: number)
+					if drag.current and drag.current.kind == "overview" then
+						pan(x)
+					end
+				end,
+				[Astrux.Event.Released] = function()
+					drag.current = nil
+				end,
+				children = {
+					UI.Frame({
+						key = "thumb",
+						Name = "OverviewThumb",
+						Position = UDim2.fromScale(offset, 0),
+						Size = UDim2.new(fraction, 0, 1, -2),
+						BackgroundColor = t.color.accent,
+						BackgroundTransparency = 0.35,
+						CornerRadius = t.radius.pill,
+						CatchesPointer = false,
+					}),
+				},
+			})
+		end
+
+		if #summary == 0 then
+			well[#well + 1] = UI.Text({
+				key = "coach",
+				Name = "AnimationCoach",
+				Position = UDim2.fromOffset(zero + 12, RULER + FIRST_TRACK * ROW + 4),
+				Size = UDim2.new(1, -zero - 24, 0, 16),
+				Text = if state.rig == nil
+					then tr("animation.actions.select_preview_rig_animation")
+					else tr("animation.messages.select_limb_viewport_list_move_rotate_then"),
+				TextSize = t.type.caption,
+				TextColor = t.color.textSubtle,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				CatchesPointer = false,
+			})
+		end
+
+		paintPlayback = function(at: number)
+			local x = atTime(at)
+			local head = playheadRef.current
+			if head then
+				local visible = x >= -1 and x <= lanesWidth + 1
+				if head.Visible ~= visible then
+					head.Visible = visible
+				end
+				local position = UDim2.fromOffset(zero + x, 0)
+				if head.Position ~= position then
+					head.Position = position
+				end
+			end
+			local grip = gripRef.current
+			if grip then
+				local anchor = Vector2.new(if x < 20 then 0 elseif x > lanesWidth - 20 then 1 else 0.5, 0)
+				if grip.AnchorPoint ~= anchor then
+					grip.AnchorPoint = anchor
+				end
+			end
+			local label = frameRef.current
+			local text = `f{math.floor(at * fps + 0.5)}`
+			if label and label.Text ~= text then
+				label.Text = text
+			end
+			for index, track in tracks do
+				local indicator = keyedRefs.current[index]
+				if not indicator then
+					continue
+				end
+				local entry = track.keys[lowerBound(track.keys, at - onFrame)]
+				local keyed = entry ~= nil and entry.time <= at + onFrame
+				if indicator.Visible ~= keyed then
+					indicator.Visible = keyed
+				end
+			end
+		end
+
+		return UI.Frame({
+			Name = "AnimationWell",
+			Position = UDim2.fromOffset(INSET, wellTop),
+			Size = UDim2.new(1, -INSET * 2, 0, wellHeight),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.soft,
+			ClipsDescendants = true,
+			children = { well },
+		})
+	end
+end)
+
+AnimationLaneView.Timeline = Timeline
+
+return table.freeze(AnimationLaneView)
+

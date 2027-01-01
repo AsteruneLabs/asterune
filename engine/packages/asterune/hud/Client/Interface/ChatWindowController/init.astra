@@ -1,0 +1,246 @@
+--!strict
+
+local CoreScripts = game:GetService("EngineUI"):WaitForChild("CoreScripts")
+local Input = game:GetService("Input")
+local Players = game:GetService("Players")
+local Shared = game:GetService("Shared")
+local Time = game:GetService("Time")
+local UI = game:GetService("UI")
+
+local Astrux = require("@asterune/astrux")
+local ChatMessage = require(CoreScripts:WaitForChild("ChatController"):WaitForChild("ChatMessage"))
+local ChatView = require(script:WaitForChild("ChatView"))
+local Engine = require(CoreScripts:WaitForChild("Engine"))
+local GameUI = require("@asterune/game-ui")
+local Notifications = require(CoreScripts:WaitForChild("Notifications"))
+local Preferences = require(CoreScripts:WaitForChild("Preferences"))
+
+local Motion = GameUI.motion
+local t = GameUI.tokens
+
+local ChatWindowController = {}
+
+type Relay = { submitted: BindableEvent, chatted: BindableEvent, system: BindableEvent? }
+
+local function findRelay(): Relay?
+	local folder = Shared:FindFirstChild("Chat")
+	if not folder then
+		return nil
+	end
+	local function event(name: string): BindableEvent?
+		local found = folder:FindFirstChild(name)
+		return if found and found:IsA("BindableEvent") then found :: BindableEvent else nil
+	end
+	local submitted, chatted = event("Submitted"), event("Chatted")
+	if submitted and chatted then
+		return { submitted = submitted, chatted = chatted, system = event("System") }
+	end
+	return nil
+end
+
+local function onTouch(): boolean
+	return Input.PreferredInput == Enum.PreferredInput.Touch
+end
+
+function ChatWindowController.start(parent: Instance)
+	local root = Astrux.createRoot(parent, "Chat", { localState = true })
+	local refs: ChatView.Refs = { panel = Astrux.ref<<GuiObject>>(), input = Astrux.ref<<TextBox>>() }
+	local reveal = Motion.reveal(root.scope, refs.panel, {
+		Position = ChatView.AWAY,
+		Opacity = 0,
+	}, {
+		Position = ChatView.RESTING,
+		Opacity = 1,
+	})
+
+	local lines: { ChatView.Line } = {}
+	local said = 0
+	local relay: Relay? = nil
+
+	local within, typing, awake = false, false, true
+	local idle = 0
+
+	local render: () -> ()
+
+	local function lift(panel: GuiObject): number
+		if not (typing and Input.OnScreenKeyboardVisible) then
+			return 0
+		end
+		local bottom = panel.AbsolutePosition.Y
+			- panel.Position.Y.Offset
+			+ ChatView.RESTING.Y.Offset
+			+ panel.AbsoluteSize.Y
+		return math.max(0, bottom - (Input.OnScreenKeyboardPosition.Y - 8))
+	end
+
+	local function pose(seconds: number)
+		local panel = refs.panel.current
+		if panel and reveal.isShown() then
+			Motion.to(panel, {
+				Position = ChatView.RESTING - UDim2.fromOffset(0, lift(panel)),
+				Opacity = if awake then 1 else 0,
+			}, seconds)
+		end
+	end
+
+	local function stir()
+		idle = 0
+		if not awake then
+			awake = true
+			pose(t.motion.enter)
+		end
+	end
+
+	local function add(text: string, speaker: string?)
+		said += 1
+		table.insert(lines, { id = said, text = text, speaker = speaker })
+		if #lines > t.chat.lines then
+			table.remove(lines, 1)
+		end
+		stir()
+		render()
+	end
+
+	local function hear(player: Player, message: string)
+		add(ChatMessage.bounded(message), player.Name)
+	end
+
+	local open = not onTouch()
+
+	local function write()
+		open = true
+		reveal.set(true)
+		stir()
+		local input = refs.input.current
+		if input then
+			input:CaptureFocus()
+		end
+	end
+
+	local act: ChatView.Act = {
+		within = function(now: boolean)
+			within = now
+		end,
+		typing = function(now: boolean)
+			typing = now
+			render()
+			pose(t.motion.quick)
+		end,
+		send = function(text: string)
+			local message = ChatMessage.bounded(text)
+			if message == "" then
+				return
+			end
+			if relay then
+				relay.submitted:Fire(message)
+			else
+				UI:SendCoreChatMessage(message)
+			end
+		end,
+	}
+
+	render = function()
+		root:render(ChatView.render({
+			lines = lines,
+			typing = typing,
+			keyboard = Input.KeyboardEnabled,
+		}, act, refs))
+	end
+
+	root.scope:add(Engine.provideChatWindow(function(): boolean
+		return relay ~= nil or not Engine.isNetworked()
+	end))
+	root.scope:add(Engine.providePanel("Chat", function()
+		if not Engine.chatWindowShown() then
+			return
+		end
+		if open and awake then
+			open = false
+		elseif onTouch() then
+			open = true
+			stir()
+		else
+			write()
+		end
+	end, function(): boolean
+		return reveal.isShown() and awake
+	end))
+
+	Notifications.onNotice(root.scope, function(notice: Notifications.Notice)
+		if notice.category == "chat" then
+			add(notice.message)
+		end
+	end)
+
+	local function watchRelay()
+		if relay then
+			return
+		end
+		relay = findRelay()
+		if relay then
+			root.scope:connect(relay.chatted.Event, function(player: unknown, message: unknown)
+				if typeof(player) == "Instance" and player:IsA("Player") and type(message) == "string" then
+					hear(player :: Player, message)
+				end
+			end)
+			local system = relay.system
+			if system then
+				root.scope:connect(system.Event, function(message: unknown)
+					local text = if type(message) == "string" then ChatMessage.trim(message) else ""
+					if text ~= "" then
+						add(text)
+					end
+				end)
+			end
+		end
+	end
+	watchRelay()
+
+	local function connectPlayer(player: Player)
+		root.scope:connect(player.Chatted, function(message: string)
+			hear(player, message)
+		end)
+	end
+	for _, player in Players:GetPlayers() do
+		connectPlayer(player)
+	end
+	root.scope:connect(Players.PlayerAdded, connectPlayer)
+
+	root.scope:connect(Input.Began, function(input, gameProcessed)
+		if gameProcessed or UI.MenuIsOpen then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.Slash and Engine.chatWindowShown() then
+			write()
+		end
+	end)
+	for _, property in { "OnScreenKeyboardVisible", "OnScreenKeyboardPosition" } do
+		root.scope:connect(Input:GetPropertyChangedSignal(property), function()
+			pose(t.motion.quick)
+		end)
+	end
+
+	render()
+	reveal.snap(false)
+	root.scope:connect(Time.Update, function(deltaTime: number)
+		watchRelay()
+		reveal.set(open and Engine.chatWindowShown() and not UI.MenuIsOpen)
+		if within or typing or Preferences.get("chatFade") ~= true then
+			stir()
+			return
+		end
+		idle += deltaTime
+		if idle < t.chat.idle or not awake then
+			return
+		end
+		if onTouch() then
+			open = false
+		else
+			awake = false
+			pose(t.motion.sleep)
+		end
+	end)
+	return root
+end
+
+return ChatWindowController

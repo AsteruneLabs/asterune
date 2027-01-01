@@ -1,0 +1,131 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local Subject = require("@studio-internal/shell/Subject")
+local TasksHost = require("@studio-internal/host/generated/TasksHost")
+local TaskIds = require("@studio-internal/host/ids/TaskId")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local TasksState = require("./TasksState")
+local TasksText = require("./TasksText")
+
+local tr = I18n.tr
+
+local TaskInspect = {}
+
+type TaskRow = TasksHost.TaskRow
+type Row = { [string]: unknown }
+
+export type Parts = {
+	read state: TasksState.Reader,
+	read run: (command: string, id: TaskIds.TaskId) -> (),
+	read detail: (id: TaskIds.TaskId) -> { string }?,
+}
+
+local mark = I18n.mark
+
+local STATES: { [string]: string } = {
+	queued = mark("tasks.states.queued"),
+	running = mark("tasks.states.running"),
+	cancelling = mark("tasks.states.stopping"),
+	committing = mark("tasks.states.finishing"),
+	done = mark("tasks.states.done"),
+	failed = mark("tasks.states.failed"),
+	cancelled = mark("tasks.states.cancelled"),
+}
+
+local function fact(name: string, label: string, value: string): Row
+	return { name = name, label = label, kind = "text", value = value, readOnly = true }
+end
+
+function TaskInspect.subject(id: TaskIds.TaskId): string
+	return `task:{TaskIds.encode(id)}`
+end
+
+local function idOf(subject: string): TaskIds.TaskId?
+	local parsed = Subject.parse(subject)
+	if not parsed or parsed.kind ~= "task" then
+		return nil
+	end
+	local decoded = TaskIds.decode(parsed.id, "task")
+	return if decoded.ok then decoded.value else nil
+end
+
+function TaskInspect.page(parts: Parts, subject: string): Inspector.Page?
+	local id = idOf(subject)
+	local row = if id then parts.state.find(id) else nil
+	if not id or not row then
+		return nil
+	end
+	local found: TaskRow = row
+	local live = found.state == "queued" or found.state == "running" or found.state == "cancelling" or found.state == "committing"
+	local status: { Row } = {
+		fact("state", tr("tasks.labels.state"), tr(STATES[found.state] or "tasks.states.queued")),
+		fact("doing", if live then tr("tasks.labels.doing") else tr("tasks.labels.outcome"),
+			if live then TasksText.stage(found) else TasksText.outcome(found)),
+	}
+	local progress = found.progress
+	if live and progress then
+		status[#status + 1] = fact("progress", tr("tasks.labels.progress"), I18n.percent(progress))
+	end
+	status[#status + 1] = fact("elapsed", tr("tasks.labels.elapsed"), TasksText.duration(parts.state.elapsed(found)))
+	local eta = found.eta
+	if live and eta and eta >= 2 then
+		status[#status + 1] = fact("eta", tr("tasks.labels.remaining"), TasksText.duration(eta))
+	end
+	local owner = TasksText.owner(found)
+	if owner then
+		status[#status + 1] = fact("owner", tr("tasks.labels.asked_by"), owner)
+	end
+	local groups: { { [string]: unknown } } = {
+		{ name = "Task", label = tr("tasks.labels.task"), icon = found.icon, properties = status },
+	}
+	if found.hasLog or found.errorDetail then
+		local lines = parts.detail(id) or {}
+		local log: { Row } = {}
+		for index, line in lines do
+			if index > 40 then
+				break
+			end
+			log[#log + 1] = fact(`log{index}`, "", line)
+		end
+		groups[#groups + 1] = { name = "Log", label = tr("tasks.labels.log"), icon = "terminal", properties = log }
+	end
+	return {
+		subject = subject,
+		title = found.title,
+		kind = tr("tasks.labels.task"),
+		icon = found.icon,
+		detail = found.detail,
+		groups = groups,
+		onAction = function(_name: string, command: string)
+			parts.run(command, id)
+		end,
+	}
+end
+
+function TaskInspect.actions(parts: Parts, subject: string): { Inspector.Action }?
+	local id = idOf(subject)
+	local row = if id then parts.state.find(id) else nil
+	if not id or not row then
+		return nil
+	end
+	local actions: { Inspector.Action } = {}
+	local function add(command: string, label: string, icon: string)
+		actions[#actions + 1] = { key = command, label = label, icon = icon, run = function() parts.run(command, id) end }
+	end
+	if row.cancellable then
+		add("tasks.cancel", tr("tasks.actions.cancel"), "close")
+	end
+	if row.state == "failed" and row.retry then
+		add("tasks.retry", tr("tasks.actions.retry"), "reset")
+	end
+	if row.reveal then
+		add("tasks.reveal", tr("tasks.actions.show"), "open-external")
+	end
+	if row.state == "done" or row.state == "failed" or row.state == "cancelled" then
+		add("tasks.dismiss", tr("tasks.actions.dismiss"), "trash")
+	end
+	return actions
+end
+
+return table.freeze(TaskInspect)

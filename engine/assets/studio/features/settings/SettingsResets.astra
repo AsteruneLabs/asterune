@@ -1,0 +1,140 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Runtime = require("@asterune/runtime")
+local SettingsError = require("./SettingsError")
+local Specs = require("./SettingsSpecs")
+
+local SettingsResets = {}
+local Result = Runtime.Result
+local tr = I18n.tr
+
+export type Key = { read scope: Specs.Scope, read name: string }
+export type Edit = { read scope: Specs.Scope, read name: string, read value: unknown }
+export type Batch = { read keys: { Key }, read label: string }
+
+export type Requires = {
+	read registry: Commands.Registry,
+	read showing: () -> boolean,
+	read defaultOf: (Specs.Scope, string) -> unknown,
+	read current: (Specs.Scope, string) -> unknown,
+	read write: (Specs.Scope, string, unknown) -> Runtime.Result<Runtime.Unit, SettingsError.Error>,
+	read notify: (string, string?, { label: string, run: () -> () }?) -> (),
+	read dismiss: () -> (),
+}
+
+export type Actions = {
+	read one: (Specs.Scope, string) -> (),
+	read many: ({ { string } }, string) -> (),
+}
+
+local function key(raw: unknown): Runtime.Result<Key, Runtime.Unit>
+	if type(raw) == "table" then
+		local scope, name = raw.scope, raw.name
+		if (scope == "studio" or scope == "client") and type(name) == "string" then
+			return Result.ok(table.freeze({ scope = scope, name = name }))
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+local function batch(raw: unknown): Runtime.Result<Batch, Runtime.Unit>
+	if type(raw) ~= "table" then return Result.err(Result.unit) end
+	local label, values = raw.label, raw.keys
+	if type(label) ~= "string" or type(values) ~= "table" then return Result.err(Result.unit) end
+	local keys: { Key } = {}
+	for _, value in values do
+		local decoded = try key(value)
+		table.insert(keys, decoded)
+	end
+	return Result.ok(table.freeze({ keys = keys, label = label }))
+end
+
+function SettingsResets.register(scope: Runtime.Scope, deps: Requires): Actions
+	local registry = deps.registry
+	local function visible(): Commands.Availability
+		return if deps.showing() then Commands.ready else Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+	end
+	local function available(ctx: Commands.Context<Key>): Commands.Availability
+		local target = ctx.target
+		return if deps.defaultOf(target.scope, target.name) == nil
+			then Commands.blocked(I18n.mark("shell.reasons.not_this_target")) else visible()
+	end
+
+	local function write(target: Key, value: unknown)
+		local answer = deps.write(target.scope, target.name, value)
+		if not answer.ok then deps.notify(SettingsError.message(answer.error), "danger") end
+	end
+
+	registry.register(scope, {
+		id = "settings.resetPreference",
+		title = I18n.mark("common.actions.reset"),
+		icon = "reset",
+		available = available,
+		run = function(ctx: Commands.Context<Key>)
+			local target = ctx.target
+			write(target, deps.defaultOf(target.scope, target.name))
+		end,
+	}, key)
+
+	registry.register(scope, {
+		id = "settings.resetPreferences",
+		title = I18n.mark("common.actions.reset"),
+		icon = "reset",
+		available = visible,
+		run = function(ctx: Commands.Context<Batch>)
+			local target = ctx.target
+			local undo: { Edit } = {}
+			local failure: SettingsError.Error? = nil
+			for _, entry in target.keys do
+				local default = deps.defaultOf(entry.scope, entry.name)
+				local previous = deps.current(entry.scope, entry.name)
+				if default ~= nil and previous ~= default then
+					local answer = deps.write(entry.scope, entry.name, default)
+					if answer.ok then
+						table.insert(undo, table.freeze({ scope = entry.scope, name = entry.name, value = previous }))
+					else
+						failure = answer.error
+					end
+				end
+			end
+			local action = if #undo > 0 then {
+				label = tr("common.actions.undo"),
+				run = function()
+					deps.dismiss()
+					for _, entry in undo do
+						if entry.value ~= nil then
+							write({ scope = entry.scope, name = entry.name }, entry.value)
+						end
+					end
+				end,
+			} else nil
+			if failure then
+				deps.notify(SettingsError.message(failure), "danger", action)
+			elseif action then
+				deps.notify(tr("settings.general.page_count", { page = target.label, count = #undo }), "success", action)
+			else
+				deps.notify(tr("settings.general.page_already_matches_defaults", { page = target.label }))
+			end
+		end,
+	}, batch)
+
+	return table.freeze({
+		one = function(scopeName: Specs.Scope, name: string)
+			registry.run("settings.resetPreference", "view", { scope = scopeName, name = name })
+		end,
+		many = function(pairs: { { string } }, label: string)
+			local keys: { Key } = {}
+			for _, pair in pairs do
+				table.insert(keys, {
+					scope = if pair[1] == "client" then "client" else "studio",
+					name = pair[2],
+				})
+			end
+			registry.run("settings.resetPreferences", "view", { keys = keys, label = label })
+		end,
+	})
+end
+
+return table.freeze(SettingsResets)

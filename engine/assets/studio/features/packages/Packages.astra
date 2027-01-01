@@ -1,0 +1,429 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local PackagesHost = require("@studio-internal/host/generated/PackagesHost")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+local Transport = require("@studio-internal/host/Transport")
+local PackagesCommands = require("./PackagesCommands")
+local PackagesState = require("./PackagesState")
+local PackagesView = require("./PackagesView")
+local PackagesPages = require("./PackagesPages")
+local Plugin = require("@studio-internal/features/plugin/Plugin")
+
+local Packages = {}
+local Result = Runtime.Result
+local tr = I18n.tr
+
+export type Row = PackagesView.Row
+export type Tree = PackagesView.Tree
+export type Subject = PackagesView.Subject
+export type Reader = PackagesState.Reader
+
+export type BarAction = { read name: string, read label: string, read primary: boolean?, read run: () -> () }
+export type Bar = { read label: string, read icon: string, read actions: { BarAction } }
+export type Crumb = { read label: string, read icon: string?, read tint: Color? }
+
+export type Shell = PackagesCommands.Shell & {
+	read clearInstances: () -> (),
+	read showMenu: ({ MenuEntry.Entry }, Instance?) -> (),
+}
+
+export type Requires = {
+	read host: PackagesHost.Client,
+	read region: Invalidate.Region,
+	read onDocument: (Runtime.Scope, (StudioEventsHost.DocumentChanged) -> ()) -> (),
+	read shell: Shell,
+	read commands: Commands.Registry,
+}
+
+export type Offer = PackagesState.Offer
+export type Create = PackagesState.Create
+
+export type Service = {
+	read state: Reader,
+	read explorer: () -> Tree,
+	read matches: (text: string) -> { Row },
+	read refresh: () -> Runtime.Result<Runtime.Unit, string>,
+	read select: (id: number) -> (),
+	read clearSelection: () -> (),
+	read chosen: () -> number?,
+	read toggle: (id: number) -> (),
+	read activate: (id: number) -> (),
+	read properties: (id: number) -> Subject?,
+	read action: (name: string, action: string) -> (),
+	read change: (name: string, value: unknown) -> (),
+	read menu: (id: number, anchor: Instance) -> (),
+	read bar: (id: number) -> Bar?,
+	read crumbs: (id: number) -> { Crumb }?,
+	read sceneBar: () -> Bar?,
+	read patchWindow: (PackagesState.WindowChange) -> (),
+	read preview: (action: "update" | "remove" | "publish", name: string?, to: string?) -> (),
+	read planMake: (name: string, scenes: { string }, code: { string }) -> (),
+	read moveToPackage: (scenes: { string }, code: { string }) -> (),
+	read offer: (Offer) -> (),
+	read apply: () -> (),
+	read dismiss: () -> (),
+	read create: (Create) -> boolean,
+	read checkUpdates: () -> (),
+	read setFeature: (key: string, scope: "project" | "scene", on: boolean) -> (),
+	read run: (command: string, target: number) -> (),
+}
+
+local MENU = {
+	"packages.open",
+	"packages.editCopy",
+	"packages.compare",
+	"packages.revert",
+	"packages.turnOff",
+	"packages.turnOn",
+	"packages.openScene",
+	"packages.copyScene",
+	"packages.fix",
+}
+
+Packages.layer = Runtime.Layer.make("packages", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = PackagesState.create(deps.region)
+	local get = state.reader.get
+
+	local function refresh(): Runtime.Result<Runtime.Unit, string>
+		return deps.host.tree()
+			|> Result.mapError(function(failure: PackagesHost.Failure): string
+				return Transport.message(failure)
+			end)
+			|> Result.map(function(tree: PackagesHost.Tree): Runtime.Unit
+				state.replace(tree)
+				return Result.unit
+			end)
+	end
+
+	deps.onDocument(scope, function(event: StudioEventsHost.DocumentChanged)
+		if not (event.transformOnly or event.propertiesOnly or event.selectionOnly) then
+			local _ = refresh()
+		end
+	end)
+
+	PackagesCommands.register(deps.commands, scope, deps.host, state.reader, refresh, deps.shell)
+
+	local function run(id: string, target: number)
+		deps.commands.run(id, "view", target)
+	end
+
+	local function entry(id: string, target: number): MenuEntry.Entry?
+		if deps.commands.available(id, "view", target).kind ~= "ready" then
+			return nil
+		end
+		return MenuEntry.command(deps.commands, id, target)
+	end
+
+	local function setFeature(key: string, featureScope: "project" | "scene", on: boolean)
+		local answer = deps.host.setFeature(key, featureScope, on)
+		if not answer.ok then
+			deps.shell.notify(Notice.make(Transport.message(answer.error), "error"))
+			return
+		end
+		local _ = refresh()
+	end
+
+	local function settle<T>(answer: Runtime.Result<T, PackagesHost.Failure>): T?
+		if not answer.ok then
+			deps.shell.notify(Notice.make(Transport.message(answer.error), "error"))
+			local _ = refresh()
+			return nil
+		end
+		local _ = refresh()
+		return answer.value
+	end
+
+	local function preview(action: "update" | "remove" | "publish", name: string?, to: string?)
+		settle(deps.host.preview(action, name, to, true))
+	end
+
+	local function planMake(name: string, scenes: { string }, code: { string })
+		settle(deps.host.planMake(name, scenes, code))
+	end
+
+	local function offer(request: Offer)
+		settle(deps.host.offer(request.kind, request.name, request.url, request.version, request.path, true))
+	end
+
+	local function apply()
+		local applied = settle(deps.host.apply(true))
+		local acted = if applied then applied.acted else nil
+		if acted then
+			deps.shell.notify(Notice.make(acted.message, if #acted.report > 0 then "warning" else "info"))
+		end
+	end
+
+	local function create(request: Create): boolean
+		local acted = settle(deps.host.create(request.name, request.description, request.roles, request.languages))
+		if not acted then
+			return false
+		end
+		deps.shell.notify(Notice.make(acted.message, "info"))
+		local tree = get().tree
+		local made = nil
+		for _, package in if tree then tree.packages else {} do
+			if package.name == request.name then
+				made = tostring(package.id)
+			end
+		end
+		state.patchWindow({ adding = "none", draft = PackagesState.emptyDraft, project = made })
+		if table.find(request.roles, "editor") and deps.commands.available("plugins.reloadAll", "view", nil).kind == "ready" then
+			deps.commands.run("plugins.reloadAll", "view", nil)
+		end
+		return true
+	end
+
+	local function openWindow(scopeName: unknown)
+		deps.shell.openWindow(if scopeName == "studio" then "studio" else "project")
+	end
+	deps.commands.register(scope, {
+		id = "packages.window",
+		title = I18n.mark("packages.labels.packages"),
+		icon = "box",
+		run = function(ctx: Commands.Context<unknown>) openWindow(ctx.target) end,
+	}, function(target: unknown): Runtime.Result<unknown, Runtime.Unit>
+		return Result.ok(target)
+	end)
+
+	local function moveToPackage(scenes: { string }, code: { string })
+		state.patchWindow({
+			project = "",
+			adding = "new",
+			draft = PackagesState.drafted(PackagesState.emptyDraft, { scenes = scenes, code = code }),
+		})
+		deps.shell.openWindow("project")
+	end
+	local function strings(raw: unknown): { string }?
+		if raw == nil then
+			return {}
+		elseif type(raw) ~= "table" then
+			return nil
+		end
+		local list: { string } = {}
+		for _, item in raw do
+			if type(item) ~= "string" then
+				return nil
+			end
+			table.insert(list, item)
+		end
+		return list
+	end
+	type Moving = { read scenes: { string }, read code: { string } }
+	deps.commands.register(scope, {
+		id = "packages.moveToPackage",
+		title = I18n.mark("packages.actions.move_to_package"),
+		icon = "box",
+		run = function(ctx: Commands.Context<Moving>) moveToPackage(ctx.target.scenes, ctx.target.code) end,
+	}, function(target: unknown): Runtime.Result<Moving, Runtime.Unit>
+		if type(target) ~= "table" then
+			return Result.err(Result.unit)
+		end
+		local scenes, code = strings(target.scenes), strings(target.code)
+		if not scenes or not code or #scenes + #code == 0 then
+			return Result.err(Result.unit)
+		end
+		return Result.ok(table.freeze({ scenes = scenes, code = code }))
+	end)
+
+	local function toggle(id: number)
+		state.toggle(id, get().open[id] ~= true)
+	end
+
+	local service: Service = table.freeze({
+		state = state.reader,
+		explorer = function(): Tree
+			return PackagesView.tree(get())
+		end,
+		matches = function(text: string): { Row }
+			return PackagesView.matches(get(), text)
+		end,
+		refresh = refresh,
+		select = function(id: number)
+			deps.shell.clearInstances()
+			state.select(id)
+		end,
+		clearSelection = function()
+			state.select(nil)
+		end,
+		chosen = function(): number?
+			return get().selected
+		end,
+		toggle = toggle,
+		activate = function(id: number)
+			local item = PackagesView.find(get().tree, id)
+			if item and item.kind == "file" and item.file.file then
+				run("packages.open", id)
+			elseif item and item.kind == "scene" then
+				run("packages.openScene", id)
+			elseif item and item.kind == "status" then
+				run("packages.fix", id)
+			elseif item and item.kind == "note" and item.note.copy then
+				deps.shell.openScript(item.note.copy)
+			elseif item and item.kind ~= "feature" then
+				toggle(id)
+			end
+		end,
+		properties = function(id: number): Subject?
+			return PackagesView.properties(get().tree, id)
+		end,
+		action = function(_name: string, action: string)
+			local chosen = get().selected
+			if chosen and string.sub(action, 1, 9) == "packages." then
+				run(action, chosen)
+			end
+		end,
+		change = function(name: string, value: unknown)
+			local key, featureScope = PackagesView.featureSwitch(name)
+			if key and featureScope and type(value) == "boolean" then
+				setFeature(key, featureScope, value)
+			end
+		end,
+		menu = function(id: number, anchor: Instance)
+			local entries: { MenuEntry.Entry } = {}
+			local tree = get().tree
+			if tree and id == tree.root then
+				table.insert(entries, MenuEntry.command(deps.commands, "packages.window", "project"))
+			end
+			for _, command in MENU do
+				local row = entry(command, id)
+				if row then
+					table.insert(entries, row)
+				end
+			end
+			if #entries > 0 then
+				deps.shell.showMenu(entries, anchor)
+			end
+		end,
+		bar = function(id: number): Bar?
+			local item = PackagesView.find(get().tree, id)
+			if not item or item.kind ~= "file" then
+				return nil
+			end
+			local package, file = item.package, item.file
+			local actions: { BarAction } = {}
+			local function add(command: string, label: string, primary: boolean?)
+				if deps.commands.available(command, "view", id).kind == "ready" then
+					table.insert(actions, {
+						name = command,
+						label = label,
+						primary = primary,
+						run = function() run(command, id) end,
+					})
+				end
+			end
+			if file.copy == id then
+				add("packages.compare", tr("packages.actions.compare"))
+				add("packages.revert", tr("packages.actions.revert"))
+				return {
+					label = tr("packages.bar.copy"),
+					icon = "edit",
+					actions = actions,
+				}
+			end
+			add("packages.editCopy", tr("packages.actions.edit_copy"), true)
+			return {
+				label = if package.editable
+					then tr("packages.bar.editable", { package = package.name })
+					else tr("packages.bar.part_of", { package = package.name, version = package.version }),
+				icon = if package.editable then "box" else "lock",
+				actions = actions,
+			}
+		end,
+		crumbs = function(id: number): { Crumb }?
+			return PackagesView.crumbs(get().tree, id)
+		end,
+		patchWindow = state.patchWindow,
+		preview = preview,
+		planMake = planMake,
+		moveToPackage = moveToPackage,
+		offer = offer,
+		apply = apply,
+		dismiss = function()
+			settle(deps.host.dismiss())
+		end,
+		create = create,
+		checkUpdates = function()
+			settle(deps.host.checkUpdates(true))
+		end,
+		setFeature = setFeature,
+		run = run,
+		sceneBar = function(): Bar?
+			local tree = get().tree
+			local open = if tree then tree.open else nil
+			local item = if open then PackagesView.find(tree, open) else nil
+			if not open or not item or item.kind ~= "scene" then
+				return nil
+			end
+			local package = item.package
+			local actions: { BarAction } = {}
+			if not package.editable then
+				table.insert(actions, {
+					name = "packages.copyScene",
+					label = tr("packages.actions.copy_scene"),
+					primary = true,
+					run = function() run("packages.copyScene", open) end,
+				})
+			end
+			return {
+				label = if package.editable
+					then tr("packages.bar.scene_editable", { name = item.scene.name, package = package.name })
+					else tr("packages.bar.scene_part_of", { name = item.scene.name, package = package.name, version = package.version }),
+				icon = if package.editable then "box" else "lock",
+				actions = actions,
+			}
+		end,
+	})
+
+	return {
+		service = service,
+		start = function(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+			return refresh() |> Result.mapError(function(message: string): Runtime.StartError
+				return Runtime.Layer.startError("packages", message, message)
+			end)
+		end,
+	}
+end)
+
+export type PagePorts = {
+	read plugins: () -> Plugin.PanelController?,
+	read layer: () -> string?,
+}
+
+function Packages.pages(service: Service, ports: PagePorts): (() -> PackagesPages.Provided, () -> PackagesPages.Provided)
+	local function packages(): PackagesPages.Provided
+		return PackagesPages.packages({
+			snapshot = service.state.get(),
+			layer = ports.layer(),
+			patch = service.patchWindow,
+			run = service.run,
+			preview = service.preview,
+			planMake = service.planMake,
+			offer = service.offer,
+			apply = service.apply,
+			dismiss = service.dismiss,
+			create = service.create,
+			checkUpdates = service.checkUpdates,
+			setFeature = service.setFeature,
+		})
+	end
+	local function plugins(): PackagesPages.Provided
+		local chosen = service.state.get().window.plugin
+		return PackagesPages.plugins({
+			controller = ports.plugins(),
+			chosen = if chosen ~= "" then chosen else nil,
+			choose = function(key: string?)
+				service.patchWindow({ plugin = key or "" })
+			end,
+			layer = ports.layer(),
+		})
+	end
+	return packages, plugins
+end
+
+return table.freeze(Packages)

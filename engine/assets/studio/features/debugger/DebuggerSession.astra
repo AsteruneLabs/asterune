@@ -1,0 +1,345 @@
+--!strict
+
+local DebuggerHost = require("@studio-internal/host/generated/DebuggerHost")
+local DebuggerError = require("./DebuggerError")
+local DebuggerState = require("./DebuggerState")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local Result = Runtime.Result
+local tr = I18n.tr
+
+local DebuggerSession = {}
+
+type Outcome<T> = DebuggerError.Outcome<T>
+type Unit = Runtime.Unit
+
+export type Ports = {
+	read now: () -> number,
+	read running: () -> boolean,
+	read building: () -> boolean,
+	read breakpointsChanged: () -> (),
+	read setPaused: (id: number?, line: number?, top: boolean?) -> (),
+	read goTo: (id: number, line: number) -> (),
+	read reveal: () -> (),
+	read say: (notice: Notice.Notice) -> (),
+	read startPlaytest: (debug: boolean) -> (),
+	read stopPlaytest: () -> (),
+}
+
+export type Session = {
+	read refresh: () -> Outcome<Unit>,
+	read tick: () -> Outcome<Unit>,
+	read control: (op: DebuggerHost.Control) -> Outcome<Unit>,
+	read pause: () -> Outcome<Unit>,
+	read stop: () -> (),
+	read runWithoutDebugging: () -> (),
+	read setExceptions: (mode: DebuggerHost.ExceptionMode) -> Outcome<Unit>,
+	read setEnabled: (enabled: boolean) -> Outcome<Unit>,
+	read selectProcess: (label: string) -> (),
+	read selectFrame: (index: number) -> (),
+	read toggleRow: (key: string, reference: number) -> (),
+	read evaluate: (expression: string) -> Outcome<DebuggerState.Value>,
+	read setWatches: (list: { string }) -> Outcome<Unit>,
+	read submit: (expression: string) -> (),
+	read pausedIn: (id: number) -> number?,
+}
+
+local POLL_IDLE = 0.5
+
+local function trimmed(text: string): string
+	return string.match(text, "^%s*(.-)%s*$") or ""
+end
+
+function DebuggerSession.create(slice: DebuggerState.Slice, host: DebuggerHost.Client, ports: Ports): Session
+	local reader = slice.reader
+	local polled = -math.huge
+
+	local function fetch(): Outcome<DebuggerHost.DebugState>
+		return host.state() |> Result.mapError(DebuggerError.host)
+	end
+
+	local function evaluateIn(process: string, frame: number, expression: string): DebuggerState.Evaluated
+		local answer = host.evaluate(process, frame, expression)
+		if answer.ok then
+			return { result = answer.value }
+		end
+		return { error = Transport.message(answer.error) }
+	end
+
+	local function evaluateWatches()
+		local paused = reader.current()
+		local values: { [number]: DebuggerState.Evaluated } = {}
+		if paused then
+			local frame = reader.get().frame
+			for index, expression in reader.get().host.watches do
+				values[index] = evaluateIn(paused.process, frame, expression)
+			end
+		end
+		slice.evaluated(values)
+	end
+
+	local function refresh(): Outcome<Unit>
+		local before = table.concat(reader.get().host.watches, "\n")
+		local state = try fetch()
+		slice.read(state)
+		if table.concat(state.watches, "\n") ~= before then
+			evaluateWatches()
+		end
+		ports.breakpointsChanged()
+		return Result.ok(Result.unit)
+	end
+
+	local function markPaused()
+		local paused = reader.current()
+		local at = if paused then paused.frames[reader.get().frame + 1] else nil
+		local id = if at then at.id else nil
+		if at and id then
+			ports.setPaused(id, at.line, reader.get().frame == 0)
+		else
+			ports.setPaused(nil, nil, nil)
+		end
+	end
+
+	local function loadFrame()
+		local paused = reader.current()
+		if not paused then
+			slice.forget()
+			return
+		end
+		local frame = reader.get().frame
+		local scopes: { DebuggerHost.Scope } = {}
+		local children: { [number]: { DebuggerHost.Variable } } = {}
+		local problems: { [number]: string } = {}
+		local answer = host.scopes(paused.process, frame)
+		if answer.ok then
+			scopes = answer.value
+		else
+			ports.say(Notice.make(Transport.message(answer.error), "warning"))
+		end
+		for _, scope in scopes do
+			if reader.get().expanded[`scope:{scope.name}`] then
+				local rows = host.variables(paused.process, scope.reference)
+				children[scope.reference] = if rows.ok then rows.value else {}
+				problems[scope.reference] = if rows.ok then nil else Transport.message(rows.error)
+			end
+		end
+		slice.setValues({ scopes = scopes, children = children, problems = problems, watches = {} })
+		evaluateWatches()
+	end
+
+	local function reveal(at: DebuggerHost.Frame?)
+		local id = if at then at.id else nil
+		if at and id then
+			ports.goTo(id, at.line)
+		end
+	end
+
+	local function announce(paused: DebuggerHost.Paused)
+		local where = paused.frames[reader.get().frame + 1]
+		local label = if paused.reason == "exception"
+			then (if paused.message
+				then tr("debugger.messages.paused_error_message", { message = paused.message })
+				else tr("debugger.labels.paused_error"))
+			elseif paused.reason == "step" then nil
+			elseif paused.reason == "pause" then tr("common.states.paused")
+			else tr("debugger.labels.paused_breakpoint")
+		if not label then
+			return
+		end
+		local scriptName = if where then where.scriptName else nil
+		local text = if where and scriptName
+			then tr("debugger.messages.what_script_line_process", {
+				what = label, script = scriptName, line = where.line, process = paused.process,
+			})
+			else tr("debugger.messages.what_process", { what = label, process = paused.process })
+		ports.say(Notice.make(text, if paused.reason == "exception" then "error" else "info"))
+	end
+
+	local function onPaused(event: DebuggerHost.Paused): Outcome<Unit>
+		try refresh()
+		local paused = reader.pausedFor(event.process) or event
+		local frame = 0
+		for index, at in paused.frames do
+			if at.kind == "lua" and at.id then
+				frame = index - 1
+				break
+			end
+		end
+		slice.look(event.process, frame)
+		loadFrame()
+		reveal(paused.frames[frame + 1])
+		announce(paused)
+		markPaused()
+		ports.reveal()
+		return Result.ok(Result.unit)
+	end
+
+	local function onContinued(label: string): Outcome<Unit>
+		try refresh()
+		if label == reader.get().process or not reader.current() then
+			slice.forget()
+		end
+		markPaused()
+		return Result.ok(Result.unit)
+	end
+
+	local function tick(): Outcome<Unit>
+		local now = ports.now()
+		if not ports.running() and not reader.get().host.running and now - polled < POLL_IDLE then
+			return Result.ok(Result.unit)
+		end
+		polled = now
+		local answer = try host.poll() |> Result.mapError(DebuggerError.host)
+		for _, event in answer.events do
+			if event.event == "paused" then
+				try onPaused(event.paused)
+			else
+				try onContinued(event.process)
+			end
+		end
+		if answer.revision ~= reader.get().revision then
+			local wasRunning = reader.get().host.running
+			try refresh()
+			if wasRunning and not reader.get().host.running then
+				slice.look(nil, 0)
+				slice.forget()
+				markPaused()
+			end
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function control(op: DebuggerHost.Control): Outcome<Unit>
+		local paused = reader.current()
+		local _ = try host.control(op, if paused then paused.process else nil) |> Result.mapError(DebuggerError.host)
+		return Result.ok(Result.unit)
+	end
+
+	local function pause(): Outcome<Unit>
+		if not reader.get().host.running then
+			return Result.ok(Result.unit)
+		end
+		local _ = try host.control("pause", reader.get().process) |> Result.mapError(DebuggerError.host)
+		return refresh()
+	end
+
+	local function selectProcess(label: string)
+		slice.look(label, 0)
+		if reader.pausedFor(label) then
+			loadFrame()
+			markPaused()
+			local paused = reader.current()
+			if paused then
+				reveal(paused.frames[1])
+			end
+		end
+	end
+
+	local function selectFrame(index: number)
+		local paused = reader.current()
+		if not paused or not paused.frames[index + 1] then
+			return
+		end
+		slice.look(reader.get().process, index)
+		loadFrame()
+		reveal(paused.frames[index + 1])
+		markPaused()
+	end
+
+	local function toggleRow(key: string, reference: number)
+		local open = slice.toggle(key)
+		local paused = reader.current()
+		if open and reference > 0 and paused and reader.get().values.children[reference] == nil then
+			local rows = host.variables(paused.process, reference)
+			if rows.ok then
+				slice.loaded(reference, rows.value, nil)
+			else
+				slice.loaded(reference, {}, Transport.message(rows.error))
+			end
+		end
+	end
+
+	local function evaluate(expression: string): Outcome<DebuggerState.Value>
+		local paused = reader.current()
+		if not paused then
+			return Result.err({ kind = "NotPaused" })
+		end
+		local answer = host.evaluate(paused.process, reader.get().frame, expression)
+		if not answer.ok and reader.current() == nil then
+			return Result.err({ kind = "NotPaused" })
+		end
+		return answer |> Result.mapError(DebuggerError.host)
+	end
+
+	local function setWatches(list: { string }): Outcome<Unit>
+		local _ = try host.setWatches(list) |> Result.mapError(DebuggerError.host)
+		local state = try fetch()
+		slice.read(state)
+		evaluateWatches()
+		return Result.ok(Result.unit)
+	end
+
+	local function submit(expression: string)
+		local text = trimmed(expression)
+		if text == "" then
+			return
+		end
+		local key = reader.get().consoleKey + 1
+		local paused = reader.current()
+		if not paused then
+			slice.logged({ key = key, expression = text, error = tr("debugger.errors.execution_not_paused_pause_stop_breakpoint_first") })
+			return
+		end
+		local frame = reader.get().frame
+		local evaluated = evaluateIn(paused.process, frame, text)
+		local at = paused.frames[frame + 1]
+		slice.logged({
+			key = key,
+			expression = text,
+			result = evaluated.result,
+			error = evaluated.error,
+			frame = if at then `{at.name} · {paused.process}` else paused.process,
+		})
+	end
+
+	return table.freeze({
+		refresh = refresh,
+		tick = tick,
+		control = control,
+		pause = pause,
+		stop = function()
+			if ports.running() or ports.building() then
+				ports.stopPlaytest()
+			end
+		end,
+		runWithoutDebugging = function()
+			ports.startPlaytest(false)
+		end,
+		setExceptions = function(mode: DebuggerHost.ExceptionMode): Outcome<Unit>
+			local _ = try host.setExceptions(mode) |> Result.mapError(DebuggerError.host)
+			return refresh()
+		end,
+		setEnabled = function(enabled: boolean): Outcome<Unit>
+			local _ = try host.setEnabled(enabled) |> Result.mapError(DebuggerError.host)
+			return refresh()
+		end,
+		selectProcess = selectProcess,
+		selectFrame = selectFrame,
+		toggleRow = toggleRow,
+		evaluate = evaluate,
+		setWatches = setWatches,
+		submit = submit,
+		pausedIn = function(id: number): number?
+			local paused = reader.current()
+			local at = if paused then paused.frames[reader.get().frame + 1] else nil
+			return if at and at.id == id then at.line else nil
+		end,
+	})
+end
+
+DebuggerSession.trimmed = trimmed
+
+return table.freeze(DebuggerSession)

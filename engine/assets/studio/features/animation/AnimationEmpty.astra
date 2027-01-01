@@ -1,0 +1,762 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Canvas = require("@studio-internal/ui/Canvas")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local Scale = require("./AnimationScale")
+local Parts = require("./AnimationParts")
+local Looks = require("./AnimationLooks")
+local tr = UI.tr
+
+local UIRef = require("@asterune/ui")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local Animation = require("./Animation")
+
+type Element = Astrux.Element
+
+export type StripProps = {
+	entry: AnimationHost.Sequence,
+	tint: Color,
+	key: string?,
+	order: number?,
+	Position: UDim2?,
+	Size: UDim2,
+	longest: number?,
+}
+
+export type ClipRowProps = {
+	entry: AnimationHost.Sequence,
+	width: number?,
+	onHint: UIRef.Report,
+	key: string?,
+	order: number,
+	onOpen: (sequence: number, rig: number?, from: Animation.Origin?) -> (),
+	longest: number?,
+}
+
+export type GroupHeaderProps = {
+	key: string?,
+	title: string,
+	order: number,
+	icon: string,
+	count: number,
+	graph: number?,
+	onOpenGraph: ((number) -> ())?,
+	onHint: UIRef.Report,
+}
+
+export type StepsProps = {
+	width: number?,
+	hasRig: boolean,
+	key: string?,
+}
+
+export type Props = {
+	state: AnimationHost.State,
+	onBuildRig: (Instance?) -> (),
+	onNew: () -> (),
+	onHint: UIRef.Report,
+	onOpenGraph: (number) -> (),
+	onOpen: (sequence: number, rig: number?, from: Animation.Origin?) -> (),
+	key: string?,
+}
+
+local t = UI.tokens
+local m = UI.metrics
+
+local INSET = Scale.INSET
+
+local TipButton = Parts.TipButton
+
+local function unheard(_hint: UIRef.TooltipHint?, _cell: Instance?) end
+
+local AnimationEmpty = {}
+
+local POSE_TIP = {
+	icon = "arrow-rotate",
+	title = UI.mark("animation.labels.pose_limb"),
+	text = UI.mark("animation.messages.move_playhead_then_use_move_rotate_tools"),
+}
+UI.I18n.lazyEntry(POSE_TIP, { "title", "text" })
+local KEY_TIP = {
+	icon = "key",
+	title = UI.mark("animation.actions.key_pose_hint"),
+	text = UI.mark("animation.messages.press_key_pose_k_commit_pose_clip"),
+}
+UI.I18n.lazyEntry(KEY_TIP, { "title", "text" })
+
+local function nothing(props: Props, rigs: { AnimationHost.Rig }): Element
+	local frame: EmptyState.Props = {
+		key = "empty",
+		Name = "AnimationEmptyState",
+		Position = UDim2.fromOffset(INSET + 4, m.tabStrip),
+		Size = UDim2.new(1, -(INSET + 4) * 2, 1, -m.tabStrip - INSET),
+	}
+	local new: EmptyState.Action = { name = "AnimationNew", label = tr("animation.actions.new_animation"), icon = "plus", run = props.onNew }
+	if #rigs == 0 then
+		frame.icon = "rig"
+		frame.title = tr("animation.labels.no_animation_tracks")
+		frame.text = tr("animation.messages.animations_require_rigs_motor6_d_joints_build")
+		new.kind = "secondary"
+		frame.actions = {
+			{
+				name = "AnimationBuildRig",
+				label = tr("animation.actions.build_rig"),
+				icon = "rig",
+				run = function(anchor: Instance?)
+					if props.onBuildRig then
+						props.onBuildRig(anchor)
+					end
+				end,
+			},
+			new,
+		}
+		frame.tips = {
+			{ icon = "rig", title = tr("animation.actions.build_import_rig"), text = tr("animation.labels.object_containing_motor6_d_joints") },
+			POSE_TIP,
+			KEY_TIP,
+		}
+	else
+		frame.icon = "timeline"
+		frame.tone = "accent"
+		frame.title = tr("animation.labels.no_animations")
+		frame.text = tr("animation.messages.rigs_available_animation_count", {
+			count = #rigs,
+		})
+		frame.actions = { new }
+		frame.tips = {
+			{ icon = "timeline", title = tr("animation.actions.create_animation"), text = tr("animation.actions.select_clip_preview_rig") },
+			POSE_TIP,
+			KEY_TIP,
+		}
+	end
+	return EmptyState.EmptyState(frame)
+end
+
+local HEADER = 52
+local ROW = 46
+local GROUP = 30
+local FOOTER = 34
+
+local PRIORITY_TINTS: { [string]: Color } = {
+	Core = Color.fromHex("#8A90A6"),
+	Idle = Color.fromHex("#5B8DEF"),
+	Movement = Color.fromHex("#3FBF7F"),
+	Action = Color.fromHex("#EE9A3E"),
+}
+
+local function priorityTint(name: string?): Color
+	return PRIORITY_TINTS[name or ""] or Color.fromHex("#9B7BFF")
+end
+
+local function seconds(value: number?): string
+	local length = value or 0
+	if length < 1 then
+		return tr("animation.messages.ms_ms", { ms = math.round(length * 1000) })
+	end
+	return tr("profiler.messages.seconds_s", { seconds = UI.I18n.decimal(length, 2) })
+end
+
+local function matches(entry: AnimationHost.Sequence, query: string): boolean
+	if query == "" then
+		return true
+	end
+	local needle = query:lower()
+	for _, field in { entry.name, entry.owner, entry.folder, entry.priorityName } do
+		if type(field) == "string" and field:lower():find(needle, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local Strip = Astrux.view<<StripProps>>("AnimationEmpty.Strip", function(props: StripProps)
+	local entry = props.entry
+	local tint: Color = props.tint
+	local length: number = math.max(entry.length or 0, 1e-3)
+	local times: { number } = entry.times or {}
+	local events: { number } = entry.events or {}
+	return UI.Canvas({
+		key = props.key,
+		Name = "AnimationStrip",
+		LayoutOrder = props.order,
+		Position = props.Position,
+		Size = props.Size,
+		CatchesPointer = false,
+		paint = function(brush: Canvas.Brush)
+			local hgt = brush.height
+			local w = math.max(brush.width * math.clamp(length / math.max(props.longest or length, 1e-3), 0, 1), 10)
+			local mid = math.floor(hgt / 2)
+			brush:rect(0, mid - 2, w, 4, t.color.well, 0, 2)
+			brush:rect(0, mid - 2, w, 4, tint, 0.78, 2)
+			local shown = 0
+			for _, time in times do
+				shown += 1
+				if shown > 64 then
+					break
+				end
+				local x = math.clamp(time / length, 0, 1) * (w - 4) + 2
+				brush:rect(x - 1, mid - 4, 2, 8, Looks.mix(t.color.textMuted, tint, 0.4), 0, 1)
+			end
+			for _, time in events do
+				local x = math.clamp(time / length, 0, 1) * (w - 4) + 2
+				brush:rect(x - 0.5, mid - 9, 1, 8, t.color.warning, 0.1)
+				brush:rect(x - 0.5, mid - 10, 5, 4, t.color.warning, 0, 1)
+			end
+		end,
+	})
+end)
+
+local ClipRow = Astrux.component<<ClipRowProps>>("AnimationEmpty.ClipRow", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local hintForEnter: CoreUI.TooltipHint? = nil
+	local reportForEnter: CoreUI.Report? = nil
+	local enter, leave = UI.hinting(self, function()
+		return hintForEnter, reportForEnter
+	end, anchor)
+
+	return function(props: ClipRowProps)
+		local entry = props.entry
+		local tint = priorityTint(entry.priorityName)
+		local width: number = props.width or 400
+		local roomy = width >= 460
+		local empty = (entry.keyframes or 0) == 0
+		local facts = if empty
+			then tr("animation.labels.no_keyframes")
+			elseif #(entry.events or {}) > 0
+			then tr("animation.messages.length_keys_events", {
+				length = seconds(entry.length),
+				keys = entry.keyframes,
+				events = #entry.events,
+			})
+			else tr("animation.messages.length_keys", {
+				length = seconds(entry.length),
+				keys = entry.keyframes,
+			})
+		hintForEnter = {
+			label = tr("assets.actions.open_name", { name = entry.name }),
+			detail = if entry.looped
+				then tr("animation.messages.path_priority_priority_loops", {
+					path = entry.path or entry.name,
+					priority = entry.priorityName or "Action",
+				})
+				else tr("animation.messages.path_priority_priority", { path = entry.path or entry.name, priority = entry.priorityName or "Action" }),
+		}
+		reportForEnter = props.onHint or unheard
+		return UI.Pressable({
+			key = props.key,
+			Name = `OpenAnimation_{entry.name}`,
+			LayoutOrder = props.order,
+			Size = UDim2.new(1, 0, 0, ROW - 4),
+			CornerRadius = t.radius.soft,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = function()
+				props.onOpen(entry.id)
+			end,
+			paint = function(state)
+				return UI.fill(state, "plain")
+			end,
+			children = {
+				UI.Frame({
+					key = "tile",
+					Name = "AnimationTile",
+					AnchorPoint = Vector2.new(0, 0.5),
+					Position = UDim2.new(0, 6, 0.5, 0),
+					Size = UDim2.fromOffset(30, 30),
+					BackgroundColor = tint,
+					BackgroundTransparency = 0.84,
+					CornerRadius = t.radius.tight + 1,
+					CatchesPointer = false,
+					children = {
+						UI.stroke({ key = "edge", color = tint, opacity = 0.6, thickness = t.size.hairline, align = "inside" }),
+						UI.Icon({
+							key = "glyph",
+							Name = "AnimationGlyph",
+							name = "class/film-strip",
+							color = Looks.mix(tint, t.color.white, 0.3),
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.fromScale(0.5, 0.5),
+							Size = UDim2.fromOffset(16, 16),
+							CatchesPointer = false,
+						}),
+					},
+				}),
+				UI.Text({
+					key = "name",
+					Name = "AnimationName",
+					Position = UDim2.fromOffset(46, 5),
+					Size = UDim2.new(if roomy then 0.4 else 1, if roomy then -46 else -130, 0, 18),
+					Text = entry.name,
+					TextSize = t.type.caption,
+					FontWeight = t.font.semibold,
+					TextColor = if empty then t.color.textMuted else t.color.text,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					CatchesPointer = false,
+				}),
+				UI.Text({
+					key = "facts",
+					Name = "AnimationFacts",
+					Position = UDim2.fromOffset(46, 22),
+					Size = UDim2.new(if roomy then 0.4 else 1, if roomy then -46 else -130, 0, 15),
+					Text = facts,
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					CatchesPointer = false,
+				}),
+				if roomy and not empty
+					then Strip({
+						key = "strip",
+						entry = entry,
+						tint = tint,
+						longest = props.longest,
+						Position = UDim2.new(0.4, 12, 0, 8),
+						Size = UDim2.new(0.6, -140, 0, ROW - 20),
+					})
+					else nil,
+				UI.Frame({
+					key = "tail",
+					Name = "AnimationTail",
+					AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, -10, 0.5, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.fromOffset(0, 20),
+					CatchesPointer = false,
+					children = {
+						UI.stack({ gap = 6, align = "center", justify = "end" }),
+						if entry.looped
+							then UI.Icon({
+								key = "loop",
+								Name = "AnimationLoops",
+								name = "loop",
+								color = t.color.textMuted,
+								LayoutOrder = 1,
+								Size = UDim2.fromOffset(13, 13),
+								CatchesPointer = false,
+							})
+							else nil,
+						UI.Text({
+							key = "priority",
+							Name = "AnimationPriorityChip",
+							LayoutOrder = 2,
+							Text = entry.priorityName or "Action",
+							TextSize = 10,
+							FontWeight = t.font.semibold,
+							TextColor = Looks.mix(tint, t.color.white, 0.45),
+							AutomaticSize = Enum.AutomaticSize.X,
+							Size = UDim2.fromOffset(0, 18),
+							BackgroundColor = tint,
+							BackgroundTransparency = 0.84,
+							CornerRadius = t.radius.pill,
+							TextXAlignment = Enum.TextXAlignment.Center,
+							TextYAlignment = Enum.TextYAlignment.Center,
+							CatchesPointer = false,
+							children = { UI.inset({ x = 8 }) },
+						}),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+local GroupHeader = Astrux.view<<GroupHeaderProps>>("AnimationEmpty.GroupHeader", function(props: GroupHeaderProps)
+	return UI.Frame({
+		key = props.key,
+		Name = `AnimationGroup_{props.title}`,
+		LayoutOrder = props.order,
+		Size = UDim2.new(1, 0, 0, GROUP),
+		children = {
+			UI.stack({ gap = 7, align = "center" }),
+			UI.inset({ left = 8, right = 10, top = 6 }),
+			UI.Icon({
+				key = "glyph",
+				name = props.icon,
+				color = t.color.textSubtle,
+				LayoutOrder = 1,
+				Size = UDim2.fromOffset(12, 12),
+			}),
+			UI.Text({
+				key = "title",
+				LayoutOrder = 2,
+				Text = props.title:upper(),
+				TextSize = t.type.micro,
+				FontWeight = t.font.semibold,
+				LetterSpacing = 0.8,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Frame({
+				key = "rule",
+				LayoutOrder = 3,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 0, 1),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0.4,
+			}),
+			UI.Text({
+				key = "count",
+				LayoutOrder = 4,
+				Text = UI.I18n.number(props.count, 0),
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			if props.graph and props.onOpenGraph
+				then UI.ToolButton({
+					key = "graph",
+					Name = `AnimationGroupGraph_{props.title}`,
+					LayoutOrder = 5,
+					size = 20,
+					icon = "open-external",
+					glyphSize = 12,
+					onHint = props.onHint,
+					hint = { label = tr("animation.views.open_graph", { graph = props.title }), detail = tr("animation.views.open_graph_detail") },
+					onActivated = function()
+						props.onOpenGraph(props.graph)
+					end,
+				})
+				else nil,
+		},
+	})
+end)
+
+local Steps = Astrux.view<<StepsProps>>("AnimationEmpty.Steps", function(props: StepsProps)
+	local width: number = props.width or 400
+	local steps = {
+		{ n = "1", text = if props.hasRig then tr("animation.actions.open_clip") else tr("animation.actions.build_import_rig") },
+		{ n = "2", text = tr("animation.labels.pose_move_rotate") },
+		{ n = "3", text = tr("animation.labels.key_pose"), key = "K" },
+	}
+	local children: { Element } = { UI.stack({ gap = 14, align = "center" }), UI.inset({ left = 10, right = 10 }) }
+	for index, step in steps do
+		if width < 430 and index == 1 then
+			continue
+		end
+		local parts: { Element } = {
+			UI.stack({ gap = 6, align = "center" }),
+			UI.Text({
+				key = "n",
+				LayoutOrder = 1,
+				Text = step.n,
+				TextSize = 10,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.accentText,
+				Size = UDim2.fromOffset(16, 16),
+				BackgroundColor = t.color.accentSoft,
+				BackgroundTransparency = 0,
+				CornerRadius = 8,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "text",
+				LayoutOrder = 2,
+				Text = step.text,
+				TextSize = t.type.micro,
+				TextColor = t.color.textMuted,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 16),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		}
+		if step.key then
+			parts[#parts + 1] = UI.Keycap({ key = "cap", LayoutOrder = 3, legend = step.key, Size = UDim2.fromOffset(0, 18) })
+		end
+		children[#children + 1] = UI.Frame({
+			key = `step{index}`,
+			LayoutOrder = index,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 20),
+			children = { parts },
+		})
+	end
+	return UI.Frame({
+		key = props.key,
+		Name = "AnimationSteps",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, FOOTER),
+		BackgroundColor = UI.cardColor(),
+		BackgroundTransparency = 0,
+		CornerRadius = UI.cardRadius(),
+		children = { children },
+	})
+end)
+
+local Empty = Astrux.component<<Props>>("AnimationEmpty.Empty", function(self)
+	local queryState = self.state("")
+	local rigAnchor = Astrux.ref<<Instance>>()
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local readSize = Measure.size(self, hostRef)
+
+	return function(props: Props)
+		local state = props.state
+		local sequences = state.sequences or {}
+		local rigs = state.rigs or {}
+		local query = queryState.get()
+		local width = math.floor(readSize().X)
+		if #sequences == 0 then
+			return nothing(props, rigs)
+		end
+		local hasRig = #rigs > 0
+
+		local actions: { Element } = { UI.stack({ gap = 6, align = "center", justify = "end" }) }
+		local newWidth = if width >= 420 then 124 else 64
+		local spare = width - 190 - newWidth - (if hasRig then 0 else 106) - 6
+		local searchWidth = math.min(spare, if width >= 620 then 220 else 160)
+		if searchWidth >= 120 then
+			actions[#actions + 1] = SearchInput.SearchField({
+				key = "search",
+				Name = "AnimationSearchField",
+				boxName = "AnimationSearch",
+				LayoutOrder = 1,
+				value = query,
+				live = true,
+				placeholder = tr("animation.labels.filter_clips"),
+				Size = UDim2.fromOffset(searchWidth, 28),
+				onChange = queryState.set,
+				onSubmit = queryState.set,
+				onClear = function()
+					queryState.set("")
+				end,
+			})
+		end
+		if not hasRig then
+			actions[#actions + 1] = TipButton({
+				key = "buildrig",
+				Name = "AnimationBuildRig",
+				Text = tr("animation.actions.build_rig"),
+				TextSize = t.type.caption,
+				kind = "secondary",
+				LayoutOrder = 2,
+				Size = UDim2.fromOffset(100, 28),
+				anchor = rigAnchor,
+				onActivated = function()
+					if props.onBuildRig then
+						props.onBuildRig(rigAnchor.current)
+					end
+				end,
+			})
+		end
+		actions[#actions + 1] = TipButton({
+			key = "new",
+			Name = "AnimationNew",
+			Text = if width >= 420 then tr("animation.actions.new_animation") else tr("animation.actions.new"),
+			TextSize = t.type.caption,
+			kind = "primary",
+			LayoutOrder = 3,
+			Size = UDim2.fromOffset(newWidth, 28),
+			onActivated = props.onNew,
+		})
+
+		local header = UI.Frame({
+			key = "header",
+			Name = "AnimationHeader",
+			Size = UDim2.new(1, 0, 0, HEADER),
+			children = {
+				UI.Frame({
+					key = "mark",
+					Name = "AnimationMark",
+					AnchorPoint = Vector2.new(0, 0.5),
+					Position = UDim2.new(0, 2, 0.5, 0),
+					Size = UDim2.fromOffset(34, 34),
+					BackgroundColor = t.color.accent,
+					BackgroundTransparency = 0.84,
+					CornerRadius = t.radius.soft,
+					children = {
+						UI.stroke({ key = "edge", color = t.color.accent, opacity = 0.55, thickness = t.size.hairline, align = "inside" }),
+						UI.Icon({
+							key = "glyph",
+							name = "timeline",
+							color = t.color.accentText,
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.fromScale(0.5, 0.5),
+							Size = UDim2.fromOffset(t.size.icon, t.size.icon),
+						}),
+					},
+				}),
+				UI.Text({
+					key = "heading",
+					Name = "AnimationHeading",
+					Position = UDim2.fromOffset(46, 8),
+					Size = UDim2.new(1, -46, 0, 19),
+					Text = tr("animation.labels.animations"),
+					TextSize = t.type.body,
+					TextColor = t.color.text,
+					FontWeight = t.font.semibold,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.Text({
+					key = "caption",
+					Name = "AnimationPickCaption",
+					Position = UDim2.fromOffset(46, 27),
+					Size = UDim2.new(0.5, -46, 0, 15),
+					Text = if hasRig
+						then tr("animation.messages.clips_rigs", {
+							clips = #sequences,
+							rigs = #rigs,
+						})
+						else tr("animation.messages.clips_no_preview_rig", { clips = #sequences }),
+					TextSize = t.type.micro,
+					TextColor = if hasRig then t.color.textSubtle else t.color.warning,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+				}),
+				UI.Frame({
+					key = "actions",
+					Name = "AnimationActions",
+					AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(1, 0, 0.5, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.fromOffset(0, 28),
+					children = { actions },
+				}),
+			},
+		})
+
+		type Group = { title: string, icon: string, rows: { AnimationHost.Sequence }, place: boolean?, graph: number? }
+		local groups: { Group } = {}
+		local byTitle: { [string]: Group } = {}
+		local shown = 0
+		for _, entry in sequences do
+			if not matches(entry, query) then
+				continue
+			end
+			shown += 1
+			local key = if entry.ownerId then `owner:{entry.ownerId}` else entry.folder or ""
+			local group = byTitle[key]
+			if not group then
+				group = {
+					title = if key == "" then tr("common.labels.place") else entry.owner or key,
+					place = key == "",
+					graph = if entry.ownerKind == "graph" then entry.ownerId else nil,
+					icon = if entry.ownerKind == "graph" then "class/tree-structure" elseif entry.ownerKind == "rig" then "rig" else "class/folder",
+					rows = {},
+				}
+				byTitle[key] = group
+				groups[#groups + 1] = group
+			end
+			table.insert(group.rows, entry)
+		end
+		local longest = 0
+		for _, entry in sequences do
+			longest = math.max(longest, entry.length or 0)
+		end
+		local listed: { Element } = { UI.stack({ flow = "column", gap = 2 }) }
+		local height = 0
+		local order = 0
+		for groupIndex, group in groups do
+			if #groups > 1 or not group.place then
+				order += 1
+				listed[#listed + 1] = GroupHeader({
+					key = `group-{groupIndex}`,
+					order = order,
+					title = group.title,
+					icon = group.icon,
+					count = #group.rows,
+					graph = group.graph,
+					onHint = props.onHint,
+					onOpenGraph = props.onOpenGraph,
+				})
+				height += GROUP + 2
+			end
+			for rowIndex, entry in group.rows do
+				order += 1
+				listed[#listed + 1] = ClipRow({
+					key = `sequence-{groupIndex}-{rowIndex}`,
+					order = order,
+					entry = entry,
+					width = width,
+					longest = longest,
+					onHint = props.onHint,
+					onOpen = props.onOpen,
+				})
+				height += ROW - 2
+			end
+		end
+		local listTop = HEADER + 4
+		local footer = if width >= 300 then FOOTER + 8 else 0
+		local body: Element
+		if shown == 0 then
+			body = UI.Frame({
+				key = "none",
+				Name = "AnimationNoMatch",
+				Position = UDim2.fromOffset(0, listTop),
+				Size = UDim2.new(1, 0, 1, -(listTop + footer)),
+				children = {
+					EmptyState.EmptyState({
+						key = "state",
+						icon = "search",
+						tone = "neutral",
+						title = tr("animation.messages.no_clips_match_query", { query = query }),
+						text = tr("animation.messages.clear_filter_display_all_clips_place"),
+						density = "compact",
+						actions = {
+							{
+								name = "AnimationClearFilter",
+								label = tr("common.actions.clear_filter"),
+								icon = "close",
+								kind = "secondary",
+								run = function()
+									queryState.set("")
+								end,
+							},
+						},
+					}),
+				},
+			})
+		else
+			body = UI.ScrollArea({
+				key = "list",
+				Name = "AnimationList",
+				Position = UDim2.fromOffset(0, listTop),
+				Size = UDim2.new(1, 0, 1, -(listTop + footer)),
+				CanvasSize = UDim2.new(1, 0, 0, height + 6),
+				children = { listed },
+			})
+		end
+
+		return UI.Frame({
+			key = "empty",
+			Name = "AnimationEmptyState",
+			Position = UDim2.fromOffset(INSET + 4, m.tabStrip),
+			Size = UDim2.new(1, -(INSET + 4) * 2, 1, -m.tabStrip - INSET),
+			BackgroundTransparency = 1,
+			[Astrux.Ref] = hostRef,
+			children = {
+				header,
+				UI.Frame({
+					key = "seam",
+					Name = "AnimationHeaderSeam",
+					Position = UDim2.fromOffset(0, HEADER),
+					Size = UDim2.new(1, 0, 0, 1),
+					BackgroundColor = t.color.border,
+					BackgroundTransparency = 0.3,
+				}),
+				body,
+				if footer > 0 then Steps({ key = "steps", width = width, hasRig = hasRig }) else nil,
+			},
+		})
+	end
+end)
+
+AnimationEmpty.Empty = Empty
+
+return table.freeze(AnimationEmpty)

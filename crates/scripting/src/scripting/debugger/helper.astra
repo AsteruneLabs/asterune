@@ -1,0 +1,218 @@
+--!nocheck
+
+local Helper = {}
+
+local STRING_LIMIT = 240
+local ENTRY_LIMIT = 500
+
+local function quote(text: string): string
+	if #text > STRING_LIMIT then
+		text = string.sub(text, 1, STRING_LIMIT) .. "…"
+	end
+	return string.format("%q", text)
+end
+
+local function count(value): (number, boolean)
+	local n = 0
+	for _ in next, value do
+		n += 1
+		if n >= ENTRY_LIMIT * 4 then
+			return n, true
+		end
+	end
+	return n, false
+end
+
+local function safeString(value): string
+	local ok, text = pcall(tostring, value)
+	if ok and type(text) == "string" then
+		return text
+	end
+	return "<" .. typeof(value) .. ">"
+end
+
+local function isInstance(value): boolean
+	if typeof(value) == "Instance" then
+		return true
+	end
+	if type(value) ~= "userdata" then
+		return false
+	end
+	local ok, class = pcall(function()
+		return value.ClassName
+	end)
+	if not ok or type(class) ~= "string" then
+		return false
+	end
+	local okIsA, isA = pcall(function()
+		return value.IsA
+	end)
+	return okIsA and isA ~= nil
+end
+
+local function kindOf(value): string
+	if isInstance(value) then
+		return "Instance"
+	end
+	local kind = typeof(value)
+	if type(value) == "userdata" and string.sub(kind, 1, 3) == "Lua" and #kind > 3 then
+		return string.sub(kind, 4)
+	end
+	return kind
+end
+
+Helper.kindOf = kindOf
+
+function Helper.describe(value): (string, string, boolean)
+	local kind = kindOf(value)
+	if kind == "nil" then
+		return kind, "nil", false
+	elseif kind == "string" then
+		return kind, quote(value), false
+	elseif kind == "number" then
+		if value == math.floor(value) and math.abs(value) < 2 ^ 53 then
+			return kind, string.format("%d", value), false
+		end
+		return kind, tostring(value), false
+	elseif kind == "boolean" then
+		return kind, tostring(value), false
+	elseif kind == "table" then
+		local n, more = count(value)
+		local meta = getmetatable(value)
+		local plural = if n == 1 then "entry" else "entries"
+		local label = if more then `table ({n}+ {plural})` else `table ({n} {plural})`
+		if n == 0 then
+			label = "{}"
+		end
+		if type(meta) == "table" then
+			label ..= " + metatable"
+		end
+		return kind, label, n > 0 or meta ~= nil
+	elseif kind == "function" then
+		local ok, name = pcall(debug.info, value, "n")
+		local okLine, line = pcall(debug.info, value, "l")
+		local label = "function"
+		if ok and type(name) == "string" and name ~= "" then
+			label ..= " " .. name
+		end
+		if okLine and type(line) == "number" and line > 0 then
+			label ..= ` (line {line})`
+		end
+		return kind, label, false
+	elseif kind == "Instance" then
+		local okClass, class = pcall(function()
+			return value.ClassName
+		end)
+		local okName, name = pcall(function()
+			return value:GetFullName()
+		end)
+		return kind, `{if okClass then class else "Instance"} {if okName then name else safeString(value)}`, true
+	elseif kind == "EnumItem" or kind == "Enum" then
+		return kind, safeString(value), false
+	end
+	return kind, safeString(value), false
+end
+
+local function order(a, b): boolean
+	local ta, tb = type(a), type(b)
+	if ta == "number" and tb == "number" then
+		return a < b
+	elseif ta == "number" then
+		return true
+	elseif tb == "number" then
+		return false
+	end
+	return safeString(a) < safeString(b)
+end
+
+function Helper.children(value, props): ({ string }, { any }, number)
+	local names, values, n = {}, {}, 0
+	local function add(name: string, item)
+		n += 1
+		names[n] = name
+		values[n] = item
+	end
+	local kind = kindOf(value)
+	if kind == "table" then
+		local keys = {}
+		for key in next, value do
+			keys[#keys + 1] = key
+			if #keys >= ENTRY_LIMIT then
+				break
+			end
+		end
+		table.sort(keys, order)
+		for _, key in keys do
+			local name = if type(key) == "string" then key else `[{safeString(key)}]`
+			add(name, rawget(value, key))
+		end
+		local meta = getmetatable(value)
+		if meta ~= nil then
+			add("[metatable]", meta)
+		end
+	elseif kind == "Instance" then
+		for _, prop in props do
+			local ok, item = pcall(function()
+				return value[prop]
+			end)
+			local itemKind = if ok then kindOf(item) else ""
+			if ok and not string.find(itemKind, "Signal", 1, true) and type(item) ~= "function" then
+				add(prop, item)
+			end
+		end
+		local okKids, kids = pcall(function()
+			return value:GetChildren()
+		end)
+		if okKids and type(kids) == "table" and #kids > 0 then
+			local byName = {}
+			for _, child in kids do
+				local ok, name = pcall(function()
+					return child.Name
+				end)
+				local key = if ok then name else safeString(child)
+				while byName[key] ~= nil do
+					key ..= "'"
+				end
+				byName[key] = child
+			end
+			add("[children]", byName)
+		end
+		local okAttributes, attributes = pcall(function()
+			return value:GetAttributes()
+		end)
+		if okAttributes and type(attributes) == "table" and next(attributes) ~= nil then
+			add("[attributes]", attributes)
+		end
+	end
+	return names, values, n
+end
+
+function Helper.userGlobals(env, builtins): ({ string }, { any }, number)
+	local names, values, n = {}, {}, 0
+	if type(env) ~= "table" then
+		return names, values, n
+	end
+	local keys = {}
+	for key, item in next, env do
+		if type(key) == "string" and (type(builtins) ~= "table" or rawget(builtins, key) ~= item) then
+			keys[#keys + 1] = key
+		end
+	end
+	table.sort(keys)
+	for _, key in keys do
+		n += 1
+		names[n] = key
+		values[n] = rawget(env, key)
+	end
+	return names, values, n
+end
+
+function Helper.format(value): string
+	if type(value) == "string" then
+		return value
+	end
+	local _, text = Helper.describe(value)
+	return text
+end
+
+return Helper

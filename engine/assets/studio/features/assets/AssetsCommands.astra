@@ -1,0 +1,400 @@
+--!strict
+
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local Search = require("@studio-internal/ui/Search")
+local AssetCatalog = require("./AssetCatalog")
+local AssetFlows = require("./AssetFlows")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local AssetItem = require("./AssetItem")
+local AssetsError = require("./AssetsError")
+local AssetsLibrary = require("./AssetsLibrary")
+local AssetsState = require("./AssetsState")
+local Subject = require("@studio-internal/shell/Subject")
+
+local Result, mark = Runtime.Result, I18n.mark
+local AssetsCommands = {}
+
+export type Ports = {
+	read scenes: () -> ProjectHost.Scenes?,
+	read openScene: (string) -> (),
+	read placeScene: (string) -> (),
+	read renameScenes: ({ ProjectHost.Rename }, boolean?) -> string?,
+	read whenSaved: (() -> ()) -> (),
+	read revision: () -> number,
+	read import: (string, boolean?) -> (),
+	read reveal: ({ number }) -> (),
+	read select: ({ number }) -> (),
+	read saveView: (AssetsState.View) -> (),
+	read saveTile: (number) -> (),
+}
+
+export type Requires = {
+	read commands: Commands.Registry,
+	read host: AssetsHost.Client,
+	read desktop: DesktopHost.Client,
+	read notify: (Notice.Notice) -> (),
+	read shell: Ports,
+	read listing: () -> AssetsHost.Listing?,
+	read openModal: (AssetFlows.Request) -> (),
+}
+
+type Target = { read path: string, read option: boolean? }
+type Drop = { read path: string, read ids: { number } }
+type Move = { read path: string, read folder: string, read follow: boolean }
+type Unit = Runtime.Unit
+
+export type Service = {
+	read libraryGo: (string) -> (),
+	read choose: (string) -> (),
+	read search: (string) -> (),
+	read showKind: (string) -> (),
+	read showState: (string) -> (),
+	read fold: (Target) -> (),
+	read seed: () -> (),
+	read clearChoice: () -> (),
+	read use: (string) -> (),
+	read try: (string?) -> (),
+	read drop: (Drop) -> (),
+	read libraryPick: (string) -> (),
+	read revealFiles: (string?) -> (),
+	read copy: (string) -> (),
+	read rename: (string) -> (),
+	read delete: (string) -> (),
+	read play: (string) -> (),
+	read tune: (string) -> (),
+	read move: (Move) -> (),
+	read libraryImport: (Target) -> (),
+	read libraryNewFolder: (string) -> (),
+	read styleFolder: (string) -> (),
+	read setView: (string) -> (),
+	read setTile: (number) -> (),
+	read setSort: (Target) -> (),
+	read toggleDetails: () -> (),
+	read selectUsers: ({ number }) -> (),
+	read place: (string) -> (),
+}
+
+local TRIES: { [string]: true } = {
+	image = true, material = true, textureGraph = true, lightProfile = true,
+	colorGrade = true, font = true, video = true, volumeTexture = true,
+}
+
+local function text(value: unknown): Runtime.Result<string, Unit>
+	return if type(value) == "string" then Result.ok(value) else Result.err(Result.unit)
+end
+
+local function optionalText(value: unknown): Runtime.Result<string?, Unit>
+	if value == nil then return Result.ok(nil) end
+	return text(value)
+end
+
+local function numeric(value: unknown): Runtime.Result<number, Unit>
+	return if type(value) == "number" then Result.ok(value) else Result.err(Result.unit)
+end
+
+local function target(value: unknown): Runtime.Result<Target, Unit>
+	if type(value) == "table" and type(value.path) == "string" then
+		local option = value.option
+		if option == nil or type(option) == "boolean" then
+			return Result.ok({ path = value.path, option = option })
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+local function moveTarget(value: unknown): Runtime.Result<Move, Unit>
+	if type(value) == "table" and type(value.path) == "string" and type(value.folder) == "string" and type(value.follow) == "boolean" then
+		return Result.ok({ path = value.path, folder = value.folder, follow = value.follow })
+	end
+	return Result.err(Result.unit)
+end
+
+local function ids(value: unknown): Runtime.Result<{ number }, Unit>
+	if type(value) ~= "table" then return Result.err(Result.unit) end
+	local found: { number } = {}
+	for _, id in value do
+		if type(id) ~= "number" then return Result.err(Result.unit) end
+		table.insert(found, id)
+	end
+	return Result.ok(found)
+end
+
+local function drop(value: unknown): Runtime.Result<Drop, Unit>
+	if type(value) ~= "table" or type(value.path) ~= "string" then return Result.err(Result.unit) end
+	local selected = try ids(value.ids)
+	return Result.ok({ path = value.path, ids = selected })
+end
+
+function AssetsCommands.register(deps: Requires, scope: Runtime.Scope, state: AssetsState.Slice, library: AssetsLibrary.Service): Service
+	local host, shell = deps.host, deps.shell
+	local reader = state.reader
+	local blocked = Commands.blocked(mark("shell.reasons.not_this_target"))
+
+	local function show(answer: AssetsLibrary.Outcome)
+		if not answer.ok then deps.notify(Notice.make(AssetsError.message(answer.error), "error")) end
+	end
+
+	local function pick(path: string): AssetItem.Item?
+		return AssetCatalog.find(deps.listing(), path)
+	end
+
+	local function own(path: string): AssetItem.Library?
+		local item = pick(path)
+		if not item or item.kind == "Scene" or AssetCatalog.readOnly(item.path) then return nil end
+		return item
+	end
+
+	local function file(path: string): AssetItem.File?
+		local item = pick(path)
+		return if item and item.kind == "File" then item else nil
+	end
+
+	local function usable(path: string): boolean
+		local item = file(path)
+		return item ~= nil and item.asset.problem == nil
+	end
+
+	local function sceneAt(path: string): AssetItem.Scene?
+		local item = pick(path)
+		return if item and item.kind == "Scene" then item else nil
+	end
+
+	local function sceneByKey(key: string): ProjectHost.Scene?
+		local list = shell.scenes()
+		for _, scene in (if list then list.scenes else {}) do
+			if scene.key == key then return scene end
+		end
+		return nil
+	end
+
+	local function register<T>(name: string, title: string, icon: string, accepts: Commands.Accepts<T>,
+		can: (T) -> boolean, run: (T) -> ()): (T) -> ()
+		local id = `assets.{name}`
+		deps.commands.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(ctx: Commands.Context<T>): Commands.Availability
+				return if can(ctx.target) then Commands.ready else blocked
+			end,
+			run = function(ctx: Commands.Context<T>) run(ctx.target) end,
+		}, accepts)
+		return function(value: T) deps.commands.run(id, "view", value) end
+	end
+
+	local function always<T>(_target: T): boolean return true end
+	local function nothing(name: string, title: string, icon: string, run: () -> ()): () -> ()
+		local bound = register(name, title, icon, Commands.nothing, always, function() run() end)
+		return function() bound(nil) end
+	end
+	local go = register("navigate", mark("common.labels.open"), "folder", text, function(path)
+		return AssetCatalog.holds(deps.listing(), path)
+	end, function(path)
+		state.navigate(path, nil)
+	end)
+	local choose = register("select", mark("common.labels.assets"), "assets", text, function(path) return pick(path) ~= nil end, function(path)
+		state.select(path)
+	end)
+	local trying: string? = nil
+	local function tryOff(keep: boolean): boolean
+		if trying == nil then return false end
+		trying = nil
+		local answer = library.tryOff(keep)
+		return answer.ok
+	end
+	local function tryOn(path: string)
+		if trying == path then return end
+		local item = file(path)
+		if item == nil or item.asset.problem ~= nil or not TRIES[item.asset.kind] then
+			local _ = tryOff(false)
+			return
+		end
+		local tried = library.tryOn(path)
+		trying = if tried.ok and tried.value then path else nil
+	end
+	local use = register("use", mark("assets.labels.use_selection_label"), "plus", text, usable, function(path)
+		if trying == path and tryOff(true) then return end
+		local _ = tryOff(false)
+		show(library.use(path))
+	end)
+	local try = register("try", mark("assets.actions.try_on"), "eye", optionalText, always, function(path)
+		if path then tryOn(path) else local _ = tryOff(false) end
+	end)
+	scope:add(function()
+		if trying ~= nil then
+			local _ = library.tryOff(false)
+		end
+	end)
+	local search = register("search", mark("assets.actions.search_assets"), "search", text, always, state.filter)
+	local function byFilter(field: string, value: string)
+		state.navigate("", nil)
+		state.filter(Search.token(field, value))
+	end
+	local function confirm(name: "Rename" | "Delete", path: string)
+		local scene = sceneAt(path)
+		if scene then
+			deps.commands.run(if name == "Rename" then "scenes.rename" else "scenes.delete", "view", scene.scene.key)
+			return
+		end
+		local item = own(path)
+		if not item then return end
+		local refs = host.references(path)
+		if not refs.ok then show(Result.err(AssetsError.host(refs.error))) return end
+		if name == "Rename" then
+			deps.openModal({ kind = "Rename", item = item, references = refs.value })
+		else
+			deps.openModal({ kind = "Delete", item = item, references = refs.value })
+		end
+	end
+	local function canSelect(path: string): boolean return pick(path) ~= nil end
+	local function changeable(path: string): boolean
+		local item = pick(path)
+		if not item then return false end
+		if item.kind == "Scene" then return item.package == nil end
+		return own(path) ~= nil
+	end
+	local function togglePreview(path: string)
+		local item = file(path)
+		if item then show(library.play(item)) end
+	end
+	local function moveAsset(move: Move)
+		local item = pick(move.path)
+		if not item then return end
+		if item.kind == "Scene" then
+			local key = item.scene.key
+			local leaf = AssetCatalog.leaf(key)
+			local to = if move.folder == "" then leaf else `{move.folder}/{leaf}`
+			shell.whenSaved(function()
+				local problem = shell.renameScenes({ { from = key, to = to } })
+				if problem then
+					show(Result.err({ kind = "Scenes", text = problem }))
+				elseif move.follow then
+					state.navigate(move.folder, AssetCatalog.scenePath(to))
+				else
+					state.select(AssetCatalog.scenePath(to))
+				end
+			end)
+			return
+		end
+		local leaf = AssetCatalog.leaf(item.path)
+		local to = if move.folder == "" then leaf else `{move.folder}/{leaf}`
+		show(library.move(item.path, to, move.follow))
+	end
+	local function movable(path: string, folder: string): boolean
+		local item = pick(path)
+		if not item or AssetCatalog.readOnly(item.path) or AssetCatalog.readOnly(folder) then return false end
+		return AssetCatalog.holds(deps.listing(), folder) and folder ~= AssetCatalog.parent(path)
+			and not AssetCatalog.within(folder, path)
+	end
+
+	return table.freeze({
+		libraryGo = go,
+		choose = choose,
+		search = search,
+		showKind = register("filterKind", mark("assets.labels.kinds"), "filter", text, always, function(value) byFilter("kind", value) end),
+		showState = register("filterState", mark("assets.labels.uses"), "filter", text, always, function(value) byFilter("is", value) end),
+		fold = register("fold", mark("common.labels.folder"), "folder", target, always, function(value) state.fold(value.path, value.option == true) end),
+		seed = nothing("seed", mark("assets.actions.new_folder_label"), "folder", function()
+			local answer = host.seedFolders()
+			if answer.ok then
+				if #answer.value.folders > 0 then state.changed() end
+			else show(Result.err(AssetsError.host(answer.error))) end
+		end),
+		clearChoice = nothing("clearSelection", mark("common.actions.clear_search"), "close", function()
+			state.select(nil)
+		end),
+		use = use,
+		try = try,
+		drop = register("drop", mark("assets.labels.use_selection_label"), "plus", drop, function(value)
+			return value.path ~= "" and #value.ids > 0
+		end, function(value) show(library.use(value.path, value.ids)) end),
+		libraryPick = register("activate", mark("common.labels.open"), "assets", text, canSelect, function(path)
+			if reader.get().location.chosen ~= path then
+				choose(path)
+				return
+			end
+			local scene = sceneAt(path)
+			if scene then
+				if not scene.scene.current then shell.openScene(scene.scene.key) end
+				return
+			end
+			local item = file(path)
+			if item and item.asset.kind == "textureGraph" then
+				local _ = tryOff(false)
+				deps.commands.run("texgraph.open", "view", item.asset.contentId)
+			elseif item and item.asset.kind == "bake" then
+				local _ = tryOff(false)
+				deps.commands.run("bake.open", "view", item.asset.contentId)
+			else
+				use(path)
+			end
+		end),
+		revealFiles = register("reveal", mark("assets.actions.show_files"), "folder", optionalText, always, function(path) show(library.reveal(path)) end),
+		copy = register("copy", mark("common.actions.copy"), "copy", text, always, function(value)
+			show(deps.desktop.setClipboardText(value) |> Result.mapError(AssetsError.desktop))
+		end),
+		rename = register("rename", mark("common.actions.rename"), "edit", text, changeable, function(path) confirm("Rename", path) end),
+		delete = register("delete", mark("common.actions.delete"), "trash", text, changeable, function(path) confirm("Delete", path) end),
+		play = register("play", mark("common.actions.play"), "play", text, function(path)
+			local item = file(path)
+			return item ~= nil and item.asset.kind == "audio" and item.asset.problem == nil
+		end, togglePreview),
+		tune = register("tune", mark("assets.labels.tune"), "class/sliders-horizontal", text, function(path)
+			local item = file(path)
+			return item ~= nil and item.asset.kind == "material"
+		end, function(path)
+			local item = file(path)
+			if item then deps.openModal({ kind = "Tune", item = item }) end
+		end),
+		move = register("move", mark("assets.actions.move"), "folder", moveTarget, function(value)
+			return value.path ~= "" and movable(value.path, value.folder)
+		end, moveAsset),
+		libraryImport = register("import", mark("common.actions.import"), "import", target, function(value)
+			return not AssetCatalog.readOnly(value.path)
+		end, function(value)
+			state.navigate(value.path, reader.get().location.chosen)
+			shell.import(value.path, value.option)
+		end),
+		libraryNewFolder = register("newFolder", mark("assets.actions.new_folder_label"), "plus", text, function(path)
+			return not AssetCatalog.readOnly(path)
+		end, function(path)
+			deps.openModal({ kind = "Folder", parent = path })
+		end),
+		styleFolder = register("style", mark("common.labels.style"), "palette", text, function(path)
+			local item = own(path)
+			return item ~= nil and item.kind == "Folder"
+		end, function(path)
+			deps.openModal({ kind = "Style", path = path, initial = AssetCatalog.style(deps.listing(), path) })
+		end),
+		setView = register("view", mark("common.labels.tiles"), "grid", text, function(view) return view == "grid" or view == "list" end, function(view)
+			local mode: AssetsState.View = if view == "list" then "list" else "grid"
+			state.view(mode)
+			shell.saveView(mode)
+		end),
+		setTile = register("tileSize", mark("assets.labels.medium_tiles"), "grid", numeric, always, function(size)
+			local tile = math.clamp(math.floor(size / 8 + 0.5) * 8, 72, 192)
+			state.tile(tile)
+			shell.saveTile(tile)
+		end),
+		setSort = register("sort", mark("assets.labels.ascending"), "class/sliders-horizontal", target, always, function(value)
+			local sort, current, down = value.path, reader.get(), value.option
+			state.sort(sort, if down ~= nil then down elseif sort == current.sort then not current.down else (sort ~= "name" and sort ~= "type"))
+		end),
+		toggleDetails = nothing("details", mark("assets.actions.show_in_inspector"), "info", function()
+			local location = reader.get().location
+			local chosen = location.chosen or location.path
+			local scene = sceneAt(chosen)
+			deps.commands.run("inspector.show", "view", if scene then Subject.scene(scene.scene.key) else Subject.asset(chosen))
+		end),
+		selectUsers = register("selectUsers", mark("assets.actions.select_all_references"), "select-all", ids, always, shell.reveal),
+		place = register("placeScene", mark("assets.scenes.place"), "link", text, function(key)
+			local scene = sceneByKey(key)
+			return scene ~= nil and not scene.current
+		end, shell.placeScene),
+	})
+end
+
+return table.freeze(AssetsCommands)

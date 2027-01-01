@@ -1,0 +1,316 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+
+local Preferences = require(script.Parent.Parent:WaitForChild("Preferences"))
+local SettingsSchema = require(script.Parent.Parent:WaitForChild("SettingsSchema"))
+
+local MenuSettings = {}
+
+export type Value = Preferences.Value
+export type Kind = "switch" | "slider" | "select" | "action"
+export type Option = { read id: string, read label: string, read hint: string? }
+
+export type Row = {
+	id: string,
+	key: string?,
+	title: string,
+	hint: string?,
+	kind: Kind,
+	read: () -> Value?,
+	write: (value: Value) -> (),
+
+	min: number?,
+	max: number?,
+	step: number?,
+
+	options: { Option }?,
+	numeric: boolean?,
+
+	format: ((value: Value?) -> string)?,
+	default: string?,
+	group: string?,
+
+	visible: (() -> boolean)?,
+
+	action: string?,
+	onActivated: (() -> ())?,
+	binding: { read waiting: boolean, read changed: boolean }?,
+}
+
+local function numeric(value: Value?, fallback: number): number
+	return if type(value) == "number" then value else fallback
+end
+
+local function percent(value: Value?): string
+	return string.format("%d%%", math.floor(numeric(value, 0) * 100 + 0.5))
+end
+
+local FORMATS: { [string]: (Value?) -> string } = {
+	percent = percent,
+	percentOrOff = function(value: Value?)
+		return if numeric(value, 0) <= 0 then "Off" else percent(value)
+	end,
+	twoPlaces = function(value: Value?)
+		return string.format("%.2f", numeric(value, 0))
+	end,
+	degreesPerSecond = function(value: Value?)
+		return string.format("%d°/s", math.floor(numeric(value, 0) + 0.5))
+	end,
+}
+
+local function nearestStep(steps: { SettingsSchema.Step }, value: Value?): SettingsSchema.Step
+	local current = numeric(value, 1)
+	local nearest = steps[1]
+	for _, step in steps do
+		if math.abs(step.value - current) < math.abs(nearest.value - current) then
+			nearest = step
+		end
+	end
+	return nearest
+end
+
+local function shown(entry: SettingsSchema.Row, value: Value): string
+	if type(value) == "boolean" then
+		return if value then "On" else "Off"
+	end
+	for _, option in entry.options or {} do
+		if option.id == value then
+			return option.label
+		end
+	end
+	if entry.steps then
+		return nearestStep(entry.steps, value).label
+	end
+	local format = if entry.format then FORMATS[entry.format] else nil
+	return if format then format(value) else tostring(value)
+end
+
+local ACTIONS: { [string]: () -> () } = {
+	recenter = function()
+		game:GetService("VR"):RecenterUserHead()
+	end,
+}
+
+local function settingRow(entry: SettingsSchema.Row): Row
+	local key = entry.key
+	local row: Row = {
+		id = key,
+		key = key,
+		title = entry.title,
+		hint = entry.hint,
+		kind = "switch",
+		read = function()
+			return Preferences.get(key)
+		end,
+		write = function(value: Value)
+			Preferences.set(key, value)
+		end,
+		default = shown(entry, entry.default),
+		group = entry.group,
+	}
+	if entry.kind == "select" then
+		row.kind = "select"
+		row.options = entry.options
+	elseif entry.kind == "steps" then
+		local steps = assert(entry.steps)
+		local options: { Option } = {}
+		for _, step in steps do
+			table.insert(options, { id = tostring(step.value), label = step.label })
+		end
+		row.kind = "select"
+		row.options = options
+		row.numeric = true
+		row.min = entry.min
+		row.max = entry.max
+		row.read = function()
+			return tostring(nearestStep(steps, Preferences.get(key)).value)
+		end
+		row.write = function(value: Value)
+			local number = if type(value) == "string" then tonumber(value) else nil
+			if number then
+				Preferences.set(key, number)
+			end
+		end
+	elseif entry.kind == "slider" then
+		row.kind = "slider"
+		row.min = entry.min
+		row.max = entry.max
+		row.step = entry.step
+		local format = entry.format
+		row.format = if format then FORMATS[format] else nil
+	end
+	local visible = entry.visible
+	if visible then
+		row.visible = function()
+			return (Preferences.get(visible.key) == visible.value) == visible.equals
+		end
+	end
+	return row
+end
+
+local function actionRow(action: SettingsSchema.Action): Row
+	return {
+		id = action.id,
+		title = action.title,
+		hint = action.hint,
+		kind = "action",
+		action = action.title,
+		read = function()
+			return nil
+		end,
+		write = function(_value: Value) end,
+		onActivated = ACTIONS[action.id],
+	}
+end
+
+local inPage = game:GetService("OS").Platform == Enum.Platform.Web
+
+local SECTIONS: { [string]: { Row } } = {}
+local gates: { string } = {}
+for _, page in SettingsSchema.pages do
+	local rows: { Row } = {}
+	for _, entry in page.rows do
+		if entry.desktop and inPage then
+			continue
+		end
+		table.insert(rows, settingRow(entry))
+		local visible = entry.visible
+		if visible and not table.find(gates, visible.key) then
+			table.insert(gates, visible.key)
+		end
+	end
+	for _, action in page.actions do
+		table.insert(rows, actionRow(action))
+	end
+	SECTIONS[page.id] = rows
+end
+
+MenuSettings.GATES = gates
+
+local Input = game:GetService("Input")
+local capturing: string? = nil
+
+local captured = Runtime.Signal.new("MenuSettings.captured")
+MenuSettings.captured = captured
+
+function MenuSettings.isCapturing(): boolean
+	return capturing ~= nil
+end
+
+local function sourceOf(input: InputObject): string?
+	local key = input.KeyCode
+	if key == Enum.KeyCode.Unknown then
+		return nil
+	end
+	if input.UserInputType == Enum.UserInputType.Keyboard then
+		return "Key." .. key.Name
+	end
+	return "Gamepad." .. key.Name
+end
+
+local waiting: AstScriptConnection? = nil
+
+function MenuSettings.stopCapture()
+	local connection = waiting
+	if connection then
+		connection:Disconnect()
+	end
+	waiting, capturing = nil, nil
+end
+
+local function capture(binding: string)
+	MenuSettings.stopCapture()
+	capturing = binding
+	waiting = Input.Began:Connect(function(input: InputObject)
+		local source = sourceOf(input)
+		if not source then
+			return
+		end
+		MenuSettings.stopCapture()
+		if input.KeyCode ~= Enum.KeyCode.Escape then
+			pcall(function()
+				Input:Rebind(binding, source)
+			end)
+		end
+		captured:Fire()
+	end)
+end
+
+local function bindingRows(): { Row }
+	local device = if Input.PreferredInput == Enum.PreferredInput.Gamepad then "Gamepad" else "KeyboardMouse"
+	local rows: { Row } = {}
+	for _, slot in Input:GetBindings() do
+		if slot.Device ~= device then
+			continue
+		end
+		local binding = slot.Binding
+		local waits = capturing == binding
+		table.insert(rows, {
+			id = binding,
+			title = (string.gsub(binding, "^UI:", "")),
+			kind = "action",
+			read = function()
+				return nil
+			end,
+			write = function(_value: Value) end,
+			action = if waits then "Press a key…" else slot.Text,
+			default = slot.DefaultText,
+			onActivated = function()
+				capture(binding)
+			end,
+			binding = { waiting = waits, changed = slot.Input ~= slot.Default },
+		})
+	end
+	return rows
+end
+
+function MenuSettings.resetBindings()
+	Input:ResetBindings()
+end
+
+function MenuSettings.rows(section: string?): { Row }
+	if section == "Bindings" then
+		return bindingRows()
+	end
+	return if section then SECTIONS[section] or {} else {}
+end
+
+function MenuSettings.preferenceRows(): { Row }
+	local rows = {}
+	for _, section in SECTIONS do
+		for _, row in section do
+			if row.key then
+				table.insert(rows, row)
+			end
+		end
+	end
+	return rows
+end
+
+function MenuSettings.chosen(row: Row): number
+	local value = row.read()
+	for index, option in row.options or {} do
+		if option.id == value then
+			return index
+		end
+	end
+	return 1
+end
+
+function MenuSettings.find(id: string): Row?
+	for _, section in SECTIONS do
+		for _, row in section do
+			if row.id == id then
+				return row
+			end
+		end
+	end
+	return nil
+end
+
+function MenuSettings.applies(row: Row): boolean
+	return row.visible == nil or row.visible() == true
+end
+
+return MenuSettings

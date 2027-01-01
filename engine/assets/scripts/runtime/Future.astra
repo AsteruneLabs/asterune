@@ -1,0 +1,179 @@
+--!strict
+
+local CancellationToken = require("./CancellationToken")
+local Result = require("./Result")
+local Scope = require("./Scope")
+local Signal = require("./Signal")
+
+local Future = {}
+
+export type Failure =
+	{ read kind: "Cancelled", read reason: unknown }
+	| { read kind: "Failed", read error: unknown }
+
+export type Outcome<T> = Result.Result<T, Failure>
+
+export type Future<T> = {
+	read observe: (self: Future<T>) -> Outcome<T>,
+	read peek: (self: Future<T>) -> Outcome<T>?,
+	read cancel: (self: Future<T>, reason: unknown?) -> (),
+	read andThen: <U>(self: Future<T>, next: (T) -> U) -> Future<U>,
+	read catch: (self: Future<T>, recover: (Failure) -> T) -> Future<T>,
+	read finally: (self: Future<T>, after: () -> ()) -> Future<T>,
+	read timeout: (self: Future<T>, seconds: number) -> Future<T>,
+}
+
+local function cancelled(reason: unknown): Failure
+	return table.freeze({ kind = "Cancelled", reason = reason })
+end
+
+local function failed(error: unknown): Failure
+	return table.freeze({ kind = "Failed", error = error })
+end
+
+local function pending<T>(): (Future<T>, (Outcome<T>) -> (), Scope.Scope)
+	local outcome: Outcome<T>? = nil
+	local settled: Signal.Signal<> = Signal.new("Future")
+	local scope = Scope.new("Future")
+
+	local function settle(result: Outcome<T>)
+		if outcome then
+			return
+		end
+		outcome = result
+		settled:Fire()
+		settled:Destroy()
+		scope:close()
+	end
+
+	local future: Future<T>
+	future = table.freeze({
+		observe = function(_: Future<T>): Outcome<T>
+			if not outcome then
+				settled:Wait()
+			end
+			return outcome or Result.err(cancelled("the future was dropped"))
+		end,
+		peek = function(_: Future<T>): Outcome<T>?
+			return outcome
+		end,
+		cancel = function(_: Future<T>, reason: unknown?)
+			settle(Result.err(cancelled(if reason == nil then "cancelled" else reason)))
+		end,
+		andThen = function<U>(self: Future<T>, next: (T) -> U): Future<U>
+			return Future.new(function(_: CancellationToken.Token): U
+				local value = self:observe()
+				if not value.ok then
+					error(value.error, 0)
+				end
+				return next(value.value)
+			end)
+		end,
+		catch = function(self: Future<T>, recover: (Failure) -> T): Future<T>
+			return Future.new(function(_: CancellationToken.Token): T
+				local value = self:observe()
+				if value.ok then
+					return value.value
+				end
+				return recover(value.error)
+			end)
+		end,
+		finally = function(self: Future<T>, after: () -> ()): Future<T>
+			return Future.new(function(_: CancellationToken.Token): T
+				local value = self:observe()
+				after()
+				if not value.ok then
+					error(value.error, 0)
+				end
+				return value.value
+			end)
+		end,
+		timeout = function(self: Future<T>, seconds: number): Future<T>
+			assert(seconds >= 0 and seconds < math.huge, "a timeout is finite and not negative")
+			local limited = self:andThen(function(value: T): T
+				return value
+			end)
+			task.delay(seconds, function()
+				limited:cancel("the future timed out")
+			end)
+			return limited
+		end,
+	})
+	return future, settle, scope
+end
+
+function Future.new<T>(work: (CancellationToken.Token) -> T, token: CancellationToken.Token?): Future<T>
+	local future, settle, scope = pending<<T>>()
+	if token then
+		scope:add(token:onCancel(function(reason: unknown)
+			future:cancel(reason)
+		end))
+	end
+	if not future:peek() then
+		scope:defer(function(own: CancellationToken.Token)
+			local ok, value = pcall(work, own)
+			if ok then
+				settle(Result.ok(value))
+				return
+			end
+			local raised: unknown = value
+			if type(raised) == "table" and raised.kind == "Cancelled" then
+				settle(Result.err(cancelled(raised.reason)))
+			elseif type(raised) == "table" and raised.kind == "Failed" then
+				settle(Result.err(failed(raised.error)))
+			else
+				settle(Result.err(failed(raised)))
+			end
+		end)
+	end
+	return future
+end
+
+function Future.resolved<T>(value: T): Future<T>
+	local future, settle = pending<<T>>()
+	settle(Result.ok(value))
+	return future
+end
+
+function Future.rejected<T>(error: unknown): Future<T>
+	local future, settle = pending<<T>>()
+	settle(Result.err(failed(error)))
+	return future
+end
+
+function Future.all<T>(futures: { Future<T> }): Future<{ T }>
+	return Future.new(function(_: CancellationToken.Token): { T }
+		local values: { T } = table.create(#futures)
+		for index, future in futures do
+			local value = future:observe()
+			if not value.ok then
+				error(value.error, 0)
+			end
+			values[index] = value.value
+		end
+		return values
+	end)
+end
+
+function Future.retry<T>(work: (attempt: number) -> T, attempts: number, delay: number?): Future<T>
+	assert(attempts >= 1 and attempts % 1 == 0, "attempts is a positive whole number")
+	return Future.new(function(token: CancellationToken.Token): T
+		local last: unknown = nil
+		for attempt = 1, attempts do
+			if token.cancelled() then
+				error(cancelled(token.reason()), 0)
+			end
+			local ok, value = pcall(work, attempt)
+			if ok then
+				return value
+			end
+			last = value
+			if attempt < attempts then
+				task.wait((delay or 0) * 2 ^ (attempt - 1))
+			end
+		end
+		error(failed(last), 0)
+	end)
+end
+
+return table.freeze(Future)

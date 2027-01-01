@@ -1,0 +1,260 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local Transport = require("@studio-internal/host/Transport")
+local PackagesHost = require("@studio-internal/host/generated/PackagesHost")
+local PackagesState = require("./PackagesState")
+local PackagesView = require("./PackagesView")
+
+local PackagesCommands = {}
+local Result = Runtime.Result
+local mark = I18n.mark
+local tr = I18n.tr
+
+export type Shell = {
+	read openScript: (id: number) -> boolean,
+	read closeTab: (tab: string) -> (),
+	read isOpen: (tab: string) -> boolean,
+	read unsavedText: (id: number) -> string?,
+	read say: (Notice.Notice) -> (),
+	read notify: (Notice.Notice) -> (),
+	read revealOutput: () -> (),
+	read openScene: (key: string) -> (),
+	read openWindow: (scope: "project" | "studio") -> (),
+}
+
+local NOT_A_SCRIPT = mark("packages.reasons.not_a_script")
+local NO_COPY = mark("packages.reasons.no_copy")
+local HAS_COPY = mark("packages.reasons.has_copy")
+local EDITABLE = mark("packages.reasons.editable")
+local NOT_A_SCENE = mark("packages.reasons.not_a_scene")
+
+local function acceptRow(target: unknown): Runtime.Result<number, Runtime.Unit>
+	return if type(target) == "number" then Result.ok(target) else Result.err(Result.unit)
+end
+
+function PackagesCommands.register(
+	registry: Commands.Registry,
+	scope: Runtime.Scope,
+	host: PackagesHost.Client,
+	state: PackagesState.Reader,
+	refresh: () -> Runtime.Result<Runtime.Unit, string>,
+	shell: Shell
+)
+	local function script(id: number): (PackagesHost.Package?, PackagesHost.File?)
+		local item = PackagesView.find(state.get().tree, id)
+		if item and item.kind == "file" and item.file.depth > 0 then
+			return item.package, item.file
+		end
+		return nil, nil
+	end
+
+	local function failed(failure: PackagesHost.Failure)
+		shell.notify(Notice.make(Transport.message(failure), "error"))
+	end
+
+	local function availability(id: number, check: (PackagesHost.Package, PackagesHost.File) -> string?): Commands.Availability
+		local package, file = script(id)
+		if not package or not file then
+			return Commands.blocked(NOT_A_SCRIPT)
+		end
+		local reason = check(package, file)
+		return if reason then Commands.blocked(reason) else Commands.ready
+	end
+
+	local function command(
+		id: string,
+		title: string,
+		icon: string,
+		check: (PackagesHost.Package, PackagesHost.File) -> string?,
+		run: (number, PackagesHost.Package, PackagesHost.File) -> ()
+	)
+		registry.register(scope, {
+			id = id,
+			title = title,
+			icon = icon,
+			available = function(ctx: Commands.Context<number>): Commands.Availability
+				return availability(ctx.target, check)
+			end,
+			run = function(ctx: Commands.Context<number>)
+				local package, file = script(ctx.target)
+				if package and file and check(package, file) == nil then
+					run(ctx.target, package, file)
+				end
+			end,
+		}, acceptRow)
+	end
+
+	local function any(_package: PackagesHost.Package, file: PackagesHost.File): string?
+		return if file.file == nil and file.copy == nil then NOT_A_SCRIPT else nil
+	end
+	local function copiable(package: PackagesHost.Package, file: PackagesHost.File): string?
+		return if package.editable then EDITABLE elseif file.copy then HAS_COPY else nil
+	end
+	local function copied(_package: PackagesHost.Package, file: PackagesHost.File): string?
+		return if file.copy then nil else NO_COPY
+	end
+	local function isOff(_package: PackagesHost.Package, file: PackagesHost.File): string?
+		return if file.off then nil else mark("packages.reasons.not_off")
+	end
+	local function isOn(_package: PackagesHost.Package, file: PackagesHost.File): string?
+		return if file.off then mark("packages.reasons.already_off") else nil
+	end
+
+	command("packages.open", mark("common.actions.open"), "code", any, function(_id, _package, file)
+		shell.openScript(PackagesView.fileRow(file))
+	end)
+
+	command("packages.editCopy", mark("packages.actions.edit_copy"), "edit", copiable, function(_id, _package, file)
+		local answer = host.copy(file.id)
+		if not answer.ok then
+			failed(answer.error)
+			return
+		end
+		local _ = refresh()
+		local tab = `script-{file.id}`
+		local wasOpen = shell.isOpen(tab)
+		shell.closeTab(tab)
+		if wasOpen then
+			shell.openScript(answer.value.id)
+		end
+	end)
+
+	command("packages.compare", mark("packages.actions.compare"), "copy", copied, function(_id, package, file)
+		local copy = file.copy
+		local answer = host.compare(file.id, if copy then shell.unsavedText(copy) else nil)
+		if not answer.ok then
+			failed(answer.error)
+			return
+		end
+		local compared = answer.value
+		if compared.diff == "" then
+			shell.notify(Notice.make(tr("packages.messages.same_as_package", { name = compared.name, package = package.name }), "info"))
+			return
+		end
+		shell.say({
+			text = `{tr("packages.messages.compared", { name = compared.name, package = package.name })}\n{compared.diff}`,
+			severity = "info",
+		})
+		shell.revealOutput()
+	end)
+
+	command("packages.revert", mark("packages.actions.revert"), "undo", copied, function(_id, _package, file)
+		local copy = file.copy
+		local answer = host.revert(file.id)
+		if not answer.ok then
+			failed(answer.error)
+			return
+		end
+		local _ = refresh()
+		if copy then
+			local tab = `script-{copy}`
+			local wasOpen = shell.isOpen(tab)
+			shell.closeTab(tab)
+			if wasOpen then
+				shell.openScript(answer.value.id)
+			end
+		end
+	end)
+
+	local function scene(id: number): (PackagesHost.Package?, PackagesHost.Scene?)
+		local item = PackagesView.find(state.get().tree, id)
+		if item and item.kind == "scene" then
+			return item.package, item.scene
+		end
+		return nil, nil
+	end
+	local function sceneCommand(
+		id: string,
+		title: string,
+		icon: string,
+		check: (PackagesHost.Package) -> string?,
+		run: (PackagesHost.Package, PackagesHost.Scene) -> ()
+	)
+		registry.register(scope, {
+			id = id,
+			title = title,
+			icon = icon,
+			available = function(ctx: Commands.Context<number>): Commands.Availability
+				local package = scene(ctx.target)
+				if not package then
+					return Commands.blocked(NOT_A_SCENE)
+				end
+				local reason = check(package)
+				return if reason then Commands.blocked(reason) else Commands.ready
+			end,
+			run = function(ctx: Commands.Context<number>)
+				local package, found = scene(ctx.target)
+				if package and found and check(package) == nil then
+					run(package, found)
+				end
+			end,
+		}, acceptRow)
+	end
+	local function anyPackage(_package: PackagesHost.Package): string?
+		return nil
+	end
+	local function notEditable(package: PackagesHost.Package): string?
+		return if package.editable then EDITABLE else nil
+	end
+	sceneCommand("packages.openScene", mark("common.actions.open_scene"), "class/map-trifold", anyPackage, function(package, found)
+		shell.openScene(`{package.name}:{found.key}`)
+	end)
+	sceneCommand("packages.copyScene", mark("packages.actions.copy_scene"), "copy", notEditable, function(package, found)
+		local tree = state.get().tree
+		local wasOpen = tree ~= nil and tree.open == found.id
+		local answer = host.copyScene(found.id)
+		if not answer.ok then
+			failed(answer.error)
+			return
+		end
+		shell.notify(Notice.make(tr("packages.messages.scene_copied", { name = found.name, key = answer.value.key }), "info"))
+		if wasOpen then
+			shell.openScene(answer.value.key)
+		end
+		local _ = refresh()
+	end)
+
+	local function setOff(off: boolean): (number, PackagesHost.Package, PackagesHost.File) -> ()
+		return function(_id, _package, file)
+			local answer = host.setOff(file.id, off)
+			if not answer.ok then
+				failed(answer.error)
+				return
+			end
+			local _ = refresh()
+		end
+	end
+	local NO_FIX = mark("packages.reasons.no_fix")
+	local function fixOf(id: number): PackagesHost.Status?
+		local item = PackagesView.find(state.get().tree, id)
+		return if item and item.kind == "status" and item.status.fix ~= nil then item.status else nil
+	end
+	registry.register(scope, {
+		id = "packages.fix",
+		title = mark("packages.actions.fix"),
+		icon = "class/arrows-clockwise",
+		available = function(ctx: Commands.Context<number>): Commands.Availability
+			return if fixOf(ctx.target) then Commands.ready else Commands.blocked(NO_FIX)
+		end,
+		run = function(ctx: Commands.Context<number>)
+			local status = fixOf(ctx.target)
+			local fix = if status then status.fix else nil
+			if not fix then
+				return
+			end
+			local answer = host.fix(fix, true)
+			if not answer.ok then
+				failed(answer.error)
+			end
+		end,
+	}, acceptRow)
+
+	command("packages.turnOff", mark("packages.actions.turn_off"), "eye-slash", isOn, setOff(true))
+	command("packages.turnOn", mark("packages.actions.turn_on"), "eye", isOff, setOff(false))
+end
+
+return table.freeze(PackagesCommands)

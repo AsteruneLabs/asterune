@@ -1,0 +1,225 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Subject = require("@studio-internal/shell/Subject")
+
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local Open = {}
+
+export type Opener = {
+	read key: string,
+	read label: () -> string,
+	read icon: string?,
+	read accepts: (subject: Subject.Subject) -> boolean,
+	read open: (subject: Subject.Subject) -> (),
+	read rank: number?,
+}
+
+local INSPECT = 100
+Open.INSPECT = INSPECT
+
+export type Rows = (subject: Subject.Subject) -> { MenuEntry.Entry }?
+
+export type Shell = {
+	read showMenu: (entries: { MenuEntry.Entry }, at: Vector2?) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+}
+
+export type Service = {
+	read register: (scope: Runtime.Scope, opener: Opener) -> (),
+	read registerSource: (scope: Runtime.Scope, source: () -> { Opener }) -> (),
+	read registerRows: (scope: Runtime.Scope, kind: Subject.Kind, rows: Rows) -> (),
+	read openers: (subject: Subject.Subject) -> { Opener },
+	read open: (subject: Subject.Subject, key: string?) -> boolean,
+	read rows: (subject: Subject.Subject) -> { MenuEntry.Entry },
+	read menu: (subject: Subject.Subject, at: Vector2?) -> (),
+}
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local openers: { Opener } = {}
+	local sources: { () -> { Opener } } = {}
+	local rowsByKind: { [string]: { Rows } } = {}
+
+	local function ordered(subject: Subject.Subject): { Opener }
+		local found: { { opener: Opener, at: number } } = {}
+		local every = table.clone(openers)
+		for _, source in sources do
+			local ok, made = pcall(source)
+			if ok then
+				for _, opener in made do
+					table.insert(every, opener)
+				end
+			else
+				warn(`Open: an opener source failed: {made}`)
+			end
+		end
+		for index, opener in every do
+			local ok, takes = pcall(opener.accepts, subject)
+			if not ok then
+				warn(`Open: {opener.key} failed: {takes}`)
+			elseif takes then
+				table.insert(found, { opener = opener, at = index })
+			end
+		end
+		table.sort(found, function(a, b)
+			local ra, rb = a.opener.rank or 0, b.opener.rank or 0
+			if ra ~= rb then
+				return ra < rb
+			end
+			return a.at > b.at
+		end)
+		local list: { Opener } = {}
+		for _, entry in found do
+			table.insert(list, entry.opener)
+		end
+		return list
+	end
+
+	local function open(subject: Subject.Subject, key: string?): boolean
+		for _, opener in ordered(subject) do
+			if key == nil or opener.key == key then
+				local ok, problem = pcall(opener.open, subject)
+				if not ok then
+					warn(`Open: {opener.key} failed: {problem}`)
+				end
+				return ok
+			end
+		end
+		return false
+	end
+
+	local function choice(subject: Subject.Subject, opener: Opener): MenuEntry.Entry
+		return {
+			id = `open-with-{opener.key}`,
+			label = opener.label(),
+			icon = opener.icon,
+			run = function()
+				open(subject, opener.key)
+			end,
+		}
+	end
+
+	local function rows(subject: Subject.Subject): { MenuEntry.Entry }
+		local list: { MenuEntry.Entry } = {}
+		local choices = ordered(subject)
+		local first = choices[1]
+		if first and first.rank ~= INSPECT then
+			table.insert(list, {
+				id = "subject-open",
+				label = first.label(),
+				icon = first.icon,
+				command = table.freeze({ id = "open.subject", target = subject }),
+				run = function()
+					open(subject, first.key)
+				end,
+			})
+		end
+		local others: { MenuEntry.Entry } = {}
+		for index, opener in choices do
+			if index > 1 and opener.rank ~= INSPECT then
+				table.insert(others, choice(subject, opener))
+			end
+		end
+		if #others == 1 then
+			table.insert(list, others[1])
+		elseif #others > 1 then
+			table.insert(list, { id = "subject-open-with", label = tr("open.labels.open_with"), icon = "folder", submenu = true, items = others })
+		end
+		table.insert(list, MenuEntry.command(deps.commands, "inspector.show", subject, { key = "subject-inspect", label = tr("open.labels.inspect"), icon = "sliders" }))
+		local kind = Subject.kind(subject)
+		for _, made in if kind then rowsByKind[kind] or {} else {} do
+			local ok, added = pcall(made, subject)
+			if not ok then
+				warn(`Open: a {kind} menu failed: {added}`)
+			elseif added and #added > 0 then
+				table.insert(list, MenuEntry.separator(`subject-gap-{#list}`))
+				for _, entry in added do
+					table.insert(list, entry)
+				end
+			end
+		end
+		return list
+	end
+
+	local service: Service = {
+		register = function(lifetime: Runtime.Scope, opener: Opener)
+			table.insert(openers, opener)
+			lifetime:add(function()
+				local at = table.find(openers, opener)
+				if at then
+					table.remove(openers, at)
+				end
+			end)
+		end,
+		registerSource = function(lifetime: Runtime.Scope, source: () -> { Opener })
+			table.insert(sources, source)
+			lifetime:add(function()
+				local at = table.find(sources, source)
+				if at then
+					table.remove(sources, at)
+				end
+			end)
+		end,
+		registerRows = function(lifetime: Runtime.Scope, kind: Subject.Kind, made: Rows)
+			local list = rowsByKind[kind] or {}
+			rowsByKind[kind] = list
+			table.insert(list, made)
+			lifetime:add(function()
+				local at = table.find(list, made)
+				if at then
+					table.remove(list, at)
+				end
+			end)
+		end,
+		openers = ordered,
+		open = open,
+		rows = rows,
+		menu = function(subject: Subject.Subject, at: Vector2?)
+			deps.shell.showMenu(rows(subject), at)
+		end,
+	}
+
+	local function parsed(value: string): boolean
+		return Subject.parse(value) ~= nil
+	end
+	Commands.choice(deps.commands, scope, { id = "open.subject", title = mark("common.actions.open"), icon = "folder" },
+		Schema.string(), function(subject: string)
+			if parsed(subject) then
+				open(subject)
+			end
+		end)
+	Commands.choice(deps.commands, scope, { id = "open.with", title = mark("open.labels.open_with"), icon = "folder" },
+		Schema.string(), function(subject: string)
+			if parsed(subject) then
+				local entries: { MenuEntry.Entry } = {}
+				for _, opener in ordered(subject) do
+					table.insert(entries, choice(subject, opener))
+				end
+				deps.shell.showMenu(entries)
+			end
+		end)
+	Commands.choice(deps.commands, scope, { id = "open.menu", title = mark("open.labels.menu"), icon = "menu" },
+		Schema.string(), function(subject: string)
+			if parsed(subject) then
+				service.menu(subject)
+			end
+		end)
+	return table.freeze(service)
+end
+
+Open.layer = Layer.make("open", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Open)

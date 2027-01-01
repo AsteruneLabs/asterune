@@ -1,0 +1,176 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local I18n = require("@studio-internal/i18n/I18n")
+local TasksHost = require("@studio-internal/host/generated/TasksHost")
+local TaskId = require("@studio-internal/host/ids/TaskId")
+local TasksNotice = require("./TasksNotice")
+local TasksState = require("./TasksState")
+local TasksText = require("./TasksText")
+
+local TasksFeed = {}
+
+type TaskRow = TasksHost.TaskRow
+type TaskId = TaskId.TaskId
+
+export type Acts = {
+	read run: (command: string, id: TaskId) -> (),
+	read detail: (id: TaskId) -> { string }?,
+	read clear: () -> (),
+	read cancelAll: () -> (),
+	read now: () -> number,
+	read listen: (scope: Runtime.Scope, listener: () -> ()) -> (),
+}
+
+local function sourceOf(row: TaskRow): Inbox.Source
+	local owner = row.owner
+	if owner.kind == "plugin" then
+		return { kind = "plugin", label = owner.name, icon = row.icon }
+	elseif owner.kind == "agent" then
+		return { kind = "agent", label = owner.name }
+	end
+	return { kind = "task", icon = row.icon }
+end
+
+local function inspect(id: TaskId, acts: Acts, toast: boolean?): Inbox.Action
+	return table.freeze({
+		label = I18n.tr("tasks.actions.inspect"),
+		name = "TaskInspect",
+		icon = "info",
+		dismiss = false,
+		toast = toast,
+		run = function()
+			acts.run("tasks.inspect", id)
+		end,
+	})
+end
+
+local function live(row: TaskRow, reader: TasksState.Reader, acts: Acts): Inbox.Entry
+	return table.freeze({
+		key = TasksNotice.key(row.id),
+		kind = "task",
+		source = sourceOf(row),
+		tone = "neutral",
+		title = row.title,
+		icon = row.icon,
+		at = acts.now(),
+		live = table.freeze({
+			progress = if row.state == "running" then row.progress else nil,
+			waiting = row.state == "queued",
+			warn = row.stalled or row.state == "cancelling",
+			stage = TasksText.stage(row),
+			meter = TasksText.meter(row, reader.elapsed(row)),
+			cancel = if row.cancellable
+				then function()
+					acts.run("tasks.cancel", row.id)
+				end
+				else nil,
+		}),
+		actions = table.freeze({ inspect(row.id, acts) }),
+	})
+end
+
+local function ended(row: TaskRow, at: number, acts: Acts): Inbox.Entry
+	local failed = row.state == "failed"
+	local id = row.id
+	local actions: { Inbox.Action } = {}
+	if failed and row.retry then
+		table.insert(actions, table.freeze({
+			label = I18n.tr("tasks.actions.retry"),
+			name = "TaskToastRetry",
+			icon = "reset",
+			primary = true,
+			run = function()
+				acts.run("tasks.retry", id)
+			end,
+		}))
+	end
+	table.insert(actions, inspect(id, acts, not failed))
+	if row.reveal then
+		table.insert(actions, table.freeze({
+			label = I18n.tr("tasks.actions.show"),
+			name = "TaskToastShow",
+			icon = "open-external",
+			run = function()
+				acts.run("tasks.reveal", id)
+			end,
+		}))
+	end
+	local owner = TasksText.owner(row) or ""
+	return table.freeze({
+		key = TasksNotice.key(id),
+		kind = "task",
+		source = sourceOf(row),
+		tone = if failed then "error" elseif row.state == "done" then "success" else "neutral",
+		title = row.title,
+		text = TasksText.outcome(row),
+		icon = row.icon,
+		at = at,
+		actions = table.freeze(actions),
+		detail = if failed or row.hasLog
+			then function(): { string }?
+				return acts.detail(id)
+			end
+			else nil,
+		fold = if failed then nil else `task\0{row.kind}\0{row.title}\0{row.state}\0{row.owner.kind}\0{owner}`,
+		remove = function()
+			acts.run("tasks.dismiss", id)
+		end,
+		name = `TaskToast_{TaskId.encode(id)}`,
+	})
+end
+
+function TasksFeed.create(reader: TasksState.Reader, acts: Acts): Inbox.Feed
+	local made: { [TaskRow]: Inbox.Entry } = {}
+	setmetatable(made, { __mode = "k" })
+	local stamps: { [TaskId]: number } = {}
+	local entries: { Inbox.Entry } = table.freeze({})
+	local builtAt = -1
+
+	local function build(): { Inbox.Entry }
+		if builtAt == reader.revision() then
+			return entries
+		end
+		builtAt = reader.revision()
+		local snapshot = reader.snapshot()
+		local list: { Inbox.Entry } = {}
+		local present: { [TaskId]: true } = {}
+		for _, row in snapshot.live do
+			if reader.shown(row) then
+				list[#list + 1] = live(row, reader, acts)
+			end
+		end
+		local now = acts.now()
+		for _, row in snapshot.finished do
+			present[row.id] = true
+			local at = stamps[row.id]
+			if at == nil then
+				at = now - (row.ago or 0)
+				stamps[row.id] = at
+			end
+			local entry = made[row]
+			if entry == nil then
+				entry = ended(row, at, acts)
+				made[row] = entry
+			end
+			list[#list + 1] = entry
+		end
+		for id in stamps do
+			if not present[id] then
+				stamps[id] = nil
+			end
+		end
+		entries = table.freeze(list)
+		return entries
+	end
+
+	return table.freeze({
+		entries = build,
+		listen = acts.listen,
+		clear = acts.clear,
+		cancelAll = acts.cancelAll,
+	})
+end
+
+return table.freeze(TasksFeed)

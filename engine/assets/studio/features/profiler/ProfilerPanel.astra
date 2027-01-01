@@ -1,0 +1,335 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SetupIsland = require("@studio-internal/ui/Island")
+local AsteruneUI = require("@asterune/ui")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local Graph = require("./ProfilerGraph")
+local Detail = require("./ProfilerDetail")
+local tr = UI.tr
+local t = UI.tokens
+local m = UI.metrics
+local Parts = require("./ProfilerPanelParts")
+type Element = Astrux.Element
+type Panel = ProfilerHost.Panel
+type SourceSummary = ProfilerHost.SourceSummary
+type Summary = ProfilerHost.Summary
+type Control = ProfilerHost.Control
+type Settings = ProfilerModel.Settings
+type Model = ProfilerModel.Model
+type Service = ProfilerModel.Service
+type Report = AsteruneUI.Report
+type TextProps = Parts.TextProps
+type TileSpec = Parts.TileSpec
+type RecordButtonProps = Parts.RecordButtonProps
+type ToolbarProps = Parts.ToolbarProps
+type TileProps = Parts.TileProps
+type StatsProps = Parts.StatsProps
+type NoticeProps = Parts.NoticeProps
+
+local INSET, CONTROL, STATS, SPLIT, MIN_DETAIL, MIN_GRAPH =
+	Parts.INSET, Parts.CONTROL, Parts.STATS, Parts.SPLIT, Parts.MIN_DETAIL, Parts.MIN_GRAPH
+local unheard, text, chosenSource = Parts.unheard, Parts.text, Parts.chosenSource
+local ProfilerToolbar = require("./ProfilerToolbar")
+local ProfilerStats = require("./ProfilerStats")
+local Toolbar, Stats = ProfilerToolbar.Toolbar, ProfilerStats.Stats
+
+local ProfilerPanel = {}
+
+export type Props = Parts.Props
+export type IslandProps = Parts.IslandProps
+
+local function emptyFor(profiler: Service, control: Control, running: boolean): { [string]: unknown }
+	if control.recording and running then
+		return {
+			icon = "class/chart-bar",
+			tone = "accent",
+			title = tr("profiler.labels.waiting_frames"),
+			text = tr("profiler.messages.frame_streaming_starts_when_playtest_finishes_loading"),
+		}
+	end
+	if running then
+		return {
+			icon = "class/chart-bar",
+			tone = "accent",
+			title = tr("profiler.labels.game_running"),
+			text = tr("profiler.messages.record_inspect_frame_timings_script_costs_gpu"),
+			actions = {
+				{ name = "ProfilerStart", label = tr("common.labels.record"), icon = "recording", run = profiler.toggleRecording },
+				{ name = "ProfilerOpen", label = tr("profiler.actions.open_capture"), icon = "folder", kind = "secondary", run = function()
+					profiler.openCapture(nil)
+				end },
+			},
+		}
+	end
+	return {
+		icon = "class/chart-bar",
+		tone = if control.recording then "accent" else "neutral",
+		title = if control.recording then tr("profiler.labels.ready_record") else tr("profiler.labels.profile_game"),
+		text = if control.recording
+			then tr("profiler.messages.start_playtest_record_first_frame")
+			else tr("profiler.messages.record_playtest_inspect_frame_timings_script_function"),
+		actions = {
+			{
+				name = "ProfilerRecordPlay",
+				label = tr("profiler.labels.record_play"),
+				icon = "play",
+				run = profiler.recordAndPlay,
+			},
+			{ name = "ProfilerOpen", label = tr("profiler.actions.open_capture"), icon = "folder", kind = "secondary", run = function()
+				profiler.openCapture(nil)
+			end },
+		},
+		tips = {
+			{
+				icon = "class/crosshair",
+				title = tr("profiler.labels.click_frame"),
+				text = tr("profiler.labels.complete_execution_trace"),
+			},
+			{
+				icon = "class/code",
+				title = "debug.profilebegin",
+				text = tr("profiler.labels.named_script_profiling_region"),
+			},
+			{
+				icon = "save",
+				title = tr("profiler.actions.save_captures"),
+				text = tr("profiler.labels.compare_captures_later"),
+			},
+		},
+	}
+end
+
+local Notice = Astrux.view<<NoticeProps>>("ProfilerPanel.Notice", function(props: NoticeProps)
+	local notice = props.notice
+	local color = Looks.toneColor(notice.tone)
+	return UI.Pressable({
+		Name = "ProfilerNotice",
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0, 6),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 24),
+		CornerRadius = t.radius.pill,
+		ZIndex = 6,
+		onActivated = props.onDismiss,
+		paint = function(state)
+			return {
+				BackgroundColor = if state.hovered then t.color.surfaceHover else t.color.surfaceRaised,
+				BackgroundTransparency = 0,
+			}
+		end,
+		children = {
+			UI.stack({ gap = t.space.xs, align = "center" }),
+			UI.inset({ x = t.space.md }),
+			UI.shadow({ key = "lift", elevation = "raised" }),
+			UI.stroke({ key = "edge", color = color, opacity = 0.45, thickness = t.size.hairline, align = "inside" }),
+			UI.Icon({
+				key = "glyph",
+				LayoutOrder = 1,
+				name = if notice.tone == "success" then "success" else "warning",
+				color = color,
+				Size = UDim2.fromOffset(13, 13),
+			}),
+			text("text", { Name = "NoticeText", LayoutOrder = 2, Text = notice.text, TextColor = t.color.textSoft }),
+			UI.Icon({
+				key = "close",
+				LayoutOrder = 3,
+				name = "close",
+				color = t.color.textSubtle,
+				Size = UDim2.fromOffset(10, 10),
+			}),
+		},
+	})
+end)
+
+ProfilerPanel.View = Astrux.component<<Props>>("ProfilerPanel.View", function(self)
+	local bodyRef = Astrux.ref<<GuiObject>>()
+	local readHint, report = AsteruneUI.tooltipTracking(self, bodyRef)
+	AsteruneUI.LayoutReads.watch(self.scope, function()
+		local body, profiler = bodyRef.current, self.props().profiler
+		local size = if body then body.AbsoluteSize else Vector2.zero
+		if size.X > 0 and size ~= profiler.model().size then
+			return function()
+				profiler.measure(size)
+			end
+		end
+		return nil
+	end)
+
+	return function(props: Props)
+		local profiler = props.profiler
+		local model, settings, control = profiler.model()
+		local snapshot = model.snapshot
+		local running = profiler.running()
+		local hint = readHint()
+
+		local size = model.size
+		local width = if size.X > 0 then size.X else 900
+		local height = if size.Y > 0 then size.Y else 200
+		local timeline = if snapshot then snapshot.timeline else nil
+
+		local children: { Element } = {}
+		children[#children + 1] = UI.Frame({
+			key = "toolbar",
+			Name = "ProfilerToolbarHost",
+			Position = UDim2.fromOffset(-INSET, 0),
+			Size = UDim2.new(1, INSET * 2, 0, UI.metrics.bar),
+			children = {
+				Toolbar({
+					key = "bar",
+					profiler = profiler,
+					model = model,
+					settings = settings,
+					control = control,
+					running = running,
+					report = report,
+				}),
+			},
+		})
+
+		if not (snapshot and timeline) then
+			children[#children + 1] = UI.Frame({
+				key = "empty-content",
+				Name = "ProfilerEmptyContent",
+				Position = UDim2.fromOffset(0, UI.metrics.bar),
+				Size = UDim2.new(1, 0, 1, -UI.metrics.bar),
+				ClipsDescendants = true,
+				children = {
+					UI.emptyState(emptyFor(profiler, control, running), {
+						key = "empty",
+						Name = "ProfilerEmpty",
+					}),
+				},
+			})
+		else
+			local room = height - UI.metrics.bar
+			local showStats = room >= STATS + MIN_GRAPH + SPLIT + UI.metrics.bar + MIN_DETAIL + 20
+			local statsHeight = if showStats then STATS else 0
+			local compact = room < MIN_GRAPH + SPLIT + UI.metrics.bar + MIN_DETAIL
+			local graphSettings = settings
+			local graphHeight
+			if compact then
+				graphSettings = table.clone(settings)
+				graphSettings.legend = false
+				graphSettings.overview = false
+				graphHeight = math.max(math.floor((room - SPLIT - UI.metrics.bar) * 0.45), 44)
+			else
+				graphHeight = math.clamp(
+					settings.graphHeight,
+					MIN_GRAPH,
+					math.max(room - statsHeight - SPLIT - UI.metrics.bar - MIN_DETAIL, MIN_GRAPH)
+				)
+			end
+			local top = UI.metrics.bar
+			if showStats then
+				children[#children + 1] = Stats({
+					key = "stats",
+					Position = UDim2.fromOffset(0, top),
+					summary = snapshot.summary,
+					baseline = if snapshot.baseline then snapshot.baseline.summary else nil,
+					settings = settings,
+					width = width,
+					selected = model.selection ~= nil,
+				})
+				top += STATS
+			end
+			children[#children + 1] = Graph.Graph({
+				key = "graph",
+				Position = UDim2.fromOffset(0, top),
+				width = width,
+				height = graphHeight,
+				timeline = timeline,
+				summary = snapshot.summary,
+				profiler = profiler,
+				model = model,
+				settings = graphSettings,
+			})
+			top += graphHeight
+			children[#children + 1] = UI.Splitter({
+				key = "split",
+				Name = "ProfilerSplitter",
+				axis = "y",
+				bare = true,
+				Position = UDim2.fromOffset(0, top),
+				Size = UDim2.new(1, 0, 0, SPLIT),
+				onDrag = function(delta: number)
+					profiler.setGraphHeight(graphHeight + delta, false)
+				end,
+				onCommit = function()
+					profiler.setGraphHeight(settings.graphHeight, true)
+				end,
+			})
+			top += SPLIT
+			children[#children + 1] = Detail.Detail({
+				key = "detail",
+				Position = UDim2.fromOffset(0, top),
+				width = width,
+				height = math.max(height - top, UI.metrics.bar + 20),
+				profiler = profiler,
+				model = model,
+				settings = settings,
+				report = report,
+			})
+			local notice = model.notice
+			if notice then
+				children[#children + 1] = Notice({
+					key = "notice",
+					notice = notice,
+					onDismiss = profiler.dismissNotice,
+				})
+			end
+		end
+		children[#children + 1] = UI.Tooltip({
+			key = "hint",
+			Name = "ProfilerHint",
+			state = hint,
+		})
+
+		return UI.Frame({
+			Name = "ProfilerPanel",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = props.Size or UDim2.new(1, 0, 0, m.consolePanel),
+			children = {
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = props.sections or { "Profiler" },
+					value = props.section,
+					onChange = props.onSection,
+				}),
+				UI.Frame({
+					key = "body",
+					Name = "ProfilerBody",
+					Position = UDim2.fromOffset(INSET, m.tabStrip),
+					Size = UDim2.new(1, -INSET * 2, 1, -m.tabStrip - INSET),
+					[Astrux.Ref] = function(instance: Instance?)
+						bodyRef.current = if instance and instance:IsA("GuiObject") then instance else nil
+					end,
+					children = { children },
+				}),
+			},
+		})
+	end
+end)
+
+local function draw(source: Props): Element
+	return ProfilerPanel.View(source)
+end
+
+local PanelIsland = SetupIsland.define<<Props, nil>>("ProfilerPanel.Body")
+
+ProfilerPanel.Island = Astrux.view<<IslandProps>>("ProfilerPanel.Island", function(props: IslandProps)
+	return PanelIsland({
+		Name = "ProfilerHost",
+		rootName = "ProfilerRoot",
+		attach = props.controller.attach,
+		source = props,
+		render = draw,
+	})
+end)
+
+return table.freeze(ProfilerPanel)

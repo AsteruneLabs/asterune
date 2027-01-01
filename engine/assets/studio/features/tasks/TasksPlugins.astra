@@ -1,0 +1,117 @@
+--!strict
+
+local TasksHost = require("@studio-internal/host/generated/TasksHost")
+local Runtime = require("@asterune/runtime")
+local TasksNotice = require("./TasksNotice")
+
+local TasksPlugins = {}
+
+type TaskId = TasksHost.TaskId
+
+export type Job = {
+	read title: () -> string,
+	read detail: () -> string?,
+	read plugin: () -> string,
+	read cancellable: () -> boolean,
+	read progress: () -> number?,
+	read cancelled: () -> (),
+}
+
+export type Ending = { read state: "done" | "failed" | "cancelled", read message: string? }
+
+export type Plugins = {
+	read track: (job: Job) -> (),
+	read report: (job: Job) -> (),
+	read finish: (job: Job, ending: Ending) -> (),
+	read flush: () -> (),
+	read cancelRequested: (id: TaskId) -> (),
+	read pending: () -> number,
+}
+
+type Held = {
+	job: Job,
+	id: TaskId?,
+	sent: boolean,
+	ended: Ending?,
+	cancelled: boolean,
+}
+
+function TasksPlugins.create(host: TasksHost.Client, notify: (TasksNotice.Notice) -> ()): Plugins
+	local held: { Held } = {}
+
+	local function said<T>(answer: Runtime.Result<T, TasksHost.Failure>)
+		if not answer.ok then
+			local notice = TasksNotice.failure(answer.error)
+			if notice then
+				notify(notice)
+			end
+		end
+	end
+
+	local function find(job: Job): Held?
+		for _, entry in held do
+			if entry.job == job then
+				return entry
+			end
+		end
+		return nil
+	end
+
+	local function flush()
+		local kept: { Held } = {}
+		for _, entry in held do
+			local job = entry.job
+			if entry.id == nil then
+				local tracked = host.track(job.title(), job.detail(), job.plugin(), job.cancellable())
+				if tracked.ok then
+					entry.id = tracked.value
+					entry.sent = false
+				end
+			end
+			local id = entry.id
+			if id and not entry.sent then
+				entry.sent = true
+				said(host.report(id, job.progress(), job.detail()))
+			end
+			local ended = entry.ended
+			if id and ended then
+				said(host.finish(id, ended.state, ended.message))
+			elseif id or entry.ended == nil then
+				table.insert(kept, entry)
+			end
+		end
+		held = kept
+	end
+
+	return table.freeze({
+		track = function(job: Job)
+			table.insert(held, { job = job, id = nil, sent = false, ended = nil, cancelled = false })
+		end,
+		report = function(job: Job)
+			local entry = find(job)
+			if entry then
+				entry.sent = false
+			end
+		end,
+		finish = function(job: Job, ending: Ending)
+			local entry = find(job)
+			if entry and entry.ended == nil then
+				entry.ended = ending
+			end
+		end,
+		flush = flush,
+		cancelRequested = function(id: TaskId)
+			for _, entry in held do
+				if entry.id == id and not entry.cancelled then
+					entry.cancelled = true
+					entry.job.cancelled()
+				end
+			end
+		end,
+		pending = function(): number
+			return #held
+		end,
+	})
+end
+
+return table.freeze(TasksPlugins)

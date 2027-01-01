@@ -1,0 +1,355 @@
+--!strict
+
+-- Generated from crates/studio/src/host/workspace.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Opens assets in dedicated views with independent cameras, display options and lighting.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "missing" | "refused" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", missing = "missing", refused = "refused", failed = "failed" })
+
+export type Opened = {
+	read id: number,
+	read label: string,
+	-- `material`, `textureGraph`, `mesh` (an Object with an editable mesh)
+	-- or `object`.
+	read kind: string,
+	-- The asset's reference, for a material or graph.
+	read path: string?,
+	-- The Object, for a mesh or Object.
+	read object: number?,
+	-- Images associated with the asset, including material maps, graph outputs and object
+	-- textures.
+	read images: { AssetImage },
+	read settings: Settings,
+}
+
+export type AssetImage = {
+	-- Map or output name within the asset.
+	read name: string,
+	-- Content opened in the 2D view.
+	read source: string,
+}
+
+export type Settings = {
+	-- Each Show switch: `grid`, `bounds`, `lightRanges`, `soundRanges`,
+	-- `navAreas`.
+	read show: { [string]: boolean },
+	read look: Look,
+	read orthographic: boolean,
+}
+
+export type Look = {
+	read studio: boolean,
+	read sunAzimuth: number,
+	read sunElevation: number,
+	read hdr: string,
+}
+
+export type Frame = {
+	-- The picture (`asterune://generated/…`).
+	read content: string,
+	read width: number,
+	read height: number,
+	read eye: { number },
+	read focus: { number },
+	read orthographic: boolean,
+	-- Pictures it wears are still loading: ask again next frame.
+	read loading: boolean,
+}
+
+export type Client = {
+	-- Opens a material or texture graph (asset) or an Object (object) in a workspace; one already open answers the same workspace.
+	read open: (asset: string?, object: number?) -> Runtime.Result<Opened, Failure>,
+	-- Draws a workspace's view at a size, rebuilt first when its source changed; the last frame again when nothing did.
+	read render: (id: number, width: number, height: number) -> Runtime.Result<Frame, Failure>,
+	-- Moves a workspace's camera.
+	read camera: (id: number, action: string, dx: number?, dy: number?, amount: number?, preset: string?, orthographic: boolean?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Turns one of a workspace's Show switches on or off.
+	read setShow: (id: number, name: string, on: boolean) -> Runtime.Result<Settings, Failure>,
+	-- Changes a workspace's editor light: studio light, sun angle, HDR sky.
+	read setLook: (id: number, studio: boolean?, sunAzimuth: number?, sunElevation: number?, hdr: string?) -> Runtime.Result<Settings, Failure>,
+	-- Closes a workspace; false when it was not open.
+	read close: (id: number) -> Runtime.Result<boolean, Failure>,
+}
+
+local WorkspaceHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function boolean(value: unknown): Decoded<boolean>
+	if type(value) == "boolean" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a boolean")
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function map<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ [string]: T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local out: { [string]: T } = {}
+	for key, entry in value do
+		if type(key) ~= "string" then
+			return invalid("", "expected string keys")
+		end
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`.{key}{decoded.error.path}`, decoded.error.message)
+		end
+		out[key] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeOpened: (value: unknown) -> Decoded<Opened>
+local decodeAssetImage: (value: unknown) -> Decoded<AssetImage>
+local decodeSettings: (value: unknown) -> Decoded<Settings>
+local decodeLook: (value: unknown) -> Decoded<Look>
+local decodeFrame: (value: unknown) -> Decoded<Frame>
+
+decodeOpened = function(value: unknown): Decoded<Opened>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_path = value.path
+	if f_path ~= nil and type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_object = value.object
+	if f_object ~= nil and type(f_object) ~= "number" then
+		return invalid(".object", "expected a number")
+	end
+	local f_images = try within(list(value.images, decodeAssetImage), ".images")
+	local f_settings = try within(decodeSettings(value.settings), ".settings")
+	return Result.ok(table.freeze({ id = f_id, label = f_label, kind = f_kind, path = f_path, object = f_object, images = f_images, settings = f_settings }))
+end
+
+decodeAssetImage = function(value: unknown): Decoded<AssetImage>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_source = value.source
+	if type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	return Result.ok(table.freeze({ name = f_name, source = f_source }))
+end
+
+decodeSettings = function(value: unknown): Decoded<Settings>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_show = try within(map(value.show, boolean), ".show")
+	local f_look = try within(decodeLook(value.look), ".look")
+	local f_orthographic = value.orthographic
+	if type(f_orthographic) ~= "boolean" then
+		return invalid(".orthographic", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ show = f_show, look = f_look, orthographic = f_orthographic }))
+end
+
+decodeLook = function(value: unknown): Decoded<Look>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_studio = value.studio
+	if type(f_studio) ~= "boolean" then
+		return invalid(".studio", "expected a boolean")
+	end
+	local f_sunAzimuth = value.sunAzimuth
+	if type(f_sunAzimuth) ~= "number" then
+		return invalid(".sunAzimuth", "expected a number")
+	end
+	local f_sunElevation = value.sunElevation
+	if type(f_sunElevation) ~= "number" then
+		return invalid(".sunElevation", "expected a number")
+	end
+	local f_hdr = value.hdr
+	if type(f_hdr) ~= "string" then
+		return invalid(".hdr", "expected a string")
+	end
+	return Result.ok(table.freeze({ studio = f_studio, sunAzimuth = f_sunAzimuth, sunElevation = f_sunElevation, hdr = f_hdr }))
+end
+
+decodeFrame = function(value: unknown): Decoded<Frame>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_content = value.content
+	if type(f_content) ~= "string" then
+		return invalid(".content", "expected a string")
+	end
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_eye = try within(numbers(value.eye), ".eye")
+	local f_focus = try within(numbers(value.focus), ".focus")
+	local f_orthographic = value.orthographic
+	if type(f_orthographic) ~= "boolean" then
+		return invalid(".orthographic", "expected a boolean")
+	end
+	local f_loading = value.loading
+	if type(f_loading) ~= "boolean" then
+		return invalid(".loading", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ content = f_content, width = f_width, height = f_height, eye = f_eye, focus = f_focus, orthographic = f_orthographic, loading = f_loading }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+WorkspaceHost.schema = table.freeze({
+	Opened = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Opened>
+		return within(decodeOpened(value), at)
+	end),
+	AssetImage = Runtime.Schema.make(function(value: unknown, at: string): Decoded<AssetImage>
+		return within(decodeAssetImage(value), at)
+	end),
+	Settings = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Settings>
+		return within(decodeSettings(value), at)
+	end),
+	Look = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Look>
+		return within(decodeLook(value), at)
+	end),
+	Frame = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Frame>
+		return within(decodeFrame(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function WorkspaceHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		open = function(asset: string?, object: number?): Runtime.Result<Opened, Failure>
+			local answer = transport.call("workspace.open", { asset = asset, object = object })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Opened> = within(decodeOpened(answer.value), "workspace.open")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		render = function(id: number, width: number, height: number): Runtime.Result<Frame, Failure>
+			local answer = transport.call("workspace.render", { id = id, width = width, height = height })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Frame> = within(decodeFrame(answer.value), "workspace.render")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		camera = function(id: number, action: string, dx: number?, dy: number?, amount: number?, preset: string?, orthographic: boolean?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("workspace.camera", { id = id, action = action, dx = dx, dy = dy, amount = amount, preset = preset, orthographic = orthographic })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "workspace.camera")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setShow = function(id: number, name: string, on: boolean): Runtime.Result<Settings, Failure>
+			local answer = transport.call("workspace.setShow", { id = id, name = name, on = on })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Settings> = within(decodeSettings(answer.value), "workspace.setShow")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setLook = function(id: number, studio: boolean?, sunAzimuth: number?, sunElevation: number?, hdr: string?): Runtime.Result<Settings, Failure>
+			local answer = transport.call("workspace.setLook", { id = id, studio = studio, sunAzimuth = sunAzimuth, sunElevation = sunElevation, hdr = hdr })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Settings> = within(decodeSettings(answer.value), "workspace.setLook")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		close = function(id: number): Runtime.Result<boolean, Failure>
+			local answer = transport.call("workspace.close", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "workspace.close")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(WorkspaceHost)

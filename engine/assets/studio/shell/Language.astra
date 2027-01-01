@@ -1,0 +1,259 @@
+--!strict
+
+local Host = require("@studio-internal/host/generated/LanguageHost")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local Language = {}
+
+export type Range = Host.Range
+export type Diagnostic = Host.Diagnostic
+export type HighlightToken = Host.HighlightToken
+export type Edit = Host.Edit
+export type Completion = Host.Completion
+export type CompletionItem = Host.CompletionItem
+export type Hover = Host.Hover
+export type Signature = Host.Signature
+export type SignatureHelp = Host.SignatureHelp
+export type Definition = Host.Definition
+export type Reference = Host.Reference
+export type PrepareRename = Host.PrepareRename
+export type Renamed = Host.Renamed
+export type Symbol = Host.Symbol
+export type Fold = Host.Fold
+export type Formatted = Host.Formatted
+export type Organized = Host.Organized
+export type Action = Host.Action
+export type Applied = Host.Applied
+export type Problem = Host.Problem
+export type ScriptProblems = Host.ScriptProblems
+export type Problems = Host.Problems
+export type Excerpt = Host.Excerpt
+export type Builtin = Host.Builtin
+export type Failure = Host.Failure
+
+export type QueryFailure =
+	Failure
+	| { read kind: "Cancelled" }
+	| { read kind: "TimedOut" }
+
+export type Query<T> =
+	{ read kind: "done", read value: T }
+	| { read kind: "pending" }
+	| { read kind: "failed", read error: QueryFailure }
+
+type Current = (() -> boolean)?
+type At<T> = (number, number, number, Current) -> Query<T>
+
+export type Analysis = {
+	read sync: (number, string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	read close: (number) -> Runtime.Result<Runtime.Unit, Failure>,
+	read diagnostics: (number) -> Runtime.Result<Host.Diagnostics, Failure>,
+	read highlights: (number, number?, number?) -> Query<{ [string]: { HighlightToken } }>,
+	read symbols: (number, Current) -> Query<{ Symbol }>,
+	read folds: (number, Current) -> Query<{ Fold }>,
+	read inlays: (number, number, number, Current) -> Query<{ [string]: string }>,
+}
+
+export type Service = Analysis & {
+	read complete: At<Completion?>,
+	read hover: At<Hover?>,
+	read signature: At<SignatureHelp?>,
+	read definition: At<{ Definition }>,
+	read references: At<{ Reference }>,
+	read occurrences: At<{ Reference }>,
+	read prepareRename: At<PrepareRename>,
+	read rename: (number, number, number, string, Current) -> Query<Renamed>,
+	read organizeImports: (number, Current) -> Query<Organized>,
+	read actions: (number, number, number, number, number, Current) -> Query<{ Action }>,
+	read applyAction: (number, number, Current) -> Query<Applied>,
+	read format: (number, string?) -> Runtime.Result<Formatted, Failure>,
+	read fixProblem: (number, string) -> Runtime.Result<Host.FixApplied, Failure>,
+	read problems: (budget: number?, since: string?) -> Runtime.Result<Problems, Failure>,
+	read excerpt: (number, number, number?, number?) -> Runtime.Result<Excerpt?, Failure>,
+	read builtin: (string) -> Runtime.Result<Builtin?, Failure>,
+}
+
+local PENDING: { read kind: "pending" } = table.freeze({ kind = "pending" })
+local CANCELLED: { read kind: "failed", read error: QueryFailure } =
+	table.freeze({ kind = "failed", error = table.freeze({ kind = "Cancelled" }) })
+local TIMED_OUT: { read kind: "failed", read error: QueryFailure } =
+	table.freeze({ kind = "failed", error = table.freeze({ kind = "TimedOut" }) })
+
+local function settle<T>(ask: () -> Query<T>, still: Current): Query<T>
+	local deadline = os.clock() + 20
+	while true do
+		local answer = ask()
+		if answer.kind ~= "pending" or not coroutine.isyieldable() then
+			return answer
+		end
+		if os.clock() > deadline then
+			return TIMED_OUT
+		end
+		task.wait()
+		if still and not still() then
+			return CANCELLED
+		end
+	end
+end
+
+local function query<T, R>(answer: Runtime.Result<R, Failure>, ready: (R) -> Query<T>): Query<T>
+	if not answer.ok then
+		return { kind = "failed", error = answer.error }
+	end
+	return ready(answer.value)
+end
+
+function Language.create(host: Host.Client): Service
+	local function highlights(id: number, from: number?, to: number?): Query<{ [string]: { HighlightToken } }>
+		local answer = host.highlights(id, from, to)
+		if not answer.ok then
+			return { kind = "failed", error = answer.error }
+		end
+		return if answer.value.kind == "pending" then PENDING else { kind = "done", value = answer.value.lines }
+	end
+
+	local function complete(id: number, line: number, column: number, still: Current): Query<Completion?>
+		return settle(function()
+			return query(host.complete(id, line, column), function(answer: Host.CompletionReply): Query<Completion?>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.value }
+			end)
+		end, still)
+	end
+
+	local function hover(id: number, line: number, column: number, still: Current): Query<Hover?>
+		return settle(function()
+			return query(host.hover(id, line, column), function(answer: Host.HoverReply): Query<Hover?>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.value }
+			end)
+		end, still)
+	end
+
+	local function signature(id: number, line: number, column: number, still: Current): Query<SignatureHelp?>
+		return settle(function()
+			return query(host.signature(id, line, column), function(answer: Host.SignatureReply): Query<SignatureHelp?>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.value }
+			end)
+		end, still)
+	end
+
+	local function definition(id: number, line: number, column: number, still: Current): Query<{ Definition }>
+		return settle(function()
+			return query(host.definition(id, line, column), function(answer: Host.Definitions): Query<{ Definition }>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.rows }
+			end)
+		end, still)
+	end
+
+	local function references(id: number, line: number, column: number, still: Current): Query<{ Reference }>
+		return settle(function()
+			return query(host.references(id, line, column), function(answer: Host.References): Query<{ Reference }>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.rows }
+			end)
+		end, still)
+	end
+
+	local function occurrences(id: number, line: number, column: number, still: Current): Query<{ Reference }>
+		return settle(function()
+			return query(host.occurrences(id, line, column), function(answer: Host.References): Query<{ Reference }>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.rows }
+			end)
+		end, still)
+	end
+
+	local function prepareRename(id: number, line: number, column: number, still: Current): Query<PrepareRename>
+		return settle(function()
+			return query(host.prepareRename(id, line, column), function(answer: Host.PrepareRename): Query<PrepareRename>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer }
+			end)
+		end, still)
+	end
+
+	local function rename(id: number, line: number, column: number, name: string, still: Current): Query<Renamed>
+		return settle(function()
+			return query(host.rename(id, line, column, name), function(answer: Host.Renamed): Query<Renamed>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer }
+			end)
+		end, still)
+	end
+
+	local function symbols(id: number, still: Current): Query<{ Symbol }>
+		return settle(function()
+			return query(host.symbols(id), function(answer: Host.Symbols): Query<{ Symbol }>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.rows }
+			end)
+		end, still)
+	end
+
+	local function folds(id: number, still: Current): Query<{ Fold }>
+		return settle(function()
+			return query(host.folds(id), function(answer: Host.Folds): Query<{ Fold }>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.rows }
+			end)
+		end, still)
+	end
+
+	local function organizeImports(id: number, still: Current): Query<Organized>
+		return settle(function()
+			return query(host.organizeImports(id), function(answer: Host.Organized): Query<Organized>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer }
+			end)
+		end, still)
+	end
+
+	local function actions(id: number, line: number, column: number, endLine: number, endColumn: number, still: Current): Query<{ Action }>
+		return settle(function()
+			return query(host.actions(id, line, column, endLine, endColumn), function(answer: Host.Actions): Query<{ Action }>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.rows }
+			end)
+		end, still)
+	end
+
+	local function applyAction(id: number, index: number, still: Current): Query<Applied>
+		return settle(function()
+			return query(host.applyAction(id, index), function(answer: Host.Applied): Query<Applied>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer }
+			end)
+		end, still)
+	end
+
+	local function inlays(id: number, from: number, to: number, still: Current): Query<{ [string]: string }>
+		return settle(function()
+			return query(host.inlays(id, from, to), function(answer: Host.Inlays): Query<{ [string]: string }>
+				return if answer.kind == "pending" then PENDING else { kind = "done", value = answer.lines }
+			end)
+		end, still)
+	end
+
+	return table.freeze({
+		sync = host.sync,
+		close = host.close,
+		diagnostics = host.diagnostics,
+		highlights = highlights,
+		complete = complete,
+		hover = hover,
+		signature = signature,
+		definition = definition,
+		references = references,
+		occurrences = occurrences,
+		prepareRename = prepareRename,
+		rename = rename,
+		symbols = symbols,
+		folds = folds,
+		organizeImports = organizeImports,
+		actions = actions,
+		applyAction = applyAction,
+		inlays = inlays,
+		format = host.format,
+		fixProblem = host.fixProblem,
+		problems = host.problems,
+		excerpt = function(id: number, line: number, before: number?, after: number?)
+			return host.excerpt(id, line, before or 2, after or 2)
+		end,
+		builtin = host.builtin,
+	})
+end
+
+Language.studio = Language.create(Host.client(Transport.studio()))
+
+return table.freeze(Language)

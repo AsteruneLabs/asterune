@@ -1,0 +1,770 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Canvas = require("@studio-internal/ui/Canvas")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./GraphLooks")
+local tr = UI.tr
+
+local UIRef = require("@asterune/ui")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraph = require("./AnimGraph")
+
+type Element = Astrux.Element
+
+export type CrumbsProps = {
+	ag: AnimGraph.Panel,
+	report: UIRef.Report,
+	key: string?,
+	drill: AnimGraph.Drill,
+	motion: AnimGraphHost.Motion,
+}
+
+export type PlotProps = {
+	ag: AnimGraph.Panel,
+	width: number,
+	height: number,
+	key: string?,
+	motion: AnimGraphHost.Motion,
+}
+
+export type DirectProps = {
+	ag: AnimGraph.Panel,
+	key: string?,
+	motion: { read kind: "direct", read children: { AnimGraphHost.DirectChild } },
+}
+
+export type Props = {
+	ag: AnimGraph.Panel,
+	width: number,
+	height: number,
+	Position: UDim2?,
+	Size: UDim2?,
+	report: UIRef.Report,
+}
+
+local t = UI.tokens
+
+local BlendEditor = {}
+
+type Pin = { index: number, at: number | { number } }
+type Drag = { kind: "cursor" } | { kind: "pin", index: number, moved: boolean, at: (number | { number })? }
+type Point = { at: number | { number }, motion: AnimGraphHost.Motion, speed: number? }
+
+local function coordinate(at: number | { number }): { number }
+	return if type(at) == "number" then { at } else at
+end
+
+local CRUMBS = 34
+local PIN = 7
+local MARGIN = 56
+
+local function unheard(_hint: UIRef.TooltipHint?, _cell: Instance?) end
+
+local function childName(child: { read motion: AnimGraphHost.Motion }): string
+	local motion = child.motion
+	if motion.kind == "clip" then
+		return if motion.clip ~= "" then motion.clip else tr("animgraph.labels.no_clip")
+	end
+	return Looks.motion(motion).label
+end
+
+local function frame1D(width: number, height: number, low: number, high: number)
+	return {
+		left = MARGIN,
+		right = width - MARGIN,
+		axis = height - 46,
+		top = 56,
+		low = low,
+		high = high,
+	}
+end
+
+local function frame2D(width: number, height: number, low: { number }, high: { number })
+	local side = math.max(math.min(width - MARGIN * 2 - 160, height - 60), 80)
+	local left = (width - side) / 2
+	return { left = left, top = 20, size = side, low = low, high = high }
+end
+
+local Crumbs = Astrux.view<<CrumbsProps>>("BlendEditor.Crumbs", function(props: CrumbsProps)
+	local ag = props.ag
+	local drill = props.drill
+	local motion = props.motion
+	local report = props.report or unheard
+	local look = Looks.motion(motion)
+	local readout = ""
+	if motion.kind == "blend1d" and motion.param ~= "" then
+		readout = `{motion.param} {Looks.number(ag.value(motion.param))}`
+	elseif motion.kind == "blend2d" then
+		readout = `{motion.x} {Looks.number(ag.value(motion.x))}  ·  {motion.y} {Looks.number(ag.value(motion.y))}`
+	end
+	return UI.Frame({
+		Name = "BlendCrumbs",
+		Size = UDim2.new(1, 0, 0, CRUMBS),
+		BackgroundColor = t.color.surface,
+		BackgroundTransparency = 0,
+		ZIndex = 5,
+		children = {
+			UI.stack({ gap = 4, align = "center" }),
+			UI.inset({ left = 6, right = 8 }),
+			UI.ToolButton({
+				key = "back",
+				Name = "BlendBack",
+				LayoutOrder = 1,
+				size = 26,
+				icon = "arrow-left",
+				label = tr("animgraph.labels.states"),
+				hint = { label = tr("animgraph.labels.back_states"), detail = tr("animgraph.labels.esc") },
+				onHint = report,
+				onActivated = ag.leaveDrill,
+			}),
+			UI.Text({
+				key = "path",
+				Name = "BlendPath",
+				Text = `{drill.layer}  ›  <b>{drill.state}</b>  ·  <font color="{Looks.hex(look.color)}">{look.label}</font>`,
+				RichText = true,
+				TextSize = t.type.caption,
+				TextColor = t.color.textSoft,
+				LayoutOrder = 2,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+			UI.Text({
+				key = "readout",
+				Name = "BlendReadout",
+				Text = readout,
+				TextSize = t.type.micro,
+				FontMono = true,
+				TextColor = if ag.previewing() then Looks.LIVE else t.color.textMuted,
+				LayoutOrder = 3,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.ToolButton({
+				key = "add",
+				Name = "BlendAddMotion",
+				kind = "secondary",
+				LayoutOrder = 4,
+				size = 26,
+				icon = "plus",
+				label = tr("common.labels.motion"),
+				hint = { label = tr("animgraph.actions.add_motion"), detail = tr("animgraph.labels.clip_blend") },
+				onHint = report,
+				onActivated = function(anchor: Instance?)
+					ag.openMenu({ kind = "clip", use = { kind = "addPoint" } }, anchor)
+				end,
+			}),
+		},
+	})
+end)
+
+local function liveWeights(ag: AnimGraph.Panel, drill: AnimGraph.Drill?): { [string]: number }
+	local out: { [string]: number } = {}
+	local debug = ag.debug()
+	if not debug or not drill then
+		return out
+	end
+	for _, layer in debug.layers or {} do
+		if layer.name == drill.layer and layer.current and layer.current.state == drill.state then
+			for _, leaf in layer.current.leaves or {} do
+				out[leaf.clip] = (out[leaf.clip] or 0) + leaf.weight
+			end
+		end
+	end
+	return out
+end
+
+local Plot = Astrux.component<<PlotProps>>("BlendEditor.Plot", function(self)
+	local previewState = self.state<<Pin?>>(nil)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local press = Astrux.ref<<Drag>>()
+
+	return function(props: PlotProps)
+		local ag = props.ag
+		local motion = props.motion
+		local width: number = props.width
+		local height: number = props.height
+		local preview = previewState.get()
+		local points: { Point } = {}
+		if motion.kind == "blend1d" then
+			for index, point in motion.points do
+				points[index] = { at = point.at, motion = point.motion, speed = point.speed }
+			end
+		elseif motion.kind == "blend2d" then
+			for index, point in motion.points do
+				points[index] = { at = point.at, motion = point.motion, speed = point.speed }
+			end
+		end
+		if preview and points[preview.index] then
+			points = table.clone(points)
+			local point = table.clone(points[preview.index])
+			point.at = preview.at
+			points[preview.index] = point
+		end
+		local field = ag.field()
+		local view = ag.view()
+		local is2D = motion.kind == "blend2d"
+		local paramX = if motion.kind == "blend2d" then motion.x else ""
+		local paramY = if motion.kind == "blend2d" then motion.y else ""
+		local param = if motion.kind == "blend1d" then motion.param else ""
+
+		local low1 = if field and field.kind == "blend1d" then field.low else 0
+		local high1 = if field and field.kind == "blend1d" then field.high else 1
+		local low2 = if field and field.kind == "blend2d" then field.low else { -1, -1 }
+		local high2 = if field and field.kind == "blend2d" then field.high else { 1, 1 }
+		local f1 = frame1D(width, height, low1, high1)
+		local f2 = frame2D(width, height, low2, high2)
+
+		local function toX1(at: number | { number }): number
+			local value = if type(at) == "number" then at else at[1]
+			return f1.left + (f1.right - f1.left) * ((value - f1.low) / math.max(f1.high - f1.low, 1e-6))
+		end
+		local function fromX1(x: number): number
+			return f1.low + (f1.high - f1.low) * math.clamp((x - f1.left) / math.max(f1.right - f1.left, 1), 0, 1)
+		end
+		local function to2(at: number | { number }): (number, number)
+			local point = if type(at) == "table" then at else { at, 0 }
+			local u = (point[1] - f2.low[1]) / math.max(f2.high[1] - f2.low[1], 1e-6)
+			local v = (point[2] - f2.low[2]) / math.max(f2.high[2] - f2.low[2], 1e-6)
+			return f2.left + f2.size * u, f2.top + f2.size * (1 - v)
+		end
+		local function from2(x: number, y: number): { number }
+			local u = math.clamp((x - f2.left) / f2.size, 0, 1)
+			local v = math.clamp(1 - (y - f2.top) / f2.size, 0, 1)
+			return {
+				f2.low[1] + (f2.high[1] - f2.low[1]) * u,
+				f2.low[2] + (f2.high[2] - f2.low[2]) * v,
+			}
+		end
+
+		local function pinAt(x: number, y: number): number?
+			for index, point in points do
+				local px, py
+				if is2D then
+					px, py = to2(point.at)
+				else
+					px, py = toX1(point.at), f1.axis
+				end
+				if (x - px) ^ 2 + (y - py) ^ 2 <= (PIN + 5) ^ 2 then
+					return index
+				end
+			end
+			return nil
+		end
+
+		local function localPoint(x: number, y: number): (number, number)
+			local host = hostRef.current
+			if not host then
+				return x, y
+			end
+			local origin = host.AbsolutePosition
+			return x - origin.X, y - origin.Y
+		end
+
+		local function setCursor(x: number, y: number)
+			if not ag.previewing() then
+				ag.startPreview()
+			end
+			if is2D then
+				local at = from2(x, y)
+				if paramX ~= "" then
+					ag.setValue(paramX, at[1])
+				end
+				if paramY ~= "" then
+					ag.setValue(paramY, at[2])
+				end
+			elseif param ~= "" then
+				ag.setValue(param, fromX1(x))
+			end
+		end
+
+		local live = liveWeights(ag, view.drill)
+
+		local canvasProps: Canvas.Props = {
+			key = "plot",
+			Name = "BlendPlot",
+			Size = UDim2.fromScale(1, 1),
+			width = width,
+			height = height,
+			CatchesPointer = true,
+			[Astrux.Ref] = hostRef,
+			paint = function(brush: Canvas.Brush)
+				if is2D then
+					local cells = if field and field.kind == "blend2d" then field.cells else 0
+					local grid: { { number } } = if field and field.kind == "blend2d" then field.grid else {}
+					if cells > 0 then
+						local size = f2.size / cells
+						for row = 0, cells - 1 do
+							local y0 = math.floor(f2.top + row * size + 0.5)
+							local y1 = math.floor(f2.top + (row + 1) * size + 0.5)
+							for column = 0, cells - 1 do
+								local cell: { number }? = grid[row * cells + column + 1]
+								if cell then
+									local x0 = math.floor(f2.left + column * size + 0.5)
+									local x1 = math.floor(f2.left + (column + 1) * size + 0.5)
+									local color = Looks.child((cell[1] or 0) + 1)
+									local weight = cell[2] or 0
+									brush:rect(x0, y0, x1 - x0, y1 - y0, Looks.mix(t.color.well, color, 0.16 + weight * 0.42), 0)
+								end
+							end
+						end
+					end
+					brush:ring(f2.left, f2.top, f2.size, f2.size, t.color.borderStrong, 0.3, 1, 4)
+					local zx, zy = to2({ 0, 0 })
+					if zx > f2.left and zx < f2.left + f2.size then
+						brush:rect(zx, f2.top, 1, f2.size, t.color.textSubtle, 0.55)
+					end
+					if zy > f2.top and zy < f2.top + f2.size then
+						brush:rect(f2.left, zy, f2.size, 1, t.color.textSubtle, 0.55)
+					end
+					brush:text(f2.left, f2.top + f2.size + 4, f2.size, 14, `{paramX}  →`, t.color.textMuted, 11, "center", false, t.font.medium)
+					brush:text(f2.left - 110, f2.top + f2.size / 2 - 7, 104, 14, `{paramY}  ↑`, t.color.textMuted, 11, "right", false, t.font.medium)
+					for _, corner in { { f2.low[1], f2.low[2] }, { f2.high[1], f2.high[2] } } do
+						local cx, cy = to2(corner)
+						brush:text(cx - 30, cy + (if corner == f2.low then 2 else -14), 60, 12, `{Looks.number(corner[1], 1)}, {Looks.number(corner[2], 1)}`, t.color.textSubtle, 9, "center", true)
+					end
+				else
+					local plotHeight = f1.axis - f1.top
+					local function y(weight: number): number
+						return f1.axis - plotHeight * weight
+					end
+					for _, level in { 0.25, 0.5, 0.75, 1 } do
+						brush:rect(f1.left, y(level), f1.right - f1.left, 1, t.color.border, if level == 1 then 0.45 else 0.7)
+						brush:text(f1.left - 40, y(level) - 6, 34, 12, UI.I18n.percent(level), t.color.textSubtle, 9, "right", true)
+					end
+					local order: { number } = {}
+					for index in points do
+						order[#order + 1] = index
+					end
+					table.sort(order, function(a, b)
+						return points[a].at < points[b].at
+					end)
+					for position, index in order do
+						local color = Looks.child(index)
+						local here = toX1(points[index].at)
+						local before = if order[position - 1] then toX1(points[order[position - 1]].at) else nil
+						local after = if order[position + 1] then toX1(points[order[position + 1]].at) else nil
+						local left = before or f1.left
+						local right = after or f1.right
+						local outline = {
+							left,
+							if before then y(0) else y(1),
+							here,
+							y(1),
+							right,
+							if after then y(0) else y(1),
+						}
+						local floor = y(0)
+						local shape = table.clone(outline)
+						table.move({ right, floor, left, floor }, 1, 4, #shape + 1, shape)
+						brush:path(shape, { closed = true, fill = color, fillAlpha = 0.8, thickness = 0 })
+						brush:path(outline, { thickness = 2, color = color, alpha = 0.05 })
+					end
+					if param ~= "" then
+						local cx = toX1(math.clamp(ag.value(param) or 0, f1.low, f1.high))
+						for position, index in order do
+							local here = toX1(points[index].at)
+							local before = if order[position - 1] then toX1(points[order[position - 1]].at) else nil
+							local after = if order[position + 1] then toX1(points[order[position + 1]].at) else nil
+							local weight = if cx <= here
+								then (if before then math.clamp((cx - before) / math.max(here - before, 1e-6), 0, 1) else 1)
+								else (if after then math.clamp((after - cx) / math.max(after - here, 1e-6), 0, 1) else 1)
+							if weight > 0.005 then
+								local color = Looks.child(index)
+								local wy = y(weight)
+								brush:rect(cx - 5, wy - 5, 10, 10, t.color.white, 0, 5)
+								brush:rect(cx - 3, wy - 3, 6, 6, color, 0, 3)
+								local text = UI.I18n.percent(weight)
+								local tw = Looks.textWidth(text, 10, t.font.semibold) + 10
+								brush:rect(cx + 9, wy - 8, tw, 16, Looks.mix(t.color.canvas, color, 0.25), 0.05, 8)
+								brush:text(cx + 14, wy - 8, tw - 10, 16, text, t.color.text, 10, "center", true, t.font.semibold)
+							end
+						end
+					end
+					brush:rect(f1.left, f1.axis, f1.right - f1.left, 1, t.color.textSubtle, 0.2)
+					local tick = 1
+					local span = f1.high - f1.low
+					while span / tick > 12 do
+						tick *= if tostring(tick):sub(1, 1) == "2" then 2.5 else 2
+					end
+					while span / tick < 4 do
+						tick /= 2
+					end
+					local at = math.ceil(f1.low / tick) * tick
+					while at <= f1.high do
+						local x = toX1(at)
+						brush:rect(x, f1.axis, 1, 5, t.color.textSubtle, 0.3)
+						brush:text(x - 30, f1.axis + 7, 60, 12, Looks.number(at, 2), t.color.textSubtle, 10, "center", true)
+						at += tick
+					end
+					brush:text(f1.left, f1.axis + 22, f1.right - f1.left, 14, `{param}  →`, t.color.textMuted, 11, "center", false, t.font.medium)
+				end
+				local rows: { { number } } = {}
+				local taken2: { { number } } = {}
+				for index, point in points do
+					local color = Looks.child(index)
+					local px, py
+					if is2D then
+						px, py = to2(point.at)
+					else
+						px, py = toX1(point.at), f1.axis
+						brush:rect(px, f1.top, 1, f1.axis - f1.top, color, 0.55)
+					end
+					local chosen = view.point == index
+					local weight = live[childName(point)]
+					if weight and weight > 0.01 then
+						local r = PIN + 5 + 12 * weight
+						brush:rect(px - r, py - r, r * 2, r * 2, Looks.LIVE, 0.86, r)
+						brush:ring(px - r, py - r, r * 2, r * 2, Looks.LIVE, 0.3, 2, r)
+					end
+					if chosen then
+						brush:ring(px - PIN - 5, py - PIN - 5, PIN * 2 + 10, PIN * 2 + 10, color, 0.4, 2, PIN + 5)
+					end
+					brush:rect(px - PIN - 2, py - PIN - 2, PIN * 2 + 4, PIN * 2 + 4, if chosen then t.color.white else t.color.canvas, 0, PIN + 2)
+					brush:rect(px - PIN, py - PIN, PIN * 2, PIN * 2, color, 0, PIN)
+					local label = childName(point)
+					local size = 11
+					local textW = Looks.textWidth(label, size, t.font.semibold) + 18
+					local labelH = 20
+					local labelY: number
+					if is2D then
+						local spots = {
+							{ px, py - PIN - labelH / 2 - 6 },
+							{ px, py + PIN + labelH / 2 + 6 },
+							{ px + PIN + textW / 2 + 6, py },
+							{ px - PIN - textW / 2 - 6, py },
+						}
+						local best = spots[1]
+						for _, spot in spots do
+							local clear = true
+							for _, other in taken2 do
+								if math.abs(other[1] - spot[1]) < (other[3] + textW) / 2 + 4 and math.abs(other[2] - spot[2]) < labelH + 2 then
+									clear = false
+									break
+								end
+							end
+							if clear then
+								best = spot
+								break
+							end
+						end
+						table.insert(taken2, { best[1], best[2], textW })
+						px = best[1]
+						labelY = best[2] - labelH / 2
+					else
+						local row = 0
+						while true do
+							local clear = true
+							for _, taken in rows[row + 1] or {} do
+								if math.abs(taken - px) < (textW + 6) then
+									clear = false
+									break
+								end
+							end
+							if clear then
+								break
+							end
+							row += 1
+						end
+						rows[row + 1] = rows[row + 1] or {}
+						table.insert(rows[row + 1], px)
+						labelY = f1.top - labelH - 6 - row * (labelH + 4)
+					end
+					brush:rect(px - textW / 2, labelY, textW, labelH, Looks.mix(t.color.surfaceRaised, color, if chosen then 0.3 else 0.12), 0, labelH / 2)
+					brush:ring(px - textW / 2, labelY, textW, labelH, color, if chosen then 0 else 0.45, 1, labelH / 2)
+					brush:text(px - textW / 2 + 9, labelY, textW - 18, labelH, label, t.color.text, size, "center", false, t.font.semibold)
+				end
+			end,
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				local pin = pinAt(lx, ly)
+				if pin then
+					ag.selectPoint(pin)
+					press.current = { kind = "pin", index = pin, moved = false }
+					return
+				end
+				press.current = { kind = "cursor" }
+				setCursor(lx, ly)
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				ag.setHovered(true)
+				local drag = press.current
+				if not drag then
+					return
+				end
+				local lx, ly = localPoint(x, y)
+				if drag.kind == "pin" then
+					drag.moved = true
+					local at: number | { number } = if is2D
+						then from2(lx, ly)
+						else math.floor(fromX1(lx) * 100 + 0.5) / 100
+					if is2D then
+						at = { math.floor(at[1] * 100 + 0.5) / 100, math.floor(at[2] * 100 + 0.5) / 100 }
+					end
+					local previous = drag.at
+					if previous == at or (is2D and previous and previous[1] == at[1] and previous[2] == at[2]) then
+						return
+					end
+					drag.at = at
+					previewState.set({ index = drag.index, at = at })
+				else
+					setCursor(lx, ly)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				local drag = press.current
+				press.current = nil
+				local at = if drag and drag.kind == "pin" and drag.moved then drag.at else nil
+				if drag and drag.kind == "pin" and at ~= nil then
+					local index = drag.index - 1
+					ag.applyMotion(function(path: AnimGraphHost.MotionPath): AnimGraphHost.Edit
+						return { op = "setPoint", path = path, index = index, at = coordinate(at) }
+					end)
+				end
+				previewState.set(nil)
+			end,
+			[Astrux.Event.PointerExited] = function()
+				ag.setHovered(false)
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+					return
+				end
+				local lx, ly = localPoint(input.Position.X, input.Position.Y)
+				local pin = pinAt(lx, ly)
+				if not pin then
+					return
+				end
+				ag.selectPoint(pin)
+				ag.openMenu({ kind = "clip", use = { kind = "point", index = pin } }, nil, Vector2.new(input.Position.X, input.Position.Y))
+			end,
+		}
+
+		local cursor: Element? = nil
+		local tag = function(text: string, x: number, y: number, anchor: Vector2): Element
+			return UI.Text({
+				key = "tag",
+				Name = "BlendCursorValue",
+				Text = text,
+				TextSize = 10,
+				FontMono = true,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.canvas,
+				AnchorPoint = anchor,
+				Position = UDim2.fromOffset(x, y),
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 16),
+				BackgroundColor = t.color.white,
+				BackgroundTransparency = 0,
+				CornerRadius = 8,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				CatchesPointer = false,
+				ZIndex = 4,
+				children = { UI.inset({ x = 6 }) },
+			})
+		end
+		if is2D then
+			local vx, vy = ag.value(paramX) or 0, ag.value(paramY) or 0
+			local cx, cy = to2({ vx, vy })
+			cursor = UI.Frame({
+				key = "cursor",
+				Name = "BlendCursor",
+				Size = UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				CatchesPointer = false,
+				ZIndex = 3,
+				children = {
+					UI.Frame({ key = "h", Position = UDim2.fromOffset(f2.left, cy), Size = UDim2.fromOffset(f2.size, 1), BackgroundColor = t.color.white, BackgroundTransparency = 0.7, CatchesPointer = false }),
+					UI.Frame({ key = "v", Position = UDim2.fromOffset(cx, f2.top), Size = UDim2.fromOffset(1, f2.size), BackgroundColor = t.color.white, BackgroundTransparency = 0.7, CatchesPointer = false }),
+					UI.Frame({
+						key = "ring",
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromOffset(cx, cy),
+						Size = UDim2.fromOffset(18, 18),
+						BackgroundColor = t.color.canvas,
+						BackgroundTransparency = 0.4,
+						CornerRadius = 9,
+						CatchesPointer = false,
+						children = {
+							UI.stroke({ key = "edge", color = t.color.white, opacity = 0, thickness = 2, align = "inside" }),
+							UI.Frame({
+								key = "dot",
+								AnchorPoint = Vector2.new(0.5, 0.5),
+								Position = UDim2.fromScale(0.5, 0.5),
+								Size = UDim2.fromOffset(6, 6),
+								BackgroundColor = t.color.white,
+								BackgroundTransparency = 0,
+								CornerRadius = 3,
+								CatchesPointer = false,
+							}),
+						},
+					}),
+					tag(`{Looks.number(vx, 2)}, {Looks.number(vy, 2)}`, cx + 14, cy - 14, Vector2.new(0, 1)),
+				},
+			})
+		elseif param ~= "" then
+			local value = ag.value(param) or 0
+			local cx = toX1(math.clamp(value, f1.low, f1.high))
+			cursor = UI.Frame({
+				key = "cursor",
+				Name = "BlendCursor",
+				Size = UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				CatchesPointer = false,
+				ZIndex = 3,
+				children = {
+					UI.Frame({
+						key = "line",
+						Position = UDim2.fromOffset(cx - 1, f1.top),
+						Size = UDim2.fromOffset(2, f1.axis - f1.top),
+						BackgroundColor = t.color.white,
+						BackgroundTransparency = 0.15,
+						CatchesPointer = false,
+					}),
+					UI.Frame({
+						key = "knob",
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromOffset(cx, f1.axis),
+						Size = UDim2.fromOffset(12, 12),
+						BackgroundColor = t.color.white,
+						BackgroundTransparency = 0,
+						CornerRadius = 6,
+						CatchesPointer = false,
+						children = {
+							UI.stroke({ key = "edge", color = t.color.canvas, opacity = 0, thickness = 2, align = "outside" }),
+						},
+					}),
+					tag(Looks.number(value, 2), cx, f1.axis - 8, Vector2.new(0.5, 1)),
+				},
+			})
+		end
+
+		return UI.Frame({
+			Name = "BlendArea",
+			Position = UDim2.fromOffset(0, CRUMBS),
+			Size = UDim2.new(1, 0, 1, -CRUMBS),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			ClipsDescendants = true,
+			children = {
+				UI.Canvas(canvasProps),
+				cursor,
+			},
+		})
+	end
+end)
+
+local DirectList = Astrux.view<<DirectProps>>("BlendEditor.DirectList", function(props: DirectProps)
+	local ag = props.ag
+	local motion = props.motion
+	local children: { Element } = { UI.stack({ flow = "column", gap = 6, align = "stretch" }), UI.inset({ x = 16, y = 14 }) }
+	if #(motion.children or {}) == 0 then
+		children[#children + 1] = UI.Text({
+			key = "empty",
+			Text = tr("animgraph.messages.direct_blend_plays_all_motions_simultaneously_parameter"),
+			TextSize = t.type.caption,
+			TextColor = t.color.textMuted,
+			TextWrapped = true,
+			Size = UDim2.new(1, 0, 0, 40),
+		})
+	end
+	for index, child in motion.children or {} do
+		local weight = math.clamp(ag.value(child.param) or 0, 0, 1)
+		children[#children + 1] = UI.Frame({
+			key = `child:{index}`,
+			Name = `DirectChild_{index}`,
+			LayoutOrder = index,
+			Size = UDim2.new(1, 0, 0, 34),
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.tight,
+			children = {
+				UI.stack({ gap = 10, align = "center" }),
+				UI.inset({ x = 10 }),
+				UI.Frame({ key = "dot", LayoutOrder = 1, Size = UDim2.fromOffset(10, 10), BackgroundColor = Looks.child(index), BackgroundTransparency = 0, CornerRadius = 5 }),
+				UI.Text({ key = "name", LayoutOrder = 2, Text = childName(child), TextSize = t.type.caption, FontWeight = t.font.medium, TextColor = t.color.text, Size = UDim2.new(0, 160, 1, 0), TextYAlignment = Enum.TextYAlignment.Center }),
+				UI.Text({ key = "param", LayoutOrder = 3, Text = if child.param ~= "" then tr("animgraph.messages.param", { param = child.param }) else tr("animgraph.actions.select_parameter"), TextSize = t.type.caption, TextColor = t.color.textMuted, Grow = 1, Size = UDim2.new(0, 0, 1, 0), TextYAlignment = Enum.TextYAlignment.Center }),
+				UI.Frame({
+					key = "bar", LayoutOrder = 4, Size = UDim2.fromOffset(120, 6), BackgroundColor = t.color.well, BackgroundTransparency = 0, CornerRadius = 3,
+					children = {
+						UI.Frame({ key = "fill", Size = UDim2.fromScale(weight, 1), BackgroundColor = Looks.child(index), BackgroundTransparency = 0, CornerRadius = 3 }),
+					},
+				}),
+				UI.Text({ key = "value", LayoutOrder = 5, Text = Looks.percent(weight), TextSize = t.type.micro, FontMono = true, TextColor = t.color.textSoft, Size = UDim2.new(0, 38, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Center }),
+			},
+		})
+	end
+	return UI.ScrollArea({
+		Name = "DirectList",
+		Position = UDim2.fromOffset(0, CRUMBS),
+		Size = UDim2.new(1, 0, 1, -CRUMBS),
+		ground = t.color.well,
+		children = { children },
+	})
+end)
+
+BlendEditor.Editor = Astrux.view<<Props>>("BlendEditor.Editor", function(props: Props)
+	local ag = props.ag
+	local view = ag.view()
+	local drill = view.drill
+	local motion = ag.drillMotion()
+	if not drill or not motion then
+		return UI.Frame({ Size = props.Size })
+	end
+	local width: number = props.width
+	local height: number = props.height
+	local body: Element
+	if motion.kind == "direct" then
+		body = DirectList({ key = "list", ag = ag, motion = motion })
+	elseif (motion.kind ~= "blend1d" and motion.kind ~= "blend2d") or #motion.points == 0 then
+		body = UI.Frame({
+			key = "empty",
+			Position = UDim2.fromOffset(0, CRUMBS),
+			Size = UDim2.new(1, 0, 1, -CRUMBS),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			children = {
+				EmptyState.EmptyState({
+					key = "empty",
+					icon = Looks.motion(motion).icon,
+					tone = "accent",
+					title = tr("animgraph.labels.no_blend_motions"),
+					text = if motion.kind == "blend2d"
+						then tr("animgraph.messages.position_clips_blend_space_forward_walk_0")
+						else tr("animgraph.messages.assign_clip_positions_along_blend_parameter_idle"),
+					actions = {
+						{
+							name = "BlendEmptyAdd",
+							label = tr("animgraph.actions.add_motion"),
+							icon = "plus",
+							run = function(anchor: Instance?)
+								ag.openMenu({ kind = "clip", use = { kind = "addPoint" } }, anchor)
+							end,
+						},
+					},
+				}),
+			},
+		})
+	else
+		body = Plot({ key = "plot", ag = ag, motion = motion, width = width, height = height - CRUMBS })
+	end
+	return UI.Frame({
+		Name = "BlendEditor",
+		Position = props.Position,
+		Size = props.Size or UDim2.fromScale(1, 1),
+		BackgroundColor = t.color.well,
+		BackgroundTransparency = 0,
+		ClipsDescendants = true,
+		children = {
+			Crumbs({ key = "crumbs", ag = ag, drill = drill, motion = motion, report = props.report }),
+			body,
+		},
+	})
+end)
+
+return table.freeze(BlendEditor)

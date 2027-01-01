@@ -1,0 +1,148 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local GeometryHost = require("@studio-internal/host/generated/GeometryHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Tools = require("./ModelingTools")
+
+local ModellingState = {}
+
+export type Snapshot = {
+	read geometry: GeometryHost.Description?,
+	read part: number?,
+	read mode: DocumentView.MeshMode,
+	read faces: { number },
+	read edges: { { number } },
+	read vertices: { number },
+	read elements: GeometryHost.Elements?,
+	read armed: { [string]: string },
+	read tools: Tools.Values,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+}
+
+export type State = {
+	read reader: Reader,
+	read geometryStamp: () -> string?,
+	read elementStamp: () -> string?,
+	read expire: () -> (),
+	read describe: (GeometryHost.Description, number?, string) -> (),
+	read setElements: (GeometryHost.Elements, string) -> (),
+	read reset: () -> (),
+	read select: (DocumentView.MeshMode, { number }, { { number } }, { number }) -> (),
+	read arm: (string, string) -> (),
+	read setParameter: (Tools.ValueKey, number) -> (),
+	read setOffset: (number, number) -> (),
+}
+
+function ModellingState.create(region: Invalidate.Region): State
+	local geometry: GeometryHost.Description? = nil
+	local part: number? = nil
+	local geometryStamp: string? = nil
+	local elementStamp: string? = nil
+	local elements: GeometryHost.Elements? = nil
+	local mode: DocumentView.MeshMode = "Face"
+	local faces: { number } = table.freeze({})
+	local edges: { { number } } = table.freeze({})
+	local vertices: { number } = table.freeze({})
+	local tools: Tools.Values = {
+		distance = 1, inset = 0.25, bevel = 0.1, segments = 1, scale = 1.5,
+		along = 0.5, uvScale = 1, move = table.freeze({ 0, 0, 0 }),
+	}
+	table.freeze(tools)
+	local armed: { [string]: string } = table.freeze({ Vertex = "Move", Edge = "Bevel", Face = "Extrude" })
+
+	local function snapshot(): Snapshot
+		return table.freeze({
+			geometry = geometry, part = part, mode = mode, faces = faces, edges = edges,
+			vertices = vertices, elements = elements, armed = armed, tools = tools,
+		})
+	end
+	local current = snapshot()
+	local function publish()
+		current = snapshot()
+		region.mark()
+	end
+
+	local function clear()
+		faces, edges, vertices = table.freeze({}), table.freeze({}), table.freeze({})
+	end
+
+	local function expire()
+		geometryStamp, elementStamp = nil, nil
+	end
+
+	local function reset()
+		expire()
+		if part then
+			part = nil
+			clear()
+			publish()
+		end
+	end
+
+	return table.freeze({
+		reader = table.freeze({
+			get = function() return current end,
+			subscribe = region.subscribe,
+		}),
+		geometryStamp = function() return geometryStamp end,
+		elementStamp = function() return elementStamp end,
+		expire = expire,
+		reset = reset,
+		describe = function(description: GeometryHost.Description, nextPart: number?, stamp: string)
+			geometry = if table.isfrozen(description) then description else table.freeze(description)
+			geometryStamp = stamp
+			if part ~= nextPart then
+				part = nextPart
+				elementStamp = nil
+				clear()
+			end
+			publish()
+		end,
+		setElements = function(nextElements: GeometryHost.Elements, stamp: string)
+			elements = nextElements
+			elementStamp = stamp
+			publish()
+		end,
+		select = function(nextMode: DocumentView.MeshMode, nextFaces: { number }, nextEdges: { { number } }, nextVertices: { number })
+			mode = nextMode
+			faces, edges, vertices = table.freeze(nextFaces), table.freeze(nextEdges), table.freeze(nextVertices)
+			publish()
+		end,
+		arm = function(which: string, id: string)
+			if armed[which] ~= id then
+				local choices = table.clone(armed)
+				choices[which] = id
+				armed = table.freeze(choices)
+				publish()
+			end
+		end,
+		setParameter = function(name: Tools.ValueKey, value: number)
+			if tools[name] ~= value then
+				local values = table.clone(tools)
+				values[name] = value
+				table.freeze(values)
+				tools = values
+				publish()
+			end
+		end,
+		setOffset = function(axis: number, value: number)
+			local values = table.clone(tools)
+			local move = table.clone(values.move or { 0, 0, 0 })
+			if move[axis] ~= value then
+				move[axis] = value
+				values.move = table.freeze(move)
+				table.freeze(values)
+				tools = values
+				publish()
+			end
+		end,
+	})
+end
+
+return table.freeze(ModellingState)

@@ -1,0 +1,737 @@
+--!strict
+
+-- Generated from crates/studio/src/host/import_contract.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Classifies selected files and tracks each model import until it is ready to insert.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "unreadable" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", unreadable = "unreadable", failed = "failed" })
+
+export type Filter = {
+	read label: string,
+	read extensions: { string },
+}
+
+-- Model import settings.
+export type Options = {
+	read scale: number?,
+	-- Target length of the longest side.
+	read fit: number?,
+	-- `file`, `material`, `object` or `single`.
+	read grouping: string?,
+	-- Rebuilds polygons into fewer, larger faces.
+	read rebuild: boolean?,
+	-- `y`, `z` or `file`.
+	read up: string?,
+	read materials: boolean?,
+	read anchored: boolean?,
+	-- Enables collision for imported content.
+	read colliders: boolean?,
+	read skeleton: boolean?,
+	read animations: boolean?,
+	-- Merge threshold in source file units. Defaults to a value based on model size.
+	read weld: number?,
+	read lights: boolean?,
+	read cameras: boolean?,
+	read emissiveLights: boolean?,
+	read emissiveLightScale: number?,
+	read maxSurfaceLights: number?,
+	read environment: boolean?,
+}
+
+-- Supported file types and default model import settings.
+export type Capabilities = {
+	read formats: { Format },
+	-- Every extension the chooser offers.
+	read extensions: { string },
+	read defaults: Options,
+	read blender: Blender,
+}
+
+-- A file format Studio reads.
+export type Format = {
+	read label: string,
+	read extensions: { string },
+	-- It can be read now (a bridged format needs Blender).
+	read available: boolean,
+	read needsBlender: boolean,
+}
+
+-- Blender, as Studio found it (it reads .blend, .fbx, .dae and .usd).
+export type Blender = {
+	read found: boolean,
+	read version: string?,
+	read path: string?,
+	-- Instructions for making the tool discoverable.
+	read hint: string?,
+}
+
+-- File picker status.
+export type Chosen =
+	{ read stage: "idle" }
+	| { read stage: "choosing" }
+	| { read stage: "chosen", read paths: { string } }
+	| { read stage: "cancelled" }
+
+export type Routed = {
+	read groups: { Group },
+}
+
+-- One row of the Import dialog: `model`, `instances` (an .astx),
+-- `material` (a set of maps), `assets` (the rest of the library files),
+-- `plugin` or `unsupported`. Ids come from what the row holds.
+export type Group = {
+	read id: string,
+	read kind: string,
+	read name: string,
+	read files: { RoutedFile },
+}
+
+-- A file of an Import dialog row.
+export type RoutedFile = {
+	read path: string,
+	read name: string,
+	read extension: string,
+	read bytes: number,
+	-- Library file type.
+	read kind: string?,
+}
+
+-- A model being read, as an Import dialog row shows it.
+export type Job =
+	{ read stage: "idle" }
+	| { read stage: "reading", read path: string, read name: string, read bytes: number, read format: string?, read seconds: number? }
+	| { read stage: "ready", read path: string, read name: string, read bytes: number, read format: string, read summary: string, read objects: number, read faces: number, read triangles: number, read vertices: number, read materials: number, read textures: number, read textureBytes: number, read bones: number, read rigged: boolean, read clips: number, read clipsInFile: number, read size: { number }, read centre: { number }, read rebuiltFrom: number, read rebuiltTo: number, read lights: number, read lightsInFile: number, read surfaceLights: number, read emissiveMaterials: number, read cameras: number, read camerasInFile: number, read sun: boolean, read sunInFile: boolean, read environmentMap: string?, read environmentInFile: string?, read warnings: { string } }
+	| { read stage: "failed", read path: string?, read name: string, read bytes: number?, read error: string }
+
+-- Contents imported from an Asterune file.
+export type Inserted = {
+	-- The file's name.
+	read name: string,
+	-- The instances made at its top level.
+	read roots: { number },
+	-- Number of imported instances including descendants.
+	read instances: number,
+	-- The names of where they went.
+	read into: { string },
+}
+
+export type Client = {
+	-- Returns supported import formats and default settings.
+	read formats: () -> Runtime.Result<Capabilities, Failure>,
+	-- Opens the Import picker for multiple files supported by Studio or installed plugins.
+	read choose: (filters: { Filter }?) -> Runtime.Result<Chosen, Failure>,
+	-- File picker status.
+	read chosen: () -> Runtime.Result<Chosen, Failure>,
+	-- Sorts files into the Import dialog's rows.
+	read route: (paths: { string }, claims: { string }?) -> Runtime.Result<Routed, Failure>,
+	-- Starts reading the model at `path` as the row `key`.
+	read open: (path: string, options: Options?, key: string?) -> Runtime.Result<Job, Failure>,
+	-- Returns import progress for the model at row `key` with the specified `options`.
+	read state: (options: Options?, key: string?) -> Runtime.Result<Job, Failure>,
+	-- Releases one imported model or all imported models.
+	read close: (key: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Inserts what an Asterune file holds: what came in.
+	read insertFile: (path: string) -> Runtime.Result<Inserted, Failure>,
+}
+
+local ImportHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeFilter: (value: unknown) -> Decoded<Filter>
+local decodeOptions: (value: unknown) -> Decoded<Options>
+local decodeCapabilities: (value: unknown) -> Decoded<Capabilities>
+local decodeFormat: (value: unknown) -> Decoded<Format>
+local decodeBlender: (value: unknown) -> Decoded<Blender>
+local decodeChosen: (value: unknown) -> Decoded<Chosen>
+local decodeRouted: (value: unknown) -> Decoded<Routed>
+local decodeGroup: (value: unknown) -> Decoded<Group>
+local decodeRoutedFile: (value: unknown) -> Decoded<RoutedFile>
+local decodeJob: (value: unknown) -> Decoded<Job>
+local decodeInserted: (value: unknown) -> Decoded<Inserted>
+
+decodeFilter = function(value: unknown): Decoded<Filter>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_extensions = try within(texts(value.extensions), ".extensions")
+	return Result.ok(table.freeze({ label = f_label, extensions = f_extensions }))
+end
+
+decodeOptions = function(value: unknown): Decoded<Options>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_scale = value.scale
+	if f_scale ~= nil and type(f_scale) ~= "number" then
+		return invalid(".scale", "expected a number")
+	end
+	local f_fit = value.fit
+	if f_fit ~= nil and type(f_fit) ~= "number" then
+		return invalid(".fit", "expected a number")
+	end
+	local f_grouping = value.grouping
+	if f_grouping ~= nil and type(f_grouping) ~= "string" then
+		return invalid(".grouping", "expected a string")
+	end
+	local f_rebuild = value.rebuild
+	if f_rebuild ~= nil and type(f_rebuild) ~= "boolean" then
+		return invalid(".rebuild", "expected a boolean")
+	end
+	local f_up = value.up
+	if f_up ~= nil and type(f_up) ~= "string" then
+		return invalid(".up", "expected a string")
+	end
+	local f_materials = value.materials
+	if f_materials ~= nil and type(f_materials) ~= "boolean" then
+		return invalid(".materials", "expected a boolean")
+	end
+	local f_anchored = value.anchored
+	if f_anchored ~= nil and type(f_anchored) ~= "boolean" then
+		return invalid(".anchored", "expected a boolean")
+	end
+	local f_colliders = value.colliders
+	if f_colliders ~= nil and type(f_colliders) ~= "boolean" then
+		return invalid(".colliders", "expected a boolean")
+	end
+	local f_skeleton = value.skeleton
+	if f_skeleton ~= nil and type(f_skeleton) ~= "boolean" then
+		return invalid(".skeleton", "expected a boolean")
+	end
+	local f_animations = value.animations
+	if f_animations ~= nil and type(f_animations) ~= "boolean" then
+		return invalid(".animations", "expected a boolean")
+	end
+	local f_weld = value.weld
+	if f_weld ~= nil and type(f_weld) ~= "number" then
+		return invalid(".weld", "expected a number")
+	end
+	local f_lights = value.lights
+	if f_lights ~= nil and type(f_lights) ~= "boolean" then
+		return invalid(".lights", "expected a boolean")
+	end
+	local f_cameras = value.cameras
+	if f_cameras ~= nil and type(f_cameras) ~= "boolean" then
+		return invalid(".cameras", "expected a boolean")
+	end
+	local f_emissiveLights = value.emissiveLights
+	if f_emissiveLights ~= nil and type(f_emissiveLights) ~= "boolean" then
+		return invalid(".emissiveLights", "expected a boolean")
+	end
+	local f_emissiveLightScale = value.emissiveLightScale
+	if f_emissiveLightScale ~= nil and type(f_emissiveLightScale) ~= "number" then
+		return invalid(".emissiveLightScale", "expected a number")
+	end
+	local f_maxSurfaceLights = value.maxSurfaceLights
+	if f_maxSurfaceLights ~= nil and type(f_maxSurfaceLights) ~= "number" then
+		return invalid(".maxSurfaceLights", "expected a number")
+	end
+	local f_environment = value.environment
+	if f_environment ~= nil and type(f_environment) ~= "boolean" then
+		return invalid(".environment", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ scale = f_scale, fit = f_fit, grouping = f_grouping, rebuild = f_rebuild, up = f_up, materials = f_materials, anchored = f_anchored, colliders = f_colliders, skeleton = f_skeleton, animations = f_animations, weld = f_weld, lights = f_lights, cameras = f_cameras, emissiveLights = f_emissiveLights, emissiveLightScale = f_emissiveLightScale, maxSurfaceLights = f_maxSurfaceLights, environment = f_environment }))
+end
+
+decodeCapabilities = function(value: unknown): Decoded<Capabilities>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_formats = try within(list(value.formats, decodeFormat), ".formats")
+	local f_extensions = try within(texts(value.extensions), ".extensions")
+	local f_defaults = try within(decodeOptions(value.defaults), ".defaults")
+	local f_blender = try within(decodeBlender(value.blender), ".blender")
+	return Result.ok(table.freeze({ formats = f_formats, extensions = f_extensions, defaults = f_defaults, blender = f_blender }))
+end
+
+decodeFormat = function(value: unknown): Decoded<Format>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_extensions = try within(texts(value.extensions), ".extensions")
+	local f_available = value.available
+	if type(f_available) ~= "boolean" then
+		return invalid(".available", "expected a boolean")
+	end
+	local f_needsBlender = value.needsBlender
+	if type(f_needsBlender) ~= "boolean" then
+		return invalid(".needsBlender", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ label = f_label, extensions = f_extensions, available = f_available, needsBlender = f_needsBlender }))
+end
+
+decodeBlender = function(value: unknown): Decoded<Blender>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_found = value.found
+	if type(f_found) ~= "boolean" then
+		return invalid(".found", "expected a boolean")
+	end
+	local f_version = value.version
+	if f_version ~= nil and type(f_version) ~= "string" then
+		return invalid(".version", "expected a string")
+	end
+	local f_path = value.path
+	if f_path ~= nil and type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_hint = value.hint
+	if f_hint ~= nil and type(f_hint) ~= "string" then
+		return invalid(".hint", "expected a string")
+	end
+	return Result.ok(table.freeze({ found = f_found, version = f_version, path = f_path, hint = f_hint }))
+end
+
+decodeChosen = function(value: unknown): Decoded<Chosen>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.stage == "idle" then
+		return Result.ok(table.freeze({ stage = "idle" }))
+	elseif value.stage == "choosing" then
+		return Result.ok(table.freeze({ stage = "choosing" }))
+	elseif value.stage == "chosen" then
+		local f_paths = try within(texts(value.paths), ".paths")
+		return Result.ok(table.freeze({ stage = "chosen", paths = f_paths }))
+	elseif value.stage == "cancelled" then
+		return Result.ok(table.freeze({ stage = "cancelled" }))
+	end
+	return invalid(".stage", "expected one of its kinds")
+end
+
+decodeRouted = function(value: unknown): Decoded<Routed>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_groups = try within(list(value.groups, decodeGroup), ".groups")
+	return Result.ok(table.freeze({ groups = f_groups }))
+end
+
+decodeGroup = function(value: unknown): Decoded<Group>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_files = try within(list(value.files, decodeRoutedFile), ".files")
+	return Result.ok(table.freeze({ id = f_id, kind = f_kind, name = f_name, files = f_files }))
+end
+
+decodeRoutedFile = function(value: unknown): Decoded<RoutedFile>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_extension = value.extension
+	if type(f_extension) ~= "string" then
+		return invalid(".extension", "expected a string")
+	end
+	local f_bytes = value.bytes
+	if type(f_bytes) ~= "number" then
+		return invalid(".bytes", "expected a number")
+	end
+	local f_kind = value.kind
+	if f_kind ~= nil and type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	return Result.ok(table.freeze({ path = f_path, name = f_name, extension = f_extension, bytes = f_bytes, kind = f_kind }))
+end
+
+decodeJob = function(value: unknown): Decoded<Job>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.stage == "idle" then
+		return Result.ok(table.freeze({ stage = "idle" }))
+	elseif value.stage == "reading" then
+		local f_path = value.path
+		if type(f_path) ~= "string" then
+			return invalid(".path", "expected a string")
+		end
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		local f_bytes = value.bytes
+		if type(f_bytes) ~= "number" then
+			return invalid(".bytes", "expected a number")
+		end
+		local f_format = value.format
+		if f_format ~= nil and type(f_format) ~= "string" then
+			return invalid(".format", "expected a string")
+		end
+		local f_seconds = value.seconds
+		if f_seconds ~= nil and type(f_seconds) ~= "number" then
+			return invalid(".seconds", "expected a number")
+		end
+		return Result.ok(table.freeze({ stage = "reading", path = f_path, name = f_name, bytes = f_bytes, format = f_format, seconds = f_seconds }))
+	elseif value.stage == "ready" then
+		local f_path = value.path
+		if type(f_path) ~= "string" then
+			return invalid(".path", "expected a string")
+		end
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		local f_bytes = value.bytes
+		if type(f_bytes) ~= "number" then
+			return invalid(".bytes", "expected a number")
+		end
+		local f_format = value.format
+		if type(f_format) ~= "string" then
+			return invalid(".format", "expected a string")
+		end
+		local f_summary = value.summary
+		if type(f_summary) ~= "string" then
+			return invalid(".summary", "expected a string")
+		end
+		local f_objects = value.objects
+		if type(f_objects) ~= "number" then
+			return invalid(".objects", "expected a number")
+		end
+		local f_faces = value.faces
+		if type(f_faces) ~= "number" then
+			return invalid(".faces", "expected a number")
+		end
+		local f_triangles = value.triangles
+		if type(f_triangles) ~= "number" then
+			return invalid(".triangles", "expected a number")
+		end
+		local f_vertices = value.vertices
+		if type(f_vertices) ~= "number" then
+			return invalid(".vertices", "expected a number")
+		end
+		local f_materials = value.materials
+		if type(f_materials) ~= "number" then
+			return invalid(".materials", "expected a number")
+		end
+		local f_textures = value.textures
+		if type(f_textures) ~= "number" then
+			return invalid(".textures", "expected a number")
+		end
+		local f_textureBytes = value.textureBytes
+		if type(f_textureBytes) ~= "number" then
+			return invalid(".textureBytes", "expected a number")
+		end
+		local f_bones = value.bones
+		if type(f_bones) ~= "number" then
+			return invalid(".bones", "expected a number")
+		end
+		local f_rigged = value.rigged
+		if type(f_rigged) ~= "boolean" then
+			return invalid(".rigged", "expected a boolean")
+		end
+		local f_clips = value.clips
+		if type(f_clips) ~= "number" then
+			return invalid(".clips", "expected a number")
+		end
+		local f_clipsInFile = value.clipsInFile
+		if type(f_clipsInFile) ~= "number" then
+			return invalid(".clipsInFile", "expected a number")
+		end
+		local f_size = try within(numbers(value.size), ".size")
+		local f_centre = try within(numbers(value.centre), ".centre")
+		local f_rebuiltFrom = value.rebuiltFrom
+		if type(f_rebuiltFrom) ~= "number" then
+			return invalid(".rebuiltFrom", "expected a number")
+		end
+		local f_rebuiltTo = value.rebuiltTo
+		if type(f_rebuiltTo) ~= "number" then
+			return invalid(".rebuiltTo", "expected a number")
+		end
+		local f_lights = value.lights
+		if type(f_lights) ~= "number" then
+			return invalid(".lights", "expected a number")
+		end
+		local f_lightsInFile = value.lightsInFile
+		if type(f_lightsInFile) ~= "number" then
+			return invalid(".lightsInFile", "expected a number")
+		end
+		local f_surfaceLights = value.surfaceLights
+		if type(f_surfaceLights) ~= "number" then
+			return invalid(".surfaceLights", "expected a number")
+		end
+		local f_emissiveMaterials = value.emissiveMaterials
+		if type(f_emissiveMaterials) ~= "number" then
+			return invalid(".emissiveMaterials", "expected a number")
+		end
+		local f_cameras = value.cameras
+		if type(f_cameras) ~= "number" then
+			return invalid(".cameras", "expected a number")
+		end
+		local f_camerasInFile = value.camerasInFile
+		if type(f_camerasInFile) ~= "number" then
+			return invalid(".camerasInFile", "expected a number")
+		end
+		local f_sun = value.sun
+		if type(f_sun) ~= "boolean" then
+			return invalid(".sun", "expected a boolean")
+		end
+		local f_sunInFile = value.sunInFile
+		if type(f_sunInFile) ~= "boolean" then
+			return invalid(".sunInFile", "expected a boolean")
+		end
+		local f_environmentMap = value.environmentMap
+		if f_environmentMap ~= nil and type(f_environmentMap) ~= "string" then
+			return invalid(".environmentMap", "expected a string")
+		end
+		local f_environmentInFile = value.environmentInFile
+		if f_environmentInFile ~= nil and type(f_environmentInFile) ~= "string" then
+			return invalid(".environmentInFile", "expected a string")
+		end
+		local f_warnings = try within(texts(value.warnings), ".warnings")
+		return Result.ok(table.freeze({ stage = "ready", path = f_path, name = f_name, bytes = f_bytes, format = f_format, summary = f_summary, objects = f_objects, faces = f_faces, triangles = f_triangles, vertices = f_vertices, materials = f_materials, textures = f_textures, textureBytes = f_textureBytes, bones = f_bones, rigged = f_rigged, clips = f_clips, clipsInFile = f_clipsInFile, size = f_size, centre = f_centre, rebuiltFrom = f_rebuiltFrom, rebuiltTo = f_rebuiltTo, lights = f_lights, lightsInFile = f_lightsInFile, surfaceLights = f_surfaceLights, emissiveMaterials = f_emissiveMaterials, cameras = f_cameras, camerasInFile = f_camerasInFile, sun = f_sun, sunInFile = f_sunInFile, environmentMap = f_environmentMap, environmentInFile = f_environmentInFile, warnings = f_warnings }))
+	elseif value.stage == "failed" then
+		local f_path = value.path
+		if f_path ~= nil and type(f_path) ~= "string" then
+			return invalid(".path", "expected a string")
+		end
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		local f_bytes = value.bytes
+		if f_bytes ~= nil and type(f_bytes) ~= "number" then
+			return invalid(".bytes", "expected a number")
+		end
+		local f_error = value.error
+		if type(f_error) ~= "string" then
+			return invalid(".error", "expected a string")
+		end
+		return Result.ok(table.freeze({ stage = "failed", path = f_path, name = f_name, bytes = f_bytes, error = f_error }))
+	end
+	return invalid(".stage", "expected one of its kinds")
+end
+
+decodeInserted = function(value: unknown): Decoded<Inserted>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_roots = try within(numbers(value.roots), ".roots")
+	local f_instances = value.instances
+	if type(f_instances) ~= "number" then
+		return invalid(".instances", "expected a number")
+	end
+	local f_into = try within(texts(value.into), ".into")
+	return Result.ok(table.freeze({ name = f_name, roots = f_roots, instances = f_instances, into = f_into }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+ImportHost.schema = table.freeze({
+	Filter = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Filter>
+		return within(decodeFilter(value), at)
+	end),
+	Options = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Options>
+		return within(decodeOptions(value), at)
+	end),
+	Capabilities = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Capabilities>
+		return within(decodeCapabilities(value), at)
+	end),
+	Format = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Format>
+		return within(decodeFormat(value), at)
+	end),
+	Blender = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Blender>
+		return within(decodeBlender(value), at)
+	end),
+	Chosen = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Chosen>
+		return within(decodeChosen(value), at)
+	end),
+	Routed = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Routed>
+		return within(decodeRouted(value), at)
+	end),
+	Group = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Group>
+		return within(decodeGroup(value), at)
+	end),
+	RoutedFile = Runtime.Schema.make(function(value: unknown, at: string): Decoded<RoutedFile>
+		return within(decodeRoutedFile(value), at)
+	end),
+	Job = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Job>
+		return within(decodeJob(value), at)
+	end),
+	Inserted = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Inserted>
+		return within(decodeInserted(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function ImportHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		formats = function(): Runtime.Result<Capabilities, Failure>
+			local answer = transport.call("import.formats", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Capabilities> = within(decodeCapabilities(answer.value), "import.formats")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		choose = function(filters: { Filter }?): Runtime.Result<Chosen, Failure>
+			local answer = transport.call("import.choose", { filters = filters })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Chosen> = within(decodeChosen(answer.value), "import.choose")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		chosen = function(): Runtime.Result<Chosen, Failure>
+			local answer = transport.call("import.chosen", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Chosen> = within(decodeChosen(answer.value), "import.chosen")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		route = function(paths: { string }, claims: { string }?): Runtime.Result<Routed, Failure>
+			local answer = transport.call("import.route", { paths = paths, claims = claims })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Routed> = within(decodeRouted(answer.value), "import.route")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		open = function(path: string, options: Options?, key: string?): Runtime.Result<Job, Failure>
+			local answer = transport.call("import.open", { path = path, options = options, key = key })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Job> = within(decodeJob(answer.value), "import.open")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		state = function(options: Options?, key: string?): Runtime.Result<Job, Failure>
+			local answer = transport.call("import.state", { options = options, key = key })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Job> = within(decodeJob(answer.value), "import.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		close = function(key: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("import.close", { key = key })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "import.close")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		insertFile = function(path: string): Runtime.Result<Inserted, Failure>
+			local answer = transport.call("import.insertFile", { path = path })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Inserted> = within(decodeInserted(answer.value), "import.insertFile")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(ImportHost)

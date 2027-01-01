@@ -1,0 +1,251 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Notice = require("@studio-internal/shell/Notice")
+local tr = require("@studio-internal/i18n/I18n").tr
+local CodeDrag = require("./CodeDrag")
+local CodeRows = require("./CodeRows")
+local CodeTree = require("./CodeTree")
+local CodeState = require("./CodeState")
+local CodeError = require("./CodeError")
+
+local CodeOperations = {}
+local Result = Runtime.Result
+
+type Answer<T> = Runtime.Result<T, CodeError.Error>
+
+export type Document = {
+	read source: (number) -> Runtime.Result<DocumentHost.Script?, DocumentHost.Failure>,
+	read path: (number) -> Runtime.Result<string?, DocumentHost.Failure>,
+}
+
+export type Shell = {
+	read open: (number) -> boolean,
+	read close: (string) -> (),
+	read save: () -> Runtime.Result<Runtime.Unit, CodeError.Error>,
+	read go: (number, number, number?) -> (),
+	read selection: () -> { number },
+	read clearSelection: () -> (),
+	read revealPanel: (string) -> (),
+	read showDialog: (string) -> (),
+	read output: (Notice.Notice) -> (),
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read refresh: () -> Answer<Runtime.Unit>,
+	read refreshTests: () -> Answer<CodeHost.Tests>,
+	read expand: (number) -> Answer<Runtime.Unit>,
+	read select: (number, number?) -> Answer<Runtime.Unit>,
+	read reveal: (number) -> Answer<Runtime.Unit>,
+	read open: (number) -> Answer<Runtime.Unit>,
+	read moveInto: (number, number) -> Answer<Runtime.Unit>,
+	read moveTo: (number, CodeRows.Side) -> Answer<Runtime.Unit>,
+	read delete: (number) -> Answer<Runtime.Unit>,
+	read create: (number, string, "module" | "folder") -> Answer<Runtime.Unit>,
+	read rename: (number, string, boolean?) -> Answer<Runtime.Unit>,
+	read runTests: (string?, { string }?) -> Answer<Runtime.Unit>,
+	read goToFailure: (string, number, number?) -> Answer<Runtime.Unit>,
+}
+
+function CodeOperations.create(host: CodeHost.Client, document: Document, state: CodeState.Slice, shell: Shell, scope: Runtime.Scope): Service
+	local function load(status: CodeHost.State, expansion: CodeTree.Expansion): Answer<Runtime.Unit>
+		if not status.rust then
+			state.replace(nil, CodeTree.empty, {})
+			return Result.ok(Result.unit)
+		end
+		local open, closed = CodeTree.lists(expansion, state.reader.get().tree)
+		local raw = try host.tree(open, closed) |> Result.mapError(CodeError.host)
+		state.replace(status, CodeTree.make(raw, expansion), expansion)
+		return Result.ok(Result.unit)
+	end
+
+	local function refresh(): Answer<Runtime.Unit>
+		local status = try host.state() |> Result.mapError(CodeError.host)
+		return load(status, state.reader.get().expansion)
+	end
+
+	local function select(id: number, reveal: number?): Answer<Runtime.Unit>
+		if #shell.selection() > 0 then
+			shell.clearSelection()
+		end
+		try host.select(id) |> Result.mapError(CodeError.host)
+		state.select(id, reveal)
+		return Result.ok(Result.unit)
+	end
+
+	local function expand(id: number): Answer<Runtime.Unit>
+		local snapshot = state.reader.get()
+		local row = CodeTree.find(snapshot.tree, id)
+		local status = snapshot.status
+		if not row or not status then
+			return Result.err({ kind = "MissingRow", id = id })
+		end
+		local expansion = table.clone(snapshot.expansion)
+		expansion[id] = not CodeRows.expanded(row)
+		return load(status, expansion)
+	end
+
+	local function reveal(id: number): Answer<Runtime.Unit>
+		local snapshot = state.reader.get()
+		local status = snapshot.status
+		if not status then
+			return Result.err({ kind = "MissingRow", id = id })
+		end
+		local source = try document.source(id) |> Result.mapError(CodeError.document)
+		local path = if source then source.path else nil
+		local expansion = table.clone(snapshot.expansion)
+		expansion[CodeRows.ROOT] = true
+		while true do
+			try load(status, expansion)
+			local tree = state.reader.get().tree
+			if CodeTree.find(tree, id) then
+				break
+			end
+			local next = table.clone(expansion)
+			local opened = false
+			for _, node in tree.rows do
+				local row = node.row
+				local folder = CodeRows.folderPath(row)
+				if path and folder and CodeRows.expanded(row) == false and next[row.id] ~= true
+					and string.sub(path, 1, #folder + 1) == folder .. "/" then
+					next[row.id] = true
+					opened = true
+				end
+			end
+			if not opened then
+				return Result.err({ kind = "MissingRow", id = id })
+			end
+			expansion = next
+		end
+		try select(id, id)
+		shell.revealPanel("Explorer")
+		return Result.ok(Result.unit)
+	end
+
+	local function open(id: number): Answer<Runtime.Unit>
+		if shell.open(id) then
+			return Result.ok(Result.unit)
+		end
+		return Result.err({ kind = "OpenFailed", id = id })
+	end
+
+	local function paths(answer: { read notFixed: { string } })
+		for _, line in answer.notFixed do
+			shell.output(Notice.make(line, "warning"))
+		end
+		if #answer.notFixed > 0 then
+			shell.notify(Notice.make(tr("editor.messages.paths_not_fixed", { count = #answer.notFixed }), "warning"))
+		end
+	end
+
+	local function afterMove(id: number, answer: CodeHost.Moved, parent: number?): Answer<Runtime.Unit>
+		shell.close(`script-{id}`)
+		paths(answer)
+		local expansion = table.clone(state.reader.get().expansion)
+		expansion[CodeRows.ROOT] = true
+		if parent then
+			expansion[parent] = true
+		end
+		local status = try host.state() |> Result.mapError(CodeError.host)
+		try load(status, expansion)
+		try select(answer.id, nil)
+		shell.revealPanel("Explorer")
+		return Result.ok(Result.unit)
+	end
+
+	return table.freeze({
+		refresh = refresh,
+		expand = expand,
+		select = select,
+		reveal = reveal,
+		open = open,
+		moveInto = function(id: number, into: number): Answer<Runtime.Unit>
+			local parent = try CodeDrag.resolve(state.reader.get().tree, id, into)
+			try shell.save()
+			local answer = try host.moveInto(id, parent) |> Result.mapError(CodeError.host)
+			return afterMove(id, answer, parent)
+		end,
+		moveTo = function(id: number, side: CodeRows.Side): Answer<Runtime.Unit>
+			local tree = state.reader.get().tree
+			local row = CodeTree.find(tree, id)
+			if not row or not CodeRows.movable(row) then
+				return Result.err({ kind = "MoveRefused", reason = "source" })
+			end
+			try shell.save()
+			local answer = try host.move(id, side) |> Result.mapError(CodeError.host)
+			return afterMove(id, answer, CodeTree.sideEntry(tree, side))
+		end,
+		delete = function(id: number): Answer<Runtime.Unit>
+			local answer = try host.delete(id) |> Result.mapError(CodeError.host)
+			shell.close(`script-{id}`)
+			if state.reader.get().selected == id then
+				state.select(nil, nil)
+			end
+			shell.notify(Notice.make(tr("editor.messages.file_moved_aside", { path = answer.movedTo }), "info"))
+			return refresh()
+		end,
+		create = function(parent: number, name: string, kind: "module" | "folder"): Answer<Runtime.Unit>
+			local status = state.reader.get().status
+			if not status then
+				return Result.err({ kind = "MissingRow", id = parent })
+			end
+			local answer = if kind == "module" then host.create(parent, name) else host.folder(parent, name)
+			local made = try answer |> Result.mapError(CodeError.host)
+			local expansion = table.clone(state.reader.get().expansion)
+			expansion[parent] = true
+			try load(status, expansion)
+			if kind == "module" then
+				return open(made.id)
+			end
+			return select(made.id, nil)
+		end,
+		rename = function(id: number, name: string, confirm: boolean?): Answer<Runtime.Unit>
+			if not confirm then
+				try shell.save()
+			end
+			local deadline = os.clock() + 20
+			while not scope:closed() do
+				local answer = try host.rename(id, name, confirm) |> Result.mapError(CodeError.host)
+				if answer.kind == "done" then
+					shell.close(`script-{id}`)
+					paths(answer)
+					if answer.withoutAnalyzer and #answer.notFixed == 0 then
+						shell.output(Notice.make(tr("editor.messages.renamed_without_analyzer"), "info"))
+					end
+					return refresh()
+				elseif answer.kind == "preview" then
+					state.target({ kind = "preview", id = id, name = name, preview = answer.preview })
+					shell.showDialog("renameCodePreview")
+					return Result.ok(Result.unit)
+				end
+				if not coroutine.isyieldable() or os.clock() >= deadline then
+					break
+				end
+				task.wait()
+			end
+			return Result.err({ kind = "RenamePending" })
+		end,
+		refreshTests = function(): Answer<CodeHost.Tests>
+			local tests = try host.tests() |> Result.mapError(CodeError.host)
+			state.tests(tests)
+			return Result.ok(tests)
+		end,
+		runTests = function(filter: string?, roles: { string }?): Answer<Runtime.Unit>
+			local tests = try host.runTests(filter, roles) |> Result.mapError(CodeError.host)
+			state.tests(tests)
+			shell.revealPanel("Tests")
+			return Result.ok(Result.unit)
+		end,
+		goToFailure = function(file: string, line: number, column: number?): Answer<Runtime.Unit>
+			local found = try host.find(file) |> Result.mapError(CodeError.host)
+			try open(found.id)
+			shell.go(found.id, line, column)
+			return Result.ok(Result.unit)
+		end,
+	})
+end
+
+return table.freeze(CodeOperations)

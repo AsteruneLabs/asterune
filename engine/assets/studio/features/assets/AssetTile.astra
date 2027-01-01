@@ -1,0 +1,491 @@
+--!strict
+
+local CoreUI = require("@asterune/ui")
+local Project = require("@studio-internal/shell/Project")
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetGrid = require("./AssetGrid")
+local AssetCatalog = require("./AssetCatalog")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetPreview = require("./AssetPreview")
+local AssetDrag = require("./AssetDrag")
+local AssetItem = require("./AssetItem")
+
+local t = UI.tokens
+local tr = UI.I18n.tr
+
+local PAD = AssetGrid.TILE_PAD
+local NAME = AssetGrid.TILE_NAME
+local META = AssetGrid.TILE_META
+
+type Item = AssetCatalog.Item
+
+export type FolderProps = {
+	read key: string?, read Name: string?, read look: AssetLooks.Look, read box: number,
+	read chosen: boolean?, read AnchorPoint: Vector2?, read Position: UDim2?, read Size: UDim2?,
+}
+
+export type PictureProps = {
+	read item: Item, read box: number, read chosen: boolean?,
+	read shot: Project.Preview?, read assetsRevision: number?,
+	read sample: (string, number, number) -> { number }?,
+}
+
+export type PlayProps = {
+	read key: string, read stem: string, read box: number, read playing: boolean?, read run: () -> (),
+}
+
+export type Actions = {
+	read activate: (Item) -> (), read hover: (Item, Instance?) -> (), read hoverEnd: (Item) -> (),
+	read context: (Item, Instance) -> (), read play: (Item) -> (),
+}
+
+export type Props = {
+	read key: number, read x: number, read y: number, read item: Item, read tile: number,
+	read meta: boolean?, read chosen: boolean?, read playing: boolean?, read count: string?, read uses: number?,
+	read stale: boolean?,
+	read assetsRevision: number?, read sample: (string, number, number) -> { number }?, read shot: Project.Preview?, read actions: Actions,
+	read dragger: AssetDrag.Dragger?, read theme: unknown,
+}
+
+local AssetTile = {}
+
+local START = 22
+
+function AssetTile.nameOf(item: Item): string
+	if item.kind == "Scene" then
+		return `Scene_{item.scene.key}`
+	end
+	return if item.kind == "File" then `LibraryAsset_{item.asset.stem}` else `LibraryFolder_{item.name}`
+end
+
+export type PlateProps = {
+	read key: string?, read Name: string?, read box: number, read glow: Color?, read chosen: boolean?,
+	read AnchorPoint: Vector2?, read Position: UDim2?, read Size: UDim2?, read children: { Astrux.Element? }?,
+}
+
+local Plate = Astrux.view<<PlateProps>>("AssetTile.Plate", function(props)
+	local content: { Astrux.Element? } = {
+		UI.stroke({
+			key = "edge",
+			color = if props.chosen then t.color.accent else t.color.border,
+			opacity = if props.chosen then 1 else 0.6,
+			thickness = if props.chosen then 1.5 else t.size.hairline,
+			align = "inside",
+		}),
+		UI.lip({ key = "lip" }),
+	}
+	local glow = props.glow
+	if glow then
+		content[#content + 1] = UI.Frame({
+			key = "glow",
+			Name = "TileGlow",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.white,
+			BackgroundTransparency = 0,
+			CatchesPointer = false,
+			children = {
+				UI.gradient({
+					key = "light",
+					sweep = "radial",
+					origin = Vector2.new(0.5, 0.45),
+					reach = 0.9,
+					stops = {
+						{ At = 0, Color = glow, Opacity = 0.12 },
+						{ At = 1, Color = glow, Opacity = 0 },
+					},
+				}),
+			},
+		})
+	end
+	for _, child in props.children or {} do
+		content[#content + 1] = child
+	end
+	return UI.Frame({
+		key = props.key or "art",
+		Name = props.Name or "TilePlate",
+		AnchorPoint = props.AnchorPoint,
+		Position = props.Position or UDim2.fromOffset(PAD, PAD),
+		Size = props.Size or UDim2.fromOffset(props.box, props.box),
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.cell,
+		ClipsDescendants = true,
+		CatchesPointer = false,
+		children = { content },
+	})
+end)
+
+AssetTile.Plate = Plate
+
+AssetTile.FolderArt = Astrux.view<<FolderProps>>("AssetTile.FolderArt", function(props)
+	local look: AssetLooks.Look = props.look
+	local box: number = props.box
+	local glyph = math.clamp(math.floor(box * 0.52), 16, 96)
+	return Plate({
+		key = props.key or "folder",
+		Name = props.Name or "FolderArt",
+		box = box,
+		glow = look.color,
+		chosen = props.chosen,
+		AnchorPoint = props.AnchorPoint,
+		Position = props.Position or UDim2.fromOffset(0, 0),
+		Size = props.Size,
+		children = {
+			UI.Icon({
+				key = "glyph",
+				Name = "FolderGlyph",
+				name = look.icon,
+				color = look.color,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(glyph, glyph),
+			}),
+		},
+	})
+end)
+
+local function thumb(key: string, box: number, glow: Color?, chosen: boolean?, children: { Astrux.Element? }): Astrux.Element
+	return Plate({ key = key, box = box, glow = glow, chosen = chosen, children = children })
+end
+
+local function centredGlyph(name: string, icon: string, color: Color, side: number): Astrux.Element
+	return UI.Icon({
+		key = "glyph",
+		Name = name,
+		name = icon,
+		color = color,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(side, side),
+	})
+end
+
+function AssetTile.picture(props: PictureProps): Astrux.Element
+	local item: Item = props.item
+	local box: number = props.box
+	local chosen: boolean = props.chosen == true
+	if item.kind == "Scene" then
+		local tint = AssetPreview.sceneTint(item)
+		local picture, shot = item.scene.picture, props.shot
+		if picture then
+			return thumb("art", box, nil, chosen, {
+				Astrux.h("ImageLabel", {
+					key = "picture",
+					Name = `Picture_{item.name}`,
+					Size = UDim2.fromScale(1, 1),
+					BackgroundTransparency = 1,
+					Image = picture,
+					ScaleType = Enum.ScaleType.Crop,
+					CatchesPointer = false,
+				}),
+			})
+		elseif shot ~= nil and #shot.objects > 0 then
+			return thumb("art", box, t.color.white, chosen, {
+				AssetPreview.Scene({
+					key = "scene",
+					Name = `Preview_{item.name}`,
+					shot = shot,
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(box, box),
+				}),
+			})
+		end
+		return thumb("art", box, tint, chosen, {
+			centredGlyph(`Glyph_{item.name}`, AssetPreview.sceneGlyph(item), tint, math.floor(box * 0.3)),
+		})
+	end
+	if item.kind == "Folder" then
+		return AssetTile.FolderArt({
+			key = "art",
+			look = AssetCatalog.look(nil, item.path, item.style),
+			box = box,
+			chosen = chosen,
+			Position = UDim2.fromOffset(PAD, PAD),
+		})
+	end
+	local asset = item.asset
+	if asset.problem then
+		return thumb("art", box, t.color.warning, chosen, {
+			centredGlyph(`Glyph_{asset.stem}`, "warning", t.color.warning, math.floor(box * 0.26)),
+		})
+	end
+	local kind = AssetLooks.kind(asset.kind)
+	if asset.kind == "image" then
+		return thumb("art", box, nil, chosen, {
+			AssetPreview.Picture({
+				item = asset,
+				box = box - 12,
+				bare = true,
+				Position = UDim2.fromScale(0.5, 0.5),
+			}),
+		})
+	elseif asset.kind == "video" then
+		return thumb("art", box, nil, chosen, {
+			AssetPreview.Still({
+				item = asset,
+				box = box - 12,
+				height = math.floor((box - 12) * 0.75),
+				Position = UDim2.fromScale(0.5, 0.5),
+			}),
+		})
+	elseif asset.kind == "material" then
+		return thumb("art", box, kind.color, chosen, {
+			AssetPreview.Swatch({
+				item = asset,
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(box - 8, box - 8),
+			}),
+		})
+	elseif asset.kind == "audio" then
+		return thumb("art", box, kind.color, chosen, {
+			AssetPreview.Waveform({
+				sample = props.sample,
+				path = item.path,
+				revision = props.assetsRevision,
+				bars = math.clamp(math.floor((box - 20) / 4), 8, 40),
+				gap = 2,
+				width = box - 20,
+				height = math.floor(box * 0.42),
+				tint = kind.color,
+				Position = UDim2.fromScale(0.5, 0.5),
+			}),
+		})
+	end
+	return thumb("art", box, kind.color, chosen, {
+		centredGlyph("Glyph", kind.icon, kind.color, math.floor(box * 0.34)),
+	})
+end
+
+local PlayOverlay = Astrux.view<<PlayProps>>("AssetTile.PlayOverlay", function(props)
+	local playing: boolean = props.playing == true
+	return UI.Pressable({
+		key = "play",
+		Name = `AssetPlay_{props.stem}`,
+		Focusable = false,
+		AccessibleHidden = true,
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.fromOffset(PAD + props.box - 6, PAD + props.box - 6),
+		Size = UDim2.fromOffset(24, 24),
+		CornerRadius = t.radius.pill,
+		ZIndex = 3,
+		onActivated = props.run,
+		paint = function(state)
+			return {
+				BackgroundColor = if UI.hot(state) then t.color.actionHover else t.color.action,
+				BackgroundTransparency = 0,
+			}
+		end,
+		children = {
+			UI.shadow({ key = "lift", blur = 8, opacity = 0.45, cast = Vector2.new(0, 2) }),
+			UI.Icon({
+				key = "glyph",
+				name = if playing then "stop" else "play",
+				color = t.color.actionInk,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.new(0.5, if playing then 0 else 1, 0.5, 0),
+				Size = UDim2.fromOffset(11, 11),
+			}),
+		},
+	})
+end)
+
+local function metaOf(item: Item, count: string?): string?
+	if item.kind == "Folder" then
+		return count
+	elseif item.kind == "Scene" then
+		local scene = item.scene
+		local kind = AssetPreview.sceneKind(scene)
+		return if scene.start then `{kind} · {tr("assets.scenes.start")}`
+			elseif scene.beside then `{kind} · {tr("assets.scenes.beside")}`
+			else kind
+	end
+	local asset = item.asset
+	local meta = AssetCatalog.meta(asset)
+	local extension = AssetCatalog.extension(asset)
+	if asset.problem or extension == "" or asset.kind == "material" or asset.kind == "lightProfile" then
+		return meta
+	end
+	return if meta then `{extension} · {meta}` else extension
+end
+
+local Tile = Astrux.component<<Props>>("AssetTile.Tile", function(self)
+	local hostRef = Astrux.ref<<Frame>>()
+	local dragOrigin: AssetDrag.Source = { start = nil }
+	AssetDrag.trackTarget(self, hostRef, function(props)
+		return if props.item.kind == "Folder" and not props.item.readOnly then props.dragger else nil,
+			`tile:{props.item.path}`, props.item.path
+	end)
+	local hovered = self.state(false)
+
+	return function(props)
+		local item: Item = props.item
+		local tile: number = props.tile
+		local chosen: boolean = props.chosen == true
+		local actions = props.actions
+		local box: number = AssetGrid.picture(tile)
+		local label = AssetItem.label(item)
+		local meta: string? = if props.meta then metaOf(item, props.count) else nil
+		local height = AssetGrid.rowHeight(tile, props.meta == true)
+		local audio = if item.kind == "File" and item.asset.kind == "audio" and not item.asset.problem then item.asset else nil
+		local dragging = AssetDrag.source(dragOrigin, props.dragger, item)
+
+		return UI.Pressable({
+			key = props.key,
+			hostProps = dragging,
+			Name = AssetTile.nameOf(item),
+			AccessibleRole = Enum.AccessibleRole.GridCell,
+			AccessibleSelected = chosen,
+			Focusable = false,
+			Position = UDim2.fromOffset(props.x, props.y),
+			Size = UDim2.fromOffset(tile, height),
+			CornerRadius = t.radius.soft,
+			[Astrux.Ref] = hostRef,
+			onActivated = function()
+				local activate = actions.activate
+				activate(item)
+			end,
+			onHover = function()
+				hovered.set(true)
+				local hover = actions.hover
+				hover(item, hostRef.current)
+			end,
+			onHoverEnd = function()
+				hovered.set(false)
+				local hoverEnd = actions.hoverEnd
+				hoverEnd(item)
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType == Enum.UserInputType.MouseButton2 and hostRef.current then
+					local context = actions.context
+					context(item, hostRef.current)
+				end
+			end,
+			paint = function(state: CoreUI.State): CoreUI.Paint
+				if chosen then
+					return { BackgroundColor = UI.litColor(), BackgroundTransparency = 0 }
+				end
+				return UI.fill(state, "plain")
+			end,
+			deps = { chosen, tile },
+			children = {
+				if chosen then UI.lit({ blur = 3 }) else nil,
+				AssetTile.picture({
+					item = item,
+					box = box,
+					chosen = chosen,
+					shot = props.shot,
+					assetsRevision = props.assetsRevision,
+					sample = props.sample,
+				}),
+				if props.stale
+					then UI.Frame({
+						key = "stale",
+						Name = "AssetStale",
+						AnchorPoint = Vector2.new(1, 0),
+						Position = UDim2.fromOffset(PAD + box - 6, PAD + 6),
+						Size = UDim2.fromOffset(7, 7),
+						BackgroundColor = t.color.warning,
+						BackgroundTransparency = 0,
+						CornerRadius = t.radius.pill,
+						CatchesPointer = false,
+						children = {
+							UI.stroke({ key = "ring", color = t.color.surfaceRaised, thickness = 1.5, align = "outside" }),
+						},
+					})
+				elseif (props.uses or 0) > 0 and item.kind ~= "Folder" and not (item.kind == "Scene" and item.scene.start)
+					then UI.Frame({
+						key = "uses",
+						Name = "AssetInUse",
+						AnchorPoint = Vector2.new(1, 0),
+						Position = UDim2.fromOffset(PAD + box - 6, PAD + 6),
+						Size = UDim2.fromOffset(7, 7),
+						BackgroundColor = t.color.success,
+						BackgroundTransparency = 0,
+						CornerRadius = t.radius.pill,
+						CatchesPointer = false,
+						children = {
+							UI.stroke({
+								key = "ring",
+								color = t.color.surfaceRaised,
+								thickness = 1.5,
+								align = "outside",
+							}),
+						},
+					})
+					else nil,
+				if item.kind == "Scene" and item.scene.start
+					then UI.Frame({
+						key = "start",
+						Name = "SceneStart",
+						AnchorPoint = Vector2.new(1, 0),
+						Position = UDim2.fromOffset(PAD + box - 4, PAD + 4),
+						Size = UDim2.fromOffset(START, START),
+						BackgroundColor = t.color.surfaceRaised,
+						BackgroundTransparency = 0,
+						CornerRadius = t.radius.tight,
+						CatchesPointer = false,
+						children = {
+							UI.shadow({ key = "lift", elevation = "raised" }),
+							UI.stroke({ key = "edge", color = t.color.border, thickness = t.size.hairline, align = "inside" }),
+							UI.Icon({
+								key = "flag",
+								name = "flag",
+								color = t.color.success,
+								AnchorPoint = Vector2.new(0.5, 0.5),
+								Position = UDim2.fromScale(0.5, 0.5),
+								Size = UDim2.fromOffset(14, 14),
+							}),
+						},
+					})
+					else nil,
+				if audio and (hovered.get() or props.playing or chosen)
+					then PlayOverlay({
+						key = "play",
+						stem = audio.stem,
+						box = box,
+						playing = props.playing,
+						run = function()
+							local play = actions.play
+							play(item)
+						end,
+					})
+					else nil,
+				UI.Text({
+					key = "name",
+					Name = "AssetName",
+					Text = label,
+					TextSize = t.type.caption,
+					FontWeight = t.font.medium,
+					TextColor = if chosen then t.color.text else t.color.textSoft,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					Position = UDim2.fromOffset(PAD + 1, PAD + box + 5),
+					Size = UDim2.new(1, -(PAD + 1) * 2, 0, NAME),
+					CatchesPointer = false,
+				}),
+				if meta
+					then UI.Text({
+						key = "meta",
+						Name = "AssetMeta",
+						Text = meta,
+						TextSize = t.type.micro,
+						TextColor = if item.kind == "File" and item.asset.problem then t.color.warning else t.color.textSubtle,
+						TextXAlignment = Enum.TextXAlignment.Left,
+						TextYAlignment = Enum.TextYAlignment.Top,
+						TextTruncate = Enum.TextTruncate.AtEnd,
+						Position = UDim2.fromOffset(PAD + 1, PAD + box + 5 + NAME),
+						Size = UDim2.new(1, -(PAD + 1) * 2, 0, META),
+						CatchesPointer = false,
+					})
+					else nil,
+			},
+		})
+	end
+end, { equal = Runtime.Equal.shallow })
+
+AssetTile.Tile = Tile
+
+return table.freeze(AssetTile)

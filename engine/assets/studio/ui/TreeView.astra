@@ -1,0 +1,962 @@
+--!strict
+
+
+local Text = game:GetService("Text")
+local UIService = game:GetService("UI")
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local UI = require("@asterune/ui")
+local Fill = require("./Fill")
+local Search = require("./Search")
+local StudioTokens = require("./StudioTokens")
+local ActiveRow = require("./ActiveRow")
+local DragDrop = require("./DragDrop")
+local DragSource = require("./setup/DragSource")
+local DropTarget = require("./setup/DropTarget")
+
+local t = UI.tokens
+local m = StudioTokens.metrics
+
+local SIDE = 6
+local PAD = 4
+local INDENT = 14
+local TWISTY = 16
+local DOUBLE = 0.35
+local TOP = 4
+
+local COLUMN = {
+	twisty = 10,
+	glyph = 20,
+	name = 30,
+	linked = 50,
+	entities = 55,
+	class = 60,
+}
+
+local COLUMN_GAP = t.space.xs
+local RIGHT_INSET = t.space.sm
+
+local measured: { [string]: number } = {}
+local function textWidth(text: string, size: number, weight: Enum.FontWeight): number
+	local key = `{size}\0{tostring(weight)}\0{text}`
+	local cached = measured[key]
+	if cached then
+		return cached
+	end
+	local width = math.ceil(Text:GetTextSize(text, size, weight, Vector2.new(4096, 0)).X)
+	measured[key] = width
+	return width
+end
+
+local lastPress: { id: number?, at: number } = { id = nil, at = 0 }
+
+local function entityCount(count: number): string
+	local digits = tostring(math.floor(count))
+	local grouped = digits:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+	if grouped:sub(1, 1) == "," then
+		grouped = grouped:sub(2)
+	end
+	return `{grouped} {if count == 1 then "entity" else "entities"}`
+end
+
+local TreeView = {}
+
+export type Row = {
+	read id: number,
+	read name: string,
+	read class: string,
+	read depth: number,
+	read icon: string?,
+	read tint: Color?,
+	read expanded: boolean?,
+	read dimmed: boolean?,
+	read linked: boolean?,
+	read packageLink: boolean?,
+	read inLinked: boolean?,
+	read added: boolean?,
+	read brokenLink: boolean?,
+	read error: (string | boolean)?,
+	read entities: number?,
+	read rowName: string?,
+	read twistyName: string?,
+	read marks: { number }?,
+	read facet: boolean?,
+	read enabled: boolean?,
+	read detail: string?,
+	read aside: string?,
+	read badge: string?,
+	read people: { Dot }?,
+	read comments: number?,
+	read divider: boolean?,
+	read dismiss: string?,
+}
+
+export type Dot = { read name: string, read colour: Color }
+
+type Element = UI.Element
+type Payload = DragDrop.Payload
+
+export type RowProps = {
+	key: number?,
+	accent: Color,
+	row: Row,
+	order: number,
+	top: number,
+	selected: boolean,
+	width: number?,
+	onSelect: () -> (),
+	onActivate: (() -> ())?,
+	onToggle: (() -> ())?,
+	onContext: ((anchor: Instance) -> ())?,
+	onHover: ((over: boolean) -> ())?,
+	onDrag: (() -> Payload?)?,
+	dropAccepts: ((payload: Payload) -> boolean)?,
+	onDrop: ((payload: Payload) -> ())?,
+	onDismiss: (() -> ())?,
+}
+
+local TreeRow = Astrux.component<<RowProps>>("TreeView.Row", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local hover = self.state(false)
+	local readDropLook = DropTarget.track(self, hostRef, function(props, payload)
+		local accepts = props.dropAccepts
+		return accepts ~= nil and accepts(payload)
+	end, function(props, payload)
+		local drop = props.onDrop
+		if drop then
+			drop(payload)
+		end
+	end)
+	local dragging = DragSource.create(self, function(props)
+		local payloadOf = props.onDrag
+		return if payloadOf then payloadOf() else nil
+	end, function() end)
+
+	return function(config)
+		local entry = config.row
+		local hovered = hover.get()
+		local dropLook = readDropLook()
+		local children: { Element } = {}
+		if config.selected then
+			for _, decor in UI.lit({ blur = 3 }) do
+				children[#children + 1] = decor
+			end
+		end
+		local indent = PAD + entry.depth * INDENT
+		local line: { Element } = {
+			UI.stack({ gap = COLUMN_GAP, align = "center" }),
+			UI.inset({ left = indent, right = RIGHT_INSET }),
+		}
+		if entry.facet then
+			line[#line + 1] = UI.Frame({
+				key = "twisty",
+				Name = "FacetRail",
+				LayoutOrder = COLUMN.twisty,
+				Size = UDim2.fromOffset(TWISTY, m.row - 2),
+				children = {
+					UI.Frame({
+						key = "rail",
+						Name = "Rail",
+						AnchorPoint = Vector2.new(0.5, 0),
+						Position = UDim2.new(0.5, -INDENT, 0, -1),
+						Size = UDim2.new(0, 1, 1, 2),
+						BackgroundColor = t.color.textSubtle,
+						BackgroundTransparency = 0.6,
+					}),
+				},
+			})
+		elseif entry.expanded == nil then
+			line[#line + 1] = UI.Frame({
+				key = "twisty",
+				Name = "TwistySlot",
+				LayoutOrder = COLUMN.twisty,
+				Size = UDim2.fromOffset(TWISTY, TWISTY),
+			})
+		else
+			line[#line + 1] = UI.IconButton({
+				key = "twisty",
+				Name = entry.twistyName or `Twisty_{entry.id}`,
+				LayoutOrder = COLUMN.twisty,
+				icon = if entry.expanded then "chevron-down" else "chevron",
+				kind = "ghost",
+				iconColor = t.color.textSubtle,
+				Size = UDim2.fromOffset(TWISTY, TWISTY),
+				iconSize = UDim2.fromOffset(10, 10),
+				Focusable = false,
+				AccessibleHidden = true,
+				onActivated = config.onToggle,
+			})
+		end
+		local dimmed = entry.dimmed
+		line[#line + 1] = UI.Icon({
+			key = "glyph",
+			Name = "RowGlyph",
+			LayoutOrder = COLUMN.glyph,
+			name = entry.icon or "box",
+			color = if dimmed
+				then t.color.textSubtle
+				elseif entry.tint then entry.tint
+				elseif config.selected then t.color.accentText
+				else t.color.icon,
+			Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+		})
+		line[#line + 1] = UI.Text({
+			key = "name",
+			Name = "RowName",
+			LayoutOrder = COLUMN.name,
+			Text = if entry.marks then Search.markup(entry.name, entry.marks, t.color.accentText) else entry.name,
+			RichText = entry.marks ~= nil,
+			TextSize = if entry.facet then t.type.body - 2 else t.type.body - 1,
+			FontWeight = if config.selected then t.font.medium else t.font.regular,
+			TextColor = if dimmed
+				then t.color.textSubtle
+				elseif config.selected or hovered then t.color.text
+				else t.color.textSoft,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextYAlignment = Enum.TextYAlignment.Center,
+		})
+		if entry.linked then
+			line[#line + 1] = UI.Icon({
+				key = "linked",
+				Name = if entry.brokenLink then "RowBrokenLink" elseif entry.packageLink then "RowPackageLink" else "RowLinked",
+				LayoutOrder = COLUMN.linked,
+				name = if entry.brokenLink then "warning" elseif entry.packageLink then "box" else "link",
+				color = if entry.brokenLink
+					then t.color.warning
+					elseif config.selected then t.color.accentText
+					else t.color.textSubtle,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			})
+		end
+		if entry.added then
+			line[#line + 1] = UI.Icon({
+				key = "added",
+				Name = "RowAdded",
+				LayoutOrder = COLUMN.linked,
+				name = "plus",
+				color = if config.selected then t.color.accentText else t.color.accent,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			})
+		end
+		local people = entry.people
+		if people and #people > 0 then
+			local dots: { Element? } = { UI.stack({ flow = "row", gap = -2, align = "center" }) }
+			local names: { string } = {}
+			for index, person in people do
+				table.insert(names, person.name)
+				if index <= 3 then
+					dots[#dots + 1] = UI.Frame({
+						key = `dot-{index}`,
+						LayoutOrder = index,
+						Size = UDim2.fromOffset(8, 8),
+						BackgroundColor = person.colour,
+						BackgroundTransparency = 0,
+						CornerRadius = t.radius.pill,
+					})
+				end
+			end
+			line[#line + 1] = UI.Frame({
+				key = "people",
+				Name = "RowPeople",
+				AccessibleName = table.concat(names, ", "),
+				LayoutOrder = COLUMN.linked,
+				Size = UDim2.fromOffset(0, t.size.iconSmall),
+				AutomaticSize = Enum.AutomaticSize.X,
+				children = dots,
+			})
+		end
+		local comments = entry.comments
+		if comments and comments > 0 then
+			line[#line + 1] = UI.Text({
+				key = "comments",
+				Name = "RowComments",
+				LayoutOrder = COLUMN.linked,
+				Text = if comments > 1 then `💬{comments}` else "💬",
+				TextSize = t.type.micro,
+				TextColor = if config.selected then t.color.accentText else t.color.textMuted,
+				Size = UDim2.fromOffset(0, t.size.iconSmall),
+				AutomaticSize = Enum.AutomaticSize.X,
+			})
+		end
+		local badge = entry.badge
+		if badge == "changed" or badge == "stale" then
+			line[#line + 1] = UI.Frame({
+				key = "badge",
+				Name = if badge == "stale" then "RowStale" else "RowChanged",
+				LayoutOrder = COLUMN.linked,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				children = {
+					UI.Frame({
+						key = "dot",
+						Name = "Dot",
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.fromOffset(6, 6),
+						BackgroundColor = if badge == "stale" then t.color.warning
+							elseif config.selected then t.color.accentText
+							else t.color.accent,
+						BackgroundTransparency = 0,
+						CornerRadius = t.radius.pill,
+					}),
+				},
+			})
+		elseif badge then
+			line[#line + 1] = UI.Icon({
+				key = "badge",
+				Name = if badge == "off" then "RowOff"
+					elseif badge == "editable" then "RowEditable"
+					elseif badge == "update" then "RowUpdate"
+					elseif badge == "derived" then "RowDerived"
+					else "RowProblem",
+				LayoutOrder = COLUMN.linked,
+				name = if badge == "off" then "eye-slash"
+					elseif badge == "editable" then "edit"
+					elseif badge == "update" then "arrow-up"
+					elseif badge == "derived" then "sync"
+					else "warning",
+				color = if badge == "problem" then t.color.warning
+					elseif badge == "update" and not config.selected then t.color.accent
+					elseif config.selected then t.color.accentText
+					else t.color.textSubtle,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			})
+		end
+		if entry.error then
+			line[#line + 1] = UI.Icon({
+				key = "error",
+				Name = "RowError",
+				LayoutOrder = COLUMN.linked,
+				name = "error",
+				color = t.color.danger,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			})
+		end
+		local counted = 0
+		local dismiss = entry.dismiss
+		if dismiss and config.onDismiss and (hovered or config.selected) then
+			counted += t.size.iconSmall + 4 + COLUMN_GAP
+			line[#line + 1] = UI.IconButton({
+				key = "dismiss",
+				Name = `Dismiss_{entry.id}`,
+				LayoutOrder = COLUMN.class + 2,
+				icon = "close",
+				kind = "ghost",
+				iconColor = if config.selected then t.color.accentText else t.color.textSubtle,
+				Size = UDim2.fromOffset(t.size.iconSmall + 4, t.size.iconSmall + 4),
+				iconSize = UDim2.fromOffset(10, 10),
+				Focusable = false,
+				AccessibleName = dismiss,
+				onActivated = config.onDismiss,
+			})
+		end
+		if entry.facet and entry.enabled ~= nil then
+			counted += 28 + COLUMN_GAP
+			line[#line + 1] = UI.Switch({
+				key = "enabled",
+				Name = "FacetEnabled",
+				LayoutOrder = COLUMN.class + 1,
+				on = entry.enabled == true,
+				Size = UDim2.fromOffset(28, 16),
+				Focusable = false,
+				onChange = function()
+					if config.onToggle then
+						config.onToggle()
+					end
+				end,
+			})
+		end
+		if entry.entities then
+			local text = entityCount(entry.entities)
+			counted = textWidth(text, t.type.micro, t.font.regular) + COLUMN_GAP
+			line[#line + 1] = UI.Text({
+				key = "entities",
+				Name = "RowEntities",
+				LayoutOrder = COLUMN.entities,
+				Text = text,
+				TextSize = t.type.micro,
+				TextColor = if config.selected then t.color.accentText else t.color.textMuted,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextXAlignment = Enum.TextXAlignment.Right,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			})
+		end
+		local width: number = (config.width or 0) - SIDE * 2
+		local shown = if entry.detail ~= nil then entry.detail
+			elseif hovered or config.selected then entry.aside or entry.class
+			else ""
+		if shown ~= "" and shown ~= entry.name and width > 0 then
+			local marks = (if entry.linked then 1 else 0)
+				+ (if entry.error then 1 else 0)
+				+ (if entry.badge then 1 else 0)
+				+ (if entry.people and #entry.people > 0 then 1 else 0)
+				+ (if entry.comments and entry.comments > 0 then 1 else 0)
+			local fixed = indent + TWISTY + t.size.iconSmall + RIGHT_INSET
+				+ marks * (t.size.iconSmall + COLUMN_GAP)
+				+ counted
+				+ COLUMN_GAP * 3
+				+ t.space.sm
+			local name = textWidth(
+				entry.name,
+				t.type.body - 1,
+				if config.selected then t.font.medium else t.font.regular
+			)
+			local class = textWidth(shown, t.type.micro, t.font.regular)
+			if fixed + name + class <= width then
+				line[#line + 1] = UI.Text({
+					key = "class",
+					Name = if entry.detail ~= nil then "RowDetail" elseif entry.aside then "RowAside" else "RowClass",
+					LayoutOrder = COLUMN.class,
+					Text = shown,
+					TextSize = t.type.micro,
+					TextColor = if config.selected then t.color.textMuted else t.color.textSubtle,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				})
+			end
+		end
+		children[#children + 1] = UI.Frame({
+			key = "line",
+			Name = "RowLine",
+			Size = UDim2.fromScale(1, 1),
+			CatchesPointer = false,
+			children = { line },
+		})
+
+		return UI.Pressable({
+			key = "row",
+			Name = entry.rowName or `Row_{entry.id}`,
+			AccessibleRole = Enum.AccessibleRole.TreeItem,
+			AccessibleSelected = config.selected,
+			AccessibleExpanded = if entry.expanded == nil then Enum.AccessibleExpanded.None
+				elseif entry.expanded then Enum.AccessibleExpanded.Expanded
+				else Enum.AccessibleExpanded.Collapsed,
+			LayoutOrder = config.order,
+			Position = UDim2.fromOffset(SIDE, config.top + 1),
+			Size = UDim2.new(1, -SIDE * 2, 0, m.row - 2),
+			CornerRadius = t.radius.soft,
+			Focusable = false,
+			[Astrux.Ref] = hostRef,
+			onActivated = function()
+				local onSelect = config.onSelect
+				onSelect()
+				local now = os.clock()
+				local again = lastPress.id == entry.id and now - lastPress.at <= DOUBLE
+				lastPress.id = entry.id
+				lastPress.at = if again then 0 else now
+				local onActivate = config.onActivate
+				if again and onActivate then
+					onActivate()
+				end
+			end,
+			[Astrux.Event.InputBegan] = if config.onContext
+				then function(input: InputObject)
+					if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+						return
+					end
+					local host = hostRef.current
+					local onContext = config.onContext
+					if not host or not onContext then
+						return
+					end
+					if not config.selected then
+						local onSelect = config.onSelect
+						onSelect()
+					end
+					onContext(host)
+				end
+				else nil,
+			onState = function(state)
+				local over = state.hovered == true
+				if over ~= hover.get() then
+					hover.set(over)
+					local onHover = config.onHover
+					if onHover then
+						onHover(over)
+					end
+				end
+			end,
+			paint = function(state)
+				if dropLook == "over" then
+					return { BackgroundColor = t.color.accentSoft, BackgroundTransparency = 0.2 }
+				end
+				if config.selected then
+					return { BackgroundColor = UI.litColor(), BackgroundTransparency = 0 }
+				end
+				return Fill.paint(state, "plain")
+			end,
+			deps = { config.selected, hovered, dropLook },
+			[Astrux.Event.Pressed] = if config.onDrag then dragging.press else nil,
+			[Astrux.Event.PointerMoved] = if config.onDrag then dragging.move else nil,
+			[Astrux.Event.Released] = if config.onDrag then dragging.release else nil,
+			children = { children },
+		})
+	end
+end, {
+	equal = function(a, b)
+		return a.key == b.key
+			and a.accent == b.accent
+			and Runtime.Equal.deep(a.row, b.row)
+			and a.order == b.order
+			and a.top == b.top
+			and a.selected == b.selected
+			and a.width == b.width
+			and a.onSelect == b.onSelect
+			and a.onActivate == b.onActivate
+			and a.onToggle == b.onToggle
+			and a.onContext == b.onContext
+			and a.onHover == b.onHover
+			and a.onDrag == b.onDrag
+			and a.dropAccepts == b.dropAccepts
+			and a.onDrop == b.onDrop
+	end,
+})
+
+type DividerProps = { key: number?, label: string, top: number, order: number }
+
+local TreeDivider = Astrux.view<<DividerProps>>("TreeView.Divider", function(props: DividerProps)
+	return UI.Frame({
+		Name = `TreeDivider_{props.label}`,
+		LayoutOrder = props.order,
+		Position = UDim2.fromOffset(SIDE, props.top),
+		Size = UDim2.new(1, -SIDE * 2, 0, m.row),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.inset({ left = PAD + 2, right = PAD }),
+			UI.Label({
+				key = "label",
+				Name = "DividerLabel",
+				LayoutOrder = 1,
+				Text = props.label,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 12),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Frame({
+				key = "rule",
+				Name = "DividerRule",
+				LayoutOrder = 2,
+				Grow = 1,
+				Size = UDim2.fromOffset(0, 1),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0,
+			}),
+		},
+	})
+end)
+
+local function revealOffset(view: ScrollingFrame, top: number, canvas: number): number?
+	local height = view.AbsoluteSize.Y
+	if height <= 0 then
+		return nil
+	end
+	local bottom = top + m.row
+	local offset = view.CanvasPosition.Y
+	if top >= offset and bottom <= offset + height then
+		return nil
+	end
+	return math.clamp(top - height / 3, 0, math.max(canvas - height, 0))
+end
+
+type Handlers = {
+	onSelect: () -> (),
+	onActivate: () -> (),
+	onToggle: () -> (),
+	onContext: (anchor: Instance) -> (),
+	onHover: (over: boolean) -> (),
+	onDrag: () -> Payload?,
+	dropAccepts: (payload: Payload) -> boolean,
+	onDrop: (payload: Payload) -> (),
+	onDismiss: () -> (),
+}
+
+export type Props = {
+	label: string?,
+	rows: { Row }?,
+	selected: { [number]: boolean }?,
+	reveal: number?,
+	onSelect: ((id: number) -> ())?,
+	onActivate: ((id: number) -> ())?,
+	onToggle: ((id: number) -> ())?,
+	onContext: ((id: number, anchor: Instance) -> ())?,
+	onHover: ((id: number, over: boolean) -> ())?,
+	dragPayload: ((id: number) -> Payload?)?,
+	dropAccepts: ((id: number, payload: Payload) -> boolean)?,
+	dropOn: ((id: number, payload: Payload) -> ())?,
+	onDismiss: ((id: number) -> ())?,
+	AnchorPoint: Vector2?,
+	Position: UDim2?,
+	Size: UDim2?,
+}
+
+TreeView.TreeView = Astrux.component<<Props>>("TreeView", function(self)
+	local handlers: { [number]: Handlers } = {}
+	local function handlersFor(id: number): Handlers
+		local found = handlers[id]
+		if not found then
+			found = {
+				onSelect = function()
+					active = id
+					local handler = self.props().onSelect
+					if handler then
+						handler(id)
+					end
+				end,
+				onActivate = function()
+					local handler = self.props().onActivate
+					if handler then
+						handler(id)
+					end
+				end,
+				onToggle = function()
+					local handler = self.props().onToggle
+					if handler then
+						handler(id)
+					end
+				end,
+				onContext = function(anchor: Instance)
+					local handler = self.props().onContext
+					if handler then
+						handler(id, anchor)
+					end
+				end,
+				onHover = function(over: boolean)
+					local handler = self.props().onHover
+					if handler then
+						handler(id, over)
+					end
+				end,
+				onDrag = function(): Payload?
+					local payloadOf = self.props().dragPayload
+					return if payloadOf then payloadOf(id) else nil
+				end,
+				dropAccepts = function(payload: Payload): boolean
+					local accepts = self.props().dropAccepts
+					return accepts ~= nil and accepts(id, payload)
+				end,
+				onDrop = function(payload: Payload)
+					local dropOn = self.props().dropOn
+					if dropOn then
+						dropOn(id, payload)
+					end
+				end,
+				onDismiss = function()
+					local handler = self.props().onDismiss
+					if handler then
+						handler(id)
+					end
+				end,
+			}
+		end
+		return found
+	end
+	local viewRef = Astrux.ref<<ScrollingFrame>>()
+	local window = self.state(Vector3.new(0, 600, 0))
+	local reveal: { id: number, rows: { Row } }? = nil
+	local empty: { Row } = {}
+	local active: number? = nil
+
+	UI.LayoutReads.watch(self.scope, function()
+		local view = viewRef.current
+		if not view then
+			return nil
+		end
+		local size = view.AbsoluteSize
+		local now = Vector3.new(view.CanvasPosition.Y, size.Y, size.X)
+		local last = window.get()
+		local moved = math.floor(now.X / m.row) ~= math.floor(last.X / m.row)
+			or math.abs(now.Y - last.Y) >= 1 or math.abs(now.Z - last.Z) >= 1
+		local scrollTo: number? = nil
+		local pending = reveal
+		if pending and size.Y > 0 then
+			reveal = nil
+			for index, entry in pending.rows do
+				if entry.id == pending.id then
+					scrollTo = revealOffset(view, TOP + (index - 1) * m.row, TOP * 2 + #pending.rows * m.row)
+					break
+				end
+			end
+		end
+		if not moved and not scrollTo then
+			return nil
+		end
+		return function()
+			if scrollTo then
+				view.CanvasPosition = Vector2.new(0, scrollTo)
+				now = Vector3.new(scrollTo, now.Y, now.Z)
+				moved = math.floor(now.X / m.row) ~= math.floor(last.X / m.row) or moved
+			end
+			if moved then
+				window.set(now)
+			end
+		end
+	end)
+
+	local function rowInstance(id: number?): GuiObject?
+		if id == nil then
+			return nil
+		end
+		for _, entry in self.props().rows or empty do
+			if entry.id == id then
+				return ActiveRow.find(viewRef.current, entry.rowName or `Row_{id}`)
+			end
+		end
+		return nil
+	end
+
+	local function indexOf(rows: { Row }, id: number?): number?
+		if id == nil then
+			return nil
+		end
+		for index, entry in rows do
+			if entry.id == id then
+				return index
+			end
+		end
+		return nil
+	end
+
+	-- Activating an offscreen row would undo the user’s scroll.
+	local function inView(id: number?): boolean
+		local view = viewRef.current
+		local index = indexOf(self.props().rows or empty, id)
+		if not view or not index then
+			return false
+		end
+		local top = TOP + (index - 1) * m.row
+		local at = view.CanvasPosition.Y
+		return top >= at and top + m.row <= at + view.AbsoluteSize.Y
+	end
+
+	local function showActive()
+		ActiveRow.name(viewRef.current, if inView(active) then rowInstance(active) else nil)
+	end
+
+	local function settle(): number?
+		local props = self.props()
+		local rows = props.rows or empty
+		if indexOf(rows, active) then
+			return active
+		end
+		local selected = props.selected or {}
+		for _, entry in rows do
+			if selected[entry.id] then
+				return entry.id
+			end
+		end
+		return if rows[1] then rows[1].id else nil
+	end
+
+	local function moveTo(id: number, choose: boolean)
+		active = id
+		local rows = self.props().rows or empty
+		reveal = { id = id, rows = rows }
+		if choose then
+			local own = handlersFor(id)
+			own.onSelect()
+		end
+		showActive()
+	end
+
+	local typeahead = UI.typeahead(function(): { string }
+		local names: { string } = {}
+		for index, entry in self.props().rows or empty do
+			names[index] = if entry.divider then "" else entry.name
+		end
+		return names
+	end, function(): number?
+		return indexOf(self.props().rows or empty, active)
+	end, function(index: number)
+		local entry = (self.props().rows or empty)[index]
+		if entry then
+			moveTo(entry.id, true)
+		end
+	end)
+
+	local function key(code: Enum.KeyCode, modifiers: UI.KeyModifiers): boolean
+		local props = self.props()
+		local rows = props.rows or empty
+		if #rows == 0 or modifiers.Alt then
+			return false
+		end
+		local current = settle()
+		local at = indexOf(rows, current) or 1
+		local entry = rows[at]
+		local view = viewRef.current
+		local page = math.max(1, math.floor((if view then view.AbsoluteSize.Y else 300) / m.row) - 1)
+		local target: number? = nil
+		if code == Enum.KeyCode.Up then
+			target = math.max(1, at - 1)
+		elseif code == Enum.KeyCode.Down then
+			target = math.min(#rows, at + 1)
+		elseif code == Enum.KeyCode.Home then
+			target = 1
+		elseif code == Enum.KeyCode.End then
+			target = #rows
+		elseif code == Enum.KeyCode.PageUp then
+			target = math.max(1, at - page)
+		elseif code == Enum.KeyCode.PageDown then
+			target = math.min(#rows, at + page)
+		elseif code == Enum.KeyCode.Right then
+			if entry.expanded == false then
+				if props.onToggle then
+					handlersFor(entry.id).onToggle()
+				end
+				return true
+			end
+			local child = rows[at + 1]
+			target = if entry.expanded and child and child.depth > entry.depth then at + 1 else at
+		elseif code == Enum.KeyCode.Left then
+			if entry.expanded then
+				if props.onToggle then
+					handlersFor(entry.id).onToggle()
+				end
+				return true
+			end
+			target = at
+			for index = at - 1, 1, -1 do
+				if rows[index].depth < entry.depth then
+					target = index
+					break
+				end
+			end
+		elseif code == Enum.KeyCode.Return or code == Enum.KeyCode.KeypadEnter then
+			if props.onActivate then
+				handlersFor(entry.id).onActivate()
+			end
+			return true
+		elseif code == Enum.KeyCode.Space and not modifiers.Shift then
+			if entry.facet and entry.enabled ~= nil and props.onToggle then
+				handlersFor(entry.id).onToggle()
+			else
+				moveTo(entry.id, true)
+			end
+			return true
+		elseif ActiveRow.asksForMenu(code, modifiers) then
+			local anchor = rowInstance(entry.id) or viewRef.current
+			if props.onContext and anchor then
+				if not (props.selected or {})[entry.id] then
+					handlersFor(entry.id).onSelect()
+				end
+				handlersFor(entry.id).onContext(anchor)
+			end
+			return true
+		elseif not modifiers.Ctrl then
+			return typeahead.key(code, modifiers)
+		else
+			return false
+		end
+		local landed = target or at
+		local way = if landed < at then -1 else 1
+		while rows[landed] and rows[landed].divider do
+			landed += way
+		end
+		local next = rows[landed] or rows[at]
+		if next and not next.divider then
+			moveTo(next.id, not modifiers.Ctrl)
+		end
+		return true
+	end
+
+	local previousRows: { Row }? = nil
+	local previousReveal: number? = nil
+	self.afterDraw(function()
+		local props = self.props()
+		if props.rows ~= previousRows or props.reveal ~= previousReveal then
+			previousRows, previousReveal = props.rows, props.reveal
+			local id = props.reveal
+			reveal = if id then { id = id, rows = props.rows or empty } else nil
+		end
+		if ActiveRow.focused(viewRef.current) then
+			showActive()
+		end
+	end)
+
+	return function(props)
+		local rows = props.rows or empty
+		local selected = props.selected or {}
+		local canvas = TOP * 2 + #rows * m.row
+		local window = window.get()
+		local kept: { [number]: Handlers } = {}
+		local height = math.max(window.Y, 1)
+		local offset = math.clamp(window.X, 0, math.max(canvas - height, 0))
+		local first = math.max(1, math.floor((offset - TOP) / m.row) + 1 - 4)
+		local last = math.min(#rows, math.ceil((offset + height - TOP) / m.row) + 4)
+		local pool = 32
+		while pool < last - first + 1 do
+			pool *= 2
+		end
+		local children: { Element } = {}
+		for index = first, last do
+			local entry = rows[index]
+			if not entry then
+				continue
+			end
+			if entry.divider then
+				children[#children + 1] = TreeDivider({
+					key = index % pool,
+					label = entry.name,
+					top = TOP + (index - 1) * m.row,
+					order = index,
+				})
+				continue
+			end
+			local own = handlersFor(entry.id)
+			kept[entry.id] = own
+			if active == nil and selected[entry.id] then
+				active = entry.id
+			end
+			children[#children + 1] = TreeRow({
+				key = index % pool,
+				accent = t.color.accent,
+				row = entry,
+				order = index,
+				top = TOP + (index - 1) * m.row,
+				width = window.Z,
+				selected = selected[entry.id] == true,
+				onSelect = own.onSelect,
+				onActivate = if props.onActivate then own.onActivate else nil,
+				onToggle = if props.onToggle then own.onToggle else nil,
+				onContext = if props.onContext then own.onContext else nil,
+				onHover = if props.onHover then own.onHover else nil,
+				onDrag = if props.dragPayload then own.onDrag else nil,
+				dropAccepts = if props.dropAccepts then own.dropAccepts else nil,
+				onDrop = if props.dropOn then own.onDrop else nil,
+				onDismiss = if props.onDismiss then own.onDismiss else nil,
+			})
+		end
+		handlers = kept
+		return UI.ScrollArea({
+			Name = "TreeView",
+			AccessibleRole = Enum.AccessibleRole.Tree,
+			AccessibleName = props.label or "",
+			[Astrux.Ref] = viewRef,
+			Focusable = true,
+			[Astrux.Event.KeyDown] = key,
+			[Astrux.Event.Focused] = function()
+				if not UIService.FocusVisible then
+					if not inView(active) then
+						active = nil
+					end
+					return
+				end
+				local id = settle()
+				if id then
+					moveTo(id, false)
+				end
+			end,
+			AnchorPoint = props.AnchorPoint,
+			Position = props.Position,
+			Size = props.Size or UDim2.fromScale(1, 1),
+			CanvasSize = UDim2.new(1, 0, 0, canvas),
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(TreeView)

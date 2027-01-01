@@ -1,0 +1,167 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local InstanceIds = require("@studio-internal/host/ids/InstanceId")
+local SelectionHost = require("@studio-internal/host/generated/SelectionHost")
+
+local Layer = Runtime.Layer
+local Result = Runtime.Result
+
+local Selection = {}
+
+export type InstanceId = InstanceIds.InstanceId
+export type ComponentRow = SelectionHost.ComponentRow
+export type Snapshot = SelectionHost.Selection
+export type Failure = SelectionHost.Failure
+
+export type Origin = "here" | "host"
+
+export type Change = {
+	read selection: Snapshot,
+	read origin: Origin,
+}
+
+export type Reader = {
+	read snapshot: () -> Snapshot,
+	read ids: () -> { InstanceId },
+	read first: () -> InstanceId?,
+	read count: () -> number,
+	read has: (id: InstanceId) -> boolean,
+}
+
+export type Requires = {
+	read host: SelectionHost.Client,
+	read region: Invalidate.Region,
+}
+
+export type Service = {
+	read state: Reader,
+	read set: (ids: { InstanceId }) -> Runtime.Result<Runtime.Unit, Failure>,
+	read focus: (rows: { ComponentRow }, targets: { InstanceId }) -> Runtime.Result<Runtime.Unit, Failure>,
+	read onChanged: (scope: Runtime.Scope, handler: (change: Change) -> ()) -> (),
+}
+
+local EMPTY: Snapshot = table.freeze({ ids = table.freeze({}), componentFocus = table.freeze({}) })
+
+local function sameIds(a: { InstanceId }, b: { InstanceId }): boolean
+	if #a ~= #b then
+		return false
+	end
+	for index, id in a do
+		if b[index] ~= id then
+			return false
+		end
+	end
+	return true
+end
+
+local function same(a: Snapshot, b: Snapshot): boolean
+	if not sameIds(a.ids, b.ids) or #a.componentFocus ~= #b.componentFocus then
+		return false
+	end
+	for index, row in a.componentFocus do
+		local other = b.componentFocus[index]
+		if other.id ~= row.id or other.name ~= row.name then
+			return false
+		end
+	end
+	return true
+end
+
+function Selection.fromNumbers(numbers: { number }): { InstanceId }
+	local ids: { InstanceId } = {}
+	for index, value in numbers do
+		local decoded = InstanceIds.decode(value, `ids[{index}]`)
+		if decoded.ok then
+			table.insert(ids, decoded.value)
+		end
+	end
+	return ids
+end
+
+function Selection.toNumbers(ids: { InstanceId }): { number }
+	local numbers: { number } = {}
+	for _, id in ids do
+		table.insert(numbers, InstanceIds.encode(id))
+	end
+	return numbers
+end
+
+Selection.layer = Layer.make("selection", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local current = EMPTY
+	local changed: Runtime.Signal<Change> = Runtime.Signal.new("Selection.changed")
+	scope:add(function()
+		changed:Destroy()
+	end)
+
+	local function replace(next: Snapshot, origin: Origin)
+		if same(current, next) then
+			return
+		end
+		current = next
+		deps.region.mark()
+		changed:Fire({ selection = next, origin = origin })
+	end
+
+	deps.host.onChanged(scope, function(next: Snapshot)
+		replace(next, "host")
+	end)
+
+	local reader: Reader = table.freeze({
+		snapshot = function(): Snapshot
+			return current
+		end,
+		ids = function(): { InstanceId }
+			return current.ids
+		end,
+		first = function(): InstanceId?
+			return current.ids[1]
+		end,
+		count = function(): number
+			return #current.ids
+		end,
+		has = function(id: InstanceId): boolean
+			return table.find(current.ids, id) ~= nil
+		end,
+	})
+
+	local function took(asked: Runtime.Result<Snapshot, Failure>): Runtime.Result<Runtime.Unit, Failure>
+		if not asked.ok then
+			return Result.err(asked.error)
+		end
+		replace(asked.value, "here")
+		return Result.ok(Result.unit)
+	end
+
+	local function set(ids: { InstanceId }): Runtime.Result<Runtime.Unit, Failure>
+		return took(deps.host.set(ids))
+	end
+
+	local function focus(rows: { ComponentRow }, targets: { InstanceId }): Runtime.Result<Runtime.Unit, Failure>
+		return took(deps.host.focus(rows, targets))
+	end
+
+	local function start(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+		local first = deps.host.get()
+		if not first.ok then
+			return Result.err(Layer.startError("selection", "the host's selection did not arrive", first.error))
+		end
+		current = first.value
+		return Result.ok(Result.unit)
+	end
+
+	return {
+		service = table.freeze({
+			state = reader,
+			set = set,
+			focus = focus,
+			onChanged = function(own: Runtime.Scope, handler: (change: Change) -> ())
+				own:connect(changed, handler)
+			end,
+		}),
+		start = start,
+	}
+end)
+
+return table.freeze(Selection)

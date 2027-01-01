@@ -1,0 +1,245 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Commands = require("@studio-internal/shell/Commands")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Terrain = require("@studio-internal/features/terrain/Terrain")
+local Foliage = require("@studio-internal/features/foliage/Foliage")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local FoliageHost = require("@studio-internal/host/generated/FoliageHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+
+local Result = Runtime.Result
+local scope = Runtime.Scope.new("terrain and foliage")
+local listenerScope = Runtime.Scope.new("terrain reader")
+local commands = Commands.registry()
+
+local function ignore(...: unknown) end
+local function no(): boolean return false end
+
+local function terrainMissing<T>(...: unknown): Runtime.Result<T, TerrainHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+
+local function foliageMissing<T>(...: unknown): Runtime.Result<T, FoliageHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+
+local held = { ctrl = false, shift = false, alt = false }
+local stamps: { string } = {}
+local began, ended = 0, 0
+local locked = false
+local stateAvailable = true
+local ground: TerrainHost.Client = {
+	state = function()
+		if not stateAvailable then
+			return Result.err({ kind = "Unavailable" })
+		end
+		return Result.ok({ exists = true, locked = locked, palette = {}, biomes = {}, images = {} })
+	end,
+	arm = terrainMissing,
+	beginStroke = function()
+		began += 1
+		return Result.ok(Result.unit)
+	end,
+	stroke = function(op)
+		stamps[#stamps + 1] = op
+		return Result.ok({ changed = 1 })
+	end,
+	endStroke = function()
+		ended += 1
+		return Result.ok({ tiles = 1 })
+	end,
+	generate = terrainMissing,
+	importHeightmap = terrainMissing,
+	region = terrainMissing,
+	job = terrainMissing,
+	chooseImage = terrainMissing,
+	chosenImage = terrainMissing,
+	map = terrainMissing,
+	pick = terrainMissing,
+	clear = terrainMissing,
+	features = function() return Result.ok({}) end,
+	materials = function() return Result.ok({ layers = {}, rules = {}, variants = {} }) end,
+	hollow = terrainMissing,
+	setRules = terrainMissing,
+	setLayer = terrainMissing,
+	removeLayer = terrainMissing,
+}
+
+local settings: FoliageHost.TypeSettings = {
+	name = "Tree", shapes = {}, density = 2, scale_min = 1, scale_max = 2,
+	align = 0, wind = 0, cull_distance = 0, shadow_distance = 0,
+	impostor_distance = 0, trunk_radius = 0, trunk_height = 0, template = "", mesh = "",
+}
+
+local foliageId = InstanceId.decode(12, "foliage")
+assert(foliageId.ok)
+local grove = foliageId.value
+
+local patches: { { patch: FoliageHost.TypePatch, coalesce: boolean } } = {}
+local plants: FoliageHost.Client = {
+	state = function()
+		return Result.ok({
+			foliages = { {
+				id = grove, name = "Grove", count = 0, cells = 0, locked = false, streamDistance = 0,
+				types = { {
+					index = 0, name = "Tree", density = 2, count = 0, color = { 0, 1, 0 },
+					templateFound = true, meshFound = true, settings = settings,
+				} },
+			} },
+			target = grove, shapes = {}, templates = {},
+		})
+	end,
+	create = foliageMissing,
+	beginStroke = foliageMissing,
+	stroke = foliageMissing,
+	endStroke = foliageMissing,
+	patchType = function(id, index, patch, coalesce)
+		assert(id == grove and index == 0)
+		patches[#patches + 1] = { patch = patch, coalesce = coalesce }
+		return Result.ok(Result.unit)
+	end,
+	addType = foliageMissing,
+	duplicateType = foliageMissing,
+	removeType = foliageMissing,
+	placement = foliageMissing,
+	editPlacement = foliageMissing,
+	clearPick = foliageMissing,
+}
+
+local sent: { DocumentHost.Command } = {}
+local said: { string } = {}
+local terrain = Terrain.layer.build({
+	document = {
+		command = function(command: DocumentHost.Command): Runtime.Result<DocumentHost.Outcome, DocumentHost.Failure>
+			sent[#sent + 1] = command
+			if command.command == "water.lake" then
+				return Result.err({ kind = "Unavailable" })
+			end
+			return Result.ok({ kind = "made", id = 7 })
+		end,
+	},
+	host = ground, foliageHost = plants, commands = commands,
+	region = Invalidate.coordinator().region("shell"),
+	pointerView = {
+		terrainHit = function(x: number, y: number): DocumentView.TerrainHit?
+			return { point = { x, 0, y }, normal = { 0, 1, 0 }, material = "Grass", ground = true, distance = 1 }
+		end,
+		terrainBrush = function(_: DocumentView.Brush?) end,
+		shapeOf = function(_: string): DocumentView.BrushShape? return "Sphere" end,
+	},
+	shell = {
+		held = held, layer = "terrain-test",
+		command = function() return "Terrain" end,
+		currentTab = function() return "workspace" end,
+		selected = function(): { number } return {} end, objectMenu = ignore, clearSelection = ignore,
+		setCommand = ignore, closePanel = ignore, revealPanel = ignore, panelShowing = no, showMenu = ignore,
+		select = ignore, documentRevision = function() return 0 end,
+		say = function(text: string) said[#said + 1] = text end,
+	},
+}, scope).service
+
+local published = 0
+terrain.state.subscribe(listenerScope, function()
+	published += 1
+end)
+local before = terrain.state.get()
+terrain.restore({ brush = { size = 600, strength = true }, foliage = { size = 100 } })
+local after = terrain.state.get()
+assert(before.brush.size == 4.5)
+assert(after.brush.size == 72 and after.brush.strength == before.brush.strength)
+assert(after.foliage.size == 100 and published == 1)
+assert(table.isfrozen(after) and table.isfrozen(after.brush))
+listenerScope:close()
+terrain.restore({ brush = { size = 5 } })
+assert(published == 1)
+assert(commands.available("terrain.region", "test", "cut").kind == "blocked")
+assert(not commands.run("terrain.arm", "test", "an unknown brush"))
+assert(commands.run("terrain.generate", "test", nil))
+local refusal = terrain.state.get().notice
+assert(refusal and refusal.kind == "Failure" and refusal.failure.kind == "Unavailable")
+
+assert(commands.run("terrain.arm", "test", "Add"))
+assert(terrain.pressed(0, 0) and stamps[1] == "Add")
+terrain.tick(0.11)
+assert(#stamps >= 2, "holding still keeps stamping")
+assert(terrain.released())
+terrain.tick(0.01)
+assert(began == 1 and ended == 1)
+held.ctrl = true
+assert(terrain.pressed(1, 1) and stamps[#stamps] == "Subtract")
+assert(terrain.released())
+terrain.tick(0.01)
+assert(began == 2 and ended == 2, "each press and release makes one undoable stroke")
+
+held.ctrl = false
+local function press(key: string): boolean
+	return terrain.onKey({ pressed = true, key = key })
+end
+local function click(x: number, y: number): boolean
+	return terrain.pressed(x, y) and terrain.released()
+end
+assert(commands.run("terrain.water", "test", "River"))
+assert(click(0, 0) and click(40, 0) and click(80, 20))
+assert(#sent == 0 and #stamps > 0 and began == 2, "a river's clicks sculpt nothing")
+assert(press("Backspace") and click(90, 30) and press("Enter"))
+local river = sent[1]
+assert(river.command == "water.river" and river.width == 8)
+assert(#river.points == 3 and river.points[3][1] == 90 and river.points[3][3] == 30)
+assert(not terrain.model().armed, "the tool goes down with the river laid")
+
+assert(commands.run("terrain.water", "test", "River"))
+assert(click(0, 0) and click(60, 0) and click(61, 0))
+assert(#sent == 2, "a double-click ends it")
+assert(commands.run("terrain.water", "test", "River"))
+assert(click(0, 0) and press("Escape"))
+assert(terrain.model().armed and terrain.model().water.places == 0)
+assert(press("Escape") and not terrain.model().armed and #sent == 2)
+
+assert(commands.run("terrain.water", "test", "Lake"))
+assert(click(5, 6) and sent[3].command == "water.lake")
+assert(#said == 1 and terrain.model().armed, "a refused lake says why and leaves the tool up")
+assert(commands.run("terrain.arm", "test", "Add"))
+
+locked = true
+terrain.tick(0.5)
+assert(commands.available("terrain.generate", "test", nil).kind == "blocked")
+stateAvailable = false
+terrain.tick(0.5)
+assert(commands.available("terrain.generate", "test", nil).kind == "blocked",
+	"a transient read failure keeps the last known availability")
+
+local foliage = Foliage.layer.build({
+	host = plants, commands = commands,
+	shell = {
+		layer = "foliage-test", panelShowing = no, showPanel = ignore,
+		command = function() return nil end, setCommand = ignore, hasSelection = no,
+		select = ignore, documentRevision = function() return 0 end,
+		showMenu = ignore, undo = ignore, showRemoved = ignore, showEntities = ignore, setPicked = ignore,
+		brushKind = function() return 0 end, setBrushKind = ignore, armPaint = ignore, onTypesChanged = ignore,
+	},
+}, scope).service
+
+foliage.refresh()
+assert(commands.available("foliage.removeType", "test", { id = 12, index = 0 }).kind == "blocked")
+assert(commands.available("foliage.duplicateType", "test", { id = 12, index = 1 }).kind == "blocked")
+assert(commands.available("foliage.duplicateType", "test", { id = 12, index = 0 }).kind == "ready")
+assert(commands.available("foliage.duplicateType", "test", { id = 34, index = 0 }).kind == "blocked")
+foliage.patch({ density = 3 }, "live")
+assert(#patches == 0)
+local draft = foliage.settings()
+assert(draft and draft.density == 3 and draft.scale_max == 2)
+foliage.tick(0.15)
+assert(#patches == 1 and patches[1].coalesce and patches[1].patch.density == 3)
+foliage.patch({ align = 0.5 }, "live")
+foliage.commit()
+assert(#patches == 2 and patches[2].coalesce)
+assert(patches[2].patch.density == 3 and patches[2].patch.align == 0.5)
+assert(patches[2].patch.name == nil)
+scope:close()
+assert(not commands.has("terrain.generate") and not commands.has("foliage.removeType"))
+
+print("terrain and foliage cases passed")

@@ -1,0 +1,309 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Island = require("@studio-internal/ui/Island")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Language = require("@studio-internal/shell/Language")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local Find = require("@studio-internal/features/console/Find")
+local SearchKeys = require("./SearchKeys")
+local SearchCommands = require("./SearchCommands")
+local SearchCommandSource = require("./SearchCommandSource")
+local SearchError = require("./SearchError")
+local SearchModel = require("./SearchModel")
+local SearchPresentation = require("./SearchPresentation")
+local SearchQuery = require("./SearchQuery")
+local SearchSources = require("./SearchSources")
+local SearchState = require("./SearchState")
+local SearchView = require("./SearchView")
+
+local Search = {}
+local tr = I18n.tr
+local BY_ID = SearchQuery.byId
+local BY_PREFIX = SearchQuery.byPrefix
+type ScopeId = SearchModel.ScopeId
+
+export type Shell = SearchModel.Shell
+export type View = SearchModel.View
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read shellRegion: Invalidate.Region,
+	read find: Find.Service,
+	read document: DocumentHost.Client,
+	read symbols: (number, (() -> boolean)?) -> Language.Query<{ LanguageHost.Symbol }>,
+	read write: (SettingsHost.Edit) -> Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>,
+	read notify: (Notice.Notice) -> (),
+}
+export type Service = {
+	read state: SearchState.Reader,
+	read island: Island.Feed<View>,
+	read view: () -> View?,
+	read restore: (unknown) -> (),
+	read open: (string?, string?) -> (),
+	read toggle: (string) -> (),
+	read close: () -> (),
+	read isOpen: () -> boolean,
+	read onKey: (SearchModel.Key) -> boolean,
+	read findAll: (string) -> (),
+	read findOptions: () -> Find.Options,
+	read setFindOption: (string, boolean) -> (),
+	read runCommand: (string) -> (),
+	read addSubjects: (scope: Runtime.Scope, source: SearchModel.HitSource) -> (),
+}
+
+export type Hit = SearchModel.Hit
+export type HitSource = SearchModel.HitSource
+
+Search.layer = Runtime.Layer.make("search", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = SearchState.create(deps.region)
+	local registry = deps.commands
+	local island = Island.feed<<View>>()
+	local shell = deps.shell
+	local options = deps.find.state.get().options
+	local insertable: Runtime.Result<DocumentHost.Insertable, DocumentHost.Failure>? = nil
+	local generation = 0
+
+	local setScope: (string, string?) -> ()
+	local function switchTo(id: string, text: string?): () -> ()
+		return function()
+			setScope(id, text)
+		end
+	end
+	local function catalog(): { SearchModel.Item }
+		return SearchCommandSource.list({ shell = shell, registry = registry, switchTo = switchTo, commandTitle = tr })
+	end
+	local function findAll(query: string)
+		deps.find.open(query, options)
+	end
+	local hitSources: { SearchModel.HitSource } = {}
+	local function subjects(body: string): { SearchModel.Hit }
+		local hits: { SearchModel.Hit } = {}
+		if string.match(body, "^%s*$") then
+			return hits
+		end
+		for _, source in hitSources do
+			for _, hit in source(body) do
+				hits[#hits + 1] = hit
+			end
+		end
+		return hits
+	end
+	local sources = SearchSources.create({
+		subjects = subjects,
+		shell = shell, commands = catalog, switchTo = switchTo, findAll = findAll,
+		options = function(): Find.Options return options end,
+		findText = deps.document.findInScripts,
+		insertable = function(): Runtime.Result<DocumentHost.Insertable, DocumentHost.Failure>
+			local cached = insertable
+			if cached then
+				return cached
+			end
+			local current = deps.document.insertable(nil)
+			insertable = current
+			return current
+		end,
+		symbols = function(id: number): Language.Query<{ LanguageHost.Symbol }>
+			local requested = generation
+			return deps.symbols(id, function()
+				return generation == requested
+			end)
+		end,
+	})
+	local presentation = SearchPresentation.create({
+		shell = shell, catalog = catalog, sources = sources, recent = state.reader.recent,
+		setScope = function(id: string, text: string?) setScope(id, text) end,
+	})
+
+	local function replace(id: ScopeId, text: string, highlight: number, remount: boolean)
+		generation += 1
+		local requested = generation
+		local scopeId, body = SearchQuery.effective(id, text)
+		local answer = presentation.compute(scopeId, body)
+		if generation == requested then
+			state.replace(id, text, answer, highlight, remount)
+		end
+	end
+
+	local function close()
+		generation += 1
+		if state.reader.get().kind == "Open" then
+			state.close()
+			deps.shellRegion.mark()
+		end
+	end
+
+	local function open(id: string?, text: string?)
+		local key = id or "all"
+		local selected = BY_ID[key]
+		local scopeId: ScopeId = if selected then selected.id else BY_PREFIX[key] or "all"
+		local closed = state.reader.get().kind == "Closed"
+		options = deps.find.state.get().options
+		insertable = nil
+		replace(scopeId, text or "", 1, true)
+		if closed and state.reader.get().kind == "Open" then
+			deps.shellRegion.mark()
+		end
+	end
+
+	local function runCommand(id: string)
+		SearchCommands.report(deps.notify, SearchCommands.run(registry, id))
+	end
+	local function choose(target: SearchCommands.Choice)
+		local current = state.reader.get()
+		if current.kind == "Closed" then return end
+		local item = current.flat[target.index]
+		if not item or item.disabled then return end
+		local action: SearchModel.Action? = nil
+		if target.how and target.how ~= "primary" then
+			local wanted = if target.how == "ctrl" then "Ctrl+Enter" elseif target.how == "alt" then "Alt+Enter" else "Shift+Enter"
+			for _, alternate in item.alternates or {} do
+				if alternate.keys == wanted then
+					action = alternate
+					break
+				end
+			end
+		end
+		local keep = if action then action.keep else item.keep
+		if not keep then close() end
+		if action then
+			local run = action.run
+			run()
+		elseif item.command then
+			local answer = SearchCommands.run(registry, item.command)
+			if not answer.ok then
+				SearchCommands.report(deps.notify, answer)
+				return
+			end
+		else
+			local run = item.run
+			if run then run() end
+		end
+		if not item.keep and not string.match(item.key, "^scope:") then
+			local history = state.remember(item, (SearchQuery.effective(current.scope, current.text)))
+			local saved = deps.write({ kind = "object", key = "search.recent", value = { items = history } })
+			if not saved.ok then
+				deps.notify(Notice.make(SearchError.message({ kind = "Preferences", cause = saved.error }), "error"))
+			end
+		end
+		local after = state.reader.get()
+		if keep and after.kind == "Open" and after == current then
+			replace(after.scope, after.text, after.highlight, false)
+		end
+	end
+
+	local function register<T>(id: string, title: string, icon: string, accepts: Commands.Accepts<T>, run: (T) -> ()): (T) -> ()
+		return SearchCommands.register(registry, scope, id, title, icon, accepts, run)
+	end
+	local doClose = register("search.close", "common.actions.close", "close", Commands.nothing, close)
+	local doOpen = register("search.open", "shell.actions.search", "search", SearchCommands.scopeChoice, function(target: SearchCommands.ScopeChoice)
+		open(target.scope, target.text)
+	end)
+	local doScope = register("search.scope", "shell.actions.search", "search", SearchCommands.scopeChoice, function(target: SearchCommands.ScopeChoice)
+		local current = state.reader.get()
+		local selected = BY_ID[target.scope]
+		if current.kind == "Open" and selected then
+			local _, body = SearchQuery.split(current.text)
+			replace(selected.id, target.text or body, 0, true)
+		end
+	end)
+	setScope = function(id: string, text: string?)
+		doScope({ scope = id, text = text })
+	end
+	local doChoose = register("search.choose", "common.actions.run", "terminal", SearchCommands.choice, choose)
+	local doHighlight = register("search.highlight", "common.actions.select_label", "chevron", SearchCommands.index, state.highlight)
+	local doText = register("search.query", "shell.actions.search", "search", SearchCommands.text, function(text: string)
+		local current = state.reader.get()
+		if current.kind == "Open" and current.text ~= text then
+			replace(current.scope, text, 0, false)
+		end
+	end)
+
+	local function setOption(id: string, on: boolean)
+		local nextOptions: Find.Options = table.freeze({
+			caseSensitive = if id == "caseSensitive" then on else options.caseSensitive,
+			wholeWord = if id == "wholeWord" then on else options.wholeWord,
+			regex = if id == "regex" then on else options.regex,
+		})
+		options = nextOptions
+		local current = state.reader.get()
+		if current.kind == "Open" then replace(current.scope, current.text, current.highlight, false) end
+	end
+	local doOption = register("search.option", "common.labels.match_case", "class/text-aa", SearchCommands.text, function(id: string)
+		if id == "caseSensitive" then setOption(id, not options.caseSensitive)
+		elseif id == "wholeWord" then setOption(id, not options.wholeWord)
+		elseif id == "regex" then setOption(id, not options.regex)
+		end
+	end)
+
+	local function view(): View?
+		local current = state.reader.get()
+		if current.kind == "Closed" then
+			return nil
+		end
+		local id = SearchQuery.effective(current.scope, current.text)
+		return SearchView.make(current, id, shell.game() ~= nil, options, {
+			onText = doText,
+			onSubmit = function()
+				local latest = state.reader.get()
+				if latest.kind == "Open" then
+					local how = if shell.held.ctrl then "ctrl" elseif shell.held.shift then "shift" elseif shell.held.alt then "alt" else "primary"
+					doChoose({ index = latest.highlight, how = how })
+				end
+			end,
+			onChoose = function(index: number, how: string?) doChoose({ index = index, how = how }) end,
+			onHighlight = doHighlight,
+			onScope = setScope,
+			onOption = doOption,
+			onClose = function() doClose(nil) end,
+		})
+	end
+	state.reader.subscribe(scope, function()
+		local current = view()
+		if current then island.draw(current) end
+	end)
+
+	local onKey = SearchKeys.bind({
+		state = state.reader,
+		close = function() doClose(nil) end,
+		scope = setScope,
+		highlight = doHighlight,
+		hasScenes = function() return shell.game() ~= nil end,
+	})
+
+	return {
+		service = table.freeze({
+			state = state.reader, island = island, view = view, restore = state.restore,
+			open = function(id: string?, text: string?) doOpen({ scope = id or "all", text = text }) end,
+			toggle = function(id: string)
+				local current = state.reader.get()
+				if current.kind == "Open" and SearchQuery.effective(current.scope, current.text) == id then
+					doClose(nil)
+				else
+					doOpen({ scope = id })
+				end
+			end,
+			close = function() doClose(nil) end,
+			isOpen = function(): boolean return state.reader.get().kind == "Open" end,
+			onKey = onKey, findAll = findAll, findOptions = function(): Find.Options return options end,
+			setFindOption = setOption, runCommand = runCommand,
+			addSubjects = function(lifetime: Runtime.Scope, source: SearchModel.HitSource)
+				table.insert(hitSources, source)
+				lifetime:add(function()
+					local at = table.find(hitSources, source)
+					if at then
+						table.remove(hitSources, at)
+					end
+				end)
+			end,
+		}),
+	}
+end)
+
+return table.freeze(Search)

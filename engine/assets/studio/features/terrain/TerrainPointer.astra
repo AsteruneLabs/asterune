@@ -1,0 +1,446 @@
+--!strict
+
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local State = require("./TerrainState")
+local Tools = require("@studio-internal/catalogs/TerrainTools")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local FoliageHost = require("@studio-internal/host/generated/FoliageHost")
+local Runtime = require("@asterune/runtime")
+local Types = require("./TerrainTypes")
+local Notice = require("./TerrainNotice")
+local Water = require("./TerrainWater")
+local I18n = require("@studio-internal/i18n/I18n")
+local tr = I18n.tr
+
+local Pointer = {}
+local CELL = 1.0
+local BOUND_REACH = 36
+local REPEAT = 0.1
+
+export type View = {
+	read terrainHit: (number, number) -> DocumentView.TerrainHit?,
+	read terrainBrush: (DocumentView.Brush?) -> (),
+	read shapeOf: (string) -> DocumentView.BrushShape?,
+}
+
+export type Requires = {
+	read host: TerrainHost.Client, read foliageHost: FoliageHost.Client,
+	read view: View,
+	read held: { read ctrl: boolean, read alt: boolean },
+	read showing: () -> boolean, read redraw: () -> (), read overlays: () -> (),
+	read notice: (Types.Notice?) -> (), read refresh: () -> (),
+	read setBrush: (string, unknown) -> (), read swatchOf: (string) -> { number }?,
+	read labelOf: (string) -> string,
+	read water: () -> Water.Water,
+}
+export type Editor = {
+	read pressed: (number, number) -> boolean,
+	read moved: (number, number) -> boolean,
+	read released: () -> boolean,
+	read tick: (number) -> (),
+	read stop: () -> (),
+	read reset: () -> (),
+	read editing: () -> boolean,
+	read strokeActive: () -> boolean,
+	read unlockPlane: () -> (),
+	read hideBrush: () -> (),
+	read refreshBrush: () -> (),
+	read materialSlot: () -> string,
+}
+
+function Pointer.snap(value: number, step: number): number
+	return math.floor(value / step + 0.5) * step
+end
+
+local function vec(values: { number }): Vector3
+	return Vector3.new(values[1], values[2], values[3])
+end
+
+local function list(point: Vector3): { number }
+	return { point.X, point.Y, point.Z }
+end
+
+local function linear(rgb: { number }?): { number }
+	if not rgb then
+		return { 0.5, 0.5, 0.5 }
+	end
+	return { rgb[1] ^ 2.2, rgb[2] ^ 2.2, rgb[3] ^ 2.2 }
+end
+
+function Pointer.create(state: State.Slice, deps: Requires): Editor
+	local model = state.draft
+	local clock = 0
+	local held = deps.held
+	local host = deps.host
+	local foliageHost = deps.foliageHost
+	local stamps = 0
+
+	local stroke: {
+		target: Vector3?,
+		phase: "Held" | "Released",
+		tool: string,
+		last: Vector3,
+		at: number,
+		plane: { point: Vector3, normal: Vector3 },
+		label: string,
+	}? =
+		nil
+	local lockedPlane: { point: Vector3, normal: Vector3 }? = nil
+	local drag: { start: Vector3, low: number, high: number }? = nil
+	local coordinates: { number }? = nil
+	local clicked: { point: { number }, x: number, y: number }? = nil
+
+	local function finishStroke(current: { tool: string }?)
+		if not current then
+			return
+		end
+		local ended = if Tools.tool(current.tool).foliage then foliageHost.endStroke() else host.endStroke()
+		if not ended.ok then
+			deps.notice(Notice.failure(ended.error))
+		end
+	end
+
+	local function radiusOf(tool: Tools.Tool): number
+		return if tool.foliage then model.foliage.size / 2 else model.brush.size / 2
+	end
+
+	local function effectiveTool(): Tools.Tool
+		local tool = Tools.tool(model.tool)
+		if held.ctrl and tool.invert then
+			return Tools.tool(tool.invert)
+		end
+		return tool
+	end
+
+	local drawnHover: { number }? = nil
+	local function followOnMap(point: { number }?)
+		state.setHover(point, point ~= nil)
+		local step = math.max(if model.map then (model.map.pixel or 4) * 2 else 8, 8)
+		local last = drawnHover
+		local moved = if point and last
+			then math.max(math.abs(point[1] - last[1]), math.abs(point[3] - last[3])) >= step
+			else (point == nil) ~= (last == nil)
+		if moved and model.map and deps.showing() then
+			drawnHover = point
+			deps.redraw()
+		end
+	end
+
+	local function brushOverlay(hit: DocumentView.TerrainHit?)
+		if not hit or model.mode ~= "Sculpt" then
+			deps.view.terrainBrush(nil)
+			followOnMap(nil)
+			return
+		end
+		followOnMap(hit.point)
+		local tool = effectiveTool()
+		local brush = model.brush
+		if tool.foliage then
+			deps.view.terrainBrush({
+				center = hit.point,
+				radius = radiusOf(tool),
+				halfHeight = radiusOf(tool),
+				shape = "Cylinder",
+				falloff = 0,
+				strength = brush.strength,
+				color = tool.color,
+				grid = false,
+				ground = hit.ground == true,
+			})
+			return
+		end
+		local colour = tool.color
+		if tool.id == "Paint" or tool.id == "Replace" then
+			colour = linear(deps.swatchOf(brush.material))
+		end
+		deps.view.terrainBrush({
+			center = hit.point,
+			radius = brush.size / 2,
+			halfHeight = brush.height / 2,
+			shape = deps.view.shapeOf(brush.shape),
+			falloff = brush.falloff,
+			strength = brush.strength,
+			color = colour,
+			grid = brush.grid,
+			ground = hit.ground == true,
+		})
+	end
+
+	local function materialSlot(): string
+		return if Tools.tool(model.tool).from then "from" else "material"
+	end
+
+	local function hitAt(x: number, y: number): DocumentView.TerrainHit?
+		return deps.view.terrainHit(x, y)
+	end
+
+	local function report<T>(stamped: Runtime.Result<T, Types.Failure>)
+		if not stamped.ok then
+			deps.notice(Notice.failure(stamped.error))
+		end
+	end
+
+	local function applyStamp(point: Vector3, tool: Tools.Tool)
+		local current = stroke
+		if not current then
+			return
+		end
+		local brush = model.brush
+		if tool.foliage then
+			local foliage = model.foliage
+			stamps += 1
+			local allTypes = tool.anyKind and not foliage.only
+			report(foliageHost.stroke(
+				tool.op or tool.id, list(point), radiusOf(tool), brush.strength, stamps,
+				if allTypes then -1 else foliage.kind, foliage.from
+			))
+			current.last = point
+			current.at = clock
+			return
+		end
+		report(host.stroke(
+			tool.op or tool.id, list(point), brush.size / 2, deps.view.shapeOf(brush.shape),
+			brush.height / 2, nil, brush.strength, brush.falloff, brush.material, brush.from,
+			brush.autoMaterial and tool.auto == true,
+			list(current.plane.point), list(current.plane.normal), brush.flattenMode
+		))
+		current.last = point
+		current.at = clock
+	end
+
+	local function regionFrom(start: Vector3, finish: Vector3, low: number, high: number)
+		local x0 = math.floor(math.min(start.X, finish.X) / CELL) * CELL
+		local z0 = math.floor(math.min(start.Z, finish.Z) / CELL) * CELL
+		local x1 = math.ceil(math.max(start.X, finish.X) / CELL) * CELL
+		local z1 = math.ceil(math.max(start.Z, finish.Z) / CELL) * CELL
+		if x1 <= x0 then
+			x1 = x0 + CELL
+		end
+		if z1 <= z0 then
+			z1 = z0 + CELL
+		end
+		local bottom = math.floor(low / CELL) * CELL
+		local top = math.ceil(high / CELL) * CELL
+		state.setRegion(
+			{ min = { x0, bottom, z0 }, max = { x1, top, z1 } },
+			{ bottom - BOUND_REACH, top + BOUND_REACH }
+		)
+	end
+
+	local function pasteGhost(point: Vector3)
+		local info = model.info
+		local clip = info and info.clipboard
+		if not clip then
+			return
+		end
+		local size = clip.size
+		local corner = Vector3.new(
+			Pointer.snap(point.X - size[1] / 2, CELL),
+			Pointer.snap(point.Y - size[2] / 2, CELL),
+			Pointer.snap(point.Z - size[3] / 2, CELL)
+		)
+		state.setRegion(
+			{ min = list(corner), max = list(corner + vec(size)) },
+			{ corner.Y - BOUND_REACH, corner.Y + size[2] + BOUND_REACH }
+		)
+		deps.overlays()
+	end
+
+	local function pressed(x: number, y: number): boolean
+		if not model.armed then
+			return false
+		end
+		local hit = hitAt(x, y)
+		if not hit then
+			return true
+		end
+		if model.mode == "Water" then
+			clicked = { point = hit.point, x = x, y = y }
+			return true
+		end
+		local point = vec(hit.point)
+		if model.mode == "Region" then
+			if model.pasting then
+				local region = model.region
+				if region then
+					local reply = host.region("paste", nil, nil, region.min, false)
+					deps.notice(if reply.ok then nil else Notice.failure(reply.error))
+				end
+				model.pasting = false
+				deps.refresh()
+				deps.overlays()
+				deps.redraw()
+				return true
+			end
+			drag = { start = point, low = point.Y - 4, high = point.Y + 6 }
+			regionFrom(point, point, point.Y - 4, point.Y + 6)
+			deps.overlays()
+			deps.redraw()
+			return true
+		end
+		if (held.alt or model.picking) and not effectiveTool().foliage then
+			model.picking = false
+			local ground = deps.view.terrainHit(x, y)
+			local sample = host.pick(if ground then ground.point else hit.point)
+			local picked = if sample.ok then sample.value else nil
+			if picked and picked.material then
+				local slot = materialSlot()
+				deps.setBrush(slot, picked.material)
+				local label = deps.labelOf(picked.material)
+				deps.notice(Notice.text(function()
+					return if slot == "from" then tr("terrain.messages.picked_source", { material = label })
+						else tr("terrain.messages.picked_material", { material = label })
+				end))
+			else
+				deps.notice(nil)
+			end
+			return true
+		end
+		local tool = effectiveTool()
+		local plane = { point = point, normal = Vector3.new(0, 1, 0) }
+		if tool.plane then
+			if model.brush.lockPlane and lockedPlane then
+				plane = lockedPlane
+			elseif model.brush.lockPlane then
+				lockedPlane = plane
+			end
+		end
+		if stroke then
+			finishStroke(stroke)
+			stroke = nil
+		end
+		if tool.foliage then
+			local foliage = model.foliageState
+			local began = foliageHost.beginStroke(if foliage then foliage.target else nil, tool.stroke)
+			if not began.ok then
+				deps.notice(Notice.failure(began.error))
+				return true
+			end
+		elseif not host.beginStroke(tool.stroke).ok then
+			return true
+		end
+		stroke = { phase = "Held", target = nil, tool = tool.id, last = point, at = clock, plane = plane, label = tool.stroke }
+		applyStamp(point, tool)
+		brushOverlay(hit)
+		return true
+	end
+
+	local function moved(x: number, y: number): boolean
+		coordinates = { x, y }
+		if not model.armed then
+			return false
+		end
+		local hit = hitAt(x, y)
+		if drag and hit then
+			local point = vec(hit.point)
+			drag.low = math.min(drag.low, point.Y - 4)
+			drag.high = math.max(drag.high, point.Y + 6)
+			regionFrom(drag.start, point, drag.low, drag.high)
+			deps.overlays()
+			deps.redraw()
+			return true
+		end
+		if model.mode == "Sculpt" then
+			brushOverlay(hit)
+		elseif model.mode == "Water" then
+			deps.water().hover(if hit then hit.point else nil)
+		elseif model.pasting and hit then
+			pasteGhost(vec(hit.point))
+		end
+		local current = stroke
+		if current and hit and current.phase == "Held" then
+			current.target = vec(hit.point)
+		end
+		return model.armed
+	end
+
+	local function released(): boolean
+		local click = clicked
+		if click then
+			clicked = nil
+			if model.armed and model.mode == "Water" then
+				deps.water().click(click.point, click.x, click.y)
+			end
+			return true
+		end
+		if drag then
+			drag = nil
+			deps.redraw()
+			return true
+		end
+		if stroke then
+			stroke.phase = "Released"
+			return true
+		end
+		return model.armed
+	end
+
+	local function tick(at: number)
+		clock = at
+		deps.water().tick(at)
+		local current = stroke
+		if current then
+			local started = os.clock()
+			local tool = Tools.tool(current.tool)
+			local spacing = if tool.foliage
+				then math.max(model.foliage.size * 0.25, 0.5)
+				else math.max(model.brush.size * 0.18, 0.14)
+			for _ = 1, 256 do
+				local target = current.target
+				if not target then
+					break
+				end
+				local offset = target - current.last
+				local distance = offset.Magnitude
+				if distance < spacing then
+					current.target = nil
+					break
+				end
+				applyStamp(current.last + offset * (spacing / distance), tool)
+				if os.clock() - started >= 0.003 then
+					break
+				end
+			end
+			if current.phase == "Released" and not current.target then
+				stroke = nil
+				finishStroke(current)
+				deps.refresh()
+				deps.redraw()
+			elseif current.phase == "Held" and not current.target and clock - current.at >= REPEAT then
+				applyStamp(current.last, tool)
+			end
+		end
+	end
+
+	local function hideBrush()
+		deps.water().cancel()
+		deps.view.terrainBrush(nil)
+		followOnMap(nil)
+	end
+
+	return table.freeze({
+		pressed = pressed, moved = moved, released = released, tick = tick,
+		materialSlot = materialSlot, hideBrush = hideBrush,
+		stop = function()
+			finishStroke(stroke)
+			stroke = nil
+			drag = nil
+			hideBrush()
+		end,
+		reset = function()
+			deps.water().cancel()
+			drag = nil
+			lockedPlane = nil
+		end,
+		unlockPlane = function() lockedPlane = nil end,
+		strokeActive = function() return stroke ~= nil end,
+		editing = function() return stroke ~= nil or drag ~= nil end,
+		refreshBrush = function()
+			if coordinates and model.armed then
+				brushOverlay(hitAt(coordinates[1], coordinates[2]))
+			end
+		end,
+	})
+end
+
+return table.freeze(Pointer)

@@ -1,0 +1,162 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+
+local Result = Runtime.Result
+
+type Scope = Runtime.Scope
+
+export type Failure<C> =
+	{ read kind: "Unavailable" }
+	| { read kind: "Rejected", read code: C, read message: string, read details: unknown }
+	| { read kind: "InvalidReply", read path: string, read message: string }
+
+export type Refusal = { read code: string, read message: string, read details: unknown }
+
+export opaque type Delivery = boolean
+
+export type Transport = {
+	read call: (method: string, payload: unknown) -> Runtime.Result<unknown, Refusal?>,
+	read subscribe: (kind: string, scope: Scope, handler: (event: unknown) -> Delivery) -> (),
+	read pump: () -> (),
+	read malformed: () -> number,
+}
+
+local Transport = {}
+
+local delivered: Delivery = true
+Transport.delivered = delivered
+
+function Transport.refusal<C, T>(refusal: Refusal?, codes: { [string]: C }): Runtime.Result<T, Failure<C>>
+	if refusal == nil then
+		return Result.err({ kind = "Unavailable" })
+	end
+	local code = codes[refusal.code] or codes.failed
+	return Result.err({
+		kind = "Rejected",
+		code = code,
+		message = refusal.message,
+		details = refusal.details,
+	})
+end
+
+function Transport.invalidReply<C>(problem: Runtime.DecodeError): Failure<C>
+	return { kind = "InvalidReply", path = problem.path, message = problem.message }
+end
+
+function Transport.message<C>(failure: Failure<C>): string
+	if failure.kind == "Rejected" then
+		return failure.message
+	elseif failure.kind == "InvalidReply" then
+		return `Invalid Studio response at {failure.path}: {failure.message}`
+	end
+	return "Studio host unavailable"
+end
+
+function Transport.expect<T, C>(answer: Runtime.Result<T, Failure<C>>)
+	if not answer.ok and answer.error.kind ~= "Unavailable" then
+		warn(`Studio host call failed: {Transport.message(answer.error)}`)
+	end
+end
+
+function Transport.malformed(problem: Runtime.DecodeError): Delivery
+	warn(`An event from Studio's host did not decode at {problem.path}: {problem.message}`)
+	return false
+end
+
+type Bridge = {
+	read call: (method: string, payload: unknown) -> (boolean, unknown),
+	read poll: () -> { unknown },
+}
+
+local function decodeRefusal(value: unknown): Refusal
+	if type(value) == "table" then
+		local code = value.code
+		local message = value.message
+		return {
+			code = if type(code) == "string" then code else "failed",
+			message = if type(message) == "string" then message else "Studio rejected the request",
+			details = value.details,
+		}
+	end
+	return { code = "failed", message = "Studio rejected the request", details = nil }
+end
+
+function Transport.over(bridge: Bridge?): Transport
+	local subscribers: { [string]: { { scope: Scope, handler: (unknown) -> Delivery } } } = {}
+	local reported: { [string]: true } = {}
+	local malformed = 0
+
+	local function call(method: string, payload: unknown): Runtime.Result<unknown, Refusal?>
+		if bridge == nil then
+			return Result.err(nil)
+		end
+		local ok, answer = bridge.call(method, payload)
+		if ok then
+			return Result.ok(answer)
+		end
+		return Result.err(decodeRefusal(answer))
+	end
+
+	local function subscribe(kind: string, scope: Scope, handler: (unknown) -> Delivery)
+		local list = subscribers[kind]
+		if not list then
+			list = {}
+			subscribers[kind] = list
+		end
+		local entry = { scope = scope, handler = handler }
+		table.insert(list, entry)
+		scope:add(function()
+			local index = table.find(list, entry)
+			if index then
+				table.remove(list, index)
+			end
+		end)
+	end
+
+	local function pump()
+		if bridge == nil then
+			return
+		end
+		for _, event in bridge.poll() do
+			local kind = if type(event) == "table" then event.kind else nil
+			local list = if type(kind) == "string" then subscribers[kind] else nil
+			if list and type(kind) == "string" then
+				for _, entry in table.clone(list) do
+					if not entry.scope.closed() and entry.handler(event) == false and not reported[kind] then
+						reported[kind] = true
+						malformed += 1
+					end
+				end
+			end
+		end
+	end
+
+	return table.freeze({
+		call = call,
+		subscribe = subscribe,
+		pump = pump,
+		malformed = function(): number
+			return malformed
+		end,
+	})
+end
+
+function Transport.available(): boolean
+	return StudioHost ~= nil
+end
+
+function Transport.sandbox(): StudioHostSandbox?
+	local bridge = StudioHost
+	return if bridge then bridge.sandbox else nil
+end
+
+function Transport.studio(): Transport
+	local bridge = StudioHost
+	if bridge then
+		return Transport.over({ call = bridge.call, poll = bridge.poll })
+	end
+	return Transport.over(nil)
+end
+
+return table.freeze(Transport)

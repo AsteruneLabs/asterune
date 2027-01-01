@@ -1,0 +1,274 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Document = require("@studio-internal/shell/Document")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local LightingHost = require("@studio-internal/host/generated/LightingHost")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local ComponentMenu = require("./PropertiesComponentMenu")
+local PropertiesActions = require("./PropertiesActions")
+local PropertiesState = require("./PropertiesState")
+local PropertyModel = require("./PropertyModel")
+local References = require("./PropertiesReferences")
+
+local PropertiesEdits = {}
+
+type Property = PropertyModel.Property
+type Group = PropertyModel.Group
+
+export type Shell = {
+	read selected: () -> { number },
+	read focusedComponents: () -> { DocumentView.ComponentRow },
+	read screen: Instance,
+	read rows: () -> { Group }?,
+	read documentRevision: () -> number,
+	read animgraph: { read openFrom: (number) -> () },
+	read dialogs: { read open: (string) -> () },
+	read edit: { read command: (Document.Command) -> DocumentHost.Outcome?, read insertClass: (string) -> () },
+	read layout: { read reveal: (string) -> (), read showing: (string) -> boolean },
+	read lighting: {
+		read bake: (string, { number }, LightingHost.BakeComponent) -> (),
+		read clear: (string, { number }, LightingHost.BakeComponent) -> (),
+	},
+	read menus: {
+		read openInsert: (Instance?) -> (),
+		read show: ({ MenuEntry.Entry }, Instance?, Vector2?) -> (),
+	},
+	read modelling: {
+		read pushMeshSelection: () -> (),
+		read refreshGeometry: () -> (),
+		read refreshMeshElements: () -> (),
+	},
+	read rig: { read setTab: (string) -> (), read show: () -> () },
+	read scripts: { read open: (number) -> () },
+	read selection: { read reveal: ({ number }) -> (), read set: ({ number }) -> () },
+}
+
+export type Edits = {
+	read setOnSelection: (string, unknown) -> (),
+	read change: (string, unknown) -> (),
+	read setSection: (string) -> (),
+	read refreshAttributes: () -> (),
+	read setAttribute: (string, unknown, boolean?) -> (),
+	read changeAttribute: (string, unknown) -> (),
+	read removeAttribute: (string) -> (),
+	read addAttribute: (string, unknown, boolean?) -> boolean,
+	read openAddAttribute: () -> (),
+	read setComponentEnabled: (string, boolean) -> (),
+	read applyFix: (string) -> (),
+	read makeIt: (PropertiesActions.MakeIt) -> (),
+	read addComponent: (Instance?) -> (),
+	read showAll: () -> (),
+	read componentCard: (name: string) -> ComponentMenu.Card?,
+	read openComponentMenu: (string) -> (),
+	read goToInstance: (number) -> (),
+	read suggest: (Property, Instance?) -> (),
+	read editSource: (number) -> (),
+	read rowAction: (PropertiesActions.RowAction) -> (),
+}
+
+function PropertiesEdits.create(shell: Shell, state: PropertiesState.State, registry: Commands.Registry): Edits
+	local read = state.reader.get
+	local rows = shell.rows
+	local edits = {}
+
+	function edits.setOnSelection(name: string, value: unknown)
+		shell.edit.command({ command = "setSelectionProperty", name = name, value = value })
+	end
+
+	function edits.change(name: string, value: unknown)
+		local count = #shell.selected()
+		if count == 0 then
+			return
+		end
+		if count == 1 then
+			shell.edit.command({
+				command = "setProperty",
+				id = shell.selected()[1],
+				name = name,
+				value = value,
+			})
+			return
+		end
+		edits.setOnSelection(name, value)
+	end
+
+	function edits.setSection(section: string)
+		shell.layout.reveal(section)
+		edits.refreshAttributes()
+		shell.modelling.refreshGeometry()
+		shell.modelling.refreshMeshElements()
+		shell.modelling.pushMeshSelection()
+	end
+
+	function edits.refreshAttributes()
+		if not shell.layout.showing("Properties") then
+			return
+		end
+		local revision = shell.documentRevision()
+		if state.attributesRevision() == revision then
+			return
+		end
+		local id = shell.selected()[1]
+		state.setAttributes(revision, if id then PropertyModel.attributes(Document.attributes(id)) else {})
+	end
+
+	function edits.setAttribute(name: string, value: unknown, colour: boolean?)
+		shell.edit.command({
+			command = "setAttribute",
+			ids = shell.selected(),
+			name = name,
+			value = value,
+			colour = colour,
+		})
+	end
+
+	function edits.changeAttribute(name: string, value: unknown)
+		for _, row in read().attributes do
+			if row.name == name then
+				if row.kind == "ref" and value == "" then
+					value = { clear = true }
+				end
+				edits.setAttribute(name, value, row.kind == "color")
+				return
+			end
+		end
+	end
+
+	function edits.removeAttribute(name: string)
+		shell.edit.command({ command = "removeAttribute", ids = shell.selected(), name = name })
+	end
+
+	function edits.addAttribute(name: string, value: unknown, colour: boolean?): boolean
+		local changed = shell.edit.command({
+			command = "addAttribute",
+			ids = shell.selected(),
+			name = name,
+			value = value,
+			colour = colour,
+		})
+		return changed ~= nil and changed.kind == "count" and changed.count > 0
+	end
+
+	function edits.openAddAttribute()
+		shell.dialogs.open("attribute")
+	end
+
+	function edits.setComponentEnabled(name: string, on: boolean)
+		for _, id in shell.selected() do
+			shell.edit.command({ command = "setComponentEnabled", id = id, name = name, on = on })
+		end
+	end
+
+	function edits.applyFix(key: string)
+		local id = shell.selected()[1]
+		if id then
+			shell.edit.command({ command = "applyFix", id = id, key = key })
+		end
+	end
+
+	function edits.makeIt(make: PropertiesActions.MakeIt)
+		if make.kind == "components" then
+			shell.edit.command({ command = "addComponent", names = make.names, ids = shell.selected() })
+		elseif make.kind == "class" then
+			shell.edit.insertClass(make.class)
+		elseif make.kind == "group" then
+			shell.edit.command({ command = "group" })
+		else
+			Runtime.absurd(make)
+		end
+	end
+
+	function edits.addComponent(anchor: Instance?)
+		shell.menus.openInsert(anchor)
+	end
+
+	function edits.showAll()
+		local owners: { number } = {}
+		for _, row in shell.focusedComponents() do
+			if not table.find(owners, row.id) then
+				owners[#owners + 1] = row.id
+			end
+		end
+		shell.selection.set(if #owners > 0 then owners else shell.selected())
+	end
+
+	function edits.componentCard(name: string): ComponentMenu.Card?
+		for _, candidate in rows() or {} do
+			local group = candidate.component
+			if group and group.name == name then
+				return {
+					name = name,
+					orphan = group.orphan == true,
+					definition = group.definition,
+					builtin = group.builtin == true,
+					docs = if type(group.docs) == "string" then group.docs else nil,
+				}
+			end
+		end
+		return nil
+	end
+
+	function edits.openComponentMenu(name: string)
+		local card = edits.componentCard(name)
+		shell.menus.show(
+			ComponentMenu.entries(registry, name, card ~= nil and card.builtin),
+			shell.screen:FindFirstChild(`ComponentMenu_{name}`, true)
+		)
+	end
+
+	function edits.goToInstance(id: number)
+		shell.selection.reveal({ id })
+	end
+
+	function edits.suggest(entry: Property, anchor: Instance?)
+		local entries: { MenuEntry.Entry } = {}
+		for _, name in entry.suggestions or {} do
+			entries[#entries + 1] = MenuEntry.command(registry, "properties.suggest", { name = entry.name, value = name }, {
+				key = `suggest:{name}`, label = name, icon = false, checked = name == entry.value,
+			})
+		end
+		shell.menus.show(entries, anchor)
+	end
+
+	function edits.editSource(id: number)
+		shell.scripts.open(id)
+	end
+
+	function edits.rowAction(action: PropertiesActions.RowAction)
+		local id = shell.selected()[1]
+		if not id then
+			return
+		end
+		if action == "openSource" then
+			shell.scripts.open(id)
+		elseif action == "openGraph" then
+			shell.animgraph.openFrom(id)
+		elseif action == "openRig" then
+			shell.rig.show()
+			shell.rig.setTab("retarget")
+		elseif action == "bakeLighting" then
+			shell.lighting.bake("ids", { id }, "LightProbeVolume")
+		elseif action == "clearBake" then
+			shell.lighting.clear("ids", { id }, "LightProbeVolume")
+		elseif action == "bakeReflections" then
+			shell.lighting.bake("ids", { id }, "ReflectionProbe")
+		elseif action == "clearReflections" then
+			shell.lighting.clear("ids", { id }, "ReflectionProbe")
+		elseif action == "extractShader" then
+			local answer = shell.edit.command({ command = "extractShader", id = id })
+			local made = References.createdId(answer)
+			if made then
+				shell.scripts.open(made)
+			end
+		else
+			Runtime.absurd(action)
+		end
+	end
+
+	return table.freeze(edits)
+end
+
+return table.freeze(PropertiesEdits)

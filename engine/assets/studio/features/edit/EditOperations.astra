@@ -1,0 +1,50 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local EditError = require("./EditError")
+local tr = require("@studio-internal/i18n/I18n").tr
+
+local EditOperations = {}
+local Result = Runtime.Result
+
+export type Answer<T> = Runtime.Result<T, EditError.Error>
+export type Action = { read label: string, read run: () -> () }
+export type Toast = (text: string, tone: "warning" | "info" | "error", action: Action?) -> ()
+export type Service = {
+	read command: (DocumentHost.Command) -> Answer<DocumentHost.Outcome>,
+	read report: <T>(Answer<T>) -> (),
+}
+
+function EditOperations.create(document: DocumentHost.Client, toast: Toast): Service
+	local function command(edit: DocumentHost.Command): Answer<DocumentHost.Outcome>
+		local answer = try document.command(edit) |> Result.mapError(EditError.host)
+		if answer.kind == "needsComponents" then
+			return Result.err({ kind = "NeedsComponents", message = answer.message, retry = answer.retry })
+		elseif answer.kind == "conflict" then
+			return Result.err({ kind = "ClipboardConflict", message = answer.message, retry = answer.retry })
+		end
+		return Result.ok(answer)
+	end
+
+	local function report<T>(answer: Answer<T>)
+		if answer.ok then return end
+		local failure = answer.error
+		local message = EditError.message(failure)
+		if failure.kind == "NeedsComponents" or failure.kind == "ClipboardConflict" then
+			local retry = failure.retry
+			toast(message, "warning", {
+				label = if failure.kind == "NeedsComponents" then tr("shell.actions.remove_both") else tr("shell.actions.overwrite"),
+				run = function()
+					report(command(retry))
+				end,
+			})
+		else
+			toast(message, "error", nil)
+		end
+	end
+
+	return table.freeze({ command = command, report = report })
+end
+
+return table.freeze(EditOperations)

@@ -1,0 +1,151 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioShortcuts = require("@studio-internal/catalogs/StudioShortcuts")
+local DockModel = require("./DockModel")
+local DocModel = require("@studio-internal/shell/DocModel")
+local LayoutSession = require("./LayoutSession")
+local LayoutGestures = require("./LayoutGestures")
+
+local LayoutCommands = {}
+local Result = Runtime.Result
+local mark = I18n.mark
+local stale = mark("shell.reasons.not_this_target")
+
+local function text(target: unknown): Runtime.Result<string, Runtime.Unit>
+	if type(target) == "string" then
+		return Result.ok(target)
+	end
+	return Result.err(Result.unit)
+end
+
+function LayoutCommands.register(
+	registry: Commands.Registry,
+	scope: Runtime.Scope,
+	session: LayoutSession.Service,
+	gestures: LayoutGestures.Service,
+	askToSave: () -> ()
+)
+	local function targeted(
+		id: string, title: string, icon: string, run: (string) -> (), allows: ((string) -> boolean)?
+	)
+		registry.register(scope, {
+			id = id,
+			title = title,
+			icon = icon,
+			available = function(ctx: Commands.Context<string>): Commands.Availability
+				return if allows and not allows(ctx.target) then Commands.blocked(stale) else Commands.ready
+			end,
+			run = function(ctx: Commands.Context<string>)
+				run(ctx.target)
+			end,
+		}, text)
+	end
+
+	local function action(id: string, title: string, icon: string, run: () -> (), shortcut: string?)
+		registry.register(scope, {
+			id = id, title = title, icon = icon, shortcut = shortcut,
+			available = function(): Commands.Availability return Commands.ready end,
+			run = run,
+		}, Commands.nothing)
+	end
+
+	local function registered(panel: string): boolean
+		return DockModel.panel(panel) ~= nil and session.available(panel)
+	end
+
+	local function stackExists(id: string): boolean
+		return session.measured().stacks[id] ~= nil
+	end
+
+	local function floating(id: string): boolean
+		return DockModel.isFloating(session.state.get().dock, id)
+	end
+
+	local function presetExists(id: string): boolean
+		for _, preset in DockModel.PRESETS do
+			if preset.id == id then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function saved(name: string): boolean
+		return table.find(session.savedNames(), name) ~= nil
+	end
+
+	targeted("layout.reveal", mark("common.actions.show_label"), "layout", session.reveal, registered)
+	targeted("layout.activate", mark("shell.labels.bring_forward"), "layout", session.activate, session.isOpen)
+	targeted("layout.showConsole", mark("common.labels.output"), "panel-bottom", session.showConsole, function(section: string)
+		return section == "Output" or section == "Problems" or section == "Find" or section == "Assets"
+	end)
+	targeted("layout.togglePanel", mark("shell.labels.window_panels"), "layout", session.toggle, registered)
+	targeted("layout.closePanel", mark("common.actions.close"), "close", session.close, session.isOpen)
+	targeted("layout.pinPanel", mark("shell.actions.keep_panel"), "pin", session.pin, session.came)
+	targeted("layout.closeStack", mark("shell.actions.close_group"), "close", session.closeStack, stackExists)
+	targeted("layout.floatPanel", mark("common.labels.float"), "open-external", session.float, session.isOpen)
+	targeted("layout.dockWindow", mark("shell.labels.dock"), "pin", session.dockWindow, floating)
+	targeted("layout.preset", mark("common.labels.layout"), "layout", session.preset, presetExists)
+	targeted("layout.applySaved", mark("common.labels.layout"), "pin", session.applySaved, saved)
+	targeted("layout.deleteSaved", mark("shell.actions.delete_saved_layout"), "trash", session.deleteSaved, saved)
+	targeted("layout.saveAs", mark("shell.actions.save_layout"), "save", session.saveAs, nil)
+
+	local function floatingDocument(id: string): boolean
+		local group = session.documents().groups[id]
+		return group ~= nil and group.floating
+	end
+
+	targeted("layout.dockDocumentWindow", mark("shell.labels.dock"), "pin", gestures.dockDocWindow, floatingDocument)
+	targeted("layout.floatDocument", mark("common.labels.float"), "open-external", gestures.floatDoc,
+		function(tab: string): boolean
+			if tab == DocModel.WORLD then
+				return false
+			end
+			for _, group in session.documents().groups do
+				if table.find(group.tabs, tab) then
+					return true
+				end
+			end
+			return false
+		end
+	)
+
+	local edges: { { read side: DockModel.Side, read title: string } } = {
+		{ side = "left", title = mark("shell.labels.left_edge") },
+		{ side = "right", title = mark("shell.labels.right_edge") },
+		{ side = "top", title = mark("shell.labels.top_edge") },
+		{ side = "bottom", title = mark("shell.labels.bottom_edge") },
+	}
+	for _, edge in edges do
+		local side = edge.side
+		targeted(`layout.move.{side}`, edge.title, "arrow-move", function(panel: string)
+			session.moveToEdge(panel, side)
+		end, session.isOpen)
+		targeted(`layout.splitDocument.{side}`, edge.title, "layout", function(tab: string)
+			gestures.splitDoc(tab, side)
+		end, function(tab: string): boolean
+			for _, group in session.documents().groups do
+				if table.find(group.tabs, tab) then
+					return not group.floating and #group.tabs > 1
+				end
+			end
+			return false
+		end)
+	end
+
+	local focus = StudioShortcuts.find("focusMode")
+	assert(focus, "the focus command has a shortcut definition")
+	action("focusMode", focus.label, "class/eyeglasses", session.toggleFocus, focus.default)
+	action("layout.reset", mark("common.actions.reset_layout"), "reset", session.reset)
+	action("layout.showScenes", mark("shell.actions.show_places"), "class/map-trifold", session.showScenes)
+	action("layout.showAssets", mark("shell.labels.shared_assets"), "assets", session.showAssets)
+	action("layout.toggleExplorer", mark("shell.labels.explorer"), "tree", function() session.toggle("Explorer") end)
+	action("layout.toggleProperties", mark("shell.labels.inspector"), "sliders", function() session.toggle("Properties") end)
+	action("layout.toggleOutput", mark("common.labels.output"), "terminal", function() session.toggle("Output") end)
+	action("layout.askToSave", mark("shell.actions.save_layout"), "save", askToSave)
+end
+
+return table.freeze(LayoutCommands)

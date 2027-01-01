@@ -1,0 +1,142 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+local ExportCommands = require("./ExportCommands")
+local ExportError = require("./ExportError")
+local ExportDialog = require("./ExportDialog")
+local ExportState = require("./ExportState")
+local ExportWorkflow = require("./ExportWorkflow")
+local Model = require("./ExportDialogModel")
+
+local Export = {}
+
+export type Requires = {
+	read host: ExportHost.Client,
+	read desktop: DesktopHost.Client,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read layer: string,
+	read size: () -> Vector2,
+	read notify: (Notice.Notice) -> (),
+	read onTaskEnded: (Runtime.Scope, (ExportHost.TaskId, string?) -> ()) -> (),
+	read cancel: (ExportHost.TaskId) -> Runtime.Result<unknown, Transport.Failure<string>>,
+	read show: () -> (),
+	read dismiss: () -> (),
+	read appSettings: () -> (),
+}
+
+export type Service = {
+	read state: ExportState.Reader,
+	read close: () -> (),
+	read poll: () -> (),
+	read render: () -> Astrux.Element?,
+}
+
+Export.layer = Runtime.Layer.make("export", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = ExportState.create(deps.region)
+
+	local function notify(text: string)
+		deps.notify(Notice.make(text, "error"))
+	end
+
+	local workflow = ExportWorkflow.create({
+		host = deps.host,
+		state = state,
+		report = function(problem) notify(ExportError.message(problem)) end,
+		reveal = function(path)
+			local answer = deps.host.reveal(path)
+			if not answer.ok then notify(Transport.message(answer.error)) end
+		end,
+		onTaskEnded = deps.onTaskEnded,
+	}, scope)
+
+	ExportCommands.register(deps.commands, scope, {
+		state = state.reader,
+		workflow = workflow,
+		host = deps.host,
+		copy = deps.desktop.setClipboardText,
+		notify = notify,
+		cancel = deps.cancel,
+		show = deps.show,
+		dismiss = deps.dismiss,
+		appSettings = deps.appSettings,
+	})
+
+	local function run(id: string, target: unknown?)
+		deps.commands.run(`export.{id}`, "view", target)
+	end
+
+	local function button(id: string): () -> ()
+		return function() run(id) end
+	end
+
+	local function target<T>(id: string): (T) -> ()
+		return function(value: T) run(id, value) end
+	end
+
+	local function render(): Astrux.Element?
+		local current = state.reader.get()
+		if current.kind == "Closed" then return nil end
+		local draft = current.draft
+		local check = if current.kind == "Editing" then current.check else nil
+		local problem = if current.kind == "Editing" then current.buildError else nil
+		if not problem and check and check.kind == "Failed" then
+			problem = check.error
+		end
+		local area = deps.size()
+		return ExportDialog.ExportDialog({
+			state = draft.saved,
+			chosen = draft.chosen,
+			page = draft.page,
+			name = draft.name,
+			directory = draft.directory,
+			openFolder = draft.openFolder,
+			busy = if current.kind == "Preparing" or current.kind == "Running" then current.progress else nil,
+			outcome = if current.kind == "Finished" then current.outcome else nil,
+			report = if current.kind == "Editing" or current.kind == "Finished" then current.report else nil,
+			checking = check ~= nil and (check.kind == "Scheduled" or check.kind == "Running"),
+			preflight = if check and check.kind == "Checked" then check.preflight else nil,
+			error = if problem then ExportError.message(problem) else nil,
+			layer = deps.layer,
+			width = math.clamp(area.X - 96, 760, 1040),
+			height = math.clamp(area.Y - 64, 520, 760),
+			onPage = target("page"),
+			onChoose = function(key: string, selected: boolean) run("choose", { key = key, selected = selected }) end,
+			onBuild = target("build"),
+			onOptions = function(change: Model.OptionChange) run("options", change) end,
+			onResetOptions = button("reset"),
+			onCheck = button("check"),
+			onFolder = target("folder"),
+			onName = target("name"),
+			onOpenFolder = target("openFolder"),
+			onChooseFolder = button("chooseFolder"),
+			onCopyCli = button("copyCli"),
+			onWriteProfiles = button("writeProfiles"),
+			onReveal = target("reveal"),
+			onPlay = target("play"),
+			onReport = target("report"),
+			onCloseReport = button("closeReport"),
+			onClearOutcome = button("again"),
+			onAppSettings = button("appSettings"),
+			onExport = button("start"),
+			onCancelExport = button("cancel"),
+			onDismiss = button("dismiss"),
+		})
+	end
+
+	return { service = table.freeze({
+		state = state.reader,
+		close = workflow.close,
+		poll = workflow.tick,
+		render = render,
+	}) }
+end)
+
+return table.freeze(Export)

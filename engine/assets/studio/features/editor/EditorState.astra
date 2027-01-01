@@ -1,0 +1,118 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Language = require("@studio-internal/shell/Language")
+local EditorSessions = require("./EditorSessions")
+
+local EditorState = {}
+type Session = EditorSessions.Session
+
+export type Snapshot = { read open: { [string]: Session } }
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, (Snapshot) -> ()) -> (),
+}
+
+export type OpenTabs = {
+	read reader: Reader,
+	read find: (string) -> Session?,
+	read insert: (Session) -> (),
+	read close: (string) -> (),
+}
+
+type Position = {
+	read id: number,
+	read scrollX: number,
+	read scrollY: number,
+	read folded: { [number]: number },
+}
+
+local HISTORY_LIMIT = 20
+
+function EditorState.create(
+	scope: Runtime.Scope,
+	region: Invalidate.Region,
+	closeSource: (number) -> Runtime.Result<Runtime.Unit, Language.Failure>,
+	onCloseFailure: (Language.Failure) -> ()
+): OpenTabs
+	local snapshot: Snapshot = table.freeze({ open = table.freeze({}) })
+	local positions: { [string]: Position } = {}
+	local recent: { string } = {}
+	local function release(session: Session)
+		session.lifetime = "closed"
+		if EditorSessions.hasLanguage(session) then
+			local result = closeSource(session.id)
+			if not result.ok then
+				onCloseFailure(result.error)
+			end
+		end
+	end
+	scope:add(function()
+		for _, session in snapshot.open do
+			release(session)
+		end
+		snapshot = table.freeze({ open = table.freeze({}) })
+	end)
+	local reader: Reader = table.freeze({
+		get = function(): Snapshot
+			return snapshot
+		end,
+		subscribe = function(when: Runtime.Scope, listener: (Snapshot) -> ())
+			region.subscribe(when, function()
+				listener(snapshot)
+			end)
+		end,
+	})
+	return table.freeze({
+		reader = reader,
+		find = function(tab: string): Session?
+			return snapshot.open[tab]
+		end,
+		insert = function(session: Session)
+			local tab = session.tab
+			local position = positions[tab]
+			if position and position.id == session.id then
+				session.viewport.scrollX = position.scrollX
+				session.viewport.scrollY = position.scrollY
+				session.viewport.folded = table.clone(position.folded)
+			end
+			positions[tab] = nil
+			local index = table.find(recent, tab)
+			if index then
+				table.remove(recent, index)
+			end
+			local updated = table.clone(snapshot.open)
+			updated[tab] = session
+			snapshot = table.freeze({ open = table.freeze(updated) })
+			region.mark()
+		end,
+		close = function(tab: string)
+			local session = snapshot.open[tab]
+			if not session then
+				return
+			end
+			local viewport = session.viewport
+			positions[tab] = table.freeze({
+				id = session.id,
+				scrollX = viewport.scrollX,
+				scrollY = viewport.scrollY,
+				folded = table.freeze(table.clone(viewport.folded)),
+			})
+			table.insert(recent, tab)
+			if #recent > HISTORY_LIMIT then
+				local oldest = table.remove(recent, 1)
+				if oldest then
+					positions[oldest] = nil
+				end
+			end
+			local updated = table.clone(snapshot.open)
+			updated[tab] = nil
+			snapshot = table.freeze({ open = table.freeze(updated) })
+			region.mark()
+			release(session)
+		end,
+	})
+end
+
+return table.freeze(EditorState)

@@ -1,0 +1,151 @@
+--!strict
+
+local Sandbox = require("./PluginSandbox")
+local PluginSignal = require("./PluginSignal")
+
+export type JobStatus = "running" | "done" | "cancelled" | "failed" | "stopped"
+export type JobRecord = {
+	read runtime: Sandbox.Runtime,
+	read title: string,
+	detail: string,
+	progress: number?,
+	read cancellable: boolean,
+	cancelled: boolean,
+	status: JobStatus,
+	sliceStart: number,
+	failure: string?,
+	cancel: ((unknown) -> ())?,
+}
+
+export type Studio = {
+	read jobStarted: (JobRecord) -> (),
+	read jobChanged: (JobRecord) -> (),
+	read jobEnded: (JobRecord) -> (),
+	read jobCount: () -> number,
+}
+
+local Work = {}
+local CANCELLED = table.freeze({ cancelled = true })
+local SLICE = 0.004
+
+local function fail(message: string): never
+	error(message, 3)
+end
+
+function Work.create(
+	runtime: Sandbox.Runtime,
+	studio: Studio,
+	signal: () -> (PluginSignal.Signal, (...unknown) -> ())
+)
+	return function(_: unknown, spec: unknown, work: unknown)
+		local options: unknown = if type(spec) == "string" then { title = spec } else spec
+		if type(options) ~= "table" then
+			return fail("plugin:job takes a title or an options table")
+		end
+		local title, detail = rawget(options, "title"), rawget(options, "detail")
+		if type(title) ~= "string" then
+			return fail("plugin:job needs a title (string)")
+		end
+		if detail ~= nil and type(detail) ~= "string" then
+			return fail("plugin:job: detail must be a string")
+		end
+		if type(work) ~= "function" then
+			return fail("plugin:job takes its options and a function: plugin:job({ title = \"Importing\" }, function(job) … end)")
+		end
+		local initialProgress: number? = nil
+		local record: JobRecord = {
+			title = title,
+			detail = if type(detail) == "string" then detail else "",
+			progress = initialProgress,
+			cancellable = rawget(options, "cancellable") ~= false,
+			cancelled = false,
+			status = "running",
+			runtime = runtime,
+			sliceStart = os.clock(),
+		}
+		local done, fireDone = signal()
+		local results: { [number]: unknown, read n: number }? = nil
+		local failure: string? = nil
+
+		local job = {}
+		function job.progress(_: unknown, fraction: number?, detail: string?)
+			if fraction ~= nil and type(fraction) ~= "number" then
+				return fail("job:progress takes a fraction from 0 to 1 (or nil while unknown) and a detail")
+			end
+			record.progress = if fraction then math.clamp(fraction, 0, 1) else nil
+			if detail ~= nil then
+				record.detail = tostring(detail)
+			end
+			studio.jobChanged(record)
+		end
+		function job.yield(_: unknown)
+			if record.cancelled then
+				error(CANCELLED, 0)
+			end
+			if os.clock() - record.sliceStart >= SLICE / math.max(studio.jobCount(), 1) then
+				task.wait()
+				record.sliceStart = os.clock()
+				if record.cancelled then
+					error(CANCELLED, 0)
+				end
+			end
+		end
+		function job.isCancelled(_: unknown): boolean
+			return record.cancelled
+		end
+		table.freeze(job)
+
+		local handle = { done = done, title = title }
+		function handle.cancel(_: unknown)
+			if record.status == "running" then
+				record.cancelled = true
+			end
+		end
+		function handle.status(_: unknown): JobStatus
+			return record.status
+		end
+		function handle.await(_: unknown): ...unknown
+			while record.status == "running" do
+				task.wait()
+			end
+			if record.status == "done" then
+				local finished = assert(results, "a finished plugin job has a result pack")
+				return table.unpack(finished, 1, finished.n)
+			end
+			error(if record.status == "cancelled" then "the job was cancelled" else failure, 2)
+		end
+		table.freeze(handle)
+
+		local function finish(status: JobStatus, ...: unknown)
+			record.status = status
+			studio.jobEnded(record)
+			fireDone(status, ...)
+		end
+		record.cancel = handle.cancel
+		studio.jobStarted(record)
+		Sandbox.call(runtime, function()
+			task.wait()
+			record.sliceStart = os.clock()
+			local packed = table.pack(pcall(work, job))
+			if runtime.disposed then
+				return
+			end
+			if packed[1] then
+				results = table.pack(table.unpack(packed, 2, packed.n))
+				finish("done", table.unpack(packed, 2, packed.n))
+			elseif packed[2] == CANCELLED or record.cancelled then
+				finish("cancelled")
+			else
+				local message = tostring(packed[2])
+				failure = message
+				record.failure = message
+				runtime.report(message)
+				finish("failed", message)
+			end
+		end)
+		return handle
+	end
+
+end
+
+return table.freeze(Work)

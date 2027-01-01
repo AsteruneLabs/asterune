@@ -1,0 +1,414 @@
+--!strict
+
+-- Generated from crates/studio/src/updates_contract.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Checks for Studio updates, downloads releases and manages restarts and rollbacks.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed", failed = "failed" })
+
+-- This build and where its updates are.
+export type Status = {
+	-- "26.1.3", "26.2 Beta 3", "Nightly · 6 Dec".
+	read label: string,
+	-- The full version, `26.2.0-nightly.20261206+a1b2c3d`.
+	read version: string,
+	-- `stable`, `beta`, `nightly` or `dev`.
+	read channel: string,
+	read commit: string,
+	-- The projects it makes: `26.1`.
+	read sdk: string,
+	-- `off`, `notify` or `auto`.
+	read mode: string,
+	-- Update policy source. The environment uses `ASTERUNE_UPDATES` and the machine uses the
+	-- organization policy file.
+	read decidedBy: string,
+	-- Why this build cannot update itself at all, when it cannot (a build
+	-- made locally).
+	read unavailable: string?,
+	-- `directory`, `mac-app`, `appimage`, `unmanaged`, or a package
+	-- manager's id.
+	read install: string,
+	-- The package manager that updates this install ("Flatpak").
+	read manager: string?,
+	read phase: UpdatePhase,
+	-- Seconds since 1970 of the last check that got an answer.
+	read checkedAt: number?,
+	read error: string?,
+	-- The earlier build kept to go back to.
+	read rollback: string?,
+	-- A check or download is under way.
+	read busy: boolean,
+	-- The other channels, to install side by side.
+	read channels: { OtherChannel },
+}
+
+export type UpdatePhase =
+	{ read kind: "idle" }
+	| { read kind: "checking" }
+	| { read kind: "upToDate" }
+	| { read kind: "available", read version: string, read label: string, read notes: string, read notesUrl: string?, read inPlace: boolean }
+	| { read kind: "downloading", read version: string, read fraction: number }
+	| { read kind: "ready", read version: string, read rollback: boolean }
+	| { read kind: "yanked", read reason: string, read offer: string?, read inPlace: boolean }
+
+export type OtherChannel = {
+	read channel: string,
+	read name: string,
+	-- Download page URL.
+	read url: string,
+}
+
+-- One-time startup notification.
+export type WhatsNew = {
+	-- Updated from this build to this one, as people read them
+	-- ("26.1.3", "26.2 Beta 3").
+	read from: string?,
+	read to: string,
+	-- The notes of the build now running (markdown).
+	read notes: string?,
+	read notesUrl: string?,
+	-- A build that did not start properly was replaced by this one.
+	read rolledBackFrom: string?,
+}
+
+export type Client = {
+	-- This build and where its updates are.
+	read status: () -> Runtime.Result<Status, Failure>,
+	-- Checks now: the answer shows in status.
+	read check: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Downloads and checks the update on offer: a task in a project window. Its progress shows in status.
+	read download: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Restarts into the downloaded update once this window has closed (the caller closes it).
+	read restart: (wanted: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Gets the earlier build ready: the next restart goes back to it.
+	read rollBack: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Returns a one-time notification after an update or rollback.
+	read whatsNew: () -> Runtime.Result<WhatsNew?, Failure>,
+	-- "What's new" was shown.
+	read seenWhatsNew: () -> Runtime.Result<Runtime.Unit, Failure>,
+}
+
+local UpdatesHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeStatus: (value: unknown) -> Decoded<Status>
+local decodeUpdatePhase: (value: unknown) -> Decoded<UpdatePhase>
+local decodeOtherChannel: (value: unknown) -> Decoded<OtherChannel>
+local decodeWhatsNew: (value: unknown) -> Decoded<WhatsNew>
+
+decodeStatus = function(value: unknown): Decoded<Status>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_version = value.version
+	if type(f_version) ~= "string" then
+		return invalid(".version", "expected a string")
+	end
+	local f_channel = value.channel
+	if type(f_channel) ~= "string" then
+		return invalid(".channel", "expected a string")
+	end
+	local f_commit = value.commit
+	if type(f_commit) ~= "string" then
+		return invalid(".commit", "expected a string")
+	end
+	local f_sdk = value.sdk
+	if type(f_sdk) ~= "string" then
+		return invalid(".sdk", "expected a string")
+	end
+	local f_mode = value.mode
+	if type(f_mode) ~= "string" then
+		return invalid(".mode", "expected a string")
+	end
+	local f_decidedBy = value.decidedBy
+	if type(f_decidedBy) ~= "string" then
+		return invalid(".decidedBy", "expected a string")
+	end
+	local f_unavailable = value.unavailable
+	if f_unavailable ~= nil and type(f_unavailable) ~= "string" then
+		return invalid(".unavailable", "expected a string")
+	end
+	local f_install = value.install
+	if type(f_install) ~= "string" then
+		return invalid(".install", "expected a string")
+	end
+	local f_manager = value.manager
+	if f_manager ~= nil and type(f_manager) ~= "string" then
+		return invalid(".manager", "expected a string")
+	end
+	local f_phase = try within(decodeUpdatePhase(value.phase), ".phase")
+	local f_checkedAt = value.checkedAt
+	if f_checkedAt ~= nil and type(f_checkedAt) ~= "number" then
+		return invalid(".checkedAt", "expected a number")
+	end
+	local f_error = value.error
+	if f_error ~= nil and type(f_error) ~= "string" then
+		return invalid(".error", "expected a string")
+	end
+	local f_rollback = value.rollback
+	if f_rollback ~= nil and type(f_rollback) ~= "string" then
+		return invalid(".rollback", "expected a string")
+	end
+	local f_busy = value.busy
+	if type(f_busy) ~= "boolean" then
+		return invalid(".busy", "expected a boolean")
+	end
+	local f_channels = try within(list(value.channels, decodeOtherChannel), ".channels")
+	return Result.ok(table.freeze({ label = f_label, version = f_version, channel = f_channel, commit = f_commit, sdk = f_sdk, mode = f_mode, decidedBy = f_decidedBy, unavailable = f_unavailable, install = f_install, manager = f_manager, phase = f_phase, checkedAt = f_checkedAt, error = f_error, rollback = f_rollback, busy = f_busy, channels = f_channels }))
+end
+
+decodeUpdatePhase = function(value: unknown): Decoded<UpdatePhase>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "idle" then
+		return Result.ok(table.freeze({ kind = "idle" }))
+	elseif value.kind == "checking" then
+		return Result.ok(table.freeze({ kind = "checking" }))
+	elseif value.kind == "upToDate" then
+		return Result.ok(table.freeze({ kind = "upToDate" }))
+	elseif value.kind == "available" then
+		local f_version = value.version
+		if type(f_version) ~= "string" then
+			return invalid(".version", "expected a string")
+		end
+		local f_label = value.label
+		if type(f_label) ~= "string" then
+			return invalid(".label", "expected a string")
+		end
+		local f_notes = value.notes
+		if type(f_notes) ~= "string" then
+			return invalid(".notes", "expected a string")
+		end
+		local f_notesUrl = value.notesUrl
+		if f_notesUrl ~= nil and type(f_notesUrl) ~= "string" then
+			return invalid(".notesUrl", "expected a string")
+		end
+		local f_inPlace = value.inPlace
+		if type(f_inPlace) ~= "boolean" then
+			return invalid(".inPlace", "expected a boolean")
+		end
+		return Result.ok(table.freeze({ kind = "available", version = f_version, label = f_label, notes = f_notes, notesUrl = f_notesUrl, inPlace = f_inPlace }))
+	elseif value.kind == "downloading" then
+		local f_version = value.version
+		if type(f_version) ~= "string" then
+			return invalid(".version", "expected a string")
+		end
+		local f_fraction = value.fraction
+		if type(f_fraction) ~= "number" then
+			return invalid(".fraction", "expected a number")
+		end
+		return Result.ok(table.freeze({ kind = "downloading", version = f_version, fraction = f_fraction }))
+	elseif value.kind == "ready" then
+		local f_version = value.version
+		if type(f_version) ~= "string" then
+			return invalid(".version", "expected a string")
+		end
+		local f_rollback = value.rollback
+		if type(f_rollback) ~= "boolean" then
+			return invalid(".rollback", "expected a boolean")
+		end
+		return Result.ok(table.freeze({ kind = "ready", version = f_version, rollback = f_rollback }))
+	elseif value.kind == "yanked" then
+		local f_reason = value.reason
+		if type(f_reason) ~= "string" then
+			return invalid(".reason", "expected a string")
+		end
+		local f_offer = value.offer
+		if f_offer ~= nil and type(f_offer) ~= "string" then
+			return invalid(".offer", "expected a string")
+		end
+		local f_inPlace = value.inPlace
+		if type(f_inPlace) ~= "boolean" then
+			return invalid(".inPlace", "expected a boolean")
+		end
+		return Result.ok(table.freeze({ kind = "yanked", reason = f_reason, offer = f_offer, inPlace = f_inPlace }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodeOtherChannel = function(value: unknown): Decoded<OtherChannel>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_channel = value.channel
+	if type(f_channel) ~= "string" then
+		return invalid(".channel", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_url = value.url
+	if type(f_url) ~= "string" then
+		return invalid(".url", "expected a string")
+	end
+	return Result.ok(table.freeze({ channel = f_channel, name = f_name, url = f_url }))
+end
+
+decodeWhatsNew = function(value: unknown): Decoded<WhatsNew>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if f_from ~= nil and type(f_from) ~= "string" then
+		return invalid(".from", "expected a string")
+	end
+	local f_to = value.to
+	if type(f_to) ~= "string" then
+		return invalid(".to", "expected a string")
+	end
+	local f_notes = value.notes
+	if f_notes ~= nil and type(f_notes) ~= "string" then
+		return invalid(".notes", "expected a string")
+	end
+	local f_notesUrl = value.notesUrl
+	if f_notesUrl ~= nil and type(f_notesUrl) ~= "string" then
+		return invalid(".notesUrl", "expected a string")
+	end
+	local f_rolledBackFrom = value.rolledBackFrom
+	if f_rolledBackFrom ~= nil and type(f_rolledBackFrom) ~= "string" then
+		return invalid(".rolledBackFrom", "expected a string")
+	end
+	return Result.ok(table.freeze({ from = f_from, to = f_to, notes = f_notes, notesUrl = f_notesUrl, rolledBackFrom = f_rolledBackFrom }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+UpdatesHost.schema = table.freeze({
+	Status = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Status>
+		return within(decodeStatus(value), at)
+	end),
+	UpdatePhase = Runtime.Schema.make(function(value: unknown, at: string): Decoded<UpdatePhase>
+		return within(decodeUpdatePhase(value), at)
+	end),
+	OtherChannel = Runtime.Schema.make(function(value: unknown, at: string): Decoded<OtherChannel>
+		return within(decodeOtherChannel(value), at)
+	end),
+	WhatsNew = Runtime.Schema.make(function(value: unknown, at: string): Decoded<WhatsNew>
+		return within(decodeWhatsNew(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function UpdatesHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		status = function(): Runtime.Result<Status, Failure>
+			local answer = transport.call("updates.status", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Status> = within(decodeStatus(answer.value), "updates.status")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		check = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("updates.check", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "updates.check")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		download = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("updates.download", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "updates.download")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		restart = function(wanted: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("updates.restart", { wanted = wanted })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "updates.restart")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		rollBack = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("updates.rollBack", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "updates.rollBack")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		whatsNew = function(): Runtime.Result<WhatsNew?, Failure>
+			local answer = transport.call("updates.whatsNew", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<WhatsNew?> = within(optional(answer.value, decodeWhatsNew), "updates.whatsNew")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		seenWhatsNew = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("updates.seenWhatsNew", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "updates.seenWhatsNew")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(UpdatesHost)

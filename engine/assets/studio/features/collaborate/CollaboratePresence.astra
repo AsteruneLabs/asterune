@@ -1,0 +1,1069 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local PreferenceStore = require("@studio-internal/features/preferences/PreferenceStore")
+local CollaboratePresenceHost = require("@studio-internal/host/generated/CollaboratePresenceHost")
+local PeopleOverlay = require("@studio-internal/features/viewport/PeopleOverlay")
+local Collaborate = require("./Collaborate")
+
+local Layer = Runtime.Layer
+local mark, tr = I18n.mark, I18n.tr
+
+local CollaboratePresence = {}
+
+export type Person = CollaboratePresenceHost.Person
+export type Privacy = { hideCamera: boolean, hidePointer: boolean }
+
+export type OtherCaret = {
+	read name: string,
+	read colour: Color,
+	read anchor: number,
+	read head: number,
+	read fresh: boolean,
+}
+
+export type Shell = {
+	read pointer: () -> (number?, number?, number?),
+	read tool: () -> string?,
+	read subject: () -> string?,
+	read sceneKey: () -> string?,
+	read openScene: (key: string) -> (),
+	read openScript: (id: number) -> (),
+	read caret: () -> (number?, number?, number?),
+	read setCarets: (byScript: { [number]: { OtherCaret } }) -> (),
+	read windowFocused: () -> boolean,
+	read activity: (() -> string?)?,
+	read overlay: PeopleOverlay.Controller,
+	read say: (Notice.Notice) -> (),
+	read inspect: ((subject: string) -> ())?,
+}
+
+export type View = {
+	read state: () -> { read occupied: boolean, read x: number, read y: number, read width: number, read height: number, read navigating: boolean },
+	read camera: () -> DocumentView.Camera?,
+	read ray: (x: number, y: number) -> DocumentView.Ray?,
+	read raycast: (origin: { number }, direction: { number }, ignore: { number }?, terrain: boolean?) -> DocumentView.RayHit?,
+	read project: (points: { { number } }) -> { { number }? },
+	read lookAt: (eye: { number }, focus: { number }, now: boolean) -> (),
+	read setPeople: (people: { DocumentView.PersonMark }) -> (),
+}
+
+export type CollaboratePort = {
+	read state: () -> Collaborate.State?,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read bindPresence: (flags: () -> Collaborate.PresenceFlags) -> (),
+	read show: (tab: string, person: number?) -> (),
+}
+
+export type Store = {
+	read read: () -> unknown,
+	read write: (value: Privacy) -> (),
+}
+
+export type Requires = {
+	read host: CollaboratePresenceHost.Client,
+	read collaborate: CollaboratePort,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read clock: (() -> number)?,
+	read view: View?,
+	read store: Store?,
+}
+
+export type Service = {
+	read tick: (delta: number?) -> (),
+	read people: () -> { Person },
+	read me: () -> number?,
+	read follow: (id: number?) -> (),
+	read following: () -> Person?,
+	read spotlight: (on: boolean) -> (),
+	read spotlighting: () -> boolean,
+	read spotlightBy: () -> Person?,
+	read goTo: (id: number) -> (),
+	read setBubble: (text: string?) -> (),
+	read setActivity: (text: string?) -> (),
+	read privacy: () -> Privacy,
+	read setPrivacy: (Privacy) -> (),
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read touched: () -> (),
+	read selectedBy: () -> { [number]: { Dot } },
+	read scenes: () -> { [string]: { string } },
+	read under: () -> Under?,
+	read project: (points: { { number } }) -> { { number }? },
+	read setOutlines: (owner: string, outlines: { Outline }) -> (),
+	read hoverPerson: (id: number?) -> (),
+	read peopleAt: (x: number, y: number) -> { number }?,
+}
+
+export type Outline = { read colour: { number }, read ids: { number } }
+
+export type Under = { read point: { number }, read id: number?, read x: number, read y: number, read viewX: number, read viewY: number }
+
+export type Dot = { read id: number, read name: string, read colour: Color }
+
+CollaboratePresence.IDLE = 300
+CollaboratePresence.UNFOCUSED = 120
+CollaboratePresence.POINTER_FADE = 5
+CollaboratePresence.DELAY = 0.1
+CollaboratePresence.HEAD = 0.3
+CollaboratePresence.HEAD_LEAST = 26
+CollaboratePresence.AWAY_OPACITY = 0.35
+CollaboratePresence.FLAG = 3
+CollaboratePresence.CHIP_GATHER = 64
+local SEND_EVERY = 1 / 30
+
+CollaboratePresence.SHAPES = 6
+function CollaboratePresence.shape(id: number): number
+	return id % CollaboratePresence.SHAPES
+end
+
+local CHIP_HALF = { 70, 15 }
+
+type Vec = { number }
+type Sample = { at: number, value: Vec }
+
+local function rotate(q: Vec, v: Vec): Vec
+	local qx, qy, qz, qw = q[1], q[2], q[3], q[4]
+	local vx, vy, vz = v[1], v[2], v[3]
+	local tx = 2 * (qy * vz - qz * vy)
+	local ty = 2 * (qz * vx - qx * vz)
+	local tz = 2 * (qx * vy - qy * vx)
+	return {
+		vx + qw * tx + (qy * tz - qz * ty),
+		vy + qw * ty + (qz * tx - qx * tz),
+		vz + qw * tz + (qx * ty - qy * tx),
+	}
+end
+CollaboratePresence.rotate = rotate
+
+local function along(from: Vec, direction: Vec, distance: number): Vec
+	return { from[1] + direction[1] * distance, from[2] + direction[2] * distance, from[3] + direction[3] * distance }
+end
+
+local function reach(direction: Vec): Vec
+	return { direction[1] * 10000, direction[2] * 10000, direction[3] * 10000 }
+end
+
+local function distance(a: Vec, b: Vec): number
+	local x, y, z = a[1] - b[1], a[2] - b[2], a[3] - b[3]
+	return math.sqrt(x * x + y * y + z * z)
+end
+
+local function lerp(a: Vec, b: Vec, k: number): Vec
+	local out: Vec = table.create(#a)
+	for index, value in a do
+		out[index] = value + ((b[index] or value) - value) * k
+	end
+	return out
+end
+
+local function differs(a: Vec, b: Vec): boolean
+	for index, value in a do
+		if math.abs(value - (b[index] or value)) > 1e-4 then
+			return true
+		end
+	end
+	return #a ~= #b
+end
+
+local function poseValue(camera: CollaboratePresenceHost.PersonCamera, after: Vec?): Vec
+	local p, q = camera.position, camera.rotation
+	local x, y, z, w = q[1], q[2], q[3], q[4]
+	if after and x * after[4] + y * after[5] + z * after[6] + w * after[7] < 0 then
+		x, y, z, w = -x, -y, -z, -w
+	end
+	return { p[1], p[2], p[3], x, y, z, w }
+end
+
+local function poseOf(value: Vec): (Vec, Vec)
+	local x, y, z, w = value[4], value[5], value[6], value[7]
+	local length = math.sqrt(x * x + y * y + z * z + w * w)
+	if length < 1e-6 then
+		return { value[1], value[2], value[3] }, { 0, 0, 0, 1 }
+	end
+	return { value[1], value[2], value[3] }, { x / length, y / length, z / length, w / length }
+end
+
+local function colourOf(rgb: { number }): Color
+	return Color.fromRGB(rgb[1] or 255, rgb[2] or 255, rgb[3] or 255)
+end
+
+local function round(x: number): string
+	return string.format("%.2f", x)
+end
+
+local function vec(v: Vec?): string
+	if not v then
+		return "-"
+	end
+	return `{round(v[1])},{round(v[2])},{round(v[3])}`
+end
+
+function CollaboratePresence.eyeAndFocus(camera: CollaboratePresenceHost.PersonCamera): (Vec, Vec)
+	local forward = rotate(camera.rotation, { 0, 0, -1 })
+	return camera.position, along(camera.position, forward, 10)
+end
+
+local Schema = Runtime.Schema
+local PRIVACY = Schema.map2(
+	Schema.field("hideCamera", Schema.optional(Schema.boolean())),
+	Schema.field("hidePointer", Schema.optional(Schema.boolean())),
+	function(hideCamera: boolean?, hidePointer: boolean?): Privacy
+		return { hideCamera = hideCamera == true, hidePointer = hidePointer == true }
+	end
+)
+
+local function ready(): Commands.Availability
+	return Commands.ready
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local host, shell = deps.host, deps.shell
+	local clock: () -> number = deps.clock or os.clock
+	local view: View = deps.view or DocumentView
+	local listeners: { () -> () } = {}
+	local people: { Person } = {}
+	local selected: { [number]: { Dot } } = {}
+	local me: number? = nil
+	local dirty = true
+	local sentAt = -math.huge
+	local lastSent = ""
+	local lastMarks = ""
+	local lastCarets = ""
+	local lastPlates = ""
+	local pressable: { PeopleOverlay.Plate } = {}
+	local drewSomething = false
+	local outlines: { [string]: { Outline } } = {}
+	local bubble: string? = nil
+	local activity: string? = nil
+	local followed: number? = nil
+	local bySpotlight = false
+	local dismissed: { [number]: boolean } = {}
+	local spotlightOn = false
+	local placed: Vec? = nil
+	local followedScene: string? = nil
+	local followedScript: number? = nil
+	local lastInput = clock()
+	local lastActed: string? = nil
+	local blurredAt: number? = nil
+	local privacy: Privacy = { hideCamera = false, hidePointer = false }
+	local trails: { [string]: { Sample } } = {}
+	local litPerson: number? = nil
+
+	local store: Store = deps.store
+		or {
+			read = function(): unknown
+				local stored = PreferenceStore.read("collaborate.settings")
+				return if stored.ok then stored.value else nil
+			end,
+			write = function(value: Privacy)
+				local _ = PreferenceStore.write("collaborate.settings", value)
+			end,
+		}
+	do
+		local stored = store.read()
+		if stored ~= nil then
+			local decoded = PRIVACY.decode(stored, "collaborate.settings")
+			if decoded.ok then
+				privacy = decoded.value
+			end
+		end
+	end
+
+	local function changed()
+		for _, listener in table.clone(listeners) do
+			listener()
+		end
+		deps.region.mark()
+	end
+
+	host.onChanged(scope, function()
+		dirty = true
+	end)
+	deps.collaborate.subscribe(scope, function()
+		dirty = true
+	end)
+
+	local function live(): boolean
+		local state = deps.collaborate.state()
+		local link = if state then state.live else nil
+		return link ~= nil and link.status == "live"
+	end
+
+	local function find(id: number?): Person?
+		if id == nil then
+			return nil
+		end
+		for _, person in people do
+			if person.id == id then
+				return person
+			end
+		end
+		return nil
+	end
+
+	local function spotlighter(): Person?
+		for _, person in people do
+			if person.spotlight then
+				return person
+			end
+		end
+		return nil
+	end
+
+	local function stopFollowing(reason: string?)
+		if followed == nil then
+			return
+		end
+		local was = find(followed)
+		if bySpotlight and was then
+			dismissed[was.id] = true
+		end
+		followed, bySpotlight, placed, followedScene, followedScript = nil, false, nil, nil, nil
+		if reason then
+			shell.say(Notice.make(reason, "info"))
+		end
+		changed()
+	end
+
+	local function startFollowing(id: number, spotlight: boolean)
+		if spotlightOn then
+			spotlightOn = false
+		end
+		followed, bySpotlight, placed, followedScene, followedScript = id, spotlight, nil, nil, nil
+		changed()
+	end
+
+	local function send(now: number)
+		if now - sentAt < SEND_EVERY then
+			return
+		end
+		local camera: CollaboratePresenceHost.CameraPose? = nil
+		local shown = view.state()
+		if not privacy.hideCamera and shown.occupied then
+			local cam = view.camera()
+			if cam and not cam.orthographic then
+				camera = { eye = cam.eye, forward = cam.forward, up = cam.up, fieldOfView = cam.fieldOfView }
+			end
+		end
+		local pointer: CollaboratePresenceHost.PointerAt? = nil
+		local x, y, moved = shell.pointer()
+		if x and y and moved and not privacy.hidePointer and shown.occupied then
+			if now - moved < CollaboratePresence.POINTER_FADE then
+				local ray = view.ray(x, y)
+				if ray then
+					local hit = view.raycast(ray.origin, reach(ray.direction), nil, true)
+					if hit then
+						pointer = { point = hit.point, normal = hit.normal, id = if hit.terrain then nil else hit.id }
+					end
+				end
+			end
+		end
+		local caret: CollaboratePresenceHost.CaretAt? = nil
+		local script, anchor, head = shell.caret()
+		if script and anchor and head then
+			caret = { script = script, anchor = anchor, head = head }
+		end
+		if moved and moved > lastInput then
+			lastInput = moved
+		end
+		local tool = shell.tool()
+		local subject = shell.subject()
+		local acted = table.concat({
+			if camera and followed == nil then `{vec(camera.eye)}|{vec(camera.forward)}` else "",
+			tool or "-",
+			subject or "-",
+			if caret then `{caret.script}:{caret.head}` else "-",
+		}, "#")
+		if acted ~= lastActed then
+			if lastActed ~= nil then
+				lastInput = now
+			end
+			lastActed = acted
+		end
+		local focused = shell.windowFocused()
+		if focused then
+			blurredAt = nil
+		elseif blurredAt == nil then
+			blurredAt = now
+		end
+		local away = now - lastInput > CollaboratePresence.IDLE
+			or (blurredAt ~= nil and now - blurredAt > CollaboratePresence.UNFOCUSED)
+		local busy = shell.activity
+		local doing = activity or (if busy then busy() else nil)
+		local signature = table.concat({
+			if camera then `{vec(camera.eye)}|{vec(camera.forward)}|{vec(camera.up)}|{camera.fieldOfView}` else "-",
+			if pointer then `{vec(pointer.point)}@{pointer.id or "-"}` else "-",
+			tool or "-",
+			subject or "-",
+			if caret then `{caret.script}:{caret.anchor}:{caret.head}` else "-",
+			tostring(away),
+			bubble or "-",
+			doing or "-",
+			tostring(followed),
+			tostring(spotlightOn),
+		}, "#")
+		if signature == lastSent then
+			return
+		end
+		lastSent, sentAt = signature, now
+		local _ = host.present(camera, pointer, tool, subject, caret, away, bubble, doing, followed, spotlightOn)
+	end
+
+	local function record(key: string, now: number, value: Vec, heardNow: { [string]: boolean })
+		heardNow[key] = true
+		local trail: { Sample } = trails[key] or {}
+		trails[key] = trail
+		local last: Sample? = trail[#trail]
+		if last and not differs(last.value, value) then
+			return
+		end
+		if last and now - last.at > SEND_EVERY * 2 then
+			table.insert(trail, { at = now - SEND_EVERY, value = last.value })
+		end
+		table.insert(trail, { at = now, value = value })
+		if #trail > 8 then
+			table.remove(trail, 1)
+		end
+	end
+
+	local function sampled(key: string, now: number, fallback: Vec?): Vec?
+		local trail = trails[key]
+		if not trail or #trail == 0 then
+			return fallback
+		end
+		local at = now - CollaboratePresence.DELAY
+		if at <= trail[1].at then
+			return trail[1].value
+		end
+		for index = 2, #trail do
+			local later = trail[index]
+			if at <= later.at then
+				local earlier = trail[index - 1]
+				return lerp(earlier.value, later.value, (at - earlier.at) / math.max(later.at - earlier.at, 1e-6))
+			end
+		end
+		return trail[#trail].value
+	end
+
+	local function ask(now: number)
+		if not dirty then
+			return
+		end
+		dirty = false
+		local answer = host.people()
+		if not answer.ok then
+			return
+		end
+		local before = Runtime.Equal.deep(answer.value.people, people) and me == answer.value.me
+		people = answer.value.people
+		me = answer.value.me
+		local heardNow: { [string]: boolean } = {}
+		for _, person in people do
+			local pointer = person.pointer
+			if pointer then
+				record(`p{person.id}`, now, pointer.point, heardNow)
+			end
+			local camera = person.camera
+			if camera then
+				local key = `c{person.id}`
+				local trail = trails[key]
+				local last = if trail then trail[#trail] else nil
+				record(key, now, poseValue(camera, if last then last.value else nil), heardNow)
+			end
+			for _, drag in person.dragging do
+				record(`d{person.id}:{drag.id}`, now, drag.transform, heardNow)
+			end
+		end
+		for key in trails do
+			if not heardNow[key] then
+				trails[key] = nil
+			end
+		end
+		if not before then
+			local by: { [number]: { Dot } } = {}
+			for _, person in people do
+				if person.here and not person.away then
+					for _, id in person.selection do
+						local list: { Dot } = by[id] or {}
+						by[id] = list
+						table.insert(list, { id = person.id, name = person.name, colour = colourOf(person.colour) })
+					end
+				end
+			end
+			selected = by
+			changed()
+		end
+	end
+
+	local function pointerAt(person: Person, now: number): Vec?
+		local pointer = person.pointer
+		return if pointer then sampled(`p{person.id}`, now, pointer.point) else nil
+	end
+
+	local function cameraAt(person: Person, now: number): (Vec?, Vec?)
+		local camera = person.camera
+		if not camera then
+			return nil, nil
+		end
+		local value = sampled(`c{person.id}`, now, poseValue(camera, nil))
+		if not value then
+			return nil, nil
+		end
+		return poseOf(value)
+	end
+
+	local function drawMarks(now: number)
+		local marks: { DocumentView.PersonMark } = {}
+		local parts: { string } = {}
+		for owner, list in outlines do
+			for _, outline in list do
+				table.insert(marks, { colour = outline.colour, selection = outline.ids, dragging = {} })
+				table.insert(parts, `{owner}:{table.concat(outline.colour, ",")}:{table.concat(outline.ids, ",")}`)
+			end
+		end
+		local following = followed
+		for _, person in people do
+			if not person.here then
+				continue
+			end
+			local heard = if person.away or person.idle > CollaboratePresence.POINTER_FADE then nil else person.pointer
+			local point = if heard then pointerAt(person, now) else nil
+			local pointer: DocumentView.PersonPointer? = if heard and point then { point = point, normal = heard.normal } else nil
+			local hovered = if heard then heard.id else nil
+			local dragging: { CollaboratePresenceHost.Dragged } = {}
+			for _, drag in person.dragging do
+				local transform = sampled(`d{person.id}:{drag.id}`, now, drag.transform) or drag.transform
+				table.insert(dragging, { id = drag.id, transform = transform })
+			end
+			local eye, rotation = nil, nil
+			if following ~= person.id then
+				eye, rotation = cameraAt(person, now)
+			end
+			local camera: DocumentView.PersonCamera? = if eye and rotation then { position = eye, rotation = rotation } else nil
+			local opacity = if person.away then CollaboratePresence.AWAY_OPACITY else 1
+			local lit = litPerson == person.id
+			table.insert(marks, {
+				colour = person.colour,
+				selection = person.selection,
+				pointer = pointer,
+				hovered = hovered,
+				dragging = dragging,
+				camera = camera,
+				opacity = opacity,
+				lit = lit,
+				shape = CollaboratePresence.shape(person.account),
+			})
+			local drags = {}
+			for _, drag in dragging do
+				table.insert(drags, `{drag.id}@{table.concat(drag.transform, ",")}`)
+			end
+			table.insert(parts, table.concat({
+				tostring(person.id),
+				table.concat(person.selection, ","),
+				if pointer then vec(pointer.point) else "-",
+				tostring(hovered),
+				table.concat(drags, ";"),
+				if eye and rotation then `{vec(eye)}:{table.concat(rotation, ",")}` else "-",
+				tostring(opacity),
+				tostring(lit),
+			}, "|"))
+		end
+		local signature = table.concat(parts, "/")
+		if signature ~= lastMarks then
+			lastMarks = signature
+			view.setPeople(marks)
+			drewSomething = drewSomething or #marks > 0
+		end
+	end
+
+	local function drawCarets()
+		local byScript: { [number]: { OtherCaret } } = {}
+		local parts: { string } = {}
+		for _, person in people do
+			local caret = person.caret
+			if caret and not person.away then
+				local list: { OtherCaret } = byScript[caret.script] or {}
+				byScript[caret.script] = list
+				local fresh = person.idle < CollaboratePresence.FLAG
+				table.insert(list, {
+					name = person.name,
+					colour = colourOf(person.colour),
+					anchor = caret.anchor,
+					head = caret.head,
+					fresh = fresh,
+				})
+				table.insert(parts, `{person.id}:{caret.script}:{caret.anchor}:{caret.head}:{fresh}`)
+			end
+		end
+		local signature = table.concat(parts, "|")
+		if signature ~= lastCarets then
+			lastCarets = signature
+			shell.setCarets(byScript)
+		end
+	end
+
+	local function drawPlates(now: number)
+		local overlay = shell.overlay
+		if not overlay.people.mounted() then
+			return
+		end
+		local shown = view.state()
+		local own = view.camera()
+		local plates: { PeopleOverlay.Plate } = {}
+		local points: { Vec } = {}
+		local owners: { { person: Person, kind: "camera" | "pointer", eye: Vec?, rotation: Vec? } } = {}
+		for _, person in people do
+			if not person.here then
+				continue
+			end
+			local eye, rotation = nil, nil
+			if followed ~= person.id then
+				eye, rotation = cameraAt(person, now)
+			end
+			if eye then
+				table.insert(points, eye)
+				table.insert(owners, { person = person, kind = "camera", eye = eye, rotation = rotation })
+			end
+			local point = if not person.away and person.idle <= CollaboratePresence.POINTER_FADE then pointerAt(person, now) else nil
+			if point then
+				table.insert(points, point)
+				table.insert(owners, { person = person, kind = "pointer" })
+			end
+		end
+		local projected: { { number }? } = if #points > 0 and shown.occupied then view.project(points) else {}
+		local width, height = shown.width, shown.height
+		local perMetre = if own then height * 0.5 / math.tan(math.rad(own.fieldOfView) * 0.5) else 1
+		local chips: { PeopleOverlay.Plate } = {}
+		for index, owner in owners do
+			local person = owner.person
+			local at = projected[index]
+			local inside = at ~= nil and at[1] >= 0 and at[1] <= width and at[2] >= 0 and at[2] <= height
+			local plate: PeopleOverlay.Plate = {
+				id = person.id,
+				name = person.name,
+				initials = person.initials,
+				colour = colourOf(person.colour),
+				kind = owner.kind,
+				x = 0,
+				y = 0,
+				edge = false,
+				away = person.away,
+				bubble = if owner.kind == "pointer" then person.bubble else nil,
+			}
+			if owner.kind == "pointer" then
+				if not (at and inside) then
+					continue
+				end
+				plate.x, plate.y = at[1], at[2]
+				table.insert(plates, plate)
+				continue
+			end
+			local eye, rotation = owner.eye, owner.rotation
+			if not eye or not rotation or not own then
+				continue
+			end
+			local d = { eye[1] - own.eye[1], eye[2] - own.eye[2], eye[3] - own.eye[3] }
+			local far = math.sqrt(d[1] * d[1] + d[2] * d[2] + d[3] * d[3])
+			if far < 0.6 then
+				continue
+			end
+			plate.eye, plate.focus = eye, along(eye, rotate(rotation, { 0, 0, -1 }), 10)
+			if at and inside then
+				plate.x, plate.y = at[1], at[2]
+				plate.size = math.max(CollaboratePresence.HEAD_LEAST, CollaboratePresence.HEAD * 2 * perMetre / far)
+				plate.lit = litPerson == person.id
+				table.insert(plates, plate)
+				continue
+			end
+			local rx = d[1] * own.right[1] + d[2] * own.right[2] + d[3] * own.right[3]
+			local uy = d[1] * own.up[1] + d[2] * own.up[2] + d[3] * own.up[3]
+			local length = math.sqrt(rx * rx + uy * uy)
+			local sx, sy = 0, 1
+			if length > 1e-3 then
+				sx, sy = rx / length, -uy / length
+			end
+			local scale = math.min(
+				(width / 2 - 70) / math.max(math.abs(sx), 1e-6),
+				(height / 2 - 22) / math.max(math.abs(sy), 1e-6)
+			)
+			plate.x, plate.y, plate.edge = width / 2 + sx * scale, height / 2 + sy * scale, true
+			plate.angle = math.deg(math.atan2(sx, -sy))
+			table.insert(chips, plate)
+		end
+		for _, chip in chips do
+			local joined = false
+			for _, other in plates do
+				if other.edge and other.kind == "camera" then
+					local dx, dy = chip.x - other.x, chip.y - other.y
+					if dx * dx + dy * dy < CollaboratePresence.CHIP_GATHER * CollaboratePresence.CHIP_GATHER then
+						local group: { PeopleOverlay.Member } = {}
+						for _, member in other.group or { { id = other.id, name = other.name, initials = other.initials, colour = other.colour } } do
+							table.insert(group, member)
+						end
+						table.insert(group, { id = chip.id, name = chip.name, initials = chip.initials, colour = chip.colour })
+						other.group = group
+						joined = true
+						break
+					end
+				end
+			end
+			if not joined then
+				table.insert(plates, chip)
+			end
+		end
+		local following = find(followed)
+		local banner: PeopleOverlay.Banner? = nil
+		if following then
+			banner = {
+				text = if bySpotlight
+					then tr("collaborate.presence.spotlighting", { name = following.name })
+					else tr("collaborate.presence.following", { name = following.name }),
+				colour = colourOf(following.colour),
+				kind = if bySpotlight then "spotlight" else "follow",
+				initials = following.initials,
+			}
+		elseif spotlightOn then
+			banner = { text = tr("collaborate.presence.you_spotlight"), colour = Color.fromRGB(80, 80, 90), kind = "mine" }
+		end
+		pressable = plates
+		local drawn: PeopleOverlay.Drawn = { plates = plates, banner = banner }
+		local signature = PeopleOverlay.signature(drawn)
+		if signature ~= lastPlates then
+			lastPlates = signature
+			overlay.people.draw(drawn)
+		end
+	end
+
+	local function follow(delta: number)
+		local person = find(followed)
+		if followed ~= nil and not person then
+			stopFollowing(tr("collaborate.presence.left_follow"))
+			return
+		end
+		if not person then
+			return
+		end
+		local scene = person.scene
+		local here = shell.sceneKey()
+		if scene and here and scene ~= here and scene ~= followedScene then
+			followedScene = scene
+			placed = nil
+			shell.openScene(scene)
+			return
+		end
+		local caret = person.caret
+		if caret and caret.script ~= followedScript then
+			followedScript = caret.script
+			shell.openScript(caret.script)
+		end
+		local eye, rotation = cameraAt(person, clock())
+		if not person.here or not eye or not rotation then
+			return
+		end
+		local shown = view.state()
+		local own = view.camera()
+		if not own or not shown.occupied then
+			return
+		end
+		if shown.navigating or (placed and distance(own.eye, placed) > 0.05) then
+			stopFollowing(nil)
+			return
+		end
+		local focus = along(eye, rotate(rotation, { 0, 0, -1 }), 10)
+		local k = 1 - math.exp(-(delta or 0.016) * 18)
+		local ownFocus = along(own.eye, own.forward, 10)
+		local nextEye = lerp(own.eye, eye, k)
+		local nextFocus = lerp(ownFocus, focus, k)
+		if distance(nextEye, own.eye) < 1e-4 and distance(nextFocus, ownFocus) < 1e-4 then
+			placed = own.eye
+			return
+		end
+		view.lookAt(nextEye, nextFocus, true)
+		local after = view.camera()
+		placed = if after then after.eye else nextEye
+	end
+
+	local function clearAll()
+		if drewSomething or lastMarks ~= "" then
+			view.setPeople({})
+		end
+		if lastCarets ~= "" then
+			shell.setCarets({})
+		end
+		if lastPlates ~= "" and shell.overlay.people.mounted() then
+			shell.overlay.people.draw(nil)
+		end
+		drewSomething, lastMarks, lastCarets, lastPlates, lastSent = false, "", "", "", ""
+		if #people > 0 or followed ~= nil then
+			people, followed, bySpotlight, spotlightOn, selected = {}, nil, false, false, {}
+			changed()
+		end
+	end
+
+	local service: Service
+	service = table.freeze({
+		tick = function(delta: number?)
+			if not live() then
+				clearAll()
+				return
+			end
+			local now = clock()
+			ask(now)
+			local lit = spotlighter()
+			if lit and not dismissed[lit.id] and followed ~= lit.id and not spotlightOn then
+				startFollowing(lit.id, true)
+			elseif not lit then
+				table.clear(dismissed)
+				if bySpotlight then
+					followed, bySpotlight, placed = nil, false, nil
+					changed()
+				end
+			end
+			follow(delta or 0.016)
+			send(now)
+			drawMarks(now)
+			drawCarets()
+			drawPlates(now)
+		end,
+		people = function(): { Person }
+			return people
+		end,
+		me = function(): number?
+			return me
+		end,
+		follow = function(id: number?)
+			if id == nil then
+				stopFollowing(nil)
+			elseif find(id) then
+				startFollowing(id, false)
+			end
+		end,
+		following = function(): Person?
+			return find(followed)
+		end,
+		spotlight = function(on: boolean)
+			if on then
+				local other = spotlighter()
+				if other then
+					shell.say(Notice.make(tr("collaborate.presence.someone_spotlights", { name = other.name }), "warning"))
+					return
+				end
+				followed, bySpotlight = nil, false
+			end
+			spotlightOn = on
+			changed()
+		end,
+		spotlighting = function(): boolean
+			return spotlightOn
+		end,
+		spotlightBy = spotlighter,
+		goTo = function(id: number)
+			local person = find(id)
+			if not person then
+				return
+			end
+			local here = shell.sceneKey()
+			if person.scene and here and person.scene ~= here then
+				shell.openScene(person.scene)
+			end
+			if person.camera then
+				local eye, focus = CollaboratePresence.eyeAndFocus(person.camera)
+				view.lookAt(eye, focus, false)
+			end
+		end,
+		under = function(): Under?
+			local x, y = shell.pointer()
+			local shown = view.state()
+			if not x or not y or not shown.occupied then
+				return nil
+			end
+			local ray = view.ray(x, y)
+			if not ray then
+				return nil
+			end
+			local hit = view.raycast(ray.origin, reach(ray.direction), nil, true)
+			local viewX, viewY = x - shown.x, y - shown.y
+			if hit then
+				return { point = hit.point, id = if hit.terrain then nil else hit.id, x = x, y = y, viewX = viewX, viewY = viewY }
+			end
+			return { point = along(ray.origin, ray.direction, 20), id = nil, x = x, y = y, viewX = viewX, viewY = viewY }
+		end,
+		hoverPerson = function(id: number?)
+			litPerson = id
+		end,
+		peopleAt = function(x: number, y: number): { number }?
+			local shown = view.state()
+			local px, py = x - shown.x, y - shown.y
+			for index = #pressable, 1, -1 do
+				local plate = pressable[index]
+				if plate.kind ~= "camera" then
+					continue
+				end
+				local dx, dy = math.abs(px - plate.x), math.abs(py - plate.y)
+				local hit = if plate.edge
+					then dx <= CHIP_HALF[1] and dy <= CHIP_HALF[2]
+					else dx * dx + dy * dy <= ((plate.size or CollaboratePresence.HEAD_LEAST) / 2 + 2) ^ 2
+				if hit then
+					local group = plate.group
+					if not group then
+						return { plate.id }
+					end
+					local ids: { number } = {}
+					for _, member in group do
+						table.insert(ids, member.id)
+					end
+					return ids
+				end
+			end
+			return nil
+		end,
+		setOutlines = function(owner: string, list: { Outline })
+			outlines[owner] = if #list > 0 then list else nil
+		end,
+		project = function(points: { { number } }): { { number }? }
+			if #points == 0 or not view.state().occupied then
+				return {}
+			end
+			return view.project(points)
+		end,
+		setBubble = function(text: string?)
+			bubble = if text and text ~= "" then string.sub(text, 1, 140) else nil
+			lastInput = clock()
+		end,
+		setActivity = function(text: string?)
+			activity = text
+		end,
+		privacy = function(): Privacy
+			return table.clone(privacy)
+		end,
+		setPrivacy = function(next: Privacy)
+			privacy = { hideCamera = next.hideCamera, hidePointer = next.hidePointer }
+			store.write(privacy)
+			changed()
+		end,
+		subscribe = function(lifetime: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			lifetime:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		touched = function()
+			lastInput = clock()
+		end,
+		selectedBy = function(): { [number]: { Dot } }
+			return selected
+		end,
+		scenes = function(): { [string]: { string } }
+			local out: { [string]: { string } } = {}
+			for _, person in people do
+				local scene = person.scene
+				if scene then
+					local names: { string } = out[scene] or {}
+					out[scene] = names
+					table.insert(names, person.name)
+				end
+			end
+			return out
+		end,
+	})
+
+	deps.collaborate.bindPresence(function(): Collaborate.PresenceFlags
+		return {
+			hideCamera = privacy.hideCamera,
+			hidePointer = privacy.hidePointer,
+			spotlight = spotlightOn,
+			following = followed ~= nil,
+			followingId = followed,
+		}
+	end)
+
+	local function whenLive(): Commands.Availability
+		if live() then
+			return Commands.ready
+		end
+		return Commands.blocked(mark("collaborate.errors.not_shared"))
+	end
+	local function register(id: string, title: string, icon: string, available: () -> Commands.Availability, run: () -> ())
+		deps.commands.register(scope, { id = id, title = title, icon = icon, available = available, run = run }, Commands.nothing)
+	end
+	register("collaborate.spotlight", mark("collaborate.actions.spotlight_me"), "broadcast", whenLive, function()
+		service.spotlight(not spotlightOn)
+	end)
+	register("collaborate.stopFollowing", mark("collaborate.actions.stop_following"), "close", function(): Commands.Availability
+		if followed ~= nil or spotlightOn then
+			return Commands.ready
+		end
+		return Commands.blocked(mark("collaborate.presence.not_following"))
+	end, function()
+		if spotlightOn then
+			service.spotlight(false)
+		else
+			stopFollowing(nil)
+		end
+	end)
+	local function person(id: string, title: string, icon: string, run: (Person) -> (), when: ((Person) -> boolean)?)
+		deps.commands.register(scope, {
+			id = id,
+			title = title,
+			icon = icon,
+			available = function(context: Commands.Context<number>): Commands.Availability
+				local who = find(context.target)
+				if not who then
+					return Commands.blocked(mark("collaborate.presence.not_here"))
+				end
+				if when and not when(who) then
+					return Commands.blocked(mark("collaborate.presence.not_here"))
+				end
+				return Commands.ready
+			end,
+			run = function(context: Commands.Context<number>)
+				local who = find(context.target)
+				if who then
+					run(who)
+				end
+			end,
+		}, Commands.decoded(Runtime.Schema.number()))
+	end
+	person("collaborate.follow", mark("collaborate.actions.follow"), "eye", function(who: Person)
+		if followed == who.id then
+			stopFollowing(nil)
+		else
+			startFollowing(who.id, false)
+		end
+	end)
+	person("collaborate.goTo", mark("collaborate.actions.go_to"), "target", function(who: Person)
+		service.goTo(who.id)
+	end, function(who: Person): boolean
+		return who.camera ~= nil or who.scene ~= nil
+	end)
+	person("collaborate.profile", mark("collaborate.actions.profile"), "person", function(who: Person)
+		deps.collaborate.show("people", who.id)
+		local inspect = shell.inspect
+		if inspect then
+			inspect(`participant:{who.id}`)
+		end
+	end)
+	register("collaborate.hideCamera", mark("collaborate.actions.hide_camera"), "camera", ready, function()
+		service.setPrivacy({ hideCamera = not privacy.hideCamera, hidePointer = privacy.hidePointer })
+	end)
+	register("collaborate.hidePointer", mark("collaborate.actions.hide_pointer"), "cursor", ready, function()
+		service.setPrivacy({ hideCamera = privacy.hideCamera, hidePointer = not privacy.hidePointer })
+	end)
+	return service
+end
+
+CollaboratePresence.layer = Layer.make("collaboratePresence", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(CollaboratePresence)

@@ -1,0 +1,256 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Sandbox = require("./PluginSandbox")
+local Nodes = require("./PluginNodes")
+local Placement = require("./PluginKitPlacement")
+local Panel = require("./PluginKitPanel")
+
+type Token = { read name: string, read kind: "Event" | "Change" }
+type RefCallback = (Instance?) -> ()
+
+export type Raw = {
+	read Event: { [string]: Token },
+	read Change: { [string]: Token },
+	read Ref: {},
+	read element: (string, unknown, unknown) -> Nodes.Render,
+}
+
+local Raw = {}
+local INTERFACE_CLASSES: { [string]: boolean } = {
+	Frame = true,
+	TextLabel = true,
+	TextButton = true,
+	TextBox = true,
+	ImageLabel = true,
+	ImageButton = true,
+	ScrollingFrame = true,
+	CanvasGroup = true,
+}
+local VALUE_TYPES: { [string]: boolean } = {
+	Vector2 = true, Vector3 = true, Transform = true, Color = true, UDim = true,
+	UDim2 = true, Rect = true, EnumItem = true, NumberRange = true,
+	NumberSequence = true, ColorSequence = true, Font = true,
+}
+
+local function scalar(value: unknown): boolean
+	local kind = type(value)
+	return kind == "nil" or kind == "string" or kind == "number" or kind == "boolean"
+		or VALUE_TYPES[typeof(value)] == true
+end
+
+local OUT_OF_REACH = "Plugins can only access properties on their own UI instances"
+
+local function attribute(value: unknown): AttributeValue?
+	if type(value) == "number" or type(value) == "string" or type(value) == "boolean" then
+		return value
+	elseif typeof(value) == "UDim" or typeof(value) == "UDim2"
+		or typeof(value) == "Color" or typeof(value) == "Vector2" or typeof(value) == "Vector3"
+		or typeof(value) == "Transform" or typeof(value) == "NumberSequence" or typeof(value) == "ColorSequence"
+		or typeof(value) == "NumberRange" or typeof(value) == "Rect" or typeof(value) == "Font" then
+		return value
+	end
+	return nil
+end
+
+local function makeView(instance: Instance): unknown
+	return setmetatable({}, {
+		__index = function(_, key: string): unknown
+			if key == "IsA" then
+				return function(_: unknown, class: string) return instance:IsA(class) end
+			elseif key == "GetAttribute" then
+				return function(_: unknown, name: string)
+					local value: unknown = instance:GetAttribute(name)
+					return if scalar(value) then value else nil
+				end
+			elseif key == "SetAttribute" then
+				return function(_: unknown, name: string, value: unknown)
+					local decoded = attribute(value)
+					if decoded ~= nil or value == nil then
+						instance:SetAttribute(name, decoded)
+					end
+				end
+			elseif instance:IsA("TextBox") then
+				local box = instance
+				if key == "CaptureFocus" then
+					return function() box:CaptureFocus() end
+				elseif key == "ReleaseFocus" then
+					return function() box:ReleaseFocus() end
+
+				end
+			end
+			if key == "Parent" then
+				error(`{key} is unavailable to plugins. {OUT_OF_REACH}`, 2)
+			end
+			local value: unknown = instance[key]
+			if not scalar(value) then
+				error(`{key} is unavailable to plugins. {OUT_OF_REACH}`, 2)
+			end
+			return value
+		end,
+		__newindex = function(_, key: string, value: unknown)
+			if key == "Parent" or not scalar(value) then
+				error(`{key} is unavailable to plugins. {OUT_OF_REACH}`, 2)
+			end
+			instance[key] = value
+		end,
+		__tostring = function(): string
+			return instance.Name
+		end,
+		__metatable = "interface object",
+	})
+end
+
+function Raw.readOnly(source: unknown): unknown
+	local children: { [unknown]: unknown } = {}
+	return setmetatable({}, {
+		__index = function(_, key: unknown): unknown
+			local value = if type(source) == "table" then rawget(source, key) else nil
+			if type(value) ~= "table" then
+				return value
+			end
+			local child = children[value]
+			if child == nil then
+				child = Raw.readOnly(value)
+				children[value] = child
+			end
+			return child
+		end,
+		__newindex = function(_, key: unknown)
+			error(`UI.tokens is Studio's theme and cannot be changed (tried to set {tostring(key)})`, 2)
+		end,
+		__iter = function(self: { [unknown]: unknown })
+			local key: unknown = nil
+			return function(): (unknown, unknown)
+				if type(source) == "table" then
+					key = next(source, key)
+					return key, if key == nil then nil else self[key]
+				end
+				return nil, nil
+			end
+		end,
+		__metatable = "UI.tokens",
+	})
+end
+
+function Raw.create(runtime: Sandbox.Runtime, nodes: Nodes.Nodes): Raw
+	local refToken = table.freeze({ token = "Ref" })
+	local tokens: { [unknown]: Token? } = {}
+	local refs: { [unknown]: RefCallback? } = setmetatable({}, { __mode = "k" })
+	local views: { [Instance]: unknown } = setmetatable({}, { __mode = "kv" })
+
+	local function keys(kind: "Event" | "Change"): { [string]: Token }
+		local made: { [string]: Token? } = {}
+		return setmetatable({}, {
+			__index = function(_, name: string): Token
+				local token = made[name]
+				if token == nil then
+					token = table.freeze({ kind = kind, name = name })
+					made[name] = token
+					tokens[token] = token
+				end
+				return token
+			end,
+			__newindex = function()
+				error(`UI.{kind} cannot be changed`, 2)
+			end,
+			__metatable = `UI.{kind}`,
+		})
+	end
+
+	local function view(value: unknown): unknown
+		if typeof(value) ~= "Instance" then
+			return if scalar(value) then value else nil
+		end
+		local existing = views[value]
+		if existing ~= nil then
+			return existing
+		end
+		local made = makeView(value)
+		views[value] = made
+		return made
+	end
+
+	local function refFor(given: unknown): RefCallback?
+		if not (type(given) == "table" or type(given) == "function") then
+			return nil
+		end
+		local cached = refs[given]
+		if cached then
+			return cached
+		end
+		local made: RefCallback
+		if type(given) == "function" then
+			made = function(instance: Instance?)
+				Sandbox.call(runtime, given, view(instance))
+			end
+		else
+			made = function(instance: Instance?)
+				pcall(rawset, given, "current", view(instance))
+			end
+		end
+		refs[given] = made
+		return made
+	end
+
+	local function hostProps(raw: unknown): Astrux.Props
+		local out: Astrux.Props = {}
+		if type(raw) ~= "table" then
+			return out
+		end
+		for key, given in next, raw do
+			local value: unknown = given
+			local token = tokens[key]
+			if type(key) == "string" and key ~= "Parent" and key ~= "children" and scalar(value) then
+				out[key] = value
+			elseif key == refToken then
+				out[Astrux.Ref] = refFor(value)
+			elseif token and type(value) == "function" then
+				local callback = value
+				local event = if token.kind == "Event" then Astrux.Event[token.name] else Astrux.Change[token.name]
+				if token.kind == "Event" and token.name == "KeyDown" then
+					out[event] = function(key: Enum.KeyCode, modifiers: { read Ctrl: boolean, read Shift: boolean, read Alt: boolean }): boolean
+						local held = table.freeze({ Ctrl = modifiers.Ctrl, Shift = modifiers.Shift, Alt = modifiers.Alt })
+						local ok, used = Sandbox.call(runtime, callback, key, held)
+						return ok and used == true
+					end
+				else
+					out[event] = function(...: unknown)
+						local args = table.pack(...)
+						for index = 1, args.n do
+							args[index] = view(args[index])
+						end
+						Sandbox.call(runtime, callback, table.unpack(args, 1, args.n))
+					end
+				end
+			end
+		end
+		return out
+	end
+
+	return table.freeze({
+		Event = keys("Event"),
+		Change = keys("Change"),
+		Ref = refToken,
+		element = function(class: string, raw: unknown, children: unknown): Nodes.Render
+			if not INTERFACE_CLASSES[class] and not string.match(class, "^UI%u%a*$") then
+				return function(place: Placement.Placement): Astrux.Element
+					return Panel.ErrorCard({
+						title = `UI.e cannot create {class}`,
+						message = "Use a UI component or an interface class such as Frame, TextLabel, or ImageButton.",
+						LayoutOrder = place.order,
+					})
+				end
+			end
+			local given = hostProps(raw)
+			local content = nodes.children(if children == nil then raw else children)
+			return function(place: Placement.Placement): Astrux.Element
+				local props = table.clone(given)
+				props.LayoutOrder = props.LayoutOrder or place.order
+				return Astrux.h(class, props, Nodes.draw(content, place, "column"))
+			end
+		end,
+	})
+end
+
+return table.freeze(Raw)

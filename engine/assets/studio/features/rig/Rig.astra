@@ -1,0 +1,222 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Document = require("@studio-internal/shell/Document")
+local RigHost = require("@studio-internal/host/generated/RigHost")
+local InstanceIds = require("@studio-internal/host/ids/InstanceId")
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local RigCommands = require("./RigCommands")
+local RigError = require("./RigError")
+local RigMenus = require("./RigMenus")
+local RigState = require("./RigState")
+
+local Rig = {}
+
+export type InstanceId = InstanceIds.InstanceId
+export type State = RigHost.State
+export type Detail = RigHost.RigDetail
+export type Control = RigHost.Control
+export type ControlKind = RigHost.ControlKind
+export type Profile = RigHost.Profile
+export type Joint = RigHost.Joint
+export type Source = RigHost.Source
+export type Edit = RigHost.Edit
+export type Tab = RigState.Tab
+export type Error = RigError.Error
+export type Preset = RigMenus.Preset
+
+export type View = {
+	read tab: Tab,
+	read pinned: InstanceId?,
+	read notice: Error?,
+}
+
+export type ControlChange = {
+	read enabled: boolean?,
+	read weight: number?,
+	read priority: number?,
+}
+
+export type Island = IslandUI.Redraw
+
+export type Shell = {
+	read edit: (Document.Command) -> (),
+	read documentRevision: () -> number,
+	read animatedRig: () -> InstanceId?,
+	read layout: {
+		read showing: (name: string) -> boolean,
+		read reveal: (name: string) -> (),
+	},
+	read select: (ids: { number }) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+	read buildRig: (kind: string) -> (),
+}
+
+export type Chosen = {
+	read state: { read first: () -> InstanceId?, read ids: () -> { InstanceId } },
+}
+
+export type Requires = {
+	read host: RigHost.Client,
+	read selection: Chosen,
+	read shell: Shell,
+	read commands: Commands.Registry,
+}
+
+export type Service = {
+	read island: Island,
+	read state: () -> State,
+	read view: () -> View,
+	read selection: () -> { InstanceId },
+	read subject: () -> InstanceId?,
+	read showing: () -> boolean,
+	read refresh: (force: boolean?) -> (),
+	read tick: (dt: number) -> (),
+	read show: () -> (),
+	read setTab: (tab: Tab) -> (),
+	read pin: () -> (),
+	read select: (id: InstanceId?) -> (),
+	read addControl: (preset: string) -> (),
+	read setControl: (id: InstanceId, change: ControlChange) -> (),
+	read togglePreview: () -> (),
+	read createProfile: (source: Source) -> (),
+	read retarget: (edit: Edit) -> (),
+	read buildRig: () -> (),
+	read openAddMenu: (anchor: Instance?) -> (),
+	read openSourceMenu: (anchor: Instance?, recapture: boolean) -> (),
+	read openControlMenu: (control: Control, anchor: Instance?) -> (),
+}
+
+Rig.message = RigError.message
+Rig.PRESETS = RigMenus.PRESETS
+
+local PANEL = "Rig"
+
+Rig.layer = Runtime.Layer.make("rig", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local host, shell, registry = deps.host, deps.shell, deps.commands
+	local island: Island = IslandUI.redraw()
+	local slice = RigState.create(island.draw)
+	local state = slice.reader
+	local read: string? = nil
+
+	local function showing(): boolean
+		return shell.layout.showing(PANEL)
+	end
+
+	local function target(): InstanceId?
+		return state.get().pinned or deps.selection.state.first() or shell.animatedRig()
+	end
+
+	local function refresh(force: boolean?)
+		if not force and not showing() then
+			return
+		end
+		local wanted = target()
+		local stamp = `{shell.documentRevision()}:{if wanted then InstanceIds.encode(wanted) else 0}:{I18n.revision()}`
+		if read == stamp and not force then
+			return
+		end
+		read = stamp
+		local answer = host.state(wanted)
+		if not answer.ok then
+			slice.setNotice(RigError.host(answer.error))
+			slice.setHost(RigState.EMPTY)
+			return
+		end
+		local next = answer.value
+		local held = state.rig()
+		if next.rig == nil and held ~= nil and not force and wanted ~= nil then
+			local again = host.state(held.id)
+			if again.ok and again.value.rig then
+				next = again.value
+			end
+		end
+		slice.setHost(next)
+	end
+
+	RigCommands.register(scope, registry, slice, {
+		host = host,
+		select = shell.select,
+		deleteSelection = function() shell.edit({ command = "delete" }) end,
+		buildRig = shell.buildRig,
+		reveal = function()
+			shell.layout.reveal(PANEL)
+			refresh(true)
+		end,
+		refresh = refresh,
+	})
+
+	local function run(id: string, target: unknown)
+		registry.run(id, "view", target)
+	end
+
+	return { service = table.freeze({
+		island = island,
+		state = function(): State
+			return state.get().host
+		end,
+		view = function(): View
+			local snapshot = state.get()
+			return { tab = snapshot.tab, pinned = snapshot.pinned, notice = snapshot.notice }
+		end,
+		selection = function(): { InstanceId }
+			return deps.selection.state.ids()
+		end,
+		subject = function(): InstanceId?
+			local shown = state.rig()
+			if shown and showing() then
+				return shown.id
+			end
+			local wanted = target()
+			if not wanted then
+				return nil
+			end
+			local answer = host.of(wanted)
+			if not answer.ok then
+				slice.setNotice(RigError.host(answer.error))
+				return nil
+			end
+			return answer.value
+		end,
+		showing = showing,
+		refresh = refresh,
+		tick = function(dt: number)
+			if state.get().host.preview ~= nil then
+				local stepped = host.tick(dt)
+				if not stepped.ok then
+					slice.setNotice(RigError.host(stepped.error))
+				end
+			end
+		end,
+		show = function() run("rig.show", nil) end,
+		setTab = function(tab: Tab) run("rig.setTab", tab) end,
+		pin = function() run("rig.pin", nil) end,
+		select = function(id: InstanceId?)
+			if id then run("rig.select", id) end
+		end,
+		addControl = function(preset: string) run("rig.addControl", preset) end,
+		setControl = function(id: InstanceId, change: ControlChange)
+			run("rig.setControl", { id = id, enabled = change.enabled, weight = change.weight, priority = change.priority })
+		end,
+		togglePreview = function() run("rig.togglePreview", nil) end,
+		createProfile = function(source: Source) run("rig.useSource", { source = source, recapture = false }) end,
+		retarget = function(edit: Edit) run("rig.retarget", edit) end,
+		buildRig = function() run("rig.buildRig", nil) end,
+		openAddMenu = function(anchor: Instance?)
+			refresh(true)
+			shell.showMenu(RigMenus.add(registry), anchor)
+		end,
+		openSourceMenu = function(anchor: Instance?, recapture: boolean)
+			refresh(true)
+			shell.showMenu(RigMenus.sources(registry, state.get().host, recapture), anchor)
+		end,
+		openControlMenu = function(control: Control, anchor: Instance?)
+			shell.showMenu(RigMenus.control(registry, control), anchor)
+		end,
+	}) }
+end)
+
+return table.freeze(Rig)

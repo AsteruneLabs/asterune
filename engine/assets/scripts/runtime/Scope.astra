@@ -1,0 +1,260 @@
+--!strict
+
+local CancellationToken = require("./CancellationToken")
+local Signal = require("./Signal")
+
+local Scope = {}
+
+export type Closable = { read close: (self: Closable) -> () }
+export type Destroyable = { read Destroy: (self: Destroyable) -> () }
+export type Disconnectable = { read Disconnect: (self: Disconnectable) -> () }
+export type Resource = (() -> ()) | thread | Closable | Destroyable | Disconnectable
+
+export type SignalLike<T...> = {
+	read Connect: (self: SignalLike<T...>, listener: (T...) -> ()) -> Signal.Connection,
+}
+
+export type Scope = {
+	read label: string?,
+	read token: CancellationToken.Token,
+	read closed: () -> boolean,
+	read add: <T>(self: Scope, resource: T) -> T,
+	read acquire: <T>(self: Scope, make: () -> T, release: (T) -> ()) -> T,
+	read remove: (self: Scope, resource: unknown) -> (),
+	read connect: <T...>(self: Scope, signal: SignalLike<T...>, listener: (T...) -> ()) -> Signal.Connection,
+	read spawn: (self: Scope, work: (CancellationToken.Token) -> ()) -> thread,
+	read defer: (self: Scope, work: (CancellationToken.Token) -> ()) -> thread,
+	read delay: (self: Scope, seconds: number, work: (CancellationToken.Token) -> ()) -> thread,
+	read child: (self: Scope, label: string?) -> Scope,
+	read close: (self: Scope) -> (),
+	read live: (self: Scope) -> number,
+}
+
+type Entry = { resource: unknown, release: () -> (), gone: boolean }
+
+local function stop(thread: thread)
+	if coroutine.status(thread) == "dead" then
+		return
+	end
+	pcall(task.cancel, thread)
+	if coroutine.status(thread) == "suspended" then
+		coroutine.close(thread)
+	end
+end
+
+local function releaserOf(resource: unknown): () -> ()
+	if type(resource) == "function" then
+		return function()
+			resource()
+		end
+	elseif type(resource) == "thread" then
+		return function()
+			stop(resource)
+		end
+	end
+	if typeof(resource) == "AstScriptConnection" then
+		return function()
+			resource:Disconnect()
+		end
+	end
+	local value: unknown = resource
+	if type(value) == "table" then
+		local close = value.close
+		if type(close) == "function" then
+			return function()
+				close(value)
+			end
+		end
+		local disconnect = value.Disconnect
+		if type(disconnect) == "function" then
+			return function()
+				disconnect(value)
+			end
+		end
+		local destroy = value.Destroy
+		if type(destroy) == "function" then
+			return function()
+				destroy(value)
+			end
+		end
+	end
+	if typeof(resource) == "Instance" then
+		return function()
+			local ok, problem = pcall(function()
+				resource:Destroy()
+			end)
+			if not ok and not string.find(tostring(problem), "Instance is destroyed", 1, true) then
+				error(problem, 0)
+			end
+		end
+	end
+	error(`a scope cannot release a {typeof(resource)}`, 3)
+end
+
+local function release(entry: Entry)
+	local ok, problem = pcall(entry.release)
+	if not ok then
+		warn(`Scope cleanup failed: {problem}`)
+	end
+end
+
+local function create(label: string?, above: Scope?): Scope
+	local token = CancellationToken.new()
+	local entries: { Entry } = {}
+	local held: { [unknown]: Entry } = {}
+	local gone = 0
+	local threads: { [thread]: true } = {}
+	local isClosed = false
+	local parent: Scope? = above
+
+	local function remove(_: Scope, resource: unknown)
+		local entry = held[resource]
+		if not entry then
+			return
+		end
+		held[resource] = nil
+		entry.gone = true
+		gone += 1
+		if gone > 16 and gone * 2 > #entries then
+			local kept: { Entry } = {}
+			for _, each in entries do
+				if not each.gone then
+					kept[#kept + 1] = each
+				end
+			end
+			entries = kept
+			gone = 0
+		end
+	end
+
+	local function register(resource: unknown, releaser: () -> ())
+		local entry: Entry = { resource = resource, release = releaser, gone = false }
+		if isClosed then
+			release(entry)
+		else
+			entries[#entries + 1] = entry
+			if resource ~= nil then
+				held[resource] = entry
+			end
+		end
+	end
+
+	local function add<T>(self: Scope, resource: T): T
+		local releaser = releaserOf(resource)
+		remove(self, resource)
+		register(resource, releaser)
+		return resource
+	end
+
+	local function acquire<T>(_: Scope, make: () -> T, releaseIt: (T) -> ()): T
+		local made = make()
+		register(made, function()
+			releaseIt(made)
+		end)
+		return made
+	end
+
+	local function schedule(self: Scope, work: (CancellationToken.Token) -> (), start: (thread) -> ()): thread
+		assert(not isClosed, `scope {label or ""} is closed`)
+		local thread = coroutine.create(function()
+			local ok, problem = pcall(work, token)
+			threads[coroutine.running()] = nil
+			if not ok and not isClosed then
+				warn(`Scope task failed: {problem}`)
+			end
+		end)
+		threads[thread] = true
+		start(thread)
+		return thread
+	end
+
+	local function connect<T...>(self: Scope, signal: SignalLike<T...>, listener: (T...) -> ()): Signal.Connection
+		assert(not isClosed, `scope {label or ""} is closed`)
+		local connection = signal:Connect(function(...: T...)
+			if not isClosed then
+				listener(...)
+			end
+		end)
+		register(connection, releaserOf(connection))
+		return connection
+	end
+
+	local function close(self: Scope)
+		if isClosed then
+			return
+		end
+		isClosed = true
+		local owner = parent
+		parent = nil
+		if owner then
+			owner:remove(self)
+		end
+		token:cancel("scope closed")
+		local releasing = entries
+		entries = {}
+		table.clear(held)
+		gone = 0
+		for index = #releasing, 1, -1 do
+			local entry = releasing[index]
+			if not entry.gone then
+				release(entry)
+			end
+		end
+		local running = coroutine.running()
+		for thread in threads do
+			if thread ~= running then
+				stop(thread)
+			end
+		end
+		table.clear(threads)
+	end
+
+	local function child(self: Scope, childLabel: string?): Scope
+		assert(not isClosed, `scope {label or ""} is closed`)
+		local made = create(childLabel, self)
+		register(made, releaserOf(made))
+		return made
+	end
+
+	return table.freeze({
+		label = label,
+		token = token,
+		closed = function(): boolean
+			return isClosed
+		end,
+		add = add,
+		acquire = acquire,
+		remove = remove,
+		connect = connect,
+		spawn = function(self: Scope, work: (CancellationToken.Token) -> ()): thread
+			return schedule(self, work, function(thread: thread)
+				task.spawn(thread)
+			end)
+		end,
+		defer = function(self: Scope, work: (CancellationToken.Token) -> ()): thread
+			return schedule(self, work, function(thread: thread)
+				task.defer(thread)
+			end)
+		end,
+		delay = function(self: Scope, seconds: number, work: (CancellationToken.Token) -> ()): thread
+			return schedule(self, work, function(thread: thread)
+				task.delay(seconds, thread)
+			end)
+		end,
+		child = child,
+		close = close,
+		live = function(_: Scope): number
+			local count = #entries - gone
+			for _ in threads do
+				count += 1
+			end
+			return count
+		end,
+	})
+end
+
+function Scope.new(label: string?): Scope
+	return create(label, nil)
+end
+
+return table.freeze(Scope)

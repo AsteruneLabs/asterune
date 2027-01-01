@@ -1,0 +1,344 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SetupIsland = require("@studio-internal/ui/Island")
+local AsteruneUI = require("@asterune/ui")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local Graph = require("./ProfilerGraph")
+local Detail = require("./ProfilerDetail")
+local tr = UI.tr
+local t = UI.tokens
+local m = UI.metrics
+local Parts = require("./ProfilerPanelParts")
+type Element = Astrux.Element
+type Panel = ProfilerHost.Panel
+type SourceSummary = ProfilerHost.SourceSummary
+type Summary = ProfilerHost.Summary
+type Control = ProfilerHost.Control
+type Settings = ProfilerModel.Settings
+type Model = ProfilerModel.Model
+type Service = ProfilerModel.Service
+type Report = AsteruneUI.Report
+type TextProps = Parts.TextProps
+type TileSpec = Parts.TileSpec
+type RecordButtonProps = Parts.RecordButtonProps
+type ToolbarProps = Parts.ToolbarProps
+type TileProps = Parts.TileProps
+type StatsProps = Parts.StatsProps
+type NoticeProps = Parts.NoticeProps
+
+local INSET, CONTROL, STATS, SPLIT, MIN_DETAIL, MIN_GRAPH =
+	Parts.INSET, Parts.CONTROL, Parts.STATS, Parts.SPLIT, Parts.MIN_DETAIL, Parts.MIN_GRAPH
+local unheard, text, chosenSource = Parts.unheard, Parts.text, Parts.chosenSource
+
+local ProfilerToolbar = {}
+
+local RecordButton = Astrux.view<<RecordButtonProps>>("ProfilerPanel.RecordButton", function(props: RecordButtonProps)
+	local recording = props.recording
+	return UI.Pressable({
+		Name = "ProfilerRecord",
+		LayoutOrder = props.LayoutOrder,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, CONTROL),
+		CornerRadius = t.radius.tight,
+		onActivated = props.onActivated,
+		onHover = props.onHover,
+		onHoverEnd = props.onHoverEnd,
+		[Astrux.Ref] = props.hostRef,
+		paint = function(state)
+			if recording then
+				return {
+					BackgroundColor = if state.pressed
+						then t.color.dangerSoftPressed
+						elseif state.hovered then t.color.dangerSoftHover
+						else t.color.dangerSoft,
+					BackgroundTransparency = 0,
+				}
+			end
+			return UI.fill(state)
+		end,
+		deps = { recording },
+		children = {
+			UI.stack({ gap = t.space.xs + 2, align = "center" }),
+			UI.inset({ x = t.space.sm + 1 }),
+			if recording
+				then UI.stroke({ key = "ring", color = t.color.danger, opacity = 0.5, thickness = t.size.hairline, align = "inside" })
+				else nil,
+			UI.Frame({
+				key = "dot",
+				Name = "RecordDot",
+				LayoutOrder = 1,
+				Size = UDim2.fromOffset(10, 10),
+				BackgroundColor = if recording then t.color.danger else t.color.textMuted,
+				BackgroundTransparency = 0,
+				CornerRadius = if recording then 2 else t.radius.pill,
+			}),
+			text("label", {
+				Name = "RecordLabel",
+				LayoutOrder = 2,
+				Text = if recording then tr("common.actions.stop") else tr("common.labels.record"),
+				FontWeight = t.font.medium,
+				TextColor = if recording then t.color.danger else t.color.textSoft,
+			}),
+		},
+	})
+end)
+
+local function recordWidth(label: string): number
+	local words = math.ceil(game:GetService("Text"):GetTextSize(label, t.type.caption, t.font.medium, Vector2.new(4096, 0)).X)
+	return 2 * (t.space.sm + 1) + 10 + t.space.xs + 2 + words
+end
+
+local Toolbar = Astrux.component<<ToolbarProps>>("ProfilerPanel.Toolbar", function(self)
+	local recordRef = Astrux.ref<<Instance>>()
+	local hintForRecordHint: AsteruneUI.TooltipHint? = nil
+	local reportForRecordHint: AsteruneUI.Report? = nil
+	local recordHint, recordHintEnd = UI.hinting(self, function()
+		return hintForRecordHint, reportForRecordHint
+	end, recordRef)
+
+	return function(props: ToolbarProps)
+		local profiler = props.profiler
+		local model = props.model
+		local settings = props.settings
+		local control = props.control
+		local snapshot = model.snapshot
+		local source = chosenSource(snapshot)
+		hintForRecordHint = {
+			label = if control.recording then tr("profiler.actions.stop_recording") else tr("common.labels.record"),
+			detail = if control.recording
+				then tr("profiler.labels.playtest_frame_streaming_stops")
+				elseif props.running then tr("profiler.labels.profile_running_playtest")
+				else tr("profiler.messages.next_playtest_records_first_frame"),
+		}
+		reportForRecordHint = props.report
+		local recordLabel = if control.recording then tr("common.actions.stop") else tr("common.labels.record")
+
+		local items: { UI.BarItem } = {
+			{
+				id = "record",
+				kind = "custom",
+				name = "ProfilerRecordCell",
+				group = "capture",
+				pinned = true,
+				width = recordWidth(recordLabel),
+				render = function()
+					return RecordButton({
+						key = "record",
+						LayoutOrder = 1,
+						recording = control.recording,
+						hostRef = recordRef,
+						onHover = recordHint,
+						onHoverEnd = recordHintEnd,
+						onActivated = profiler.toggleRecording,
+					})
+				end,
+			},
+			{
+				id = "live",
+				kind = "toggle",
+				name = "ProfilerLive",
+				group = "capture",
+				priority = 65,
+				icon = if model.follow then "pause" else "play",
+				label = if model.follow then tr("common.labels.live") else tr("common.states.paused"),
+				active = model.follow,
+				disabled = snapshot == nil or snapshot.timeline == nil,
+				hint = if model.follow
+					then { label = tr("profiler.actions.pause_graph"), detail = tr("profiler.messages.recording_continues_press_space_while_graph_focused") }
+					else { label = tr("profiler.labels.follow_newest_frames"), detail = tr("profiler.labels.space_while_graph_focused") },
+				onActivated = profiler.toggleFollow,
+			},
+			{
+				id = "clear",
+				name = "ProfilerClear",
+				group = "capture",
+				priority = 35,
+				icon = "trash",
+				disabled = source == nil,
+				hint = { label = tr("common.actions.clear"), detail = tr("profiler.labels.every_recorded_frame") },
+				onActivated = profiler.clear,
+			},
+			{
+				id = "source",
+				name = "ProfilerSource",
+				group = "source",
+				priority = 70,
+				look = "secondary",
+				icon = if source and source.capture
+					then "folder"
+					elseif source and source.role == "Server" then "class/hard-drives"
+					else "class/monitor",
+				label = if source then source.label else tr("profiler.labels.no_process"),
+				chevron = true,
+				disabled = snapshot == nil or #snapshot.sources == 0,
+				hint = { label = tr("profiler.labels.process"), detail = tr("profiler.labels.playtest_process_capture_source") },
+				onActivated = function(anchor: Instance?)
+					profiler.openMenu({ kind = "sources" }, anchor)
+				end,
+			},
+		}
+		local baseline = if snapshot then snapshot.baseline else nil
+		local wanted = model.baseline
+		if wanted then
+			items[#items + 1] = {
+				id = "baseline",
+				kind = "toggle",
+				name = "ProfilerBaseline",
+				group = "source",
+				priority = 68,
+				icon = "combine",
+				label = if baseline then tr("profiler.messages.vs_label", { label = baseline.label }) else tr("profiler.messages.vs_baseline_unavailable", { baseline = wanted }),
+				active = baseline ~= nil,
+				hint = { label = tr("profiler.labels.comparing"), detail = tr("profiler.messages.per_frame_difference_baseline_press_stop_comparing") },
+				onActivated = function()
+					profiler.setBaseline(nil)
+				end,
+			}
+		end
+		local METRICS: { { id: ProfilerHost.Metric, label: string, detail: string } } = {
+			{ id = "interval", label = tr("common.labels.frame"), detail = tr("profiler.labels.elapsed_time_between_frames") },
+			{ id = "cpu", label = tr("profiler.labels.cpu_label"), detail = tr("profiler.labels.active_frame_time") },
+			{ id = "gpu", label = tr("profiler.labels.gpu"), detail = tr("profiler.labels.gpu_frame_time") },
+		}
+		local metrics: { UI.BarChoice } = {}
+		for _, metric in METRICS do
+			metrics[#metrics + 1] = {
+				id = metric.id,
+				name = `ProfilerMetric_{metric.id}`,
+				label = metric.label,
+				disabled = metric.id == "gpu" and source ~= nil and source.gpu == false,
+				hint = tr("profiler.messages.graph_metric_time", { metric = metric.label }),
+			}
+		end
+		items[#items + 1] = {
+			id = "metric",
+			kind = "choice",
+			name = "ProfilerMetrics",
+			group = "metric",
+			priority = 60,
+			label = tr("profiler.labels.graph_metric"),
+			choices = metrics,
+			value = settings.metric,
+			onChoose = function(id: string)
+				for _, metric in METRICS do
+					if metric.id == id then
+						profiler.set({ kind = "metric", value = metric.id })
+					end
+				end
+			end,
+		}
+		items[#items + 1] = {
+			id = "budget",
+			name = "ProfilerBudget",
+			group = "metric",
+			priority = 40,
+			look = "secondary",
+			icon = "target",
+			label = tr("profiler.messages.budget_fps_fps", { budgetFps = settings.budgetFps }),
+			hint = {
+				label = tr("profiler.labels.frame_budget"),
+				detail = tr("profiler.messages.ms_ms_per_frame_adjust_settings", { ms = UI.I18n.plain(1000 / settings.budgetFps, 1) }),
+			},
+			onActivated = function(anchor: Instance?)
+				profiler.openMenu({ kind = "settings" }, anchor)
+			end,
+		}
+
+		if source then
+			local parts: { string } = {}
+			if source.live then
+				parts[#parts + 1] = if control.recording then tr("profiler.labels.recording") else tr("common.labels.live_label")
+			elseif source.capture then
+				parts[#parts + 1] = tr("profiler.labels.capture")
+			else
+				parts[#parts + 1] = tr("profiler.labels.ended")
+			end
+			parts[#parts + 1] = tr("profiler.counts.frames", { count = source.frames })
+			parts[#parts + 1] = tr("profiler.messages.seconds_s", { seconds = UI.I18n.plain(source.seconds, 1) })
+			if source.astra then
+				parts[#parts + 1] = tr("profiler.messages.astra_every_interval_s", { interval = source.intervalUs or 250 })
+			end
+			items[#items + 1] = {
+				id = "status",
+				kind = "readout",
+				name = "ProfilerStatus",
+				zone = "end",
+				group = "status",
+				label = table.concat(parts, " · "),
+			}
+		end
+		if model.frame then
+			items[#items + 1] = {
+				id = "previous",
+				name = "ProfilerPreviousFrame",
+				zone = "end",
+				group = "frames",
+				priority = 55,
+				icon = "step-back",
+				hint = { label = tr("profiler.labels.previous_frame"), detail = tr("profiler.labels.while_graph_focused") },
+				onActivated = function()
+					profiler.step(-1)
+				end,
+			}
+			items[#items + 1] = {
+				id = "next",
+				name = "ProfilerNextFrame",
+				zone = "end",
+				group = "frames",
+				priority = 55,
+				icon = "step-forward",
+				hint = { label = tr("profiler.labels.next_frame"), detail = tr("profiler.labels.while_graph_focused_label") },
+				onActivated = function()
+					profiler.step(1)
+				end,
+			}
+		end
+		items[#items + 1] = {
+			id = "worst",
+			name = "ProfilerWorst",
+			zone = "end",
+			group = "frames",
+			priority = 45,
+			icon = "class/crosshair",
+			disabled = not (snapshot and snapshot.summary and snapshot.summary.worst ~= nil),
+			hint = { label = tr("profiler.labels.inspect_slowest_frame"), detail = tr("profiler.labels.selection_viewport") },
+			onActivated = profiler.worst,
+		}
+		items[#items + 1] = {
+			id = "captures",
+			name = "ProfilerCaptures",
+			zone = "end",
+			group = "files",
+			priority = 50,
+			icon = "save",
+			chevron = true,
+			hint = { label = tr("profiler.labels.captures"), detail = tr("profiler.actions.save_open_export_capture") },
+			onActivated = function(anchor: Instance?)
+				profiler.openMenu({ kind = "captures" }, anchor)
+			end,
+		}
+		items[#items + 1] = {
+			id = "settings",
+			name = "ProfilerSettings",
+			zone = "end",
+			group = "files",
+			pinned = true,
+			icon = "gear",
+			hint = { label = tr("profiler.labels.profiler_settings"), detail = tr("profiler.messages.graph_frame_budget_sampling_colours") },
+			onActivated = function(anchor: Instance?)
+				profiler.openMenu({ kind = "settings" }, anchor)
+			end,
+		}
+		return UI.PanelBar({ key = "bar", Name = "ProfilerToolbar", items = items })
+	end
+end)
+
+
+ProfilerToolbar.RecordButton = RecordButton
+ProfilerToolbar.Toolbar = Toolbar
+
+return table.freeze(ProfilerToolbar)

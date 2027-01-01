@@ -1,0 +1,247 @@
+--!strict
+
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Values = require("./PluginDocumentValues")
+
+local PluginDocumentEdits = {}
+
+export type Properties = { [string]: unknown }
+
+export type Edit<H> = {
+	read create: (Edit<H>, string, Properties?) -> H,
+	read set: (Edit<H>, H, Properties) -> (),
+	read destroy: (Edit<H>, H) -> (),
+	read clone: (Edit<H>, H, Properties?) -> H,
+	read setAttribute: (Edit<H>, H, string, unknown) -> (),
+	read select: (Edit<H>, { H }) -> (),
+}
+
+export type Requires<H> = {
+	read inspect: (unknown) -> { read key: string?, read name: string, read class: string },
+	read liveId: (unknown) -> number,
+	read makePending: (key: string, class: string, name: string) -> H,
+}
+
+export type Builder<H> = {
+	read edit: Edit<H>,
+	read finish: () -> ({ PluginsHost.EditOperation }, { PluginsHost.EditReference }?, { [string]: H }),
+}
+
+function PluginDocumentEdits.create<H>(deps: Requires<H>): Builder<H>
+	local operations: { PluginsHost.EditOperation } = {}
+	local pending: { [string]: H } = {}
+	local selection: { PluginsHost.EditReference }? = nil
+	local serial = 0
+	local open = true
+
+	local function reference(value: unknown): PluginsHost.EditReference
+		local state = deps.inspect(value)
+		if state.key then
+			if pending[state.key] ~= value then
+				error("Cannot use an instance from an incomplete or failed edit", 3)
+			end
+			return { kind = "key", key = state.key }
+		end
+		local id = InstanceId.decode(deps.liveId(value), "edit instance")
+		if not id.ok then
+			error(id.error.message, 3)
+		end
+		return { kind = "id", id = id.value }
+	end
+
+	local function split(props: Properties?): ({ [string]: unknown }, PluginsHost.EditReference?, string?)
+		local out: { [string]: unknown } = {}
+		local parent: PluginsHost.EditReference? = nil
+		local name: string? = nil
+		if not props then
+			return out, parent, name
+		end
+		for key, value in props do
+			if type(key) ~= "string" then
+				error("properties are named: { Name = \"Wall\", Size = Vector3.new(4, 8, 1) }", 4)
+			end
+			if key == "Parent" then
+				parent = if value == nil then nil else reference(value)
+			elseif key == "Name" then
+				if type(value) ~= "string" then
+					error("Name must be a string", 4)
+				end
+				name = value
+			elseif key == "Transform" then
+				if typeof(value) ~= "Transform" then
+					error(`Transform must be a Transform, got {typeof(value)}`, 4)
+				end
+				out.Position = Values.encode("Position", value.Position, 5)
+				out.Rotation = Values.degrees(value)
+			elseif Values.components[key] and type(value) == "table" then
+				for field, fieldValue in value do
+					local prop = `{key}.{field}`
+					out[prop] = Values.encode(prop, fieldValue, 5)
+				end
+			else
+				out[key] = Values.encode(key, value, 5)
+			end
+		end
+		return out, parent, name
+	end
+
+	local function guard()
+		if not open then
+			error("This edit is complete. Call document:edit to start another", 3)
+		end
+	end
+
+	local function create(_: Edit<H>, class: string, props: Properties?): H
+		guard()
+		if type(class) ~= "string" then
+			error("create takes a class name: edit:create(\"Object\", { Recipe = \"Block\", … })", 2)
+		end
+		serial += 1
+		local key = `new{serial}`
+		local recipe: string? = nil
+		local physics: string? = nil
+		local components: { string }? = nil
+		if props then
+			local rest = {}
+			for field, value in props do
+				if field == "Recipe" then
+					if type(value) ~= "string" then
+						error("Recipe must be a string", 2)
+					end
+					recipe = value
+				elseif field == "Physics" then
+					if type(value) ~= "string" then
+						error("Physics must be a string", 2)
+					end
+					physics = value
+				elseif field == "Components" then
+					if type(value) ~= "table" then
+						error("Components must be a list of component names", 2)
+					end
+					local names: { string } = {}
+					for _, name in value do
+						if type(name) ~= "string" then
+							error("Components must be a list of component names", 2)
+						end
+						table.insert(names, name)
+					end
+					components = names
+				else
+					rest[field] = value
+				end
+			end
+			props = rest
+		end
+		local values, parent, name = split(props)
+		operations[#operations + 1] = {
+			op = "create",
+			class = class,
+			recipe = recipe,
+			physics = physics,
+			components = components,
+			parent = parent,
+			name = name,
+			properties = if next(values) ~= nil then values else nil,
+			key = key,
+		}
+		local proxy = deps.makePending(key, class, name or class)
+		pending[key] = proxy
+		return proxy
+	end
+
+	local function set(_: Edit<H>, instance: H, props: Properties): ()
+		guard()
+		if type(props) ~= "table" then
+			error("set takes the instance and a table of properties: edit:set(wall, { Renderable = { Color = Color.new(1, 0, 0) } })", 2)
+		end
+		local target = reference(instance)
+		local values, parent, name = split(props)
+		if name ~= nil then
+			values.Name = name
+		end
+		if next(values) ~= nil then
+			operations[#operations + 1] = { op = "set", id = target, properties = values }
+		end
+		if parent then
+			operations[#operations + 1] = { op = "reparent", id = target, parent = parent }
+		end
+	end
+
+	local function destroy(_: Edit<H>, instance: H): ()
+		guard()
+		operations[#operations + 1] = { op = "delete", id = reference(instance) }
+	end
+
+	local function clone(_: Edit<H>, instance: H, props: Properties?): H
+		guard()
+		local source = deps.inspect(instance)
+		serial += 1
+		local key = `new{serial}`
+		operations[#operations + 1] = { op = "duplicate", id = reference(instance), key = key }
+		local proxy = deps.makePending(key, source.class, source.name)
+		pending[key] = proxy
+		if props then
+			local target: PluginsHost.EditReference = { kind = "key", key = key }
+			local values, parent, name = split(props)
+			if name ~= nil then
+				values.Name = name
+			end
+			if next(values) ~= nil then
+				operations[#operations + 1] = { op = "set", id = target, properties = values }
+			end
+			if parent then
+				operations[#operations + 1] = { op = "reparent", id = target, parent = parent }
+			end
+		end
+		return proxy
+	end
+
+	local function setAttribute(_: Edit<H>, instance: H, name: string, value: unknown): ()
+		guard()
+		if type(name) ~= "string" or name == "" then
+			error("Expected setAttribute(instance, name, value)", 2)
+		end
+		local kind = typeof(value)
+		local encoded: Values.Encoded? = nil
+		if kind == "Color" or kind == "Vector3" or kind == "Vector2" or kind == "boolean" or kind == "number" or kind == "string" then
+			encoded = Values.encode(name, value, 3)
+		elseif value ~= nil then
+			error(`Invalid type {kind} for attribute {name}. Use a boolean, number, string, Vector2, Vector3, or Color`, 2)
+		end
+		operations[#operations + 1] = {
+			op = "attribute",
+			id = reference(instance),
+			name = name,
+			value = encoded,
+			colour = if kind == "Color" then true else nil,
+		}
+	end
+
+	local function select(_: Edit<H>, instances: { H }): ()
+		guard()
+		local chosen: { PluginsHost.EditReference } = {}
+		for _, instance in instances do
+			chosen[#chosen + 1] = reference(instance)
+		end
+		selection = chosen
+	end
+
+	local edit: Edit<H> = table.freeze({
+		create = create,
+		set = set,
+		destroy = destroy,
+		clone = clone,
+		setAttribute = setAttribute,
+		select = select,
+	})
+	return table.freeze({
+		edit = edit,
+		finish = function(): ({ PluginsHost.EditOperation }, { PluginsHost.EditReference }?, { [string]: H })
+			open = false
+			return operations, selection, pending
+		end,
+	})
+end
+
+return table.freeze(PluginDocumentEdits)

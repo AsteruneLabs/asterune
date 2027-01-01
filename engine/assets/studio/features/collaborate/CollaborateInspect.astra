@@ -1,0 +1,161 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Astrux = require("@asterune/astrux")
+local Commands = require("@studio-internal/shell/Commands")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local Subject = require("@studio-internal/shell/Subject")
+local UI = require("@studio-internal/ui/StudioUI")
+local CollaboratePresence = require("./CollaboratePresence")
+local CollaborateHistory = require("./CollaborateHistory")
+local CollaborateLook = require("./CollaborateLook")
+local CollaborateSocial = require("./CollaborateSocial")
+local CollaborateTalk = require("./CollaborateTalk")
+local CollaborateTimeline = require("./CollaborateTimeline")
+local CollaborateViews = require("./CollaborateViews")
+
+local tr = UI.tr
+
+local CollaborateInspect = {}
+
+export type Parts = {
+	read inspector: Inspector.Service,
+	read social: CollaborateSocial.Service,
+	read presence: CollaboratePresence.Service,
+	read history: CollaborateHistory.Service,
+	read select: (id: number) -> (),
+	read commands: Commands.Registry,
+}
+
+local function idOf(subject: string): number?
+	local parsed = Subject.parse(subject)
+	return if parsed then parsed.id else nil
+end
+
+local ACTIONS = {
+	{ id = "collaborate.follow", icon = "eye" },
+	{ id = "collaborate.goTo", icon = "crosshair" },
+	{ id = "collaborate.message", icon = "chat" },
+}
+
+local function personBody(parts: Parts, who: CollaboratePresence.Person): Astrux.Element
+	local colour = Color.fromRGB(who.colour[1] or 255, who.colour[2] or 255, who.colour[3] or 255)
+	local actions: { Astrux.Element? } = {}
+	for index, each in ACTIONS do
+		local described = parts.commands.describe(each.id)
+		local ready = parts.commands.available(each.id, "view", who.id).kind == "ready"
+		actions[#actions + 1] = CollaborateLook.button(`Participant_{each.id}`, index, if described then tr(described.title) else each.id, function()
+			local _ = parts.commands.run(each.id, "view", who.id)
+		end, { kind = if index == 1 then "primary" else "secondary", icon = each.icon, disabled = not ready })
+	end
+	local doing = CollaborateViews.doing(who)
+	return CollaborateLook.page("participant", {
+		CollaborateLook.card("who", 1, {
+			CollaborateLook.row("head", 1, {
+				CollaborateLook.face("face", 1, who.name, colour, 40, { dot = if who.away then "away" else "here", away = who.away }),
+				CollaborateLook.column("words", 2, {
+					CollaborateLook.text("name", 1, who.name, "title"),
+					CollaborateLook.text("doing", 2, doing or tr("collaborate.social.participant_kind"), "muted", { name = "ParticipantDoing" }),
+				}, { grow = true, gap = 2 }),
+			}, { gap = 12 }),
+			CollaborateLook.row("actions", 2, actions, { wrap = true, gap = 6 }),
+		}, { gap = 12, pad = 12 }),
+	}, { name = "ParticipantPage" })
+end
+
+function CollaborateInspect.connect(parts: Parts, scope: Runtime.Scope)
+	local inspector, social, presence = parts.inspector, parts.social, parts.presence
+	inspector.register(scope, "comment", function(subject: string): Inspector.Page?
+		local id = idOf(subject)
+		for _, thread in social.state().threads do
+			if thread.id == id then
+				local starter = thread.comments[1]
+				return {
+					subject = subject,
+					title = CollaborateTalk.where(thread),
+					kind = tr("collaborate.social.thread_kind"),
+					icon = "pin",
+					tint = if starter then Color.fromHex(starter.colour) else nil,
+					body = function(_: Inspector.Area): Astrux.Element
+						return CollaborateTalk.Thread({ key = "thread", social = social, thread = thread })
+					end,
+				}
+			end
+		end
+		return nil
+	end)
+	inspector.register(scope, "participant", function(subject: string): Inspector.Page?
+		local id = idOf(subject)
+		for _, who in presence.people() do
+			if who.id == id then
+				return {
+					subject = subject,
+					title = who.name,
+					kind = if who.away then tr("collaborate.presence.away") else tr("collaborate.social.participant_kind"),
+					icon = "person",
+					tint = Color.fromRGB(who.colour[1] or 255, who.colour[2] or 255, who.colour[3] or 255),
+					body = function(_: Inspector.Area): Astrux.Element
+						return personBody(parts, who)
+					end,
+				}
+			end
+		end
+		return nil
+	end)
+	local history = parts.history
+	inspector.register(scope, "version", function(subject: string): Inspector.Page?
+		local seq = idOf(subject)
+		if not seq then
+			return nil
+		end
+		return {
+			subject = subject,
+			title = history.versionName(seq),
+			kind = tr("collaborate.history.version_kind"),
+			icon = "flag",
+			detail = tr("collaborate.history.after_entry", { seq = seq }),
+			facets = false,
+			body = function(_: Inspector.Area): Astrux.Element
+				return CollaborateTimeline.Version({ key = `version-{seq}`, history = history, seq = seq, select = parts.select })
+			end,
+		}
+	end)
+	inspector.registerFacet(scope, {
+		key = "CollaborateHistory",
+		cards = function(subject: string)
+			local id = Subject.instanceId(subject)
+			if not id or Subject.kind(subject) ~= "instance" then
+				return nil
+			end
+			return CollaborateTimeline.historyCard(history, id)
+		end,
+		onAction = function(subject: string, _name: string, action: string)
+			if action == "timeline" then
+				local id = Subject.instanceId(subject)
+				if id then
+					parts.select(id)
+					history.setWho("object")
+					local _ = parts.commands.run("collaborate.history", "view", nil)
+				end
+			end
+		end,
+	})
+	local function shown(kind: string)
+		local first = inspector.view().subjects[1]
+		if first and Subject.kind(first) == kind then
+			inspector.changed()
+		end
+	end
+	social.subscribe(scope, function()
+		shown("comment")
+	end)
+	presence.subscribe(scope, function()
+		shown("participant")
+	end)
+	history.subscribe(scope, function()
+		shown("version")
+		shown("instance")
+	end)
+end
+
+return table.freeze(CollaborateInspect)

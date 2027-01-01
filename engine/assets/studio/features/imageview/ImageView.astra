@@ -1,0 +1,845 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Document = require("@studio-internal/shell/Document")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local ImageViewHost = require("@studio-internal/host/generated/ImageViewHost")
+local UvsHost = require("@studio-internal/host/generated/UvsHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local ImageView = {}
+
+export type Channel = ImageViewHost.Channel
+export type Shown = ImageViewHost.Shown
+export type Pixel = ImageViewHost.PixelValue
+export type Compare = "off" | "side" | "swipe"
+export type UvChannel = "Texture" | "Lightmap"
+export type UvInfo = UvsHost.UvDescription
+export type Drag = "move" | "rotate" | "scale"
+
+export type Source = { read source: string, read label: string, read kind: string? }
+
+export type Pick = {
+	read title: string,
+	read takes: string,
+	read anchor: Instance?,
+	read current: string?,
+	read images: { Source },
+	read made: { Source },
+	read capture: boolean,
+	read choose: (Source) -> (),
+	read captureViewport: () -> (),
+	read try: (Source?) -> (),
+}
+
+export type State = {
+	source: Source?,
+	compare: Source?,
+	compareMode: Compare,
+	swipe: number,
+	channel: Channel,
+	mip: number,
+	exposure: number,
+	tiled: boolean,
+	fit: boolean,
+	zoom: number,
+	pan: { number },
+	uvs: boolean,
+	uvChannel: UvChannel,
+	uvScale: number,
+	uvInfo: UvInfo?,
+	material: number?,
+	shown: Shown?,
+	compared: Shown?,
+	pixel: Pixel?,
+	pixelLive: boolean,
+	problem: string?,
+}
+
+export type Editing = {
+	read part: number,
+	read mode: string,
+	read faces: { number },
+	read edges: { { number } },
+	read vertices: { number },
+}
+
+export type Shell = {
+	read selected: () -> (number?, boolean),
+	read editing: () -> Editing?,
+	read selectElement: (mode: string, element: { number }, additive: boolean) -> (),
+	read edit: (Document.Command) -> boolean,
+	read selection: () -> { number },
+	read held: () -> { read ctrl: boolean, read alt: boolean },
+	read additive: () -> boolean,
+	read revision: () -> string,
+	read images: () -> { Source },
+	read reveal: () -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+	read pickImage: (Pick) -> (),
+	read copy: (text: string) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read host: ImageViewHost.Client,
+	read uvs: UvsHost.Client,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read state: () -> State,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read open: (Source) -> (),
+	read setCompare: (Source?) -> (),
+	read setCompareMode: (Compare) -> (),
+	read setSwipe: (number) -> (),
+	read setChannel: (Channel) -> (),
+	read setMip: (number) -> (),
+	read setExposure: (number) -> (),
+	read setTiled: (boolean) -> (),
+	read fit: () -> (),
+	read actualSize: () -> (),
+	read zoomTo: (zoom: number) -> (),
+	read zoomBy: (factor: number, x: number, y: number, from: number) -> (),
+	read panBy: (dx: number, dy: number) -> (),
+	read setUvs: (boolean) -> (),
+	read setMaterial: (number?) -> (),
+	read setUvChannel: (UvChannel) -> (),
+	read showZoom: (zoom: number) -> (),
+	read hover: (x: number?, y: number?) -> (),
+	read click: (x: number, y: number, reach: number) -> (),
+	read pressUvs: (x: number, y: number, reach: number) -> boolean,
+	read pressHandle: (handle: Drag, x: number, y: number) -> boolean,
+	read dragUvs: (x: number, y: number) -> (),
+	read releaseUvs: () -> (),
+	read captureViewport: () -> (),
+	read copyPixel: () -> (),
+	read openSourceMenu: (anchor: Instance?, compare: boolean) -> (),
+	read openUvMenu: (anchor: Instance?) -> (),
+	read tick: () -> (),
+}
+
+local ZOOM_MIN, ZOOM_MAX = 1 / 64, 64
+
+function ImageView.snapZoom(before: number, after: number): number
+	after = math.clamp(after, ZOOM_MIN, ZOOM_MAX)
+	if after < 2 then
+		return after
+	end
+	local whole = math.floor(after + 0.5)
+	if after > before then
+		whole = math.max(whole, math.floor(before) + 1)
+	elseif after < before then
+		whole = math.min(whole, math.ceil(before) - 1)
+	end
+	return if whole < 2 then after else math.clamp(whole, 2, ZOOM_MAX)
+end
+
+local CHANNELS: { [string]: Channel } = table.freeze({ rgb = "rgb", rgba = "rgba", r = "r", g = "g", b = "b", a = "a" })
+
+function ImageView.uvScale(zoom: number): number
+	if zoom <= 0 or zoom ~= zoom then
+		return 1
+	elseif zoom >= 1 and zoom == math.floor(zoom) then
+		return math.min(zoom, ZOOM_MAX)
+	end
+	return 2 ^ math.clamp(math.floor(math.log(zoom, 2) + 0.5), -6, 6)
+end
+
+function ImageView.pixelText(pixel: Pixel?): string?
+	if not pixel then
+		return nil
+	end
+	local hex = pixel.hex
+	if hex then
+		return string.upper(if string.sub(hex, 8, 9) == "ff" then string.sub(hex, 1, 7) else hex)
+	end
+	local v = pixel.rgba
+	return string.format("%.4f, %.4f, %.4f, %.4f", v[1], v[2], v[3], v[4])
+end
+
+local ALIGNS: { { target: string, label: string } } = {
+	{ target = "U-Least", label = mark("image_view.labels.align_left") },
+	{ target = "U-Most", label = mark("image_view.labels.align_right") },
+	{ target = "V-Least", label = mark("image_view.labels.align_top") },
+	{ target = "V-Most", label = mark("image_view.labels.align_bottom") },
+}
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host = deps.shell, deps.host
+	local state: State = {
+		source = nil, compare = nil, compareMode = "off", swipe = 0.5, channel = "rgb", mip = 0, exposure = 0,
+		tiled = false, fit = true, zoom = 1, pan = { 0, 0 }, uvs = true, uvChannel = "Texture", uvScale = 1, uvInfo = nil, material = nil,
+		shown = nil, compared = nil, pixel = nil, pixelLive = false, problem = nil,
+	}
+	local function set(change: (State) -> ())
+		local next = table.clone(state)
+		change(next)
+		state = next
+		deps.region.mark()
+	end
+	local pendingCapture = 0
+
+	local madeFrom = ""
+	local describedFrom = ""
+	local NONE: Editing = table.freeze({ part = 0, mode = "Face", faces = {}, edges = {}, vertices = {} })
+	local function uvTarget(): (number?, Editing)
+		if not state.uvs then
+			return nil, NONE
+		end
+		local editing = shell.editing()
+		if editing then
+			return editing.part, editing
+		end
+		local id, mesh = shell.selected()
+		return if mesh then id else nil, NONE
+	end
+
+	local function show(source: Source, slot: string, uvs: number?, chosen: Editing): (Shown?, string?)
+		local answer = host.show(source.source, slot, state.mip, state.channel, state.exposure, state.tiled, uvs, state.material,
+			chosen.faces, chosen.edges, chosen.vertices, state.uvChannel, if uvs then state.uvScale else nil)
+		if answer.ok then
+			return answer.value, nil
+		end
+		return nil, Transport.message(answer.error)
+	end
+
+	local function refresh(force: boolean)
+		local source = state.source
+		if not source then
+			return
+		end
+		local uvs, chosen = uvTarget()
+		local compare = if state.compareMode ~= "off" then state.compare else nil
+		local edges = {}
+		for _, edge in chosen.edges do
+			table.insert(edges, `{edge[1]}-{edge[2]}`)
+		end
+		local uvKey = table.concat({
+			tostring(uvs), table.concat(chosen.faces, ","), table.concat(edges, ","), table.concat(chosen.vertices, ","),
+			state.uvChannel, if uvs then shell.revision() else "",
+		}, "|")
+		local key = table.concat({
+			source.source, state.mip, state.channel, state.exposure, tostring(state.tiled), uvKey,
+			tostring(state.material), if compare then compare.source else "", if uvs then state.uvScale else 0,
+		}, "|")
+		if key == madeFrom and not force then
+			return
+		end
+		madeFrom = key
+		local shown, problem = show(source, "main", uvs, chosen)
+		local compared = if compare then (show(compare, "compare", nil, NONE)) else nil
+		if (shown and not shown.ready) or (compared and not compared.ready) then
+			madeFrom = ""
+		end
+		if shown and shown.sourceWidth == 0 then
+			shown = state.shown
+		end
+		if compared and compared.sourceWidth == 0 then
+			compared = state.compared
+		end
+		local info: UvInfo? = state.uvInfo
+		local width = if shown then shown.sourceWidth else nil
+		local about = if uvs then `{uvKey}|{width}` else ""
+		if about ~= describedFrom then
+			describedFrom = about
+			info = nil
+			if uvs then
+				local faces = if #chosen.faces > 0 then chosen.faces else nil
+				local described = deps.uvs.describe(uvs, state.uvChannel, faces, if #chosen.edges > 0 then chosen.edges else nil,
+					if #chosen.vertices > 0 then chosen.vertices else nil, width)
+				info = if described.ok then described.value else nil
+			end
+		end
+		set(function(next)
+			next.shown, next.compared, next.problem, next.uvInfo = shown, compared, problem, info
+			next.mip = if shown then shown.mip else next.mip
+		end)
+	end
+
+	local LABELS: { [Drag]: string } = {
+		move = mark("image_view.labels.move_uvs"), rotate = mark("image_view.labels.rotate_uvs"), scale = mark("image_view.labels.scale_uvs"),
+	}
+	local drag: {
+		how: Drag, x: number, y: number, last: { x: number, y: number }, editing: Editing,
+		pivot: { x: number, y: number }?,
+	}? = nil
+
+	local function modeOf(editing: Editing): string
+		return if editing.mode == "Vertex" or editing.mode == "Edge" then editing.mode else "Face"
+	end
+
+	local function pickAt(editing: Editing?, x: number, y: number, reach: number): UvsHost.UvPick?
+		local shown = state.shown
+		if not shown or not editing then
+			return nil
+		end
+		local u, v = x / shown.sourceWidth, y / shown.sourceHeight
+		local answer = deps.uvs.pick(editing.part, state.uvChannel, state.material, u - math.floor(u), v - math.floor(v),
+			modeOf(editing), reach / shown.sourceWidth)
+		return if answer.ok then answer.value else nil
+	end
+
+	local function chosen(editing: Editing, picked: UvsHost.UvPick): boolean
+		if picked.kind == "vertex" then
+			return table.find(editing.vertices, picked.vertex) ~= nil
+		elseif picked.kind == "face" then
+			return table.find(editing.faces, picked.face) ~= nil
+		end
+		local a, b = picked.edge[1], picked.edge[2]
+		for _, edge in editing.edges do
+			if (edge[1] == a and edge[2] == b) or (edge[1] == b and edge[2] == a) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function target(): Editing?
+		local editing = shell.editing()
+		if editing then
+			return editing
+		end
+		local id, mesh = shell.selected()
+		return if id and mesh then { part = id, mode = "Face", faces = {}, edges = {}, vertices = {} } else nil
+	end
+
+	type Needs = "nothing" | "selection" | "edges"
+	local function run(needs: Needs, make: (Editing, UvChannel) -> Document.Command)
+		local editing = target()
+		if not editing then
+			deps.notify(Notice.make(tr("image_view.messages.select_a_mesh"), "warning"))
+			return
+		end
+		if needs == "selection" and #editing.faces + #editing.edges + #editing.vertices == 0 then
+			deps.notify(Notice.make(tr("image_view.messages.select_uvs"), "warning"))
+			return
+		end
+		if needs == "edges" and #editing.edges == 0 then
+			deps.notify(Notice.make(tr("image_view.messages.select_edges"), "warning"))
+			return
+		end
+		shell.edit(make(editing, state.uvChannel))
+	end
+
+	local service: Service
+	local tried: { before: Source? }? = nil
+	local function apply(source: Source?, compare: boolean)
+		set(function(next)
+			if compare then
+				next.compare = source
+				next.compareMode = if source == nil then "off" elseif next.compareMode == "off" then "swipe" else next.compareMode
+			else
+				next.source, next.mip, next.pixel, next.pixelLive = source, 0, nil, false
+			end
+		end)
+		refresh(false)
+	end
+	local function choose(anchor: Instance?, compare: boolean)
+		local made: { Source } = {}
+		local generated = host.sources()
+		if generated.ok then
+			for _, source in generated.value do
+				table.insert(made, { source = source.source, label = source.label })
+			end
+		end
+		local current = if compare then state.compare else state.source
+		tried = nil
+		shell.pickImage({
+			title = tr(if compare then mark("image_view.labels.compare_with") else mark("image_view.labels.choose_image")),
+			takes = tr("image_view.messages.chooser_takes"),
+			anchor = anchor,
+			current = if current then current.source else nil,
+			images = shell.images(),
+			made = made,
+			capture = not compare,
+			choose = function(source: Source)
+				tried = nil
+				if compare then
+					service.setCompare(source)
+				else
+					service.open(source)
+				end
+			end,
+			captureViewport = function()
+				tried = nil
+				service.captureViewport()
+			end,
+			try = function(source: Source?)
+				if source then
+					if not tried then
+						tried = { before = if compare then state.compare else state.source }
+					end
+					apply(source, compare)
+				elseif tried then
+					local before = tried.before
+					tried = nil
+					apply(before, compare)
+				end
+			end,
+		})
+	end
+	service = {
+		state = function() return state end,
+		subscribe = deps.region.subscribe,
+		open = function(source: Source)
+			set(function(next)
+				next.source, next.fit, next.mip, next.pixel, next.pixelLive = source, true, 0, nil, false
+			end)
+			shell.reveal()
+			refresh(true)
+		end,
+		setCompare = function(source: Source?)
+			set(function(next)
+				next.compare = source
+				next.compareMode = if source == nil then "off" elseif next.compareMode == "off" then "swipe" else next.compareMode
+			end)
+			refresh(false)
+		end,
+		setCompareMode = function(mode: Compare)
+			set(function(next) next.compareMode = mode end)
+			refresh(false)
+		end,
+		setSwipe = function(at: number)
+			set(function(next) next.swipe = math.clamp(at, 0, 1) end)
+		end,
+		setChannel = function(channel: Channel)
+			set(function(next) next.channel = channel end)
+			refresh(false)
+		end,
+		setMip = function(level: number)
+			local most = if state.shown then state.shown.mips - 1 else 0
+			set(function(next) next.mip = math.clamp(math.floor(level), 0, math.max(most, 0)) end)
+			refresh(false)
+		end,
+		setExposure = function(stops: number)
+			set(function(next) next.exposure = math.clamp(stops, -16, 16) end)
+			refresh(false)
+		end,
+		setTiled = function(on: boolean)
+			set(function(next) next.tiled = on end)
+			refresh(false)
+		end,
+		fit = function()
+			set(function(next) next.fit, next.pan = true, { 0, 0 } end)
+		end,
+		actualSize = function()
+			set(function(next) next.fit, next.zoom, next.pan = false, 1, { 0, 0 } end)
+		end,
+		zoomBy = function(factor: number, x: number, y: number, from: number)
+			set(function(next)
+				local before = if next.fit then from else next.zoom
+				local after = ImageView.snapZoom(before, before * factor)
+				local ratio = after / before
+				local pan = if next.fit then { 0, 0 } else next.pan
+				next.fit, next.zoom = false, after
+				next.pan = { x - (x - pan[1]) * ratio, y - (y - pan[2]) * ratio }
+			end)
+		end,
+		zoomTo = function(zoom: number)
+			set(function(next)
+				local before = if next.fit then zoom else next.zoom
+				local after = math.clamp(zoom, ZOOM_MIN, ZOOM_MAX)
+				local pan = if next.fit then { 0, 0 } else next.pan
+				next.fit, next.zoom = false, after
+				next.pan = { pan[1] * after / before, pan[2] * after / before }
+			end)
+		end,
+		panBy = function(dx: number, dy: number)
+			set(function(next) next.fit, next.pan = false, { next.pan[1] + dx, next.pan[2] + dy } end)
+		end,
+		setUvs = function(on: boolean)
+			set(function(next) next.uvs = on end)
+			refresh(false)
+		end,
+		setMaterial = function(material: number?)
+			set(function(next) next.material = material end)
+			refresh(false)
+		end,
+		setUvChannel = function(channel: UvChannel)
+			set(function(next) next.uvChannel = channel end)
+			refresh(false)
+		end,
+		showZoom = function(zoom: number)
+			local scale = ImageView.uvScale(zoom)
+			if scale ~= state.uvScale then
+				set(function(next) next.uvScale = scale end)
+				refresh(false)
+			end
+		end,
+		hover = function(x: number?, y: number?)
+			local source = state.source
+			if not source or x == nil or y == nil then
+				if state.pixelLive then
+					set(function(next) next.pixelLive = false end)
+				end
+				return
+			end
+			local answer = host.pixel(source.source, state.mip, math.floor(x), math.floor(y))
+			set(function(next)
+				next.pixel = if answer.ok then answer.value else next.pixel
+				next.pixelLive = answer.ok
+			end)
+		end,
+		click = function(x: number, y: number, reach: number)
+			local editing = shell.editing()
+			local picked = pickAt(editing, x, y, reach)
+			if editing and picked then
+				local element = if picked.kind == "vertex" then { picked.vertex }
+					elseif picked.kind == "edge" then picked.edge
+					else { picked.face }
+				shell.selectElement(modeOf(editing), element, shell.additive())
+			end
+		end,
+		pressUvs = function(x: number, y: number, reach: number): boolean
+			local editing = shell.editing()
+			local picked = pickAt(editing, x, y, reach)
+			if not editing or not picked or not chosen(editing, picked) then
+				return false
+			end
+			local held = shell.held()
+			local how: Drag = if held.ctrl then "rotate" elseif held.alt then "scale" else "move"
+			drag = { how = how, x = x, y = y, last = { x = x, y = y }, editing = editing, pivot = nil }
+			Document.beginTransform(tr(LABELS[how]))
+			return true
+		end,
+		pressHandle = function(handle: Drag, x: number, y: number): boolean
+			local editing = shell.editing()
+			local info = state.uvInfo
+			local bounds = if info then info.bounds else nil
+			local shown = state.shown
+			if not editing or not bounds or not shown then
+				return false
+			end
+			local pivot = {
+				x = (bounds[1] + bounds[3]) / 2 * shown.sourceWidth,
+				y = (bounds[2] + bounds[4]) / 2 * shown.sourceHeight,
+			}
+			drag = { how = handle, x = x, y = y, last = { x = x, y = y }, editing = editing, pivot = pivot }
+			Document.beginTransform(tr(LABELS[handle]))
+			return true
+		end,
+		dragUvs = function(x: number, y: number)
+			local held = drag
+			local shown = state.shown
+			if not held or not shown then
+				return
+			end
+			local offset, angle, scale = { 0, 0 }, 0, { 1, 1 }
+			local before, after = held.last.x - held.x, x - held.x
+			local w, h = shown.sourceWidth, shown.sourceHeight
+			local pivot = held.pivot
+			local about: { number }? = nil
+			if pivot and held.how ~= "move" then
+				local au, av = (held.last.x - pivot.x) / w, (held.last.y - pivot.y) / h
+				local bu, bv = (x - pivot.x) / w, (y - pivot.y) / h
+				about = { pivot.x / w, pivot.y / h }
+				if held.how == "rotate" then
+					angle = math.deg(math.atan2(au * bv - av * bu, au * bu + av * bv))
+				else
+					local function ratio(from: number, to: number): number
+						return if math.abs(from) > 1e-6 then math.max(to / from, 0.01) else 1
+					end
+					scale = { ratio(au, bu), ratio(av, bv) }
+				end
+			elseif held.how == "move" then
+				offset = { (x - held.last.x) / shown.sourceWidth, (y - held.last.y) / shown.sourceHeight }
+			elseif held.how == "rotate" then
+				angle = (after - before) / shown.sourceWidth * 360
+			else
+				local function factor(dx: number): number return math.max(1 + dx / shown.sourceWidth * 2, 0.01) end
+				local ratio = factor(after) / factor(before)
+				scale = { ratio, ratio }
+			end
+			held.last = { x = x, y = y }
+			local e = held.editing
+			shell.edit({
+				command = "uv.transform", id = e.part, channel = state.uvChannel, faces = e.faces, edges = e.edges,
+				vertices = e.vertices, offset = offset, angle = angle, scale = scale, pivot = about,
+			})
+		end,
+		releaseUvs = function()
+			if drag then
+				drag = nil
+				Document.endTransform()
+			end
+		end,
+		captureViewport = function()
+			local asked = host.capture()
+			if not asked.ok or not asked.value then
+				deps.notify(Notice.make(tr("image_view.messages.no_viewport"), "warning"))
+				return
+			end
+			pendingCapture = 8
+		end,
+		copyPixel = function()
+			local text = ImageView.pixelText(state.pixel)
+			if text then
+				shell.copy(text)
+				deps.notify(Notice.make(tr("image_view.messages.pixel_copied", { value = text }), "info"))
+			end
+		end,
+		openSourceMenu = function(anchor: Instance?, compare: boolean)
+			if compare and state.compare then
+				local entries: { MenuEntry.Entry } = {}
+				for _, mode in { "swipe", "side" } do
+					table.insert(entries, MenuEntry.command(deps.commands, "image.compareMode", mode, {
+						key = `image-compare-{mode}`,
+						label = tr(if mode == "side" then mark("image_view.labels.side_by_side") else mark("image_view.labels.swipe")),
+						checked = state.compareMode == mode,
+						icon = if mode == "side" then "class/square-half" else "class/arrows-horizontal",
+					}))
+				end
+				table.insert(entries, MenuEntry.separator("image-compare-sep"))
+				table.insert(entries, {
+					id = "image-compare-pick", label = tr("image_view.labels.compare_another"), icon = "class/images",
+					run = function() choose(anchor, true) end,
+				})
+				table.insert(entries, MenuEntry.command(deps.commands, "image.compare", "", {
+					key = "image-compare-off", label = tr("image_view.labels.compare_off"), icon = "close",
+				}))
+				shell.showMenu(entries, anchor)
+				return
+			end
+			choose(anchor, compare)
+		end,
+		openUvMenu = function(anchor: Instance?)
+			local commands = deps.commands
+			local function row(id: string, target: unknown, key: string, look: MenuEntry.Look): MenuEntry.Entry
+				return MenuEntry.command(commands, id, target, { key = key, label = look.label, icon = look.icon, checked = look.checked })
+			end
+			local entries: { MenuEntry.Entry } = {
+				row("image.uvs", not state.uvs, "image-uvs", { label = tr("image_view.labels.show_uvs"), checked = state.uvs, icon = false }),
+				MenuEntry.separator("image-uv-channel-sep"),
+			}
+			for _, channel in { "Texture", "Lightmap" } do
+				table.insert(entries, row("uv.channel", channel, `image-uv-channel-{channel}`, {
+					label = tr(if channel == "Lightmap" then mark("image_view.labels.channel_lightmap") else mark("image_view.labels.channel_texture")),
+					checked = state.uvChannel == channel, icon = false,
+				}))
+			end
+			local part = uvTarget()
+			local materials = if part then host.materials(part) else nil
+			if materials and materials.ok and #materials.value > 1 then
+				local items: { MenuEntry.Entry } = {
+					row("image.material", -1, "image-material-all", {
+						label = tr("image_view.labels.all_materials"), checked = state.material == nil, icon = false,
+					}),
+					MenuEntry.separator("image-material-sep"),
+				}
+				for _, material in materials.value do
+					table.insert(items, row("image.material", material.index, `image-material-{material.index}`, {
+						label = tr("image_view.labels.material_faces", { index = material.index, faces = material.faces }),
+						checked = state.material == material.index, icon = false,
+					}))
+				end
+				table.insert(entries, { id = "image-materials", label = tr("image_view.labels.uv_material"), icon = "class/swatches", items = items })
+			end
+			if target() then
+				table.insert(entries, MenuEntry.separator("image-uv-tools-sep"))
+				table.insert(entries, row("uv.unwrap", nil, "image-uv-unwrap", { icon = "mesh" }))
+				table.insert(entries, row("uv.pack", nil, "image-uv-pack", { icon = "class/package" }))
+				table.insert(entries, row("uv.straighten", nil, "image-uv-straighten", { icon = "class/ruler" }))
+				table.insert(entries, row("uv.stitch", nil, "image-uv-stitch", { icon = "class/magnet" }))
+				local align: { MenuEntry.Entry } = {}
+				for _, side in ALIGNS do
+					table.insert(align, row("uv.align", side.target, `image-uv-align-{side.target}`, { label = tr(side.label), icon = false }))
+				end
+				table.insert(entries, { id = "image-uv-align", label = tr("image_view.labels.align"), icon = "class/selection-all", items = align })
+				table.insert(entries, {
+					id = "image-uv-seams", label = tr("image_view.labels.seams"), icon = "class/dots-nine",
+					items = {
+						row("uv.markSeams", true, "image-uv-seams-mark", { icon = false }),
+						row("uv.markSeams", false, "image-uv-seams-clear", { label = tr("image_view.labels.clear_seams"), icon = false }),
+					},
+				})
+				table.insert(entries, {
+					id = "image-uv-density", label = tr("image_view.labels.texel_density"), icon = "class/resize",
+					items = {
+						row("uv.evenDensity", nil, "image-uv-density-even", { icon = false }),
+						MenuEntry.separator("image-uv-density-sep"),
+						row("uv.density", 256, "image-uv-density-256", { label = tr("image_view.labels.density_256"), icon = false }),
+						row("uv.density", 512, "image-uv-density-512", { label = tr("image_view.labels.density_512"), icon = false }),
+					},
+				})
+				table.insert(entries, MenuEntry.separator("image-uv-channel-tools-sep"))
+				table.insert(entries, row("uv.copyChannel", nil, "image-uv-copy-channel", { icon = "class/copy" }))
+				if state.uvChannel == "Lightmap" then
+					table.insert(entries, row("uv.clearLightmap", nil, "image-uv-clear-lightmap", { icon = "trash" }))
+				end
+			end
+			shell.showMenu(entries, anchor)
+		end,
+		tick = function()
+			if pendingCapture > 0 then
+				pendingCapture -= 1
+				if pendingCapture == 0 then
+					service.open({ source = "generated://viewport", label = tr("image_view.labels.viewport") })
+				end
+			end
+			refresh(false)
+		end,
+	}
+
+	local function sourceNamed(source: string): Source
+		for _, image in shell.images() do
+			if image.source == source then
+				return image
+			end
+		end
+		local generated = host.sources()
+		if generated.ok then
+			for _, image in generated.value do
+				if image.source == source then
+					return image
+				end
+			end
+		end
+		return { source = source, label = string.match(source, "([^/]+)$") or source }
+	end
+
+	Commands.choice(deps.commands, scope, { id = "image.open", title = mark("image_view.labels.open_in_2d_view"), icon = "class/image" },
+		Schema.string(), function(source: string) service.open(sourceNamed(source)) end)
+	Commands.choice(deps.commands, scope, { id = "image.compare", title = mark("image_view.labels.compare_with"), icon = "class/images" },
+		Schema.string(), function(source: string)
+			service.setCompare(if source == "" then nil else sourceNamed(source))
+		end)
+	Commands.choice(deps.commands, scope, { id = "image.compareMode", title = mark("image_view.labels.compare_mode"), icon = "class/square-half" },
+		Schema.refine(Schema.string(), function(mode: string): boolean
+			return mode == "swipe" or mode == "side"
+		end, "swipe or side"), function(mode: string)
+			service.setCompareMode(if mode == "side" then "side" else "swipe")
+		end)
+	Commands.choice(deps.commands, scope, { id = "image.channel", title = mark("image_view.labels.channel"), icon = "class/drop-half" },
+		Schema.refine(Schema.string(), function(channel: string): boolean
+			return CHANNELS[channel] ~= nil
+		end, "rgb, rgba, r, g, b or a"), function(channel: string) service.setChannel(CHANNELS[channel]) end)
+	Commands.choice(deps.commands, scope, { id = "image.exposure", title = mark("image_view.labels.exposure"), icon = "class/aperture" },
+		Schema.number(), service.setExposure)
+	Commands.choice(deps.commands, scope, { id = "image.mip", title = mark("image_view.labels.mip_level"), icon = "class/stack-simple" },
+		Schema.number(), service.setMip)
+	Commands.choice(deps.commands, scope, { id = "image.tiled", title = mark("image_view.labels.tiled"), icon = "grid" },
+		Schema.boolean(), service.setTiled)
+	Commands.choice(deps.commands, scope, { id = "image.uvs", title = mark("image_view.labels.show_uvs"), icon = "class/checkerboard" },
+		Schema.boolean(), service.setUvs)
+	Commands.choice(deps.commands, scope, { id = "image.material", title = mark("image_view.labels.uv_material"), icon = "class/swatches" },
+		Schema.refine(Schema.number(), function(index: number): boolean
+			return index == -1 or (index >= 0 and index == math.floor(index))
+		end, "a material index, or -1 for all"), function(index: number)
+			service.setMaterial(if index < 0 then nil else index)
+		end)
+	Commands.choice(deps.commands, scope, { id = "uv.channel", title = mark("image_view.labels.uv_channel"), icon = "mesh" },
+		Schema.refine(Schema.string(), function(channel: string): boolean
+			return channel == "Texture" or channel == "Lightmap"
+		end, "Texture or Lightmap"), function(channel: string)
+			service.setUvChannel(if channel == "Lightmap" then "Lightmap" else "Texture")
+		end)
+	Commands.action(deps.commands, scope, { id = "uv.unwrap", title = mark("image_view.labels.unwrap"), icon = "mesh" },
+		function()
+			run("nothing", function(e: Editing, channel: UvChannel): Document.Command
+				return { command = "uv.unwrap", id = e.part, channel = channel, faces = e.faces, edges = e.edges, vertices = e.vertices }
+			end)
+		end)
+	Commands.action(deps.commands, scope, { id = "uv.pack", title = mark("image_view.labels.pack"), icon = "class/package" },
+		function()
+			run("nothing", function(e: Editing, channel: UvChannel): Document.Command
+				return { command = "uv.pack", id = e.part, channel = channel, faces = e.faces, edges = e.edges, vertices = e.vertices }
+			end)
+		end)
+	Commands.choice(deps.commands, scope, { id = "uv.markSeams", title = mark("image_view.labels.mark_seams"), icon = "mesh" },
+		Schema.boolean(), function(seam: boolean)
+			run("edges", function(e: Editing, channel: UvChannel): Document.Command
+				return { command = "uv.markSeams", id = e.part, channel = channel, edges = e.edges, seam = seam }
+			end)
+		end)
+	Commands.action(deps.commands, scope, { id = "uv.stitch", title = mark("image_view.labels.stitch"), icon = "magnet" },
+		function()
+			run("edges", function(e: Editing, channel: UvChannel): Document.Command
+				return { command = "uv.stitch", id = e.part, channel = channel, edges = e.edges }
+			end)
+		end)
+	Commands.action(deps.commands, scope, { id = "uv.straighten", title = mark("image_view.labels.straighten"), icon = "class/ruler" },
+		function()
+			run("selection", function(e: Editing, channel: UvChannel): Document.Command
+				return { command = "uv.straighten", id = e.part, channel = channel, faces = e.faces, edges = e.edges, vertices = e.vertices }
+			end)
+		end)
+	Commands.choice(deps.commands, scope, { id = "uv.align", title = mark("image_view.labels.align"), icon = "select-all" },
+		Schema.refine(Schema.string(), function(value: string): boolean
+			return string.match(value, "^[UV]%-Least$") ~= nil or string.match(value, "^[UV]%-Middle$") ~= nil
+				or string.match(value, "^[UV]%-Most$") ~= nil
+		end, "U-Least, U-Middle, U-Most, V-Least, V-Middle or V-Most"), function(value: string)
+			local axis, to = string.match(value, "^([UV])%-(%a+)$")
+			run("selection", function(e: Editing, channel: UvChannel): Document.Command
+				return {
+					command = "uv.align", id = e.part, channel = channel, faces = e.faces, edges = e.edges, vertices = e.vertices,
+					axis = axis or "U", to = to,
+				}
+			end)
+		end)
+	local function density(value: number?)
+		local shown = state.shown
+		local texture = if shown then shown.sourceWidth else nil
+		local selection = shell.selection()
+		if not shell.editing() and #selection > 1 then
+			shell.edit({ command = "uv.setDensity", ids = selection, channel = state.uvChannel, density = value, texture = texture })
+			return
+		end
+		run("nothing", function(e: Editing, channel: UvChannel): Document.Command
+			return {
+				command = "uv.setDensity", id = e.part, channel = channel, faces = e.faces, edges = e.edges, vertices = e.vertices,
+				density = value, texture = texture,
+			}
+		end)
+	end
+	Commands.choice(deps.commands, scope, { id = "uv.density", title = mark("image_view.labels.texel_density"), icon = "mesh" },
+		Schema.refine(Schema.number(), function(value: number): boolean return value > 0 end, "texels a metre, above 0"),
+		function(value: number) density(value) end)
+	Commands.action(deps.commands, scope, { id = "uv.evenDensity", title = mark("image_view.labels.even_density"), icon = "mesh" },
+		function() density(nil) end)
+	Commands.action(deps.commands, scope, { id = "uv.copyChannel", title = mark("image_view.labels.copy_channel"), icon = "copy" },
+		function()
+			run("nothing", function(e: Editing, channel: UvChannel): Document.Command
+				return { command = "uv.copyChannel", id = e.part, channel = channel }
+			end)
+		end)
+	Commands.action(deps.commands, scope, { id = "uv.clearLightmap", title = mark("image_view.labels.clear_lightmap"), icon = "trash" },
+		function()
+			run("nothing", function(e: Editing): Document.Command
+				return { command = "uv.clearLightmap", id = e.part }
+			end)
+		end)
+	Commands.action(deps.commands, scope, { id = "image.fit", title = mark("image_view.labels.fit"), icon = "fullscreen" },
+		service.fit)
+	Commands.choice(deps.commands, scope, { id = "image.zoom", title = mark("image_view.labels.zoom"), icon = "search" },
+		Schema.refine(Schema.number(), function(zoom: number): boolean return zoom > 0 end, "view pixels per image pixel, above 0"),
+		service.zoomTo)
+	Commands.action(deps.commands, scope, { id = "image.actualSize", title = mark("image_view.labels.actual_size"), icon = "class/frame-corners" },
+		service.actualSize)
+	Commands.action(deps.commands, scope, { id = "image.copyPixel", title = mark("image_view.labels.copy_pixel"), icon = "class/copy" },
+		service.copyPixel)
+	Commands.action(deps.commands, scope, { id = "image.captureViewport", title = mark("image_view.labels.capture_viewport"), icon = "camera" },
+		service.captureViewport)
+	scope:add(function()
+		local _ = host.release()
+		service.releaseUvs()
+	end)
+	return table.freeze(service)
+end
+
+ImageView.layer = Layer.make("imageView", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(ImageView)

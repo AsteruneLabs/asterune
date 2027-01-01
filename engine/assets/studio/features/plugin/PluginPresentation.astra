@@ -1,0 +1,224 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Transport = require("@studio-internal/host/Transport")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local PluginError = require("./PluginError")
+local PluginState = require("./PluginState")
+local PluginJobs = require("./PluginJobs")
+local PluginManagement = require("./PluginManagement")
+local PluginPackages = require("./PluginPackages")
+local PluginGenerations = require("./PluginGenerations")
+local PluginExecution = require("./PluginExecution")
+local PluginDock = require("./PluginDock")
+local PluginPanelModel = require("./PluginPanelModel")
+local I18n = require("@studio-internal/i18n/I18n")
+local Api = require("@studio-internal/plugins/PluginApi")
+local GenerationContext = require("@studio-internal/plugins/PluginGenerationContext")
+local Commands = require("@studio-internal/shell/Commands")
+local Runtime = require("@asterune/runtime")
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+
+local PluginPresentation = {}
+
+type Generation = PluginExecution.Generation
+
+export type Requires = {
+	read running: () -> { [string]: Generation? },
+	read host: PluginsHost.Client,
+	read state: PluginState.Slice,
+	read packages: PluginPackages.Service,
+	read jobs: PluginJobs.Service,
+	read commands: Commands.Registry,
+	read phase: (string) -> PluginGenerations.Phase,
+	read reload: (string) -> (),
+	read reloadAll: () -> (),
+	read refresh: () -> (),
+	read retry: (string) -> (),
+	read notify: ({ read name: string, read icon: string? }, string, GenerationContext.Notification, GenerationContext.NotificationAction?) -> (),
+	read say: (OutputHost.Message) -> (),
+	read openSettings: () -> (),
+	read settingsOpen: () -> boolean,
+}
+
+function PluginPresentation.create(deps: Requires, scope: Runtime.Scope)
+	local tr = I18n.tr
+	local running, reader, host, commands = deps.running, deps.state.reader, deps.host, deps.commands
+	local pluginState, packages, jobs = deps.state, deps.packages, deps.jobs
+	local function pluginName(id: string): string
+		local runtime = running()[id]
+		if runtime then
+			return runtime.name
+		end
+		for _, entry in reader.get().catalog.plugins do
+			if entry.id == id then
+				return entry.name
+			end
+		end
+		return id
+	end
+	local function catalog(): PluginsHost.Catalog
+		return reader.get().catalog
+	end
+
+	local function status(id: string): (PluginDock.Status, string?)
+		local phase = deps.phase(id)
+		if phase.kind == "failed" then
+			return phase.kind, PluginError.message(phase.error)
+		elseif phase.kind == "problem" then
+			return phase.kind, phase.message
+		end
+		return phase.kind, nil
+	end
+
+	local function dockBody(panel: string): PluginDock.Body
+		local pluginId, dockId = string.match(panel, "^plugin:(@[^/]+/[^/]+)/(.+)$")
+		local id = pluginId or ""
+		local runtime = running()[id]
+		local dock = if runtime and dockId then runtime.registry.docks[dockId] else nil
+		local kit = if runtime then runtime.kit else nil
+		if dock and runtime and kit then
+			return {
+				kind = "active",
+				generation = runtime,
+				draw = function(width: number, height: number): Astrux.Element
+					return kit.Root({
+						Name = "PluginPanel",
+						render = kit.bind(dock.render, {
+							key = "content", dock = dock.handle, width = width, height = height,
+						}),
+					})
+				end,
+			}
+		end
+		local status, message = status(id)
+		return { kind = "inactive", id = id, name = pluginName(id), status = status, message = message }
+	end
+
+	local function settingsView(id: string): PluginPanelModel.SettingsView?
+		local runtime = running()[id]
+		if not runtime then
+			return nil
+		end
+		local kit, schema = runtime.kit, runtime.settingsSchema
+		if not kit or not schema or not schema() then
+			return nil
+		end
+		return {
+			generation = runtime,
+			draw = function(): Astrux.Element
+				return kit.Root({
+					Name = "PluginSettings",
+					auto = true,
+					render = kit.settings({ key = "form" }),
+				})
+			end,
+		}
+	end
+
+
+	local function diagnostics(id: string): PluginPanelModel.Diagnostics?
+		local runtime = running()[id]
+		return if runtime then runtime.diagnostics.snapshot() else nil
+	end
+
+	local function clearProblems(id: string)
+		local runtime = running()[id]
+		if runtime then
+			runtime.diagnostics.clear()
+		end
+	end
+
+	local function registered(id: string): PluginPanelModel.Counts
+		local runtime = running()[id]
+		local function count<T>(entries: { [string]: T? }): number
+			local total = 0
+			for _ in entries do
+				total += 1
+			end
+			return total
+		end
+		local registry = if runtime then runtime.registry else Api.registry()
+		return table.freeze({
+			commands = count(registry.commands),
+			ribbons = #registry.ribbons,
+			docks = count(registry.docks),
+			gizmos = count(registry.gizmos),
+			importers = count(registry.importers),
+			editors = count(registry.editors),
+			tools = count(registry.tools),
+			menus = #registry.menus,
+		})
+	end
+
+	local actions = PluginManagement.create({
+		commands = commands,
+		state = pluginState,
+		packages = packages,
+		jobs = jobs,
+		openSettings = deps.openSettings,
+		settingsOpen = deps.settingsOpen,
+		reload = deps.reload,
+		reloadAll = deps.reloadAll,
+		retry = function(id: string)
+			deps.retry(id)
+		end,
+		clearProblems = clearProblems,
+		created = function(made: PluginsHost.Created, options: PluginPackages.Create)
+			deps.refresh()
+			deps.notify(
+				{ name = tr("common.labels.plugins"), icon = "class/puzzle-piece" },
+				tr("plugins.messages.name_running_edit_src_init_astra_save", { name = options.name }),
+				"success",
+				{
+					label = tr("common.actions.open_folder"),
+					run = function()
+						commands.run("plugins.reveal", "toast", made.path)
+					end,
+				}
+			)
+		end,
+		say = function(message: string, severity: "info" | "warning")
+			deps.say({ text = message, severity = severity, source = "Plugins" })
+		end,
+	}, scope)
+	local function openSource(chunk: string, line: number?): boolean
+		local id = string.match(chunk, "^(@[^/]+/[^/]+)/")
+		if not id then
+			return false
+		end
+		local known = running()[id] ~= nil
+		for _, entry in reader.get().catalog.plugins do
+			if entry.id == id then
+				known = true
+			end
+		end
+		if not known then
+			return false
+		end
+		local answer = host.openSource(chunk, line)
+		local row = line or 1
+		deps.say({
+			text = if answer.ok
+				then tr("plugins.messages.opened_file_line_editor", { file = chunk, line = row, editor = answer.value.editor })
+				else tr("plugins.errors.failed_open_file_problem", { file = chunk, problem = Transport.message(answer.error) }),
+			severity = if answer.ok then "info" else "warning",
+			source = "Plugins",
+		})
+		return true
+	end
+
+	return table.freeze({
+		catalog = catalog,
+		status = status,
+		settingsView = settingsView,
+		diagnostics = diagnostics,
+		registered = registered,
+		actions = actions,
+		dockBody = dockBody,
+		pluginName = pluginName,
+		openSource = openSource,
+	})
+end
+
+return table.freeze(PluginPresentation)

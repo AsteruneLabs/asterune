@@ -1,0 +1,223 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Transport = require("@studio-internal/host/Transport")
+local Document = require("@studio-internal/shell/Document")
+local ComponentMenu = require("./PropertiesComponentMenu")
+local Commands = require("@studio-internal/shell/Commands")
+
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local PropertiesState = require("./PropertiesState")
+local PropertyModel = require("./PropertyModel")
+local PropertiesPanel = require("./PropertiesPanel")
+local Flyouts = require("./PropertiesFlyouts")
+local References = require("./PropertiesReferences")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local I18n = require("@studio-internal/i18n/I18n")
+local PropertiesActions = require("./PropertiesActions")
+local PropertiesEdits = require("./PropertiesEdits")
+
+local Layer = Runtime.Layer
+local project = ProjectHost.client(Transport.studio())
+
+local Properties = {}
+
+export type Property = PropertyModel.Property
+export type Group = PropertyModel.Group
+type PickRow = References.PickRow
+
+export type Shell = {
+	read selected: () -> { number },
+	read focusedComponents: () -> { DocumentView.ComponentRow },
+	read layer: string,
+	read screen: Instance,
+	read rows: () -> { Group }?,
+	read documentRevision: () -> number,
+	read canPaste: () -> boolean,
+	read enablePaste: () -> (),
+	read currentTab: () -> string,
+	read viewportRect: () -> DocumentView.Rect,
+	read animgraph: { read openFrom: (number) -> () },
+	read dialogs: { read open: (string) -> () },
+	read edit: { read command: (Document.Command) -> DocumentHost.Outcome?, read insertClass: (string) -> () },
+	read notify: (string) -> (),
+	read layout: { read reveal: (string) -> (), read showing: (string) -> boolean },
+	read lighting: {
+		read bake: (string, { number }) -> (),
+		read clear: (string, { number }) -> (),
+	},
+	read menus: {
+		read lastAnchor: () -> (Instance?, Vector2?),
+		read openInsert: (Instance?) -> (),
+		read show: ({ MenuEntry.Entry }, Instance?, Vector2?) -> (),
+	},
+	read dropAsset: (string, { number }) -> (),
+	read listAssets: () -> AssetsHost.Listing?,
+	read revealAsset: (string) -> (),
+	read modelling: {
+		read pushMeshSelection: () -> (),
+		read refreshGeometry: () -> (),
+		read refreshMeshElements: () -> (),
+	},
+	read rig: { read setTab: (string) -> (), read show: () -> () },
+	read scripts: { read open: (number) -> (), read select: (string) -> () },
+	read selection: { read reveal: ({ number }) -> (), read set: ({ number }) -> () },
+}
+
+export type Requires = {
+	read shell: Shell,
+	read pickers: Pickers.Service,
+	read document: DocumentHost.Client,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+}
+export type Reader = PropertiesState.Reader
+export type ReferencePick = PropertiesState.ReferencePick
+
+export type Service = {
+	read state: Reader,
+	read island: PropertiesPanel.Controller,
+	read setOnSelection: (string, unknown) -> (),
+	read change: (string, unknown) -> (),
+	read setSection: (string) -> (),
+	read refreshAttributes: () -> (),
+	read setAttribute: (string, unknown, boolean?) -> (),
+	read changeAttribute: (string, unknown) -> (),
+	read removeAttribute: (string) -> (),
+	read addAttribute: (string, unknown, boolean?) -> boolean,
+	read openAddAttribute: () -> (),
+	read setComponentEnabled: (string, boolean) -> (),
+	read applyFix: (string) -> (),
+	read makeIt: (PropertiesActions.MakeIt) -> (),
+	read addComponent: (Instance?) -> (),
+	read showAll: () -> (),
+	read openComponentMenu: (string) -> (),
+	read componentCard: (name: string) -> ComponentMenu.Card?,
+	read applyMaterial: (string, string) -> (),
+	read materialSession: (string?) -> Pickers.Session<Pickers.Material>,
+	read dropMaterial: (DragDrop.Payload) -> (),
+	read pickMaterial: (Instance?, string?) -> (),
+	read pickColour: (string?, Instance?) -> (),
+	read pickColourAt: (Instance?) -> (),
+	read createReference: (Property) -> number?,
+	read pickReference: (Property, Instance?, boolean?) -> (),
+	read usedBy: () -> { Document.User },
+	read openUsedBy: (Instance?) -> (),
+	read armPick: (PickRow) -> (),
+	read pickAttributeReference: (Property, Instance?) -> (),
+	read armAttributePick: (Property) -> (),
+	read cancelPick: () -> boolean,
+	read pickClicked: (number) -> (),
+	read onReferencePick: (References.PickState) -> (),
+	read goTo: (Property) -> (),
+	read goToInstance: (number) -> (),
+	read suggest: (Property, Instance?) -> (),
+	read editSource: (number) -> (),
+	read action: (string, string) -> (),
+}
+
+Properties.layer = Layer.make("properties", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell, registry = deps.shell, deps.commands
+	local state = PropertiesState.create(deps.region)
+	local island: PropertiesPanel.Controller = table.freeze({
+		place = IslandUI.feed<<PropertiesPanel.Rows>>(),
+	})
+	local edits = PropertiesEdits.create(shell, state, registry)
+	local flyouts = Flyouts.create({
+		shell = shell, rows = shell.rows, setOnSelection = edits.setOnSelection, document = deps.document, pickers = deps.pickers,
+	})
+	local references = References.create({ shell = shell, state = state, document = deps.document, pickers = deps.pickers })
+
+	ComponentMenu.register(registry, scope, {
+		card = edits.componentCard,
+		edit = function(command: Document.Command) shell.edit.command(command) end,
+		selected = shell.selected,
+		canPaste = shell.canPaste,
+		enablePaste = shell.enablePaste,
+		openScript = shell.scripts.open,
+	})
+	Commands.choice(registry, scope, {
+		id = "properties.makeIt", title = I18n.mark("properties.actions.make_it"), icon = "class/cube",
+	}, PropertiesActions.makeItSchema, edits.makeIt)
+	Commands.choice(registry, scope, {
+		id = "properties.rowAction", title = I18n.mark("properties.actions.open_row_editor"), icon = "open-external",
+	}, PropertiesActions.rowActionSchema, edits.rowAction)
+	Commands.choice(registry, scope, {
+		id = "properties.suggest", title = I18n.mark("properties.actions.use_suggestion"), icon = "check",
+	}, PropertiesActions.suggestionSchema, function(suggestion: PropertiesActions.Suggestion)
+		edits.change(suggestion.name, suggestion.value)
+	end)
+
+	return { service = table.freeze({
+		state = state.reader,
+		island = island,
+		setOnSelection = edits.setOnSelection,
+		change = edits.change,
+		setSection = edits.setSection,
+		refreshAttributes = edits.refreshAttributes,
+		setAttribute = edits.setAttribute,
+		changeAttribute = edits.changeAttribute,
+		removeAttribute = edits.removeAttribute,
+		addAttribute = edits.addAttribute,
+		openAddAttribute = edits.openAddAttribute,
+		setComponentEnabled = edits.setComponentEnabled,
+		applyFix = edits.applyFix,
+		makeIt = function(make: PropertiesActions.MakeIt) registry.run("properties.makeIt", "view", make) end,
+		addComponent = edits.addComponent,
+		showAll = edits.showAll,
+		openComponentMenu = edits.openComponentMenu,
+		componentCard = edits.componentCard,
+		applyMaterial = flyouts.applyMaterial,
+		materialSession = flyouts.materialSession,
+		dropMaterial = flyouts.dropMaterial,
+		pickMaterial = flyouts.pickMaterial,
+		pickColour = flyouts.pickColour,
+		pickColourAt = flyouts.pickColourAt,
+		createReference = references.createReference,
+		pickReference = references.pickReference,
+		usedBy = references.usedBy,
+		openUsedBy = references.openUsedBy,
+		armPick = references.armPick,
+		pickAttributeReference = references.pickAttributeReference,
+		armAttributePick = references.armAttributePick,
+		cancelPick = references.cancelPick,
+		pickClicked = references.pickClicked,
+		onReferencePick = references.onReferencePick,
+		goTo = references.goTo,
+		goToInstance = edits.goToInstance,
+		suggest = edits.suggest,
+		editSource = edits.editSource,
+		action = function(name: string, id: string)
+			if id == "revertOverride" or id == "applyOverride" then
+				local owner = shell.selected()[1]
+				if owner then
+					local done = if id == "revertOverride"
+						then project.revertOverride(owner, name) |> Runtime.Result.map(function() return Runtime.Result.unit end)
+						else project.applyOverride(owner, name) |> Runtime.Result.map(function() return Runtime.Result.unit end)
+					if not done.ok then
+						shell.notify(Transport.message(done.error))
+					end
+				end
+				return
+			end
+			local action = PropertiesActions.rowAction(id)
+			if action then
+				registry.run("properties.rowAction", "view", action)
+			else
+				shell.notify(I18n.tr("properties.messages.unknown_row_action", { action = id }))
+			end
+		end,
+	}) }
+end)
+
+Properties.findRow = PropertyModel.findRow
+
+return table.freeze(Properties)

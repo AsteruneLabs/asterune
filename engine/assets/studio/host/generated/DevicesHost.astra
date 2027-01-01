@@ -1,0 +1,797 @@
+--!strict
+
+-- Generated from crates/studio/src/host/devices_contract.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Pairs phones through Asterune Bridge, lists adb devices and launches the project on a device.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "unreadable" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", unreadable = "unreadable", failed = "failed" })
+
+-- A change to the dev tools: fields left out keep their value.
+export type DevToolsPatch = {
+	read enabled: boolean?,
+	read panel: boolean?,
+	-- Every overlay to show; the rest are hidden.
+	read overlays: { string }?,
+	-- Toggles one overlay, as `stat <name>` does; `none` hides them all.
+	read stat: string?,
+	read debugView: number?,
+	read console: Console?,
+}
+
+-- Keyboard shortcut for the developer console.
+export type Console = "show" | "hide" | "toggle"
+
+-- Everything the Devices pane shows.
+export type State = {
+	read revision: number,
+	read listening: Listening?,
+	read problem: string?,
+	read pairing: Pairing?,
+	read devices: { DeviceView },
+	read adb: Adb,
+	-- The Bridge app to install, when Studio has it.
+	read bridgeApk: string?,
+	read screenshots: { Screenshot },
+	read running: boolean,
+	read processes: { string },
+}
+
+-- Address Studio listens on for device connections.
+export type Listening = {
+	read address: string,
+	read port: number,
+	-- Devices on the network may connect (not only over USB).
+	read network: boolean,
+	-- This machine's addresses on the network.
+	read addresses: { string },
+}
+
+-- A pairing offered: the code a device types, and how long it lasts.
+export type Pairing = {
+	read code: string,
+	read secondsLeft: number,
+}
+
+export type DeviceView = {
+	read id: string,
+	read info: DeviceInfo,
+	read paired: boolean,
+	read connected: boolean,
+	read address: string?,
+	-- "usb", "emulator" or "wifi".
+	read via: string?,
+	read stats: Stats,
+	read latencyMs: number?,
+	read connectedSecs: number?,
+	read lastSeen: number,
+	read run: RunView?,
+}
+
+-- Device metadata. Only the ID and name are required outside the Devices pane.
+export type DeviceInfo = {
+	-- Stable per install; what a pairing is filed under.
+	read id: string,
+	-- "Pixel 9", or what the owner named the phone.
+	read name: string,
+	read manufacturer: string,
+	read model: string,
+	-- "android" or "ios".
+	read platform: string,
+	-- "Android 17".
+	read os: string,
+	read apiLevel: number,
+	read abi: string,
+	read appVersion: string,
+	read engineVersion: string,
+	read screenWidth: number,
+	read screenHeight: number,
+	-- Pixels per density-independent pixel.
+	read density: number,
+	read memoryMb: number,
+	-- True for emulators and simulators.
+	read emulator: boolean,
+}
+
+-- A device's health, sent every couple of seconds by the Bridge (battery,
+-- heat) and by a running game (frame rate, memory).
+export type Stats = {
+	read fps: number?,
+	read frameMs: number?,
+	-- The game process's resident memory.
+	read memoryMb: number?,
+	-- 0–100.
+	read battery: number?,
+	read charging: boolean?,
+	-- "none", "light", "moderate", "severe", "critical", "emergency", "shutdown".
+	read thermal: string?,
+	read gpu: string?,
+	-- Width and height.
+	read resolution: { number }?,
+}
+
+export type RunView = {
+	read run: string,
+	read name: string,
+	-- "sending", "receiving", "starting", "running", "ended", "failed".
+	read state: string,
+	read detail: string?,
+	read progress: number?,
+	read linked: boolean,
+	read startedSecsAgo: number,
+}
+
+export type Adb = {
+	-- adb was found.
+	read available: boolean,
+	read devices: { AdbDevice },
+}
+
+-- A phone or emulator `adb` can see.
+export type AdbDevice = {
+	read serial: string,
+	-- "device", "unauthorized", "offline", …
+	read state: string,
+	read model: string,
+	read emulator: boolean,
+	-- True if `adb reverse` forwards the device loopback address to Studio.
+	read reversed: boolean,
+	-- Bridge installation status. Omitted until checked.
+	read bridge: boolean?,
+	-- Current device operation, such as installing Bridge.
+	read busy: string?,
+	-- Most recent device error.
+	read problem: string?,
+}
+
+-- A picture a device sent.
+export type Screenshot = {
+	read device: string,
+	read path: string,
+	-- The picture as the interface shows it (`asterune://generated/…`).
+	read image: string?,
+	read width: number,
+	read height: number,
+	read taken: number,
+}
+
+-- A pairing opened.
+export type Paired = {
+	read code: string,
+	read state: State,
+}
+
+-- A run started on a device.
+export type Started = {
+	read run: string,
+	read state: State,
+}
+
+export type Client = {
+	-- Everything the Devices pane shows (Studio starts listening the first time unless `passive`).
+	read state: (passive: boolean?) -> Runtime.Result<State, Failure>,
+	-- Offers a pairing: its code.
+	read pair: () -> Runtime.Result<Paired, Failure>,
+	-- Unpairs the device.
+	read cancelPairing: () -> Runtime.Result<State, Failure>,
+	-- Lets devices on the network connect, or only over USB.
+	read setNetwork: (on: boolean) -> Runtime.Result<State, Failure>,
+	-- Forgets a paired device.
+	read forget: (device: string) -> Runtime.Result<State, Failure>,
+	-- Points a USB device at Studio and installs Bridge on it.
+	read setUpUsb: (serial: string) -> Runtime.Result<State, Failure>,
+	-- Requests a screenshot from the device.
+	read screenshot: (device: string) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Plays the open game on a device.
+	read run: (device: string, orientation: string?, debug: boolean?, devtools: DevToolsPatch?) -> Runtime.Result<Started, Failure>,
+	-- Stops the run on the device.
+	read stop: () -> Runtime.Result<State, Failure>,
+}
+
+local DevicesHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeDevToolsPatch: (value: unknown) -> Decoded<DevToolsPatch>
+local decodeConsole: (value: unknown) -> Decoded<Console>
+local decodeState: (value: unknown) -> Decoded<State>
+local decodeListening: (value: unknown) -> Decoded<Listening>
+local decodePairing: (value: unknown) -> Decoded<Pairing>
+local decodeDeviceView: (value: unknown) -> Decoded<DeviceView>
+local decodeDeviceInfo: (value: unknown) -> Decoded<DeviceInfo>
+local decodeStats: (value: unknown) -> Decoded<Stats>
+local decodeRunView: (value: unknown) -> Decoded<RunView>
+local decodeAdb: (value: unknown) -> Decoded<Adb>
+local decodeAdbDevice: (value: unknown) -> Decoded<AdbDevice>
+local decodeScreenshot: (value: unknown) -> Decoded<Screenshot>
+local decodePaired: (value: unknown) -> Decoded<Paired>
+local decodeStarted: (value: unknown) -> Decoded<Started>
+
+decodeDevToolsPatch = function(value: unknown): Decoded<DevToolsPatch>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_enabled = value.enabled
+	if f_enabled ~= nil and type(f_enabled) ~= "boolean" then
+		return invalid(".enabled", "expected a boolean")
+	end
+	local f_panel = value.panel
+	if f_panel ~= nil and type(f_panel) ~= "boolean" then
+		return invalid(".panel", "expected a boolean")
+	end
+	local f_overlays = if value.overlays == nil then nil else try within(texts(value.overlays), ".overlays")
+	local f_stat = value.stat
+	if f_stat ~= nil and type(f_stat) ~= "string" then
+		return invalid(".stat", "expected a string")
+	end
+	local f_debugView = value.debugView
+	if f_debugView ~= nil and type(f_debugView) ~= "number" then
+		return invalid(".debugView", "expected a number")
+	end
+	local f_console = if value.console == nil then nil else try within(decodeConsole(value.console), ".console")
+	return Result.ok(table.freeze({ enabled = f_enabled, panel = f_panel, overlays = f_overlays, stat = f_stat, debugView = f_debugView, console = f_console }))
+end
+
+local ConsoleValues: { [string]: Console } = table.freeze({ ["show"] = "show", ["hide"] = "hide", ["toggle"] = "toggle" })
+decodeConsole = function(value: unknown): Decoded<Console>
+	local found = if type(value) == "string" then ConsoleValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeState = function(value: unknown): Decoded<State>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	local f_listening = if value.listening == nil then nil else try within(decodeListening(value.listening), ".listening")
+	local f_problem = value.problem
+	if f_problem ~= nil and type(f_problem) ~= "string" then
+		return invalid(".problem", "expected a string")
+	end
+	local f_pairing = if value.pairing == nil then nil else try within(decodePairing(value.pairing), ".pairing")
+	local f_devices = try within(list(value.devices, decodeDeviceView), ".devices")
+	local f_adb = try within(decodeAdb(value.adb), ".adb")
+	local f_bridgeApk = value.bridgeApk
+	if f_bridgeApk ~= nil and type(f_bridgeApk) ~= "string" then
+		return invalid(".bridgeApk", "expected a string")
+	end
+	local f_screenshots = try within(list(value.screenshots, decodeScreenshot), ".screenshots")
+	local f_running = value.running
+	if type(f_running) ~= "boolean" then
+		return invalid(".running", "expected a boolean")
+	end
+	local f_processes = try within(texts(value.processes), ".processes")
+	return Result.ok(table.freeze({ revision = f_revision, listening = f_listening, problem = f_problem, pairing = f_pairing, devices = f_devices, adb = f_adb, bridgeApk = f_bridgeApk, screenshots = f_screenshots, running = f_running, processes = f_processes }))
+end
+
+decodeListening = function(value: unknown): Decoded<Listening>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_address = value.address
+	if type(f_address) ~= "string" then
+		return invalid(".address", "expected a string")
+	end
+	local f_port = value.port
+	if type(f_port) ~= "number" then
+		return invalid(".port", "expected a number")
+	end
+	local f_network = value.network
+	if type(f_network) ~= "boolean" then
+		return invalid(".network", "expected a boolean")
+	end
+	local f_addresses = try within(texts(value.addresses), ".addresses")
+	return Result.ok(table.freeze({ address = f_address, port = f_port, network = f_network, addresses = f_addresses }))
+end
+
+decodePairing = function(value: unknown): Decoded<Pairing>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_code = value.code
+	if type(f_code) ~= "string" then
+		return invalid(".code", "expected a string")
+	end
+	local f_secondsLeft = value.secondsLeft
+	if type(f_secondsLeft) ~= "number" then
+		return invalid(".secondsLeft", "expected a number")
+	end
+	return Result.ok(table.freeze({ code = f_code, secondsLeft = f_secondsLeft }))
+end
+
+decodeDeviceView = function(value: unknown): Decoded<DeviceView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_info = try within(decodeDeviceInfo(value.info), ".info")
+	local f_paired = value.paired
+	if type(f_paired) ~= "boolean" then
+		return invalid(".paired", "expected a boolean")
+	end
+	local f_connected = value.connected
+	if type(f_connected) ~= "boolean" then
+		return invalid(".connected", "expected a boolean")
+	end
+	local f_address = value.address
+	if f_address ~= nil and type(f_address) ~= "string" then
+		return invalid(".address", "expected a string")
+	end
+	local f_via = value.via
+	if f_via ~= nil and type(f_via) ~= "string" then
+		return invalid(".via", "expected a string")
+	end
+	local f_stats = try within(decodeStats(value.stats), ".stats")
+	local f_latencyMs = value.latencyMs
+	if f_latencyMs ~= nil and type(f_latencyMs) ~= "number" then
+		return invalid(".latencyMs", "expected a number")
+	end
+	local f_connectedSecs = value.connectedSecs
+	if f_connectedSecs ~= nil and type(f_connectedSecs) ~= "number" then
+		return invalid(".connectedSecs", "expected a number")
+	end
+	local f_lastSeen = value.lastSeen
+	if type(f_lastSeen) ~= "number" then
+		return invalid(".lastSeen", "expected a number")
+	end
+	local f_run = if value.run == nil then nil else try within(decodeRunView(value.run), ".run")
+	return Result.ok(table.freeze({ id = f_id, info = f_info, paired = f_paired, connected = f_connected, address = f_address, via = f_via, stats = f_stats, latencyMs = f_latencyMs, connectedSecs = f_connectedSecs, lastSeen = f_lastSeen, run = f_run }))
+end
+
+decodeDeviceInfo = function(value: unknown): Decoded<DeviceInfo>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_manufacturer = value.manufacturer
+	if type(f_manufacturer) ~= "string" then
+		return invalid(".manufacturer", "expected a string")
+	end
+	local f_model = value.model
+	if type(f_model) ~= "string" then
+		return invalid(".model", "expected a string")
+	end
+	local f_platform = value.platform
+	if type(f_platform) ~= "string" then
+		return invalid(".platform", "expected a string")
+	end
+	local f_os = value.os
+	if type(f_os) ~= "string" then
+		return invalid(".os", "expected a string")
+	end
+	local f_apiLevel = value.apiLevel
+	if type(f_apiLevel) ~= "number" then
+		return invalid(".apiLevel", "expected a number")
+	end
+	local f_abi = value.abi
+	if type(f_abi) ~= "string" then
+		return invalid(".abi", "expected a string")
+	end
+	local f_appVersion = value.appVersion
+	if type(f_appVersion) ~= "string" then
+		return invalid(".appVersion", "expected a string")
+	end
+	local f_engineVersion = value.engineVersion
+	if type(f_engineVersion) ~= "string" then
+		return invalid(".engineVersion", "expected a string")
+	end
+	local f_screenWidth = value.screenWidth
+	if type(f_screenWidth) ~= "number" then
+		return invalid(".screenWidth", "expected a number")
+	end
+	local f_screenHeight = value.screenHeight
+	if type(f_screenHeight) ~= "number" then
+		return invalid(".screenHeight", "expected a number")
+	end
+	local f_density = value.density
+	if type(f_density) ~= "number" then
+		return invalid(".density", "expected a number")
+	end
+	local f_memoryMb = value.memoryMb
+	if type(f_memoryMb) ~= "number" then
+		return invalid(".memoryMb", "expected a number")
+	end
+	local f_emulator = value.emulator
+	if type(f_emulator) ~= "boolean" then
+		return invalid(".emulator", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name, manufacturer = f_manufacturer, model = f_model, platform = f_platform, os = f_os, apiLevel = f_apiLevel, abi = f_abi, appVersion = f_appVersion, engineVersion = f_engineVersion, screenWidth = f_screenWidth, screenHeight = f_screenHeight, density = f_density, memoryMb = f_memoryMb, emulator = f_emulator }))
+end
+
+decodeStats = function(value: unknown): Decoded<Stats>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_fps = value.fps
+	if f_fps ~= nil and type(f_fps) ~= "number" then
+		return invalid(".fps", "expected a number")
+	end
+	local f_frameMs = value.frameMs
+	if f_frameMs ~= nil and type(f_frameMs) ~= "number" then
+		return invalid(".frameMs", "expected a number")
+	end
+	local f_memoryMb = value.memoryMb
+	if f_memoryMb ~= nil and type(f_memoryMb) ~= "number" then
+		return invalid(".memoryMb", "expected a number")
+	end
+	local f_battery = value.battery
+	if f_battery ~= nil and type(f_battery) ~= "number" then
+		return invalid(".battery", "expected a number")
+	end
+	local f_charging = value.charging
+	if f_charging ~= nil and type(f_charging) ~= "boolean" then
+		return invalid(".charging", "expected a boolean")
+	end
+	local f_thermal = value.thermal
+	if f_thermal ~= nil and type(f_thermal) ~= "string" then
+		return invalid(".thermal", "expected a string")
+	end
+	local f_gpu = value.gpu
+	if f_gpu ~= nil and type(f_gpu) ~= "string" then
+		return invalid(".gpu", "expected a string")
+	end
+	local f_resolution = if value.resolution == nil then nil else try within(numbers(value.resolution), ".resolution")
+	return Result.ok(table.freeze({ fps = f_fps, frameMs = f_frameMs, memoryMb = f_memoryMb, battery = f_battery, charging = f_charging, thermal = f_thermal, gpu = f_gpu, resolution = f_resolution }))
+end
+
+decodeRunView = function(value: unknown): Decoded<RunView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_run = value.run
+	if type(f_run) ~= "string" then
+		return invalid(".run", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_state = value.state
+	if type(f_state) ~= "string" then
+		return invalid(".state", "expected a string")
+	end
+	local f_detail = value.detail
+	if f_detail ~= nil and type(f_detail) ~= "string" then
+		return invalid(".detail", "expected a string")
+	end
+	local f_progress = value.progress
+	if f_progress ~= nil and type(f_progress) ~= "number" then
+		return invalid(".progress", "expected a number")
+	end
+	local f_linked = value.linked
+	if type(f_linked) ~= "boolean" then
+		return invalid(".linked", "expected a boolean")
+	end
+	local f_startedSecsAgo = value.startedSecsAgo
+	if type(f_startedSecsAgo) ~= "number" then
+		return invalid(".startedSecsAgo", "expected a number")
+	end
+	return Result.ok(table.freeze({ run = f_run, name = f_name, state = f_state, detail = f_detail, progress = f_progress, linked = f_linked, startedSecsAgo = f_startedSecsAgo }))
+end
+
+decodeAdb = function(value: unknown): Decoded<Adb>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_available = value.available
+	if type(f_available) ~= "boolean" then
+		return invalid(".available", "expected a boolean")
+	end
+	local f_devices = try within(list(value.devices, decodeAdbDevice), ".devices")
+	return Result.ok(table.freeze({ available = f_available, devices = f_devices }))
+end
+
+decodeAdbDevice = function(value: unknown): Decoded<AdbDevice>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_serial = value.serial
+	if type(f_serial) ~= "string" then
+		return invalid(".serial", "expected a string")
+	end
+	local f_state = value.state
+	if type(f_state) ~= "string" then
+		return invalid(".state", "expected a string")
+	end
+	local f_model = value.model
+	if type(f_model) ~= "string" then
+		return invalid(".model", "expected a string")
+	end
+	local f_emulator = value.emulator
+	if type(f_emulator) ~= "boolean" then
+		return invalid(".emulator", "expected a boolean")
+	end
+	local f_reversed = value.reversed
+	if type(f_reversed) ~= "boolean" then
+		return invalid(".reversed", "expected a boolean")
+	end
+	local f_bridge = value.bridge
+	if f_bridge ~= nil and type(f_bridge) ~= "boolean" then
+		return invalid(".bridge", "expected a boolean")
+	end
+	local f_busy = value.busy
+	if f_busy ~= nil and type(f_busy) ~= "string" then
+		return invalid(".busy", "expected a string")
+	end
+	local f_problem = value.problem
+	if f_problem ~= nil and type(f_problem) ~= "string" then
+		return invalid(".problem", "expected a string")
+	end
+	return Result.ok(table.freeze({ serial = f_serial, state = f_state, model = f_model, emulator = f_emulator, reversed = f_reversed, bridge = f_bridge, busy = f_busy, problem = f_problem }))
+end
+
+decodeScreenshot = function(value: unknown): Decoded<Screenshot>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_device = value.device
+	if type(f_device) ~= "string" then
+		return invalid(".device", "expected a string")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_image = value.image
+	if f_image ~= nil and type(f_image) ~= "string" then
+		return invalid(".image", "expected a string")
+	end
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_taken = value.taken
+	if type(f_taken) ~= "number" then
+		return invalid(".taken", "expected a number")
+	end
+	return Result.ok(table.freeze({ device = f_device, path = f_path, image = f_image, width = f_width, height = f_height, taken = f_taken }))
+end
+
+decodePaired = function(value: unknown): Decoded<Paired>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_code = value.code
+	if type(f_code) ~= "string" then
+		return invalid(".code", "expected a string")
+	end
+	local f_state = try within(decodeState(value.state), ".state")
+	return Result.ok(table.freeze({ code = f_code, state = f_state }))
+end
+
+decodeStarted = function(value: unknown): Decoded<Started>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_run = value.run
+	if type(f_run) ~= "string" then
+		return invalid(".run", "expected a string")
+	end
+	local f_state = try within(decodeState(value.state), ".state")
+	return Result.ok(table.freeze({ run = f_run, state = f_state }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+DevicesHost.schema = table.freeze({
+	DevToolsPatch = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DevToolsPatch>
+		return within(decodeDevToolsPatch(value), at)
+	end),
+	Console = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Console>
+		return within(decodeConsole(value), at)
+	end),
+	State = Runtime.Schema.make(function(value: unknown, at: string): Decoded<State>
+		return within(decodeState(value), at)
+	end),
+	Listening = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Listening>
+		return within(decodeListening(value), at)
+	end),
+	Pairing = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Pairing>
+		return within(decodePairing(value), at)
+	end),
+	DeviceView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DeviceView>
+		return within(decodeDeviceView(value), at)
+	end),
+	DeviceInfo = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DeviceInfo>
+		return within(decodeDeviceInfo(value), at)
+	end),
+	Stats = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Stats>
+		return within(decodeStats(value), at)
+	end),
+	RunView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<RunView>
+		return within(decodeRunView(value), at)
+	end),
+	Adb = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Adb>
+		return within(decodeAdb(value), at)
+	end),
+	AdbDevice = Runtime.Schema.make(function(value: unknown, at: string): Decoded<AdbDevice>
+		return within(decodeAdbDevice(value), at)
+	end),
+	Screenshot = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Screenshot>
+		return within(decodeScreenshot(value), at)
+	end),
+	Paired = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Paired>
+		return within(decodePaired(value), at)
+	end),
+	Started = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Started>
+		return within(decodeStarted(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function DevicesHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(passive: boolean?): Runtime.Result<State, Failure>
+			local answer = transport.call("devices.state", { passive = passive })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "devices.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		pair = function(): Runtime.Result<Paired, Failure>
+			local answer = transport.call("devices.pair", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Paired> = within(decodePaired(answer.value), "devices.pair")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		cancelPairing = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("devices.cancelPairing", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "devices.cancelPairing")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setNetwork = function(on: boolean): Runtime.Result<State, Failure>
+			local answer = transport.call("devices.network", { on = on })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "devices.network")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		forget = function(device: string): Runtime.Result<State, Failure>
+			local answer = transport.call("devices.forget", { device = device })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "devices.forget")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setUpUsb = function(serial: string): Runtime.Result<State, Failure>
+			local answer = transport.call("devices.setUpUsb", { serial = serial })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "devices.setUpUsb")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		screenshot = function(device: string): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("devices.screenshot", { device = device })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "devices.screenshot")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		run = function(device: string, orientation: string?, debug: boolean?, devtools: DevToolsPatch?): Runtime.Result<Started, Failure>
+			local answer = transport.call("devices.run", { device = device, orientation = orientation, debug = debug, devtools = devtools })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Started> = within(decodeStarted(answer.value), "devices.run")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		stop = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("devices.stop", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "devices.stop")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(DevicesHost)

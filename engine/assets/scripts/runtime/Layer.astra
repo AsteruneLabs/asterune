@@ -1,0 +1,94 @@
+--!strict
+
+local Result = require("./Result")
+local Scope = require("./Scope")
+
+local Layer = {}
+
+export type StartError = { read layer: string, read message: string, read cause: unknown }
+export type Start = () -> Result.Result<Result.Unit, StartError>
+export type Built<S> = { read service: S, read start: Start? }
+export type Layer<R, S> = { read name: string, read build: (R, Scope.Scope) -> Built<S> }
+
+function Layer.startError(layer: string, message: string, cause: unknown?): StartError
+	return table.freeze({ layer = layer, message = message, cause = cause })
+end
+
+local function both(first: Start?, second: Start?): Start?
+	if not first then
+		return second
+	end
+	if not second then
+		return first
+	end
+	return function(): Result.Result<Result.Unit, StartError>
+		local _ = try first()
+		return second()
+	end
+end
+
+function Layer.make<R, S>(name: string, build: (R, Scope.Scope) -> Built<S>): Layer<R, S>
+	return table.freeze({
+		name = name,
+		build = function(deps: R, scope: Scope.Scope): Built<S>
+			local own = scope:child(name)
+			local ok, built = pcall(build, deps, own)
+			if not ok then
+				own:close()
+				error(`{name} failed to build: {built}`, 0)
+			end
+			return built
+		end,
+	})
+end
+
+function Layer.compose<R, A, B>(first: Layer<R, A>, second: Layer<A, B>): Layer<R, B>
+	return table.freeze({
+		name = `{first.name} > {second.name}`,
+		build = function(deps: R, scope: Scope.Scope): Built<B>
+			local a = first.build(deps, scope)
+			local b = second.build(a.service, scope)
+			return { service = b.service, start = both(a.start, b.start) }
+		end,
+	})
+end
+
+function Layer.zipWith<R, A, B, C>(a: Layer<R, A>, b: Layer<R, B>, join: (A, B) -> C): Layer<R, C>
+	return table.freeze({
+		name = `{a.name} + {b.name}`,
+		build = function(deps: R, scope: Scope.Scope): Built<C>
+			local left = a.build(deps, scope)
+			local right = b.build(deps, scope)
+			return { service = join(left.service, right.service), start = both(left.start, right.start) }
+		end,
+	})
+end
+
+function Layer.project<R, Q, S>(layer: Layer<Q, S>, from: (R) -> Q): Layer<R, S>
+	return table.freeze({
+		name = layer.name,
+		build = function(deps: R, scope: Scope.Scope): Built<S>
+			return layer.build(from(deps), scope)
+		end,
+	})
+end
+
+function Layer.succeed<S>(name: string, service: S): Layer<unknown, S>
+	return Layer.make(name, function(_: unknown, _: Scope.Scope): Built<S>
+		return { service = service }
+	end)
+end
+
+function Layer.launch<R, S>(layer: Layer<R, S>, deps: R, scope: Scope.Scope): Result.Result<S, StartError>
+	local built = layer.build(deps, scope)
+	if built.start then
+		local started = built.start()
+		if not started.ok then
+			scope:close()
+			return started
+		end
+	end
+	return Result.ok(built.service)
+end
+
+return table.freeze(Layer)

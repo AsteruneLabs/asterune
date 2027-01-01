@@ -1,0 +1,336 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local PluginGizmoOverlay = require("./PluginGizmoOverlay")
+local PluginToolCard = require("./PluginToolCard")
+
+local PluginTools = {}
+
+export type Hit = { read position: Vector3 }
+
+export type Owner = Sandbox.Runtime & {
+	cursor: string?,
+	read hitFrom: ((unknown, Vector3?) -> Hit?)?,
+	read drive: { read refs: { read current: (unknown) -> number } }?,
+}
+
+type Callback = (...unknown) -> ...unknown
+
+export type Entry = {
+	read id: string,
+	read title: string,
+	read icon: string?,
+	read hint: string?,
+	read cursor: string?,
+	read serial: number,
+	read draw: ((...unknown) -> ())?,
+	read ignore: Callback?,
+	read onActivate: Callback?,
+	read onDeactivate: Callback?,
+	read onPress: Callback?,
+	read onRelease: Callback?,
+	read onDrag: Callback?,
+	read onHover: Callback?,
+	read onCancel: Callback?,
+	read onKey: Callback?,
+}
+
+export type Key = {
+	read key: string,
+	read pressed: boolean?,
+	read consumed: boolean?,
+	read ctrl: boolean?,
+	read shift: boolean?,
+	read alt: boolean?,
+}
+
+export type Requires = {
+	read screen: Instance,
+	read rect: () -> DocumentView.Rect,
+	read held: { read shift: boolean, read ctrl: boolean, read alt: boolean },
+	read owns: (Owner, Entry) -> boolean,
+	read putDownTerrain: () -> (),
+	read changed: () -> (),
+	read options: (Owner, Entry) -> (() -> Astrux.Element)?,
+}
+
+export type Service = {
+	read activate: (Owner, Entry) -> (),
+	read deactivate: (Owner, Entry) -> (),
+	read isActive: (Owner, Entry) -> boolean,
+	read toggle: (Owner, Entry) -> (),
+	read active: () -> PluginToolCard.Tool?,
+	read drop: (Owner) -> (),
+	read putDown: () -> (),
+	read refreshCursor: () -> (),
+	read pointerDown: (number, number) -> boolean,
+	read pointerMove: (number, number) -> boolean,
+	read pointerUp: () -> boolean,
+	read key: (Key) -> boolean,
+	read pressed: () -> boolean,
+	read cancelPress: () -> (),
+	read gizmo: () -> PluginGizmoOverlay.Entry?,
+}
+
+type Active = { read owner: Owner, read entry: Entry }
+type ScreenPoint = { read x: number, read y: number }
+type Ray = { read origin: Vector3, read direction: Vector3 }
+
+type Pointer = {
+	read x: number,
+	read y: number,
+	read ray: Ray,
+	read hit: Hit?,
+	read position: Vector3,
+	read shift: boolean,
+	read ctrl: boolean,
+	read alt: boolean,
+	read start: Pointer?,
+	read delta: Vector2,
+}
+
+local function ground(origin: Vector3, direction: Vector3): Vector3
+	if math.abs(direction.Y) > 1e-4 then
+		local distance = -origin.Y / direction.Y
+		if distance > 0 and distance < 5000 then
+			return origin + direction * distance
+		end
+	end
+	return origin + direction * 64
+end
+
+local function vector(point: { number }): Vector3
+	return Vector3.new(point[1], point[2], point[3])
+end
+
+function PluginTools.create(deps: Requires): Service
+	local active: Active? = nil
+	local pressedAt: Pointer? = nil
+	local pointerAt: ScreenPoint? = nil
+
+	local function refreshCursor()
+		local view = deps.screen:FindFirstChild("EngineViewport", true)
+		if view then
+			local current = active
+			local cursor = if current then current.owner.cursor or current.entry.cursor else nil
+			view:SetAttribute("Cursor", cursor)
+		end
+	end
+
+	local function cancelPress()
+		local press = pressedAt
+		pressedAt = nil
+		local current = active
+		if press and current then
+			local callback = current.entry.onCancel
+			if callback then
+				Sandbox.call(current.owner, callback)
+			end
+		end
+	end
+
+	local function putDown()
+		local current = active
+		if not current then
+			return
+		end
+		cancelPress()
+		active = nil
+		current.owner.cursor = nil
+		local callback = current.entry.onDeactivate
+		if callback and not current.owner.disposed then
+			Sandbox.call(current.owner, callback)
+		end
+		refreshCursor()
+		deps.changed()
+	end
+
+	local function isActive(owner: Owner, entry: Entry): boolean
+		local current = active
+		return current ~= nil and current.owner == owner and current.entry == entry
+	end
+
+	local function activate(owner: Owner, entry: Entry)
+		if not deps.owns(owner, entry) or isActive(owner, entry) then
+			return
+		end
+		putDown()
+		deps.putDownTerrain()
+		active = { owner = owner, entry = entry }
+		local callback = entry.onActivate
+		if callback then
+			Sandbox.call(owner, callback)
+		end
+		refreshCursor()
+		deps.changed()
+	end
+
+	local function raycast(current: Active, ray: DocumentView.Ray, origin: Vector3, direction: Vector3): Hit?
+		local ignored: { number } = {}
+		local ignore = current.entry.ignore
+		local owner = current.owner
+		local drive = owner.drive
+		if ignore and drive then
+			local ok, refs = Sandbox.call(owner, ignore)
+			if ok and type(refs) == "table" then
+				for _, ref in refs do
+					local found, id = pcall(drive.refs.current, ref)
+					if found then
+						ignored[#ignored + 1] = id
+					end
+				end
+			end
+		end
+		local hit = DocumentView.raycast(
+			ray.origin, { direction.X * 10000, direction.Y * 10000, direction.Z * 10000 }, ignored, nil
+		)
+		local hitFrom = owner.hitFrom
+		if not hitFrom then
+			return nil
+		end
+		local ok, made = pcall(hitFrom, hit, origin)
+		return if ok then made else nil
+	end
+
+	local function event(current: Active, x: number, y: number): Pointer
+		local rect = deps.rect()
+		local ray = DocumentView.ray(x, y)
+		local origin = if ray then vector(ray.origin) else Vector3.zero
+		local direction = if ray then vector(ray.direction) else Vector3.new(0, 0, -1)
+		local hit = if ray then raycast(current, ray, origin, direction) else nil
+		local start = pressedAt
+		local localX, localY = x - rect.x, y - rect.y
+		return table.freeze({
+			x = localX, y = localY,
+			ray = table.freeze({ origin = origin, direction = direction }),
+			hit = hit, position = if hit then hit.position else ground(origin, direction),
+			shift = deps.held.shift, ctrl = deps.held.ctrl, alt = deps.held.alt,
+			start = start,
+			delta = if start then Vector2.new(localX - start.x, localY - start.y) else Vector2.zero,
+		})
+	end
+
+	local function pointerDown(x: number, y: number): boolean
+		local current = active
+		if not current then
+			return false
+		end
+		pointerAt = { x = x, y = y }
+		pressedAt = nil
+		local down = event(current, x, y)
+		pressedAt = down
+		local callback = current.entry.onPress
+		if callback then
+			Sandbox.call(current.owner, callback, down)
+		end
+		return true
+	end
+
+	local function pointerMove(x: number, y: number): boolean
+		local current = active
+		if not current then
+			return false
+		end
+		pointerAt = { x = x, y = y }
+		local callback = if pressedAt then current.entry.onDrag else current.entry.onHover
+		if callback then
+			Sandbox.call(current.owner, callback, event(current, x, y))
+		end
+		return true
+	end
+
+	local function pointerUp(): boolean
+		local current = active
+		if not current then
+			return false
+		end
+		local press = pressedAt
+		if press then
+			local rect = deps.rect()
+			local at = pointerAt or { x = press.x + rect.x, y = press.y + rect.y }
+			local up = event(current, at.x, at.y)
+			pressedAt = nil
+			local callback = current.entry.onRelease
+			if callback then
+				Sandbox.call(current.owner, callback, up)
+			end
+		end
+		return true
+	end
+
+	return table.freeze({
+		activate = activate,
+		deactivate = function(owner: Owner, entry: Entry)
+			if isActive(owner, entry) then
+				putDown()
+			end
+		end,
+		isActive = isActive,
+		toggle = function(owner: Owner, entry: Entry)
+			if isActive(owner, entry) then
+				putDown()
+			else
+				activate(owner, entry)
+			end
+		end,
+		active = function(): PluginToolCard.Tool?
+			local current = active
+			if not current then
+				return nil
+			end
+			local owner, entry = current.owner, current.entry
+			return {
+				generation = owner, title = entry.title, icon = Kit.icon(entry.icon),
+				hint = entry.hint, plugin = owner.name, serial = entry.serial,
+				options = deps.options(owner, entry),
+			}
+		end,
+		drop = function(owner: Owner)
+			local current = active
+			if current and current.owner == owner then
+				pressedAt = nil
+				active = nil
+				refreshCursor()
+				deps.changed()
+			end
+		end,
+		putDown = putDown,
+		refreshCursor = refreshCursor,
+		pointerDown = pointerDown,
+		pointerMove = pointerMove,
+		pointerUp = pointerUp,
+		pressed = function(): boolean
+			return pressedAt ~= nil
+		end,
+		cancelPress = cancelPress,
+		key = function(key: Key): boolean
+			local current = active
+			if not current or key.pressed ~= true or key.consumed == true or key.key == "Escape" then
+				return false
+			end
+			local callback = current.entry.onKey
+			if not callback then
+				return false
+			end
+			local ok, handled = Sandbox.call(current.owner, callback, table.freeze({
+				key = key.key, ctrl = key.ctrl == true, shift = key.shift == true, alt = key.alt == true,
+			}))
+			return ok and handled == true
+		end,
+		gizmo = function(): PluginGizmoOverlay.Entry?
+			local current = active
+			if current then
+				local draw = current.entry.draw
+				if draw then
+					return { owner = current.owner, id = `tool-{current.entry.id}`, draw = draw }
+				end
+			end
+			return nil
+		end,
+	})
+end
+
+return table.freeze(PluginTools)

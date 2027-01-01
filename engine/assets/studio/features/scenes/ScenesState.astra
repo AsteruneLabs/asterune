@@ -1,0 +1,175 @@
+--!strict
+
+local DocModel = require("@studio-internal/shell/DocModel")
+local EditorTabs = require("@studio-internal/features/editor/EditorTabs")
+local Explorer = require("@studio-internal/features/explorer/Explorer")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+
+local ScenesState = {}
+
+export type Parked = {
+	read tabs: { EditorTabs.TabEntry },
+	read scripts: { [string]: EditorTabs.TabState },
+	read tab: string,
+	read docs: DocModel.Docs,
+	read explorer: Explorer.Parked?,
+	read camera: { read eye: { number }, read focus: { number } }?,
+}
+
+export type Project =
+	{ read kind: "Single" }
+	| { read kind: "Game", read places: ProjectHost.Scenes }
+
+export type Loading =
+	{ read kind: "Idle" }
+	| { read kind: "Opening", read key: string }
+
+export type Snapshot = {
+	read project: Project,
+	read loading: Loading,
+	read parked: { [string]: Parked },
+	read order: { string },
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+}
+
+export type Slice = {
+	read reader: Reader,
+	read replace: (ProjectHost.Scenes?) -> (),
+	read opening: (string) -> (),
+	read settled: (string?) -> (),
+	read park: (string, Parked) -> (),
+	read takeParked: (string) -> Parked,
+	read forget: (string) -> (),
+	read renamed: (from: string, to: string) -> (),
+}
+
+function ScenesState.freshScene(): Parked
+	return table.freeze({
+		tabs = { { id = "workspace", label = "World", icon = "home", closable = false } },
+		scripts = {},
+		tab = "workspace",
+		docs = DocModel.new(),
+	})
+end
+
+function ScenesState.create(region: Invalidate.Region): Slice
+	local single: Project = table.freeze({ kind = "Single" })
+	local idle: Loading = table.freeze({ kind = "Idle" })
+	local none: { string } = table.freeze({})
+	local snapshot: Snapshot = table.freeze({ project = single, loading = idle, parked = table.freeze({}), order = none })
+
+	local function write(project: Project, loading: Loading, parked: { [string]: Parked }, order: { string }?)
+		snapshot = table.freeze({ project = project, loading = loading, parked = parked, order = order or snapshot.order })
+		region.mark()
+	end
+
+	local function ordered(places: ProjectHost.Scenes): { string }
+		local open: { [string]: boolean } = {}
+		for _, scene in places.scenes do
+			if scene.loaded or scene.current then
+				open[scene.key] = true
+			end
+		end
+		local order: { string } = {}
+		for _, key in snapshot.order do
+			if open[key] then
+				order[#order + 1] = key
+				open[key] = nil
+			end
+		end
+		for _, scene in places.scenes do
+			if open[scene.key] then
+				order[#order + 1] = scene.key
+				open[scene.key] = nil
+			end
+		end
+		return if Runtime.Equal.deep(order, snapshot.order) then snapshot.order else table.freeze(order)
+	end
+
+	return table.freeze({
+		reader = table.freeze({
+			get = function(): Snapshot return snapshot end,
+			subscribe = region.subscribe,
+		}),
+		replace = function(places: ProjectHost.Scenes?)
+			local current = snapshot.project
+			if places then
+				if current.kind == "Game" and Runtime.Equal.deep(current.places, places) then return end
+				write(table.freeze({ kind = "Game", places = places }), snapshot.loading, snapshot.parked, ordered(places))
+			elseif current.kind ~= "Single" then
+				write(single, idle, table.freeze({}), none)
+			end
+		end,
+		opening = function(key: string)
+			local current = snapshot.loading
+			if current.kind ~= "Opening" or current.key ~= key then
+				write(snapshot.project, table.freeze({ kind = "Opening", key = key }), snapshot.parked)
+			end
+		end,
+		park = function(key: string, place: Parked)
+			local parked = table.clone(snapshot.parked)
+			parked[key] = place
+			write(snapshot.project, snapshot.loading, table.freeze(parked))
+		end,
+		takeParked = function(key: string): Parked
+			local place = snapshot.parked[key]
+			if not place then return ScenesState.freshScene() end
+			local parked = table.clone(snapshot.parked)
+			parked[key] = nil
+			write(snapshot.project, snapshot.loading, table.freeze(parked))
+			return place
+		end,
+		forget = function(key: string)
+			local order = table.clone(snapshot.order)
+			local at = table.find(order, key)
+			if at then
+				table.remove(order, at)
+			end
+			local parked = table.clone(snapshot.parked)
+			parked[key] = nil
+			write(snapshot.project, snapshot.loading, table.freeze(parked), table.freeze(order))
+		end,
+		renamed = function(from: string, to: string)
+			local at = table.find(snapshot.order, from)
+			local held = snapshot.parked[from]
+			if not at and not held then return end
+			local order = table.clone(snapshot.order)
+			if at then
+				order[at] = to
+			end
+			local parked = table.clone(snapshot.parked)
+			parked[from] = nil
+			parked[to] = held
+			write(snapshot.project, snapshot.loading, table.freeze(parked), table.freeze(order))
+		end,
+		settled = function(key: string?)
+			local current = snapshot.loading
+			if current.kind == "Opening" and (key == nil or current.key == key) then
+				write(snapshot.project, idle, snapshot.parked)
+			end
+		end,
+	})
+end
+
+function ScenesState.list(reader: Reader): ProjectHost.Scenes?
+	local project = reader.get().project
+	return if project.kind == "Game" then project.places else nil
+end
+
+function ScenesState.find(reader: Reader, key: string): ProjectHost.Scene?
+	local places = ScenesState.list(reader)
+	if places then
+		for _, place in places.scenes do
+			if place.key == key then return place end
+		end
+	end
+	return nil
+end
+
+return table.freeze(ScenesState)

@@ -1,0 +1,214 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local AsteruneUI = require("@asterune/ui")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local Table = require("./ProfilerTable")
+local FrameView = require("./ProfilerFrame")
+local Flame = require("./ProfilerFlame")
+local Counters = require("./ProfilerCounters")
+local tr = UI.tr
+
+local t = UI.tokens
+local Parts = require("./ProfilerDetailParts")
+type Element = Astrux.Element
+type Settings = ProfilerModel.Settings
+type Model = ProfilerModel.Model
+type Service = ProfilerModel.Service
+type Baseline = ProfilerHost.Baseline
+type Column = Table.Column
+type Report = AsteruneUI.Report
+type ViewProps<D> = Parts.ViewProps<D>
+type BarProps = Parts.BarProps
+type BreakdownRow = Parts.BreakdownRow
+
+local CONTROL, VIEWS = Parts.CONTROL, Parts.VIEWS
+local unheard, msCell, caption, pane, baselineOf, fold =
+	Parts.unheard, Parts.msCell, Parts.caption, Parts.pane, Parts.baselineOf, Parts.fold
+
+local NO_BREAKDOWN = Parts.NO_BREAKDOWN
+
+local ProfilerBreakdown = {}
+
+local function breakdownRows(detail: ProfilerHost.Breakdown, settings: Settings, model: Model): { BreakdownRow }
+	local rows: { BreakdownRow } = {}
+	for _, row in detail.rows do
+		table.insert(rows, {
+			id = row.id,
+			label = row.label,
+			category = row.category,
+			depth = row.depth,
+			mean = row.mean,
+			p95 = row.p95,
+			max = row.max,
+			own = row.own,
+			share = row.share,
+			children = row.children,
+			open = row.open,
+			kind = "track",
+		})
+	end
+	if detail.untracked >= 0.001 then
+		table.insert(rows, {
+			id = "untracked",
+			label = tr("profiler.labels.untracked"),
+			category = "engine",
+			depth = 0,
+			mean = detail.untracked,
+			share = if detail.cpu > 0 then detail.untracked / detail.cpu else 0,
+			children = 0,
+			open = false,
+			kind = "untracked",
+		})
+	end
+	if settings.metric == "interval" and detail.idle >= 0.001 then
+		table.insert(rows, {
+			id = "idle",
+			label = tr("profiler.labels.idle_between_frames"),
+			category = "idle",
+			depth = 0,
+			mean = detail.idle,
+			children = 0,
+			open = false,
+			kind = "idle",
+		})
+	end
+	local gpu = detail.gpu
+	if #gpu > 0 then
+		local open = model.openTracks.gpu == true
+		local total = 0
+		for _, pass in gpu do
+			total += pass.mean
+		end
+		table.insert(rows, {
+			id = "gpu",
+			label = tr("profiler.labels.gpu"),
+			category = "rendering",
+			depth = 0,
+			mean = total,
+			children = #gpu,
+			open = open,
+			kind = "gpuTotal",
+		})
+		if open then
+			for _, pass in gpu do
+				table.insert(rows, {
+					id = `gpu.{pass.label}`,
+					label = pass.label,
+					category = "rendering",
+					depth = 1,
+					mean = pass.mean,
+					p95 = pass.p95,
+					max = pass.max,
+					share = if total > 0 then pass.mean / total else 0,
+					children = 0,
+					open = false,
+					kind = "gpuPass",
+				})
+			end
+		end
+	end
+	return rows
+end
+
+local Breakdown = Astrux.view<<ViewProps<ProfilerHost.Breakdown>>>("ProfilerDetail.Breakdown", function(props: ViewProps<ProfilerHost.Breakdown>)
+	local detail = props.detail or NO_BREAKDOWN
+	local settings = props.settings
+	local profiler = props.profiler
+	local palette = Looks.palette(settings.palette)
+	local rows = breakdownRows(detail, settings, props.model)
+	local baseline = baselineOf(props.model)
+	local columns: { Column } = {
+		{ id = "mean", label = tr("profiler.labels.mean"), width = 76 },
+		{ id = "p95", label = tr("profiler.labels.p95"), width = 76 },
+		{ id = "max", label = tr("profiler.labels.max"), width = 76 },
+		{ id = "own", label = tr("profiler.labels.self"), width = 76 },
+		{ id = "bar", label = tr("common.labels.share"), width = 120 },
+		{ id = "share", label = "%", width = 56 },
+	}
+	if baseline then
+		table.insert(columns, 2, { id = "delta", label = tr("profiler.messages.label", { label = baseline.label }), width = 96 })
+	end
+	local function baseFor(row: BreakdownRow): number?
+		if not baseline then
+			return nil
+		end
+		if row.kind == "track" or row.kind == "gpuPass" then
+			return baseline.tracks[row.id]
+		elseif row.kind == "gpuTotal" then
+			local sum = 0
+			for key, value in baseline.tracks do
+				if string.sub(key, 1, 4) == "gpu." then
+					sum += value
+				end
+			end
+			return sum
+		end
+		return nil
+	end
+	local breakdown: Table.Props<BreakdownRow> = {
+		key = "view",
+		Name = "ProfilerBreakdown",
+		rowName = "BreakdownRow",
+		nameLabel = tr("profiler.labels.stage"),
+		rows = rows,
+		columns = columns,
+		rowKey = function(row: BreakdownRow): string
+			return row.id
+		end,
+		name = function(row: BreakdownRow): Table.Name
+			local added = row.kind == "untracked" or row.kind == "idle"
+			return {
+				text = row.label,
+				depth = row.depth,
+				fold = fold(row.children, row.open),
+				dot = Looks.color(palette, row.category),
+				color = if added then t.color.textMuted else nil,
+				weight = if row.depth == 0 then t.font.medium else nil,
+			}
+		end,
+		cell = function(row: BreakdownRow, column: Column): (string?, Color?)
+			local id = column.id
+			if id == "delta" then
+				local base = baseFor(row)
+				if base == nil then
+					return "", nil
+				end
+				return Looks.delta(row.mean - base, function(value: number): string
+					return msCell(settings, value)
+				end)
+			elseif id == "share" then
+				return Looks.percent(row.share), t.color.textMuted
+			end
+			local value = if id == "mean" then row.mean elseif id == "p95" then row.p95 elseif id == "max" then row.max else row.own
+			if value == nil or (id == "own" and value < 0.005) then
+				return "", nil
+			end
+			local color = if id == "max" and value > 1000 / settings.budgetFps then t.color.warning else nil
+			return msCell(settings, value), color
+		end,
+		bar = function(row: BreakdownRow): (number?, Color?)
+			return row.share or 0, Looks.color(palette, row.category)
+		end,
+		onToggle = function(row: BreakdownRow)
+			profiler.toggleOpen(row.id)
+		end,
+		empty = {
+			icon = "class/list",
+			title = tr("profiler.labels.no_data_selection"),
+			text = tr("profiler.actions.select_frames_timeline"),
+			density = "compact",
+		},
+	}
+	return Table.Table(breakdown)
+end)
+
+
+
+ProfilerBreakdown.Breakdown = Breakdown
+
+return table.freeze(ProfilerBreakdown)

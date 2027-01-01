@@ -1,0 +1,745 @@
+--!strict
+
+-- Generated from crates/studio/src/host/foliage_contract.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Edits foliage types and placements. Each brush stroke can be undone.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local InstanceId = require("../ids/InstanceId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type InstanceId = InstanceId.InstanceId
+export type Code = "malformed" | "unreadable" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", unreadable = "unreadable", failed = "failed" })
+
+export type TypePatch = {
+	read name: string?,
+	read shapes: { Part }?,
+	read density: number?,
+	read scale_min: number?,
+	read scale_max: number?,
+	read align: number?,
+	read wind: number?,
+	read cull_distance: number?,
+	read shadow_distance: number?,
+	read impostor_distance: number?,
+	read trunk_radius: number?,
+	read trunk_height: number?,
+	read template: string?,
+	read mesh: string?,
+}
+
+export type Part = {
+	read shape: number,
+	read shapeName: string,
+	read color: { number },
+	read size: { number },
+	read offset: { number },
+	read rotation: { number },
+	read turn: { number },
+	read sways: boolean,
+}
+
+export type State = {
+	read foliages: { Entry },
+	read target: InstanceId?,
+	read shapes: { string },
+	read templates: { string },
+	read model: Model?,
+}
+
+export type Entry = {
+	read id: InstanceId,
+	read name: string,
+	read count: number,
+	read cells: number,
+	read locked: boolean,
+	read streamDistance: number,
+	read types: { TypeRow },
+}
+
+export type TypeRow = {
+	read index: number,
+	read name: string,
+	read density: number,
+	read count: number,
+	read color: { number },
+	read templateFound: boolean,
+	read meshFound: boolean,
+	read settings: TypeSettings,
+}
+
+export type TypeSettings = {
+	read name: string,
+	read shapes: { Part },
+	read density: number,
+	read scale_min: number,
+	read scale_max: number,
+	read align: number,
+	read wind: number,
+	read cull_distance: number,
+	read shadow_distance: number,
+	read impostor_distance: number,
+	read trunk_radius: number,
+	read trunk_height: number,
+	read template: string,
+	read mesh: string,
+}
+
+export type Model = {
+	read id: InstanceId,
+	read name: string,
+}
+
+export type Id = {
+	read id: InstanceId,
+}
+
+export type Stamped = {
+	read added: number,
+	read removed: number,
+	read changed: number,
+}
+
+export type Ended = {
+	read cells: number,
+}
+
+export type Index = {
+	read index: number,
+}
+
+export type Removed = {
+	read removed: number,
+}
+
+export type Placement = {
+	read kind: number,
+	read typeName: string,
+	read position: { number },
+	read turn: number,
+	read lean: number,
+	read scale: number,
+	read scaleMin: number,
+	read scaleMax: number,
+}
+
+export type Found = {
+	read found: boolean,
+}
+
+export type Client = {
+	-- Reads the place's foliage and its types.
+	read state: () -> Runtime.Result<State, Failure>,
+	-- Adds a Foliage to the Workspace.
+	read create: () -> Runtime.Result<Id, Failure>,
+	-- Begins an undoable foliage stroke.
+	read beginStroke: (id: InstanceId?, label: string?) -> Runtime.Result<Id, Failure>,
+	-- Stamps the foliage brush.
+	read stroke: (op: string, center: { number }, radius: number, strength: number?, seed: number?, kind: number?, from: number?) -> Runtime.Result<Stamped, Failure>,
+	-- Ends the foliage stroke.
+	read endStroke: () -> Runtime.Result<Ended, Failure>,
+	-- Changes fields of the current type.
+	read patchType: (id: InstanceId?, index: number, patch: TypePatch, coalesce: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Adds a preset or model type.
+	read addType: (id: InstanceId?, preset: string?, model: InstanceId?) -> Runtime.Result<Index, Failure>,
+	-- Duplicates a type.
+	read duplicateType: (id: InstanceId?, index: number) -> Runtime.Result<Index, Failure>,
+	-- Removes a type and its placements.
+	read removeType: (id: InstanceId?, index: number) -> Runtime.Result<Removed, Failure>,
+	-- Reads one placement.
+	read placement: (id: InstanceId?, cell: { number }, row: number) -> Runtime.Result<Placement?, Failure>,
+	-- Edits one placement.
+	read editPlacement: (id: InstanceId?, cell: { number }, row: number, op: string, value: number?) -> Runtime.Result<Found, Failure>,
+	-- Clears the viewport entity pick.
+	read clearPick: () -> Runtime.Result<Runtime.Unit, Failure>,
+}
+
+local FoliageHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeTypePatch: (value: unknown) -> Decoded<TypePatch>
+local decodePart: (value: unknown) -> Decoded<Part>
+local decodeState: (value: unknown) -> Decoded<State>
+local decodeEntry: (value: unknown) -> Decoded<Entry>
+local decodeTypeRow: (value: unknown) -> Decoded<TypeRow>
+local decodeTypeSettings: (value: unknown) -> Decoded<TypeSettings>
+local decodeModel: (value: unknown) -> Decoded<Model>
+local decodeId: (value: unknown) -> Decoded<Id>
+local decodeStamped: (value: unknown) -> Decoded<Stamped>
+local decodeEnded: (value: unknown) -> Decoded<Ended>
+local decodeIndex: (value: unknown) -> Decoded<Index>
+local decodeRemoved: (value: unknown) -> Decoded<Removed>
+local decodePlacement: (value: unknown) -> Decoded<Placement>
+local decodeFound: (value: unknown) -> Decoded<Found>
+
+decodeTypePatch = function(value: unknown): Decoded<TypePatch>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if f_name ~= nil and type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_shapes = if value.shapes == nil then nil else try within(list(value.shapes, decodePart), ".shapes")
+	local f_density = value.density
+	if f_density ~= nil and type(f_density) ~= "number" then
+		return invalid(".density", "expected a number")
+	end
+	local f_scale_min = value.scale_min
+	if f_scale_min ~= nil and type(f_scale_min) ~= "number" then
+		return invalid(".scale_min", "expected a number")
+	end
+	local f_scale_max = value.scale_max
+	if f_scale_max ~= nil and type(f_scale_max) ~= "number" then
+		return invalid(".scale_max", "expected a number")
+	end
+	local f_align = value.align
+	if f_align ~= nil and type(f_align) ~= "number" then
+		return invalid(".align", "expected a number")
+	end
+	local f_wind = value.wind
+	if f_wind ~= nil and type(f_wind) ~= "number" then
+		return invalid(".wind", "expected a number")
+	end
+	local f_cull_distance = value.cull_distance
+	if f_cull_distance ~= nil and type(f_cull_distance) ~= "number" then
+		return invalid(".cull_distance", "expected a number")
+	end
+	local f_shadow_distance = value.shadow_distance
+	if f_shadow_distance ~= nil and type(f_shadow_distance) ~= "number" then
+		return invalid(".shadow_distance", "expected a number")
+	end
+	local f_impostor_distance = value.impostor_distance
+	if f_impostor_distance ~= nil and type(f_impostor_distance) ~= "number" then
+		return invalid(".impostor_distance", "expected a number")
+	end
+	local f_trunk_radius = value.trunk_radius
+	if f_trunk_radius ~= nil and type(f_trunk_radius) ~= "number" then
+		return invalid(".trunk_radius", "expected a number")
+	end
+	local f_trunk_height = value.trunk_height
+	if f_trunk_height ~= nil and type(f_trunk_height) ~= "number" then
+		return invalid(".trunk_height", "expected a number")
+	end
+	local f_template = value.template
+	if f_template ~= nil and type(f_template) ~= "string" then
+		return invalid(".template", "expected a string")
+	end
+	local f_mesh = value.mesh
+	if f_mesh ~= nil and type(f_mesh) ~= "string" then
+		return invalid(".mesh", "expected a string")
+	end
+	return Result.ok(table.freeze({ name = f_name, shapes = f_shapes, density = f_density, scale_min = f_scale_min, scale_max = f_scale_max, align = f_align, wind = f_wind, cull_distance = f_cull_distance, shadow_distance = f_shadow_distance, impostor_distance = f_impostor_distance, trunk_radius = f_trunk_radius, trunk_height = f_trunk_height, template = f_template, mesh = f_mesh }))
+end
+
+decodePart = function(value: unknown): Decoded<Part>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_shape = value.shape
+	if type(f_shape) ~= "number" then
+		return invalid(".shape", "expected a number")
+	end
+	local f_shapeName = value.shapeName
+	if type(f_shapeName) ~= "string" then
+		return invalid(".shapeName", "expected a string")
+	end
+	local f_color = try within(numbers(value.color), ".color")
+	local f_size = try within(numbers(value.size), ".size")
+	local f_offset = try within(numbers(value.offset), ".offset")
+	local f_rotation = try within(numbers(value.rotation), ".rotation")
+	local f_turn = try within(numbers(value.turn), ".turn")
+	local f_sways = value.sways
+	if type(f_sways) ~= "boolean" then
+		return invalid(".sways", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ shape = f_shape, shapeName = f_shapeName, color = f_color, size = f_size, offset = f_offset, rotation = f_rotation, turn = f_turn, sways = f_sways }))
+end
+
+decodeState = function(value: unknown): Decoded<State>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_foliages = try within(list(value.foliages, decodeEntry), ".foliages")
+	local f_target = if value.target == nil then nil else try within(InstanceId.decode(value.target, ""), ".target")
+	local f_shapes = try within(texts(value.shapes), ".shapes")
+	local f_templates = try within(texts(value.templates), ".templates")
+	local f_model = if value.model == nil then nil else try within(decodeModel(value.model), ".model")
+	return Result.ok(table.freeze({ foliages = f_foliages, target = f_target, shapes = f_shapes, templates = f_templates, model = f_model }))
+end
+
+decodeEntry = function(value: unknown): Decoded<Entry>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_count = value.count
+	if type(f_count) ~= "number" then
+		return invalid(".count", "expected a number")
+	end
+	local f_cells = value.cells
+	if type(f_cells) ~= "number" then
+		return invalid(".cells", "expected a number")
+	end
+	local f_locked = value.locked
+	if type(f_locked) ~= "boolean" then
+		return invalid(".locked", "expected a boolean")
+	end
+	local f_streamDistance = value.streamDistance
+	if type(f_streamDistance) ~= "number" then
+		return invalid(".streamDistance", "expected a number")
+	end
+	local f_types = try within(list(value.types, decodeTypeRow), ".types")
+	return Result.ok(table.freeze({ id = f_id, name = f_name, count = f_count, cells = f_cells, locked = f_locked, streamDistance = f_streamDistance, types = f_types }))
+end
+
+decodeTypeRow = function(value: unknown): Decoded<TypeRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_density = value.density
+	if type(f_density) ~= "number" then
+		return invalid(".density", "expected a number")
+	end
+	local f_count = value.count
+	if type(f_count) ~= "number" then
+		return invalid(".count", "expected a number")
+	end
+	local f_color = try within(numbers(value.color), ".color")
+	local f_templateFound = value.templateFound
+	if type(f_templateFound) ~= "boolean" then
+		return invalid(".templateFound", "expected a boolean")
+	end
+	local f_meshFound = value.meshFound
+	if type(f_meshFound) ~= "boolean" then
+		return invalid(".meshFound", "expected a boolean")
+	end
+	local f_settings = try within(decodeTypeSettings(value.settings), ".settings")
+	return Result.ok(table.freeze({ index = f_index, name = f_name, density = f_density, count = f_count, color = f_color, templateFound = f_templateFound, meshFound = f_meshFound, settings = f_settings }))
+end
+
+decodeTypeSettings = function(value: unknown): Decoded<TypeSettings>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_shapes = try within(list(value.shapes, decodePart), ".shapes")
+	local f_density = value.density
+	if type(f_density) ~= "number" then
+		return invalid(".density", "expected a number")
+	end
+	local f_scale_min = value.scale_min
+	if type(f_scale_min) ~= "number" then
+		return invalid(".scale_min", "expected a number")
+	end
+	local f_scale_max = value.scale_max
+	if type(f_scale_max) ~= "number" then
+		return invalid(".scale_max", "expected a number")
+	end
+	local f_align = value.align
+	if type(f_align) ~= "number" then
+		return invalid(".align", "expected a number")
+	end
+	local f_wind = value.wind
+	if type(f_wind) ~= "number" then
+		return invalid(".wind", "expected a number")
+	end
+	local f_cull_distance = value.cull_distance
+	if type(f_cull_distance) ~= "number" then
+		return invalid(".cull_distance", "expected a number")
+	end
+	local f_shadow_distance = value.shadow_distance
+	if type(f_shadow_distance) ~= "number" then
+		return invalid(".shadow_distance", "expected a number")
+	end
+	local f_impostor_distance = value.impostor_distance
+	if type(f_impostor_distance) ~= "number" then
+		return invalid(".impostor_distance", "expected a number")
+	end
+	local f_trunk_radius = value.trunk_radius
+	if type(f_trunk_radius) ~= "number" then
+		return invalid(".trunk_radius", "expected a number")
+	end
+	local f_trunk_height = value.trunk_height
+	if type(f_trunk_height) ~= "number" then
+		return invalid(".trunk_height", "expected a number")
+	end
+	local f_template = value.template
+	if type(f_template) ~= "string" then
+		return invalid(".template", "expected a string")
+	end
+	local f_mesh = value.mesh
+	if type(f_mesh) ~= "string" then
+		return invalid(".mesh", "expected a string")
+	end
+	return Result.ok(table.freeze({ name = f_name, shapes = f_shapes, density = f_density, scale_min = f_scale_min, scale_max = f_scale_max, align = f_align, wind = f_wind, cull_distance = f_cull_distance, shadow_distance = f_shadow_distance, impostor_distance = f_impostor_distance, trunk_radius = f_trunk_radius, trunk_height = f_trunk_height, template = f_template, mesh = f_mesh }))
+end
+
+decodeModel = function(value: unknown): Decoded<Model>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name }))
+end
+
+decodeId = function(value: unknown): Decoded<Id>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	return Result.ok(table.freeze({ id = f_id }))
+end
+
+decodeStamped = function(value: unknown): Decoded<Stamped>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_added = value.added
+	if type(f_added) ~= "number" then
+		return invalid(".added", "expected a number")
+	end
+	local f_removed = value.removed
+	if type(f_removed) ~= "number" then
+		return invalid(".removed", "expected a number")
+	end
+	local f_changed = value.changed
+	if type(f_changed) ~= "number" then
+		return invalid(".changed", "expected a number")
+	end
+	return Result.ok(table.freeze({ added = f_added, removed = f_removed, changed = f_changed }))
+end
+
+decodeEnded = function(value: unknown): Decoded<Ended>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_cells = value.cells
+	if type(f_cells) ~= "number" then
+		return invalid(".cells", "expected a number")
+	end
+	return Result.ok(table.freeze({ cells = f_cells }))
+end
+
+decodeIndex = function(value: unknown): Decoded<Index>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	return Result.ok(table.freeze({ index = f_index }))
+end
+
+decodeRemoved = function(value: unknown): Decoded<Removed>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_removed = value.removed
+	if type(f_removed) ~= "number" then
+		return invalid(".removed", "expected a number")
+	end
+	return Result.ok(table.freeze({ removed = f_removed }))
+end
+
+decodePlacement = function(value: unknown): Decoded<Placement>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "number" then
+		return invalid(".kind", "expected a number")
+	end
+	local f_typeName = value.typeName
+	if type(f_typeName) ~= "string" then
+		return invalid(".typeName", "expected a string")
+	end
+	local f_position = try within(numbers(value.position), ".position")
+	local f_turn = value.turn
+	if type(f_turn) ~= "number" then
+		return invalid(".turn", "expected a number")
+	end
+	local f_lean = value.lean
+	if type(f_lean) ~= "number" then
+		return invalid(".lean", "expected a number")
+	end
+	local f_scale = value.scale
+	if type(f_scale) ~= "number" then
+		return invalid(".scale", "expected a number")
+	end
+	local f_scaleMin = value.scaleMin
+	if type(f_scaleMin) ~= "number" then
+		return invalid(".scaleMin", "expected a number")
+	end
+	local f_scaleMax = value.scaleMax
+	if type(f_scaleMax) ~= "number" then
+		return invalid(".scaleMax", "expected a number")
+	end
+	return Result.ok(table.freeze({ kind = f_kind, typeName = f_typeName, position = f_position, turn = f_turn, lean = f_lean, scale = f_scale, scaleMin = f_scaleMin, scaleMax = f_scaleMax }))
+end
+
+decodeFound = function(value: unknown): Decoded<Found>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_found = value.found
+	if type(f_found) ~= "boolean" then
+		return invalid(".found", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ found = f_found }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+FoliageHost.schema = table.freeze({
+	TypePatch = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TypePatch>
+		return within(decodeTypePatch(value), at)
+	end),
+	Part = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Part>
+		return within(decodePart(value), at)
+	end),
+	State = Runtime.Schema.make(function(value: unknown, at: string): Decoded<State>
+		return within(decodeState(value), at)
+	end),
+	Entry = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Entry>
+		return within(decodeEntry(value), at)
+	end),
+	TypeRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TypeRow>
+		return within(decodeTypeRow(value), at)
+	end),
+	TypeSettings = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TypeSettings>
+		return within(decodeTypeSettings(value), at)
+	end),
+	Model = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Model>
+		return within(decodeModel(value), at)
+	end),
+	Id = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Id>
+		return within(decodeId(value), at)
+	end),
+	Stamped = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Stamped>
+		return within(decodeStamped(value), at)
+	end),
+	Ended = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Ended>
+		return within(decodeEnded(value), at)
+	end),
+	Index = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Index>
+		return within(decodeIndex(value), at)
+	end),
+	Removed = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Removed>
+		return within(decodeRemoved(value), at)
+	end),
+	Placement = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Placement>
+		return within(decodePlacement(value), at)
+	end),
+	Found = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Found>
+		return within(decodeFound(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function FoliageHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<State, Failure>
+			local answer = transport.call("foliage.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<State> = within(decodeState(answer.value), "foliage.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		create = function(): Runtime.Result<Id, Failure>
+			local answer = transport.call("foliage.create", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Id> = within(decodeId(answer.value), "foliage.create")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		beginStroke = function(id: InstanceId?, label: string?): Runtime.Result<Id, Failure>
+			local answer = transport.call("foliage.beginStroke", { id = if id == nil then nil else InstanceId.encode(id), label = label })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Id> = within(decodeId(answer.value), "foliage.beginStroke")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		stroke = function(op: string, center: { number }, radius: number, strength: number?, seed: number?, kind: number?, from: number?): Runtime.Result<Stamped, Failure>
+			local answer = transport.call("foliage.stroke", { op = op, center = center, radius = radius, strength = strength, seed = seed, kind = kind, from = from })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Stamped> = within(decodeStamped(answer.value), "foliage.stroke")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		endStroke = function(): Runtime.Result<Ended, Failure>
+			local answer = transport.call("foliage.endStroke", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Ended> = within(decodeEnded(answer.value), "foliage.endStroke")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		patchType = function(id: InstanceId?, index: number, patch: TypePatch, coalesce: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("foliage.patchType", { id = if id == nil then nil else InstanceId.encode(id), index = index, patch = patch, coalesce = coalesce })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "foliage.patchType")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		addType = function(id: InstanceId?, preset: string?, model: InstanceId?): Runtime.Result<Index, Failure>
+			local answer = transport.call("foliage.addType", { id = if id == nil then nil else InstanceId.encode(id), preset = preset, model = if model == nil then nil else InstanceId.encode(model) })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Index> = within(decodeIndex(answer.value), "foliage.addType")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		duplicateType = function(id: InstanceId?, index: number): Runtime.Result<Index, Failure>
+			local answer = transport.call("foliage.duplicateType", { id = if id == nil then nil else InstanceId.encode(id), index = index })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Index> = within(decodeIndex(answer.value), "foliage.duplicateType")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		removeType = function(id: InstanceId?, index: number): Runtime.Result<Removed, Failure>
+			local answer = transport.call("foliage.removeType", { id = if id == nil then nil else InstanceId.encode(id), index = index })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Removed> = within(decodeRemoved(answer.value), "foliage.removeType")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		placement = function(id: InstanceId?, cell: { number }, row: number): Runtime.Result<Placement?, Failure>
+			local answer = transport.call("foliage.placement", { id = if id == nil then nil else InstanceId.encode(id), cell = cell, row = row })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Placement?> = within(optional(answer.value, decodePlacement), "foliage.placement")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		editPlacement = function(id: InstanceId?, cell: { number }, row: number, op: string, value: number?): Runtime.Result<Found, Failure>
+			local answer = transport.call("foliage.editPlacement", { id = if id == nil then nil else InstanceId.encode(id), cell = cell, row = row, op = op, value = value })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Found> = within(decodeFound(answer.value), "foliage.editPlacement")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		clearPick = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("entities.clearPick", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "entities.clearPick")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(FoliageHost)

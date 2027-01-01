@@ -1,0 +1,113 @@
+--!strict
+
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local PluginCommands = require("./PluginCommands")
+local PluginAvailability = require("./PluginAvailability")
+local PluginExecution = require("./PluginExecution")
+local PluginWhen = require("@studio-internal/plugins/PluginWhen")
+local Api = require("@studio-internal/plugins/PluginApi")
+local PluginViewport = require("@studio-internal/plugins/PluginViewport")
+local DocumentError = require("@studio-internal/plugins/PluginDocumentError")
+local PluginDocument = require("@studio-internal/plugins/PluginDocument")
+local Commands = require("@studio-internal/shell/Commands")
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+
+local PluginInvocation = {}
+
+type Generation = PluginExecution.Generation
+type Invocation = {
+	read source: PluginCommands.ContextSource,
+	read instances: { PluginDocument.InstanceHandle },
+	read hit: PluginViewport.Hit?,
+	read mode: "edit" | "play",
+}
+
+export type Requires = {
+	read running: () -> { [string]: Generation? },
+	read commands: Commands.Registry,
+	read playing: () -> boolean,
+	read count: () -> number,
+	read facts: () -> { PluginsHost.SelectionFact },
+	read isA: (string, string) -> boolean,
+	read frame: () -> number,
+	read say: (OutputHost.Message) -> (),
+}
+
+function PluginInvocation.create(deps: Requires)
+	local commands, running = deps.commands, deps.running
+	local function contextFor(owner: PluginCommands.Owner, source: PluginCommands.ContextSource, at: PluginCommands.HitTarget?): Invocation
+		local instances: { PluginDocument.InstanceHandle } = {}
+		local hit: PluginViewport.Hit? = nil
+		local runtime = running()[owner.id]
+		if runtime and runtime == owner then
+			local drive: Api.Drive? = runtime.drive
+			if drive and runtime.permissions.document ~= "none" then
+				local selected = drive.selection()
+				if selected.ok then
+					instances = selected.value
+				else
+					runtime.report(DocumentError.message(selected.error))
+				end
+			end
+			local hitFrom: ((unknown, Vector3?) -> PluginViewport.Hit?)? = runtime.hitFrom
+			if hitFrom and at then
+				local ok, made = pcall(hitFrom, at.raw, at.origin)
+				if ok then
+					hit = made
+				else
+					runtime.report(tostring(made))
+				end
+			end
+		end
+		return table.freeze({
+			source = source,
+			instances = table.freeze(instances),
+			hit = hit,
+			mode = if deps.playing() then "play" else "edit",
+		})
+	end
+
+	local evaluate = PluginAvailability.create({
+		count = deps.count,
+		playing = deps.playing,
+		facts = deps.facts,
+		isA = deps.isA,
+		frame = deps.frame,
+	})
+
+	local function available(owner: PluginCommands.Owner, rule: PluginWhen.Rule?): Commands.Availability
+		return evaluate(rule, function()
+			return contextFor(owner, "check")
+		end)
+	end
+
+	local registered = PluginCommands.create({
+		registry = commands,
+		alive = function(owner: PluginCommands.Owner): boolean
+			return running()[owner.id] == owner
+		end,
+		available = available,
+		context = contextFor,
+	})
+
+	local function runRegistered(
+		runtime: PluginCommands.Owner,
+		command: PluginCommands.Command,
+		source: Commands.Source,
+		target: PluginCommands.MenuTarget?
+	)
+		local availability = registered.invoke(runtime, command, source, target)
+		if availability.kind == "blocked" then
+			deps.say({ text = `{command.title}: {availability.reason}`, severity = "info", source = runtime.name })
+		end
+	end
+
+	return table.freeze({
+		contextFor = contextFor,
+		available = available,
+		registered = registered,
+		runRegistered = runRegistered,
+	})
+end
+
+return table.freeze(PluginInvocation)

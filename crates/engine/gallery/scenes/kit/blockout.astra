@@ -1,0 +1,290 @@
+
+local Blockout = {}
+do
+	local Lighting = (world.Environment or Instance.new("Environment", world)) :: Environment
+	local Materials = game:GetService("Materials")
+
+	local COMMON = [[
+struct BoPlane {
+    // Position in the plane (u along a wall / x on a floor; v up / z).
+    uv: vec2<f32>,
+    // World directions of u and v.
+    tu: vec3<f32>,
+    tv: vec3<f32>,
+    // 1 for a floor or ceiling, 0 for a wall.
+    flat: f32,
+}
+
+fn bo_plane(p: vec3<f32>, n: vec3<f32>) -> BoPlane {
+    let a = abs(n);
+    if a.y >= a.x && a.y >= a.z {
+        return BoPlane(p.xz, vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), 1.0);
+    }
+    if a.x >= a.z {
+        return BoPlane(p.zy, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), 0.0);
+    }
+    return BoPlane(p.xy, vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0);
+}
+
+// Metres a pixel spans on the surface (no derivatives in a surface script):
+// the distance through a ~70 degree, 900-line view, stretched when grazing.
+fn bo_footprint(input: SurfaceInput) -> f32 {
+    let facing = max(abs(dot(input.normal, input.view_direction)), 0.2);
+    return max(input.view_distance * 0.0016 / facing, 1e-5);
+}
+
+// How much of a pixel `footprint` wide, `d` from a line's centre, a line
+// `width` wide covers (a box filter, exact for one line).
+fn bo_cover(d: vec2<f32>, width: f32, footprint: f32) -> vec2<f32> {
+    let half = 0.5 * width;
+    let overlap = min(d + vec2<f32>(0.5 * footprint), vec2<f32>(half))
+        - max(d - vec2<f32>(0.5 * footprint), vec2<f32>(-half));
+    return clamp(overlap / footprint, vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
+// Lines `width` wide every `spacing` metres along u and v: 1 on a line, the
+// mean coverage once a pixel spans most of a cell (no moire).
+fn bo_lines(uv: vec2<f32>, spacing: f32, width: f32, footprint: f32) -> f32 {
+    let d = abs(fract(uv / spacing + vec2<f32>(0.5)) - vec2<f32>(0.5)) * spacing;
+    let c = bo_cover(d, width, footprint);
+    let either = c.x + c.y - c.x * c.y;
+    let share = width / spacing;
+    let mean = 2.0 * share - share * share;
+    return mix(either, mean, smoothstep(0.3, 1.0, footprint / spacing));
+}
+
+fn bo_hash(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+]]
+
+	local GRID = COMMON .. [[
+fn surface(input: SurfaceInput, base: SurfaceOutput) -> SurfaceOutput {
+    var out = base;
+    let plane = bo_plane(input.position, input.normal);
+    let footprint = bo_footprint(input);
+    let major = bo_lines(plane.uv, 1.0, 0.02, footprint);
+    let minor = bo_lines(plane.uv, 0.25, 0.008, footprint);
+    let cell = floor(plane.uv);
+    let checker = abs(fract((cell.x + cell.y) * 0.5)) * 2.0;
+    // The checker fades out before it can shimmer.
+    let checker_tone = 1.0 + 0.045 * (checker - 0.5) * (1.0 - smoothstep(0.2, 0.6, footprint));
+    let tone = checker_tone * mix(1.0, 1.22, minor) * mix(1.0, 1.75, major);
+    out.color = vec4<f32>(base.color.rgb * tone, base.color.a);
+    out.roughness = mix(base.roughness, base.roughness * 0.75, major);
+    return out;
+}
+]]
+
+	local CONCRETE = COMMON .. [[
+fn surface(input: SurfaceInput, base: SurfaceOutput) -> SurfaceOutput {
+    var out = base;
+    let plane = bo_plane(input.position, input.normal);
+    let footprint = bo_footprint(input);
+    // Pours: 1.8 x 0.9 m on walls, 1.2 m slabs on floors and ceilings.
+    let panel = mix(vec2<f32>(1.8, 0.9), vec2<f32>(1.2, 1.2), plane.flat);
+    let cell = floor(plane.uv / panel);
+    let local = plane.uv - cell * panel;
+    // Seams: recessed 7 mm joints, chamfered toward their centre.
+    let to_edge = min(local, panel - local);
+    let seam = bo_cover(to_edge, 0.014, footprint);
+    let seams = seam.x + seam.y - seam.x * seam.y;
+    // Form-tie holes, walls only: three across, two up, each panel.
+    let tie_cell = panel / vec2<f32>(3.0, 2.0);
+    let q = local - (floor(local / tie_cell) + vec2<f32>(0.5)) * tie_cell;
+    let r = length(q);
+    let radius = 0.016;
+    let hole_cover = clamp((radius + 0.5 * footprint - r) / footprint, 0.0, 1.0) * (1.0 - plane.flat);
+    let rim = (1.0 - smoothstep(radius, radius + 0.012, r)) * step(radius * 0.6, r);
+    // Mottling and, on walls, vertical streaks; each pour its own tone.
+    let mottle = fbm(plane.uv * 1.7 + cell * 13.1);
+    let streak = fbm(vec2<f32>(plane.uv.x * 3.1, plane.uv.y * 0.35)) * (1.0 - plane.flat);
+    let pour = 0.93 + 0.14 * bo_hash(cell + vec2<f32>(3.7, 1.3));
+    let detail = 1.0 - smoothstep(0.02, 0.08, footprint);
+    var tone = pour * (0.86 + 0.28 * mottle) * (1.0 - 0.12 * streak);
+    tone *= mix(1.0, 0.55, seams * mix(0.5, 1.0, detail));
+    tone *= mix(1.0, 0.3, hole_cover);
+    out.color = vec4<f32>(base.color.rgb * tone, base.color.a);
+    out.roughness = clamp(base.roughness + 0.12 * (mottle - 0.5) + 0.1 * seams, 0.05, 1.0);
+    // Relief: the seams' chamfers and the holes' cones lean toward their
+    // centres (faded with distance, where they would only shimmer).
+    let edge_side = select(vec2<f32>(1.0), vec2<f32>(-1.0), local < panel * 0.5);
+    let chamfer = (vec2<f32>(1.0) - smoothstep(vec2<f32>(0.0), vec2<f32>(0.012), to_edge)) * edge_side;
+    var lean = (plane.tu * chamfer.x + plane.tv * chamfer.y) * 0.6;
+    lean -= (plane.tu * q.x + plane.tv * q.y) / max(r, 1e-4) * rim * 0.7 * (1.0 - plane.flat);
+    out.normal = normalize(input.normal + lean * detail);
+    return out;
+}
+]]
+
+	local POLISHED = COMMON .. [[
+fn surface(input: SurfaceInput, base: SurfaceOutput) -> SurfaceOutput {
+    var out = base;
+    let plane = bo_plane(input.position, input.normal);
+    let footprint = bo_footprint(input);
+    let joints = bo_lines(plane.uv, 3.0, 0.006, footprint);
+    let cell = floor(plane.uv / 3.0);
+    let cloud = fbm(plane.uv * 0.45 + cell * 5.3);
+    let fleck = fbm(plane.uv * 9.0);
+    let slab = 0.95 + 0.1 * bo_hash(cell + vec2<f32>(9.1, 2.7));
+    let tone = slab * (0.88 + 0.24 * cloud) * (0.96 + 0.08 * fleck) * mix(1.0, 0.5, joints);
+    out.color = vec4<f32>(base.color.rgb * tone, base.color.a);
+    out.roughness = clamp(base.roughness * (0.7 + 0.6 * cloud) + 0.25 * joints, 0.04, 1.0);
+    return out;
+}
+]]
+
+	local surfaces = {
+		Grid = { source = GRID, roughness = 0.62 },
+		Concrete = { source = CONCRETE, roughness = 0.82 },
+		Polished = { source = POLISHED, roughness = 0.16 },
+		Chrome = { roughness = 0.04, metalness = 1 },
+		BrushedMetal = { roughness = 0.3, metalness = 1 },
+		Gloss = { roughness = 0.06 },
+		Satin = { roughness = 0.35 },
+		Matte = { roughness = 0.95 },
+	}
+	for name, surface in surfaces do
+		local variant = Instance.new("MaterialVariant")
+		variant.Name = name
+		variant.BaseMaterial = Enum.Material.GlossyPlastic
+		variant.Roughness = surface.roughness
+		variant.Metalness = surface.metalness or 0
+		if surface.source then
+			variant.SurfaceShader = surface.source
+		end
+		variant.Parent = Materials
+	end
+
+	function Blockout.surface(name, roughness, metalness)
+		local variant = Instance.new("MaterialVariant")
+		variant.Name = name
+		variant.BaseMaterial = Enum.Material.GlossyPlastic
+		variant.Roughness = roughness
+		variant.Metalness = metalness or 0
+		variant.Parent = Materials
+		return name
+	end
+
+	Blockout.colors = {
+		grid = Color.fromRGB(140, 140, 144),
+		gridLight = Color.fromRGB(190, 190, 192),
+		gridDark = Color.fromRGB(88, 88, 92),
+		concrete = Color.fromRGB(168, 165, 160),
+		floor = Color.fromRGB(150, 148, 143),
+		accent = Color.fromRGB(226, 110, 34),
+		steel = Color.fromRGB(84, 86, 90),
+	}
+
+	local FIELDS = {
+		Transparency = Renderable,
+		CastShadow = Renderable,
+		Reflectance = Renderable,
+		MaterialAsset = Renderable,
+		MaterialVariant = Renderable,
+		TextureId = Renderable,
+		RenderLayer = Renderable,
+		CanQuery = Collider,
+		CanTouch = Collider,
+	}
+
+	function Blockout.part(name, props)
+		local value = Object.block({ Name = name, Physics = "Static", Size = props.size })
+		if props.transform then
+			value.Transform = props.transform
+		else
+			value.Position = props.position
+		end
+		if props.shape then
+			value:GetComponent(Geometry).Shape = props.shape
+		end
+		local look = value:GetComponent(Renderable)
+		look.Color = props.color or Blockout.colors.grid
+		if props.surface then
+			look.Material = Enum.Material.GlossyPlastic
+			look.MaterialVariant = props.surface
+		else
+			look.Material = props.material or Enum.Material.GlossyPlastic
+		end
+		for key, property in props do
+			if key == "size" or key == "transform" or key == "position" or key == "shape"
+				or key == "color" or key == "surface" or key == "material" or key == "parent" then
+				continue
+			elseif key == "CanCollide" then
+				value:GetComponent(Collider).Sensor = not property
+			elseif FIELDS[key] then
+				value:GetComponent(FIELDS[key])[key] = property
+			else
+				value[key] = property
+			end
+		end
+		value.Parent = props.parent or world
+		return value
+	end
+
+	function Blockout.span(name, low, high, props)
+		props = props or {}
+		props.size = high - low
+		props.position = (low + high) * 0.5
+		if props.surface == nil then
+			props.surface = "Grid"
+		end
+		return Blockout.part(name, props)
+	end
+
+	function Blockout.daylight(options)
+		options = options or {}
+		Lighting.Style = Enum.LightingStyle.Realistic
+		Lighting.ClockTime = options.clock or 15.5
+		Lighting.GeographicLatitude = options.latitude or 35
+		Lighting.Brightness = options.brightness or 1.66
+		Lighting.GlobalShadows = true
+		Lighting.ShadowSoftness = options.softness or 0.5
+		Lighting.Ambient = options.ambient or Color.fromRGB(12, 12, 16)
+		Lighting.OutdoorAmbient = options.outdoor or Color.new(0, 0, 0)
+		Lighting.EnvironmentDiffuseScale = 1
+		Lighting.EnvironmentSpecularScale = 1
+		Lighting.ExposureMode = Enum.ExposureMode.Automatic
+		Lighting.MinExposure = options.minExposure or -3
+		Lighting.MaxExposure = options.maxExposure or 4
+		Lighting.ExposureCompensation = options.exposure or 0
+		Lighting.Tonemapper = options.tonemapper or Enum.Tonemapper.ACES
+
+		local atmosphere = Lighting:AddComponent(Atmosphere)
+		atmosphere.Density = options.density or 0.3
+		atmosphere.Haze = options.haze or 0.6
+		atmosphere.Color = options.hazeColor or Color.fromRGB(214, 220, 228)
+		atmosphere.DecayColor = Color.fromRGB(110, 122, 140)
+
+		if options.clouds ~= false then
+			local clouds = Lighting:AddComponent(Clouds)
+			clouds.Cover = options.clouds or 0.4
+			clouds.Density = 0.6
+		end
+
+		local bloom = Lighting:AddComponent(Bloom)
+		bloom.Threshold = 1.4
+		bloom.Intensity = 0.25
+		bloom.Size = 36
+
+		Blockout.localExposure(options.highlights, options.shadows)
+	end
+
+	function Blockout.localExposure(highlights, shadows)
+		local effect = Lighting:AddComponent(LocalExposure)
+		effect.HighlightContrastScale = highlights or 0.65
+		effect.ShadowContrastScale = shadows or 0.8
+		return effect
+	end
+
+	function Blockout.fog(low, high, density, color)
+		local box = Object.empty({ Position = (low + high) * 0.5, Geometry { Size = high - low }, Parent = world })
+		local fog = box:AddComponent(FogVolume)
+		fog.Density = density or 0.012
+		fog.Anisotropy = 0.6
+		if color then
+			fog.Albedo = color
+		end
+		return fog
+	end
+end

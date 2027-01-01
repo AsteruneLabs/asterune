@@ -1,0 +1,425 @@
+--!strict
+
+local Text = game:GetService("Text")
+local UI = require("@asterune/ui")
+local StudioTokens = require("../StudioTokens")
+
+local RibbonLayout = {}
+local t = UI.tokens
+local m = StudioTokens.metrics
+
+export type Option = { id: string, icon: string, label: string }
+
+export type Item = {
+	id: string,
+	label: string,
+	also: string?,
+	icon: string?,
+	tint: Color?,
+	kind: string?,
+	active: boolean?,
+	tone: string?,
+	disabled: boolean?,
+	menu: boolean?,
+	menuName: string?,
+	command: string?,
+	shortcut: string?,
+	hint: string?,
+	why: string?,
+	hidden: boolean?,
+	run: (() -> ())?,
+	onHover: ((boolean) -> ())?,
+	onMenu: ((Instance) -> ())?,
+	swatch: Color?,
+	glyph: ((number) -> UI.Element)?,
+	value: number?,
+	min: number?,
+	max: number?,
+	step: number?,
+	curve: number?,
+	unit: string?,
+	format: ((number) -> string)?,
+	onValue: ((number) -> ())?,
+	width: number?,
+	options: { Option }?,
+	chosen: string?,
+	onPick: ((string) -> ())?,
+}
+
+export type Group = {
+	id: string,
+	label: string,
+	items: { Item },
+	rows: boolean?,
+	steady: boolean?,
+	hidden: boolean?,
+}
+
+local PAD_LEFT = 6
+local TRAY_TOP = 4
+local TRAY_HEIGHT = 72
+local TRAY_GAP = 6
+local TRAY_PAD = 5
+
+local CAPTION_TOP = 5
+local CAPTION_HEIGHT = 11
+local CAPTION_LEFT = 4
+local ITEM_TOP = CAPTION_TOP + CAPTION_HEIGHT + 3
+local ITEM_HEIGHT = 48
+
+local LARGE_PAD = 6
+local LARGE_MIN = 46
+local LARGE_MAX = 104
+local KEY = 28
+local KEY_GLYPH = t.size.iconSmall + 2
+local LABEL_TOP = KEY + 1
+local LABEL_HEIGHT = 15
+local CHEVRON = 10
+
+local SMALL_HEIGHT = 24
+local SMALL_PER_COLUMN = 2
+local SMALL_MIN = 66
+local SMALL_MAX = 140
+local SMALL_PAD = 6
+local GLYPH_ONLY = 26
+local BARE_KEY = KEY + 2
+local ROW_OFFSET = 1
+local TOOL_ROOM = 400
+local CELL_GROW = 14
+
+assert(SMALL_HEIGHT * SMALL_PER_COLUMN == ITEM_HEIGHT, "two small items fill the item row")
+assert(TRAY_TOP * 2 + TRAY_HEIGHT == m.ribbon, "the trays and their margins are the band")
+assert(ITEM_TOP + ITEM_HEIGHT + 5 == TRAY_HEIGHT, "the caption and the items are the tray")
+
+local measured: { [string]: number } = {}
+local function textWidth(text: string, size: number): number
+	local key = `{size}\0{text}`
+	local cached = measured[key]
+	if cached then
+		return cached
+	end
+	local width = math.ceil(
+		Text:GetTextSize(text, size, t.font.regular, Vector2.new(4096, 0)).X
+	)
+	measured[key] = width
+	return width
+end
+
+local function labelWidth(item: Item): number
+	local width = textWidth(item.label, t.type.caption)
+	return if item.also then math.max(width, textWidth(item.also, t.type.caption)) else width
+end
+
+local function largeWant(item: Item): number
+	local want = labelWidth(item) + LARGE_PAD * 2
+	if item.menu then
+		want += CHEVRON + 3
+	end
+	return math.max(want, KEY + LARGE_PAD * 2)
+end
+
+local SLIDER_WIDTH = 160
+local SLIDER_NARROW = 108
+local SEGMENT = 30
+local SEGMENT_GAP = 2
+local SEGMENT_LABEL = 46
+
+local function segmentsWidth(item: Item): number
+	local count = #(item.options or {})
+	return count * SEGMENT + math.max(count - 1, 0) * SEGMENT_GAP + 4
+end
+
+local function smallWant(item: Item, narrow: boolean?): number
+	if item.kind == "slider" then
+		return if narrow then SLIDER_NARROW else item.width or SLIDER_WIDTH
+	end
+	if item.kind == "segments" then
+		return SMALL_PAD + (if narrow then 0 else SEGMENT_LABEL) + segmentsWidth(item)
+	end
+	local want = 2 + SMALL_PAD * 2 + t.size.iconSmall + t.space.sm - 2
+		+ labelWidth(item)
+	if item.menu then
+		want += CHEVRON + 2
+	end
+	return want
+end
+
+local function foldable(item: Item): boolean
+	return item.kind == "small"
+end
+
+RibbonLayout.metrics = table.freeze({
+	height = m.ribbon,
+	trayTop = TRAY_TOP,
+	trayHeight = TRAY_HEIGHT,
+	trayGap = TRAY_GAP,
+	trayPad = TRAY_PAD,
+	itemTop = ITEM_TOP,
+	itemHeight = ITEM_HEIGHT,
+	smallHeight = SMALL_HEIGHT,
+	captionTop = CAPTION_TOP,
+	captionHeight = CAPTION_HEIGHT,
+	padLeft = PAD_LEFT,
+})
+
+export type Placed = {
+	item: Item,
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	large: boolean,
+	folded: boolean,
+	bare: boolean,
+	clipped: boolean,
+}
+
+type Mode = "keys" | "rows" | "folded" | "bare"
+
+local NARROWER: { Mode } = { "folded", "bare" }
+
+type Cell = { items: { Item }, large: boolean, want: number, beside: boolean, fixed: boolean }
+
+local function isValue(item: Item): boolean
+	return item.kind == "slider" or item.kind == "segments"
+end
+
+local function isRow(item: Item, mode: Mode): boolean
+	if isValue(item) then
+		return true
+	end
+	return item.kind == "small" and mode ~= "keys"
+end
+
+local function cellsOf(items: { Item }, mode: Mode): { Cell }
+	local folding = mode == "folded" or mode == "bare"
+	local cells: { Cell } = {}
+	local column: { Item } = {}
+	local function flush(beside: boolean)
+		if #column == 0 then
+			return
+		end
+		local fold = folding
+		for _, small in column do
+			fold = fold and foldable(small)
+		end
+		local want = GLYPH_ONLY
+		if not fold then
+			want = SMALL_MIN
+			local cap = SMALL_MAX
+			for _, small in column do
+				want = math.max(want, smallWant(small, folding))
+				if isValue(small) then
+					cap = math.max(cap, smallWant(small, folding))
+				end
+			end
+			want = math.min(want, cap)
+		end
+		cells[#cells + 1] = { items = column, large = false, want = want, beside = beside, fixed = fold }
+		column = {}
+	end
+	for _, item in items do
+		if isRow(item, mode) then
+			column[#column + 1] = item
+			if #column == SMALL_PER_COLUMN then
+				flush(false)
+			end
+		else
+			flush(true)
+			local want = if mode == "bare" then BARE_KEY else math.clamp(largeWant(item), LARGE_MIN, LARGE_MAX)
+			cells[#cells + 1] = { items = { item }, large = true, want = want, beside = false, fixed = mode == "bare" }
+		end
+	end
+	local last = cells[#cells]
+	flush(last == nil or last.large)
+	return cells
+end
+
+local function place(items: { Item }, mode: Mode, extra: number?, odd: number?): ({ Placed }, number)
+	local placed: { Placed } = {}
+	local x = 0
+	local widened = 0
+	for _, cell in cellsOf(items, mode) do
+		local width = cell.want
+		if not cell.fixed then
+			widened += 1
+			width += (extra or 0) + (if widened <= (odd or 0) then 1 else 0)
+		end
+		if cell.large then
+			local item = cell.items[1]
+			placed[#placed + 1] = {
+				item = item,
+				x = x,
+				y = ITEM_TOP,
+				width = width,
+				height = ITEM_HEIGHT,
+				large = true,
+				folded = false,
+				bare = mode == "bare",
+				clipped = mode == "bare" or largeWant(item) > width,
+			}
+		else
+			local top = if #cell.items < SMALL_PER_COLUMN and cell.beside then math.floor(SMALL_HEIGHT / 2) else 0
+			for row, small in cell.items do
+				local fold = cell.fixed
+				placed[#placed + 1] = {
+					item = small,
+					x = x,
+					y = ITEM_TOP + ROW_OFFSET + top + (row - 1) * SMALL_HEIGHT,
+					width = width,
+					height = SMALL_HEIGHT,
+					large = false,
+					folded = fold,
+					bare = false,
+					clipped = fold or smallWant(small) > width,
+				}
+			end
+		end
+		x += width
+	end
+	return placed, x
+end
+
+local captionWidths: { [string]: number } = {}
+local function captionWidth(text: string): number
+	local style = UI.labelStyle()
+	local shown = UI.labelText(text)
+	local key = `{style.TextSize}\0{style.FontMono}\0{shown}`
+	local cached = captionWidths[key]
+	if cached then
+		return cached
+	end
+	local size = Text:GetTextSize(shown, style.TextSize - 1, style.FontWeight, Vector2.new(4096, 0), false, style.FontMono)
+	local width = math.ceil(size.X + style.LetterSpacing * utf8.len(shown))
+	captionWidths[key] = width
+	return width
+end
+
+local function captionWant(group: Group): number
+	if group.label == "" then
+		return 0
+	end
+	return captionWidth(group.label) + CAPTION_LEFT * 2
+end
+
+local function groupSize(group: Group, mode: Mode?, extra: number?, odd: number?): (number, { Placed })
+	local given: Mode = mode or "rows"
+	local placed, width = place(group.items, given, extra, odd)
+	local name = if given == "bare" then 0 else captionWant(group)
+	return math.max(width, name) + TRAY_PAD * 2, placed
+end
+
+type Layout = { width: number, placed: { Placed } }
+
+local function fit(groups: { Group }, view: number): ({ Layout }, number)
+	local modes: { Mode } = {}
+	for index = 1, #groups do
+		modes[index] = "rows"
+	end
+	local widths: { number } = table.create(#groups)
+	local total = PAD_LEFT * 2 + math.max(#groups - 1, 0) * TRAY_GAP
+	for index, group in groups do
+		widths[index] = groupSize(group, "rows")
+		total += widths[index]
+	end
+	local function try(index: number, mode: Mode)
+		local width = groupSize(groups[index], mode)
+		total += width - widths[index]
+		widths[index] = width
+		modes[index] = mode
+	end
+	local function held(): number
+		local width, any = PAD_LEFT * 2 + TOOL_ROOM, false
+		for index, group in groups do
+			if group.steady then
+				any = true
+				width += widths[index] + TRAY_GAP
+			end
+		end
+		return if any then width else 0
+	end
+	local function narrow(steady: boolean, width: () -> number)
+		for _, mode in NARROWER do
+			for index = #groups, 1, -1 do
+				local group = groups[index]
+				if width() > view and not group.rows and (group.steady == true) == steady then
+					try(index, mode)
+				end
+			end
+		end
+	end
+	if view > 0 then
+		narrow(true, held)
+		if total <= view then
+			for index in groups do
+				if not groups[index].rows and not groups[index].steady then
+					local width = groupSize(groups[index], "keys")
+					if total + width - widths[index] <= view then
+						try(index, "keys")
+					end
+				end
+			end
+		else
+			narrow(false, function() return total end)
+		end
+	end
+
+	local function widenable(index: number): number
+		if groups[index].steady then
+			return 0
+		end
+		local count = 0
+		for _, cell in cellsOf(groups[index].items, modes[index]) do
+			count += if cell.fixed then 0 else 1
+		end
+		return count
+	end
+	local count = 0
+	for index in groups do
+		count += widenable(index)
+	end
+	local spare = if view > 0 and count > 0 then math.max(view - total, 0) else 0
+	local grown = math.min(spare, count * CELL_GROW)
+	local each = if count > 0 then math.floor(grown / count) else 0
+	local odd = grown - each * count
+
+	local layouts: { Layout } = table.create(#groups)
+	total = PAD_LEFT * 2 + math.max(#groups - 1, 0) * TRAY_GAP
+	for index, group in groups do
+		local mine = math.min(odd, widenable(index))
+		odd -= mine
+		local width, placed = groupSize(group, modes[index], if group.steady then 0 else each, mine)
+		layouts[index] = { width = width, placed = placed }
+		total += width
+	end
+	return layouts, total
+end
+
+RibbonLayout.dimensions = table.freeze({
+	TRAY_TOP = TRAY_TOP,
+	TRAY_HEIGHT = TRAY_HEIGHT,
+	TRAY_PAD = TRAY_PAD,
+	CAPTION_TOP = CAPTION_TOP,
+	CAPTION_HEIGHT = CAPTION_HEIGHT,
+	CAPTION_LEFT = CAPTION_LEFT,
+	ITEM_HEIGHT = ITEM_HEIGHT,
+	LARGE_PAD = LARGE_PAD,
+	KEY = KEY,
+	KEY_GLYPH = KEY_GLYPH,
+	LABEL_TOP = LABEL_TOP,
+	LABEL_HEIGHT = LABEL_HEIGHT,
+	CHEVRON = CHEVRON,
+	SMALL_HEIGHT = SMALL_HEIGHT,
+	SMALL_PAD = SMALL_PAD,
+	GLYPH_ONLY = GLYPH_ONLY,
+	SEGMENT_LABEL = SEGMENT_LABEL,
+})
+RibbonLayout.textWidth = textWidth
+function RibbonLayout.namesSegments(item: Item, width: number): boolean
+	return width >= SMALL_PAD + SEGMENT_LABEL + segmentsWidth(item)
+end
+RibbonLayout.captionWant = captionWant
+RibbonLayout.groupSize = groupSize
+RibbonLayout.fit = fit
+
+return table.freeze(RibbonLayout)

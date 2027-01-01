@@ -1,0 +1,220 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local State = require("./SessionState")
+local Window = require("@studio-internal/shell/Window")
+local SaveWorkflow = require("@studio-internal/features/save/SaveWorkflow")
+local I18n = require("@studio-internal/i18n/I18n")
+local Ports = require("./SessionPorts")
+local SessionError = require("./SessionError")
+
+local SessionClosing = {}
+local Result = Runtime.Result
+local tr = I18n.tr
+
+export type Service = {
+	read unsaved: () -> boolean,
+	read closeNow: () -> (),
+	read requestClose: (reason: State.CloseReason) -> (),
+	read saveAndClose: () -> (),
+	read discardAndClose: () -> (),
+	read finishThenClose: () -> (),
+	read quitNow: () -> (),
+	read cancelClose: () -> (),
+	read onCloseCancelled: (listener: () -> ()) -> (),
+	read closing: () -> State.CloseReason?,
+	read onTakeover: () -> (),
+}
+
+type AfterWork = "saved" | "discard" | "review"
+
+function SessionClosing.create(
+	shell: Ports.Shell,
+	dialogs: Ports.Dialogs,
+	save: SaveWorkflow.Service,
+	report: Ports.Report,
+	scope: Runtime.Scope
+): Service
+	local state, show, answered = dialogs.state, dialogs.show, dialogs.answer
+	local closeReason: State.CloseReason? = nil
+	local waitSerial = 0
+	local cancelled: { () -> () } = {}
+	scope:add(function()
+		waitSerial += 1
+		shell.tasks.stopWaiting()
+	end)
+
+	local function running(): number
+		local asked = shell.tasks.unfinished()
+		if not asked.ok then
+			report(asked |> Result.mapError(SessionError.tasks))
+			return 0
+		end
+		return #asked.value
+	end
+
+	local function updateClose(waiting: State.Waiting, running: number, items: { string }?, problem: string?)
+		local dialog = state.reader.get()
+		if dialog and dialog.kind == "unsavedChanges" then
+			state.show({
+				kind = "unsavedChanges",
+				reason = dialog.reason,
+				items = items or dialog.items,
+				running = running,
+				waiting = waiting,
+				problem = problem or dialog.problem,
+			})
+		end
+	end
+
+	local function isWaiting(): boolean
+		local dialog = state.reader.get()
+		return dialog ~= nil and dialog.kind == "unsavedChanges" and dialog.waiting.kind == "work"
+	end
+
+	local function unsaved(): boolean
+		if shell.documentDirty() then
+			return true
+		end
+		for tab, open in shell.openScripts() do
+			if open.dirty or shell.scripts.isDirty(tab) then
+				return true
+			end
+		end
+		return shell.otherPlaceDirty()
+	end
+
+	local function unsavedItems(): { string }
+		local now = shell.safety.state()
+		local items: { string } = if now.ok then table.clone(now.value.dirtyScenes) else {}
+		for tab, open in shell.openScripts() do
+			if shell.scripts.isDirty(tab) then
+				table.insert(items, open.name)
+			end
+		end
+		return items
+	end
+
+	local function closeNow()
+		closeReason = nil
+		report(shell.safety.finish() |> Result.mapError(SessionError.host))
+		Window.close()
+	end
+
+	local function requestClose(reason: State.CloseReason)
+		if reason ~= "switch" then
+			report(shell.menu.leave(nil, nil) |> Result.mapError(SessionError.destination))
+		end
+		Window.holdClose()
+		local items = unsavedItems()
+		local busy = running()
+		if #items == 0 and not unsaved() and busy == 0 then
+			closeNow()
+			return
+		end
+		closeReason = reason
+		show({ kind = "unsavedChanges", reason = reason, items = table.freeze(items), running = busy, waiting = { kind = "answer" } })
+	end
+
+	local function closeWhenIdle(precious: boolean, after: AfterWork)
+		shell.tasks.stopWaiting()
+		waitSerial += 1
+		local serial = waitSerial
+		updateClose({ kind = "work", essential = precious }, math.max(1, running()))
+		shell.tasks.whenIdle(precious, function()
+			if serial ~= waitSerial or not isWaiting() or not closeReason then
+				return
+			end
+			local now = shell.safety.state()
+			if after == "saved" and now.ok and now.value.dirty then
+				updateClose({ kind = "answer" }, 0, nil, SessionError.message({ kind = "UnsavedAfterSave" }))
+				return
+			end
+			if after == "review" and (#unsavedItems() > 0 or unsaved()) then
+				updateClose({ kind = "answer" }, 0, table.freeze(unsavedItems()))
+				return
+			end
+			closeReason = nil
+			answered()
+			closeNow()
+		end)
+	end
+
+	local function saveAndClose()
+		shell.tasks.stopWaiting()
+		waitSerial += 1
+		local serial = waitSerial
+		updateClose({ kind = "work", essential = false }, running())
+		shell.tasks.whenIdle(false, function()
+			if serial ~= waitSerial or not isWaiting() or not closeReason then
+				return
+			end
+			local saved = save.save()
+			if not saved.ok then
+				updateClose({ kind = "answer" }, 0, nil, SessionError.message({ kind = "SaveFailed", detail = saved.error }))
+				return
+			end
+			closeWhenIdle(false, "saved")
+		end)
+	end
+
+	local function discardAndClose()
+		if running() > 0 then
+			closeWhenIdle(false, "discard")
+			return
+		end
+		closeReason = nil
+		answered()
+		closeNow()
+	end
+
+	local function finishThenClose()
+		closeWhenIdle(false, "review")
+	end
+
+	local function quitNow()
+		report(shell.tasks.cancelAll() |> Result.mapError(SessionError.tasks))
+		closeWhenIdle(true, "discard")
+	end
+
+	local function cancelClose()
+		if closeReason == "takeover" then
+			report(shell.safety.refuseTakeover() |> Result.mapError(SessionError.host))
+		end
+		waitSerial += 1
+		shell.tasks.stopWaiting()
+		report(shell.menu.leave(nil, nil) |> Result.mapError(SessionError.destination))
+		closeReason = nil
+		Window.cancelClose()
+		for _, listener in cancelled do
+			listener()
+		end
+	end
+
+	local function closing(): State.CloseReason?
+		return closeReason
+	end
+
+	local function onTakeover()
+		shell.output.say({ text = tr("session.messages.takeover_requested"), severity = "warning", source = "Studio" })
+		requestClose("takeover")
+	end
+
+	return table.freeze({
+		unsaved = unsaved,
+		closeNow = closeNow,
+		requestClose = requestClose,
+		saveAndClose = saveAndClose,
+		discardAndClose = discardAndClose,
+		finishThenClose = finishThenClose,
+		quitNow = quitNow,
+		cancelClose = cancelClose,
+		onCloseCancelled = function(listener: () -> ())
+			table.insert(cancelled, listener)
+		end,
+		closing = closing,
+		onTakeover = onTakeover,
+	})
+end
+
+return table.freeze(SessionClosing)

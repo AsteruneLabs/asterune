@@ -1,0 +1,328 @@
+--!strict
+
+local Studio = require("@studio")
+local UI = require("@studio/ui")
+local Scatter = require("@self/Scatter")
+
+return function(plugin: Studio.Plugin)
+	local doc = plugin.document
+	local settings = plugin.settings
+
+	local function notify(failure: Studio.DocumentError)
+		plugin:notify(Studio.documentErrorMessage(failure), { tone = "error" })
+	end
+	local function accepted<T>(outcome: Studio.Result<T, Studio.DocumentError>): T?
+		if outcome.ok then
+			return outcome.value
+		end
+		notify(outcome.error)
+		return nil
+	end
+
+	plugin:settingsSchema({
+		version = 1,
+		fields = {
+			{ key = "radius", label = "Radius", type = "number", default = 6, min = 1, max = 40, step = 1 },
+			{ key = "density", label = "Per dab", type = "number", default = 3, min = 1, max = 20, step = 1 },
+			{ key = "size", label = "Size", type = "vector3", default = Vector3.new(1.5, 1, 1.5) },
+			{ key = "variation", label = "Size variation", type = "number", default = 0.4, min = 0, max = 1, step = 0.05 },
+			{ key = "color", label = "Colour", type = "color", default = Color.fromRGB(120, 116, 108) },
+			{ key = "folder", label = "Folder in World", type = "string", default = "Scatter", scope = "project" },
+		},
+	})
+
+	local kept = plugin:reloaded()
+	local strokes: number = if type(kept) == "table" and type(kept.strokes) == "number" then kept.strokes else 0
+	plugin:onReload(function()
+		return { strokes = strokes }
+	end)
+
+	local random = Random.new(1)
+
+	local function folderName(): string
+		return settings:get("folder")
+	end
+
+	local function folder(): Studio.Result<Studio.Instance?, Studio.DocumentError>
+		return doc:find(`World.{folderName()}`)
+	end
+
+	local function dab(edit: Studio.Edit, parent: Studio.Instance, center: Vector3, normal: Vector3)
+		local radius: number = settings:get("radius")
+		local size: Vector3 = settings:get("size")
+		local variation: number = settings:get("variation")
+		local color: Color = settings:get("color")
+		for _ = 1, settings:get("density") do
+			local point = Scatter.pointInDisc(random, center, normal, radius)
+			local hit = plugin.viewport:raycast(point + normal * 20, -normal * 40)
+			if hit then
+				local scaled = Scatter.vary(random, size, variation)
+				edit:create("Object", { Recipe = "Block", Name = "Scattered", Physics = "Static", Position = hit.position + hit.normal * (scaled.Y / 2), Parent = parent, Geometry = { Size = scaled }, Renderable = { Color = color } })
+			end
+		end
+	end
+
+	local function folderIn(edit: Studio.Edit, existing: Studio.Instance?, world: Studio.Instance): Studio.Instance
+		return existing or edit:create("Folder", { Name = folderName(), Parent = world })
+	end
+
+	local stroke: Studio.Session? = nil
+	local strokeFolder: Studio.Instance? = nil
+	local last: Vector3? = nil
+	local hover: Studio.ToolEvent? = nil
+	local brush: Studio.Tool
+
+	local function normalOf(event: Studio.ToolEvent): Vector3
+		return if event.hit then event.hit.normal else Vector3.new(0, 1, 0)
+	end
+
+	brush = plugin:tool({
+		id = "brush",
+		title = "Scatter brush",
+		icon = "class/paint-brush-broad",
+		hint = "Drag to scatter; [ and ] change the radius",
+		shortcut = "Ctrl+Alt+B",
+		cursor = "crosshair",
+		onHover = function(event)
+			hover = event
+		end,
+		onPress = function(event)
+			local found = folder()
+			if not found.ok then notify(found.error) return end
+			local world = accepted(doc:service("World"))
+			if not world then return end
+			local session = accepted(doc:begin("Scatter"))
+			if not session then return end
+			stroke = session
+			local completion = plugin:scope("completion")
+			assert(session.ended:subscribe(completion, function(reason)
+				completion:close()
+				if reason == "committed" then
+					strokes += 1
+					brush:refresh()
+				end
+				if stroke == session then
+					stroke = nil
+				end
+			end).ok)
+			local made = session:apply(function(edit)
+				local parent = folderIn(edit, found.value, world)
+				dab(edit, parent, event.position, normalOf(event))
+				return parent
+			end)
+			if not made.ok then
+				notify(made.error)
+				accepted(session:cancel())
+				return
+			end
+			strokeFolder = made.value
+			last = event.position
+		end,
+		onDrag = function(event)
+			hover = event
+			local session, folder = stroke, strokeFolder
+			if not session or not folder or not last then
+				return
+			end
+			if (event.position - last).Magnitude < settings:get("radius") * 0.5 then
+				return
+			end
+			local applied = session:apply(function(edit)
+				dab(edit, folder, event.position, normalOf(event))
+			end)
+			if applied.ok then
+				last = event.position
+			else
+				notify(applied.error)
+				accepted(session:cancel())
+			end
+		end,
+		onRelease = function()
+			if stroke then
+				accepted(stroke:commit())
+			end
+			last = nil
+		end,
+		onKey = function(key)
+			local radius: number = settings:get("radius")
+			if key.key == "BracketLeft" then
+				settings:set("radius", math.max(1, radius - 1))
+				return true
+			elseif key.key == "BracketRight" then
+				settings:set("radius", math.min(40, radius + 1))
+				return true
+			end
+			return false
+		end,
+		draw = function(draw)
+			if hover then
+				draw:circle(hover.position, normalOf(hover), settings:get("radius"), {
+					color = settings:get("color"),
+					thickness = 2,
+				})
+			end
+		end,
+		options = function()
+			return UI.Column({
+				gap = 8,
+				UI.Text({ text = `{strokes} stroke{if strokes == 1 then "" else "s"} this session`, tone = "muted" }),
+				UI.SettingsForm({ keys = { "radius", "density", "variation", "color" }, presets = false }),
+			})
+		end,
+	})
+
+	local scatterHere = function(context: Studio.CommandContext)
+		local hit = context.hit
+		if not hit then
+			return
+		end
+		local found = folder()
+		if not found.ok then notify(found.error) return end
+		local world = accepted(doc:service("World"))
+		if not world then return end
+		local edited = doc:edit("Scatter here", function(edit)
+			dab(edit, folderIn(edit, found.value, world), hit.position, hit.normal)
+		end)
+		if not edited.ok then
+			plugin:notify(Studio.documentErrorMessage(edited.error), { tone = "error" })
+		end
+	end
+
+	local clear = plugin:command({
+		id = "clear",
+		title = "Clear scattered blocks",
+		label = "Clear",
+		icon = "trash",
+		when = function()
+			local found = folder()
+			return found.ok and found.value ~= nil, if found.ok then "Nothing is scattered yet" else Studio.documentErrorMessage(found.error)
+		end,
+		run = function()
+			local found = accepted(folder())
+			if found then
+				local edited = doc:edit("Clear scatter", function(edit)
+					edit:destroy(found)
+				end)
+				if not edited.ok then
+					plugin:notify(Studio.documentErrorMessage(edited.error), { tone = "error" })
+				end
+			end
+		end,
+	})
+
+	local cover = plugin:command({
+		id = "cover",
+		title = "Scatter over the selected Objects",
+		label = "Cover",
+		icon = "class/paint-brush-broad",
+		when = { selection = "any", class = "Object" },
+		run = function(context)
+			local parts = context.instances
+			plugin:job({ title = "Scattering", detail = `{#parts} Objects` }, function(job)
+				local found = folder()
+				if not found.ok then notify(found.error) return end
+				local world = accepted(doc:service("World"))
+				if not world then return end
+				local session = accepted(doc:begin("Scatter over Objects"))
+				if not session then return end
+				local function scatter(): Studio.Result<number, Studio.DocumentError>
+					local parent = try session:apply(function(edit)
+						return folderIn(edit, found.value, world)
+					end)
+					local made = 0
+					for index, part in parts do
+						local position = part.Position
+						if not position then
+							continue
+						end
+						local shape = part.Geometry
+						local size = if shape then shape.Size or Vector3.one else Vector3.one
+						local top = position + Vector3.new(0, size.Y / 2, 0)
+						local count = Scatter.countFor(size.X * size.Z, settings:get("density"))
+						try session:apply(function(edit)
+							for _ = 1, count do
+								local x = random:NextNumber(-size.X / 2, size.X / 2)
+								local z = random:NextNumber(-size.Z / 2, size.Z / 2)
+								local scaled = Scatter.vary(random, settings:get("size"), settings:get("variation"))
+								edit:create("Object", { Recipe = "Block", Name = "Scattered", Physics = "Static", Position = top + Vector3.new(x, scaled.Y / 2, z), Parent = parent, Geometry = { Size = scaled }, Renderable = { Color = settings:get("color") } })
+								made += 1
+							end
+						end)
+						job:progress(index / #parts, `{made} placed`)
+						job:yield()
+					end
+					try session:commit()
+					return { ok = true, value = made }
+				end
+				local outcome = scatter()
+				if outcome.ok then return outcome.value end
+				notify(outcome.error)
+				if session:isOpen() then accepted(session:cancel()) end
+			end)
+		end,
+	})
+
+	plugin:contextMenu({
+		id = "scatter",
+		targets = { "viewport" },
+		items = {
+			{ id = "here", label = "Scatter here", icon = "class/paint-brush-broad", run = scatterHere },
+			cover,
+			"separator",
+			clear,
+		},
+	})
+
+	plugin:exporter({
+		id = "layout",
+		label = "Scatter layout",
+		extensions = { "json" },
+		name = "scatter",
+		when = function()
+			local found = folder()
+			return found.ok and found.value ~= nil, if found.ok then "Nothing is scattered yet" else Studio.documentErrorMessage(found.error)
+		end,
+		export = function()
+			local found = accepted(folder())
+			if not found then
+				return nil
+			end
+			local parts = {}
+			for _, child in found:GetChildren() do
+				local geometry = child.Geometry
+				local size = if geometry then geometry.Size else nil
+			if not size then
+				continue
+			end
+			local position = child.Position
+			if position then
+					local look = child.Renderable
+					parts[#parts + 1] = {
+						Position = position,
+						Size = size,
+						Color = if look then look.Color or Color.new(1, 1, 1) else Color.new(1, 1, 1),
+					}
+				end
+			end
+			return Scatter.layout(parts), `{folderName()}.json`
+		end,
+	})
+
+	plugin:ribbon({
+		group = "Scatter",
+		items = {
+			{
+				label = "Brush",
+				icon = "class/paint-brush-broad",
+				run = function()
+					brush:toggle()
+				end,
+				active = function()
+					return brush:isActive()
+				end,
+			},
+			cover,
+			clear,
+		},
+	})
+end

@@ -1,0 +1,509 @@
+--!strict
+
+local Text = game:GetService("Text")
+local UIService = game:GetService("UI")
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local Props = require(script.Parent:WaitForChild("Props"))
+local Keycap = require(script.Parent:WaitForChild("Keycap"))
+local Paint = require(script.Parent:WaitForChild("Paint"))
+local Pressable = require(script.Parent:WaitForChild("Pressable"))
+local Panel = require(script.Parent:WaitForChild("Panel"))
+local Primitives = require(script.Parent:WaitForChild("Primitives"))
+local Stack = require(script.Parent:WaitForChild("Stack"))
+local Tokens = require(script.Parent:WaitForChild("Tokens"))
+local Types = require(script.Parent:WaitForChild("Types"))
+local Colors = require(script.Parent:WaitForChild("Colors"))
+
+local UI_mix = Colors.mix
+
+local t = Tokens.tokens
+
+type Element = Types.Element
+
+local Tooltip = {}
+
+export type Side = "below" | "above" | "right" | "left"
+
+export type Hint = {
+	label: string,
+	detail: string?,
+	shortcut: string?,
+	side: Side?,
+}
+
+export type State = {
+	read label: string,
+	read detail: string?,
+	read shortcut: string?,
+	read side: Side?,
+	read x: number,
+	read y: number,
+	read width: number,
+	read height: number,
+	read hostWidth: number?,
+	read hostHeight: number?,
+	read layer: GuiBase2d?,
+	read hostX: number?,
+	read hostY: number?,
+}
+
+export type Report = (Hint?, Instance?) -> ()
+export type AnchorRef = { read current: Instance? }
+
+export type Props = Primitives.FrameProps & {
+	read state: State?,
+	read side: Side?,
+	read top: number?,
+	read gap: number?,
+	read margin: number?,
+	read flip: boolean?,
+}
+
+local OPTIONS = { state = true, side = true, top = true, gap = true, margin = true, flip = true }
+
+local HEIGHT = 26
+local WIDEST = 320
+local PAD = 9
+local PAD_Y = 6
+local LINE = 16
+local LEADING = 2
+local GAP = 8
+local CAP_PAD = 12
+local MARGIN = 8
+local OFFSET = 6
+
+local measured: { [string]: Vector2 } = {}
+local function sizeOf(text: string, size: number, weight: Enum.FontWeight, wrap: number?, mono: boolean?): Vector2
+	local key = `{size}\0{weight.Name}\0{wrap or 0}\0{if mono then "m" else ""}\0{text}`
+	local cached = measured[key]
+	if cached then
+		return cached
+	end
+	local bounds = Text:GetTextSize(text, size, weight, Vector2.new(wrap or 4096, 0), false, mono == true)
+	local rounded = Vector2.new(math.ceil(bounds.X), math.ceil(bounds.Y))
+	measured[key] = rounded
+	return rounded
+end
+
+local function widthOf(text: string, size: number, weight: Enum.FontWeight): number
+	return sizeOf(text, size, weight).X
+end
+
+local layers: { GuiBase2d } = {}
+
+local function layerOver(cell: Instance): GuiBase2d?
+	for index = #layers, 1, -1 do
+		local parent = layers[index].Parent
+		if parent and cell:IsDescendantOf(parent) then
+			return layers[index]
+		end
+	end
+	return nil
+end
+
+local function reporter(hostRef: AnchorRef, set: (State?) -> ()): (Report, () -> ())
+	local function hide()
+		set(nil)
+	end
+	local function report(hint: Hint?, cell: Instance?)
+		if not hint or not cell or not cell:IsA("GuiObject") then
+			hide()
+			return
+		end
+		local cellAt = cell.AbsolutePosition
+		local hostAt = cellAt
+		local room: Vector2? = nil
+		local host = hostRef.current
+		if host and host:IsA("GuiObject") then
+			hostAt, room = host.AbsolutePosition, host.AbsoluteSize
+		elseif host and host:IsA("GuiLayerCollector") then
+			hostAt, room = host.AbsolutePosition, host.AbsoluteSize
+		end
+		local size = cell.AbsoluteSize
+		local layer = layerOver(cell)
+		local origin = if layer then hostAt - layer.AbsolutePosition else nil
+		set(table.freeze({
+			label = hint.label,
+			detail = hint.detail,
+			shortcut = hint.shortcut,
+			side = hint.side,
+			x = cellAt.X - hostAt.X,
+			y = cellAt.Y - hostAt.Y,
+			width = size.X,
+			height = size.Y,
+			hostWidth = if room then room.X else nil,
+			hostHeight = if room then room.Y else nil,
+			layer = layer,
+			hostX = if origin then origin.X else nil,
+			hostY = if origin then origin.Y else nil,
+		}))
+	end
+	return report, hide
+end
+
+function Tooltip.tracking<P>(self: Astrux.Self<P>, host: AnchorRef): (() -> State?, Report)
+	local state = self.state<<State?>>(nil)
+	local report, hide = reporter(host, state.set)
+	Pressable.onAnyPress(self.scope, hide)
+	return state.get, report
+end
+
+local function signature(hint: Hint?): string
+	if not hint then
+		return ""
+	end
+	return `{hint.label}\0{hint.detail or ""}\0{hint.shortcut or ""}\0{hint.side or ""}`
+end
+
+function Tooltip.hinting<P>(
+	self: Astrux.Self<P>,
+	read: (P) -> (Hint?, ((Hint?, Instance?) -> ())?),
+	cell: AnchorRef
+): (() -> (), () -> ())
+	local hovered = false
+	local focusShown = false
+	local function say()
+		local hint, report = read(self.props())
+		if report then
+			report(hint, cell.current)
+		end
+	end
+	self.watch(function(props: P): string
+		local hint = read(props)
+		return signature(hint)
+	end, function()
+		if hovered or focusShown then
+			say()
+		end
+	end)
+	local function hide()
+		local _, report = read(self.props())
+		if report then
+			report(nil, nil)
+		end
+	end
+	local function enter()
+		hovered = true
+		say()
+	end
+	local function leave()
+		hovered = false
+		if not focusShown then
+			hide()
+		end
+	end
+	local watched: Instance? = nil
+	local listening: { Runtime.Connection } = {}
+	self.afterDraw(function()
+		local current = cell.current
+		if current == watched then
+			return
+		end
+		for _, connection in listening do
+			connection:Disconnect()
+		end
+		table.clear(listening)
+		watched = current
+		if current and current:IsA("GuiObject") then
+			table.insert(listening, self.scope:connect(current.Focused, function()
+				focusShown = UIService.FocusVisible
+				if focusShown then
+					say()
+				end
+			end))
+			table.insert(listening, self.scope:connect(current.FocusLost, function()
+				focusShown = false
+				if not hovered then
+					hide()
+				end
+			end))
+		end
+	end)
+	return enter, leave
+end
+
+type Layout = {
+	width: number,
+	height: number,
+	stacked: boolean,
+	detail: Vector2?,
+}
+
+local function capWidth(shortcut: string): number
+	return CAP_PAD + sizeOf(Keycap.name(shortcut), t.type.micro, Enum.FontWeight.Regular, nil, true).X
+end
+
+function Tooltip.layout(hint: Hint): Layout
+	local head = widthOf(hint.label, t.type.caption, t.font.medium)
+	if hint.shortcut then
+		head += GAP + capWidth(hint.shortcut)
+	end
+	local detail = hint.detail
+	if not detail or detail == "" then
+		return { width = PAD * 2 + head, height = HEIGHT, stacked = false }
+	end
+	local beside = widthOf(detail, t.type.caption, t.font.regular)
+	if PAD * 2 + head + GAP + beside <= WIDEST then
+		return { width = PAD * 2 + head + GAP + beside, height = HEIGHT, stacked = false }
+	end
+	local room = math.max(WIDEST, head + PAD * 2) - PAD * 2
+	local wrapped = sizeOf(detail, t.type.caption, t.font.regular, room)
+	local width = PAD * 2 + math.max(head, math.min(wrapped.X, room))
+	return {
+		width = width,
+		height = PAD_Y * 2 + LINE + LEADING + wrapped.Y,
+		stacked = true,
+		detail = wrapped,
+	}
+end
+
+function Tooltip.measure(hint: Hint): number
+	return Tooltip.layout(hint).width
+end
+
+local OPPOSITE: { [Side]: Side } = { below = "above", above = "below", right = "left", left = "right" }
+
+local function place(state: State, side: Side, width: number, height: number, gap: number, margin: number, flip: boolean): (number, number)
+	local hostWidth, hostHeight = state.hostWidth, state.hostHeight
+	local function fits(which: Side): boolean
+		if which == "below" then
+			return hostHeight == nil or state.y + state.height + gap + height + margin <= hostHeight
+		elseif which == "above" then
+			return state.y - gap - height >= margin
+		elseif which == "right" then
+			return hostWidth == nil or state.x + state.width + gap + width + margin <= hostWidth
+		end
+		return state.x - gap - width >= margin
+	end
+	if flip and not fits(side) and fits(OPPOSITE[side]) then
+		side = OPPOSITE[side]
+	end
+	local left, top
+	if side == "below" or side == "above" then
+		left = math.floor(state.x + state.width / 2 - width / 2)
+		top = if side == "below" then state.y + state.height + gap else state.y - gap - height
+		if hostWidth and hostWidth > width + margin * 2 then
+			left = math.min(left, hostWidth - margin - width)
+		end
+		left = math.max(left, margin)
+	else
+		left = if side == "right" then state.x + state.width + gap else state.x - gap - width
+		top = math.max(math.floor(state.y + state.height / 2 - height / 2), state.y)
+		if hostHeight and hostHeight > height + margin * 2 then
+			top = math.min(top, hostHeight - margin - height)
+		end
+		top = math.max(top, margin)
+	end
+	return left, top
+end
+
+local function line(key: string, text: string, weight: Enum.FontWeight, color: Color, props: Astrux.Props?): Element
+	local base: Astrux.Props = {
+		Name = if key == "label" then "TooltipLabel" else "TooltipDetail",
+		Text = text,
+		TextSize = t.type.caption,
+		FontWeight = weight,
+		TextColor = color,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextYAlignment = Enum.TextYAlignment.Center,
+	}
+	local overrides: Astrux.Props = props or {}
+	for name, value in overrides do
+		base[name] = value
+	end
+	return Primitives.Text({ key = key, hostProps = base })
+end
+
+local Bubble = Astrux.view<<Props>>("Tooltip.Bubble", function(props)
+	local state: State? = props.state
+	if not (state and state.label) then
+		return nil
+	end
+	local hint: Hint = {
+		label = state.label,
+		detail = if state.detail ~= "" then state.detail else nil,
+		shortcut = state.shortcut,
+	}
+	local layout = Tooltip.layout(hint)
+	local width, height = layout.width, layout.height
+	local side: Side = state.side or props.side or "below"
+	local gap: number = props.gap or OFFSET
+	local margin: number = props.margin or MARGIN
+	local left, y = place(state, side, width, height, gap, margin, props.flip ~= false)
+	local top = props.top
+	if top ~= nil and (side == "below" or side == "above") then
+		y = top
+	end
+	local layer = state.layer
+	if layer then
+		local room = layer.AbsoluteSize
+		left = math.clamp(left + (state.hostX or 0), margin, math.max(margin, room.X - margin - width))
+		y = math.clamp(y + (state.hostY or 0), margin, math.max(margin, room.Y - margin - height))
+	end
+
+	local children: { Element } = {
+		Paint.stroke({ key = "edge", color = t.color.floatEdge, thickness = t.size.hairline, align = "inside" }),
+		Paint.lip({ key = "lip" }),
+	}
+	local detail = layout.detail
+	local detailText = hint.detail
+	if layout.stacked and detail and detailText then
+		children[#children + 1] = line("label", hint.label, t.font.medium, t.color.text, {
+			Position = UDim2.fromOffset(PAD, PAD_Y),
+			Size = UDim2.fromOffset(0, LINE),
+		})
+		if hint.shortcut then
+			children[#children + 1] = Keycap.Keycap({
+				key = "cap",
+				legend = hint.shortcut,
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -4, 0, PAD_Y + LINE / 2),
+				Size = UDim2.fromOffset(0, 18),
+			})
+		end
+		children[#children + 1] = line("detail", detailText, t.font.regular, t.color.textMuted, {
+			Position = UDim2.fromOffset(PAD, PAD_Y + LINE + LEADING),
+			AutomaticSize = Enum.AutomaticSize.None,
+			Size = UDim2.fromOffset(width - PAD * 2, detail.Y),
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+		})
+	else
+		children[#children + 1] = Stack.stack({ flow = "row", gap = GAP, align = "center" })
+		children[#children + 1] = Stack.inset({ left = PAD, right = if hint.shortcut then 4 else PAD })
+		children[#children + 1] = line("label", hint.label, t.font.medium, t.color.text)
+		if hint.detail then
+			children[#children + 1] = line("detail", hint.detail, t.font.regular, t.color.textMuted)
+		end
+		if hint.shortcut then
+			children[#children + 1] = Keycap.Keycap({ key = "cap", legend = hint.shortcut, Size = UDim2.fromOffset(0, 18) })
+		end
+	end
+
+	return Panel.Panel({
+		key = props.key,
+		elevation = "floating",
+		hostProps = Props.extend({
+			Name = "Tooltip",
+			Position = UDim2.fromOffset(left, y),
+			Size = UDim2.fromOffset(width, height),
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.soft,
+			CatchesPointer = false,
+			ZIndex = 60,
+		}, Props.forward(props, OPTIONS)),
+		children = children,
+	})
+end)
+
+Tooltip.Layer = Astrux.component<<Primitives.FrameProps>>("Tooltip.Layer", function(self)
+	local own = Astrux.ref<<Frame>>()
+	self.watch(function(): boolean
+		return true
+	end, function(_, scope)
+		local instance = own.current
+		if not instance then
+			return
+		end
+		layers[#layers + 1] = instance
+		scope:add(function()
+			local at = table.find(layers, instance)
+			if at then
+				table.remove(layers, at)
+			end
+		end)
+	end)
+
+	return function(props)
+		return Primitives.Frame({
+			key = props.key,
+			hostProps = Props.extend({
+				Name = "TooltipLayer",
+				Size = UDim2.fromScale(1, 1),
+				CatchesPointer = false,
+				[Astrux.Ref] = own,
+			}, Props.forward(props, {})),
+		})
+	end
+end)
+
+Tooltip.Tooltip = Astrux.component<<Props>>("Tooltip", function(self)
+	local root: Astrux.Root? = nil
+	local layer: GuiBase2d? = nil
+
+	local function leave()
+		local current = root
+		root, layer = nil, nil
+		if current then
+			current:unmount()
+		end
+	end
+	self.scope:add(leave)
+
+	self.afterDraw(function()
+		local props = self.props()
+		local state = props.state
+		local over = if state then state.layer else nil
+		if over ~= layer then
+			leave()
+			if over then
+				root, layer = Astrux.createRoot(over, "Tooltip", { localState = true }), over
+			end
+		end
+		local current = root
+		if current then
+			current:render(Bubble(props))
+		end
+	end)
+
+	return function(props)
+		if props.state and props.state.layer then
+			return nil
+		end
+		return Bubble(props)
+	end
+end)
+
+export type RelayProps = {
+	read key: (string | number)?,
+	read Name: string?,
+	read ZIndex: number?,
+	read side: Side?,
+	read top: number?,
+	read host: AnchorRef,
+	read sink: { current: Report? },
+}
+
+Tooltip.Relayed = Astrux.component<<RelayProps>>("Tooltip.Relayed", function(self)
+	local read, report = Tooltip.tracking(self, self.props().host)
+	self.props().sink.current = report
+	return function(props)
+		return Tooltip.Tooltip({
+			key = props.key,
+			Name = props.Name,
+			ZIndex = props.ZIndex,
+			side = props.side,
+			top = props.top,
+			state = read(),
+		})
+	end
+end)
+
+function Tooltip.relay(sink: { current: Report? }): Report
+	return function(hint: Hint?, cell: Instance?)
+		local report = sink.current
+		if report then
+			report(hint, cell)
+		end
+	end
+end
+
+Tooltip.HEIGHT = HEIGHT
+Tooltip.WIDEST = WIDEST
+
+return Tooltip

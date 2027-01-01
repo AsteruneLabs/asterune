@@ -1,0 +1,214 @@
+--!strict
+
+local Result = require("./Result")
+
+local Schema = {}
+
+export type DecodeError = { read path: string, read message: string }
+export type Decoded<T> = Result.Result<T, DecodeError>
+export type Schema<T> = { read decode: (value: unknown, path: string?) -> Decoded<T> }
+
+local function failure(path: string?, message: string): Result.Err<DecodeError>
+	return Result.err({ path = path or "$", message = message })
+end
+
+function Schema.make<T>(decode: (value: unknown, path: string) -> Decoded<T>): Schema<T>
+	return table.freeze({
+		decode = function(value: unknown, path: string?): Decoded<T>
+			return decode(value, path or "$")
+		end,
+	})
+end
+
+function Schema.string(): Schema<string>
+	return Schema.make(function(value: unknown, path: string): Decoded<string>
+		if type(value) == "string" then
+			return Result.ok(value)
+		end
+		return failure(path, "expected a string")
+	end)
+end
+
+function Schema.number(): Schema<number>
+	return Schema.make(function(value: unknown, path: string): Decoded<number>
+		if type(value) ~= "number" then
+			return failure(path, "expected a number")
+		end
+		if value ~= value or math.abs(value) == math.huge then
+			return failure(path, "expected a finite number")
+		end
+		return Result.ok(value)
+	end)
+end
+
+function Schema.boolean(): Schema<boolean>
+	return Schema.make(function(value: unknown, path: string): Decoded<boolean>
+		if type(value) == "boolean" then
+			return Result.ok(value)
+		end
+		return failure(path, "expected a boolean")
+	end)
+end
+
+function Schema.literal<T>(expected: T): Schema<T>
+	return Schema.make(function(value: unknown, path: string): Decoded<T>
+		if value == expected then
+			return Result.ok(expected)
+		end
+		return failure(path, `expected {tostring(expected)}`)
+	end)
+end
+
+function Schema.optional<T>(schema: Schema<T>, fallback: T?): Schema<T?>
+	return Schema.make(function(value: unknown, path: string): Decoded<T?>
+		if value == nil then
+			return Result.ok(fallback)
+		end
+		return schema.decode(value, path)
+	end)
+end
+
+function Schema.array<T>(schema: Schema<T>, limit: number?): Schema<{ T }>
+	return Schema.make(function(value: unknown, path: string): Decoded<{ T }>
+		if type(value) ~= "table" then
+			return failure(path, "expected an array")
+		end
+		local count = 0
+		for key in value do
+			if type(key) ~= "number" or key < 1 or key % 1 ~= 0 then
+				return failure(path, "expected an array index")
+			end
+			count += 1
+		end
+		if limit and count > limit then
+			return failure(path, `expected at most {limit} items`)
+		end
+		local out: { T } = table.create(count)
+		for index = 1, count do
+			local item = schema.decode(value[index], `{path}[{index}]`)
+			if not item.ok then
+				return item
+			end
+			out[index] = item.value
+		end
+		return Result.ok(out)
+	end)
+end
+
+function Schema.dictionary<T>(schema: Schema<T>): Schema<{ [string]: T }>
+	return Schema.make(function(value: unknown, path: string): Decoded<{ [string]: T }>
+		if type(value) ~= "table" then
+			return failure(path, "expected a table")
+		end
+		local out: { [string]: T } = {}
+		for key, item in value do
+			if type(key) ~= "string" then
+				return failure(path, "expected string keys")
+			end
+			local decoded = schema.decode(item, `{path}.{key}`)
+			if not decoded.ok then
+				return decoded
+			end
+			out[key] = decoded.value
+		end
+		return Result.ok(out)
+	end)
+end
+
+function Schema.field<T>(name: string, schema: Schema<T>): Schema<T>
+	return Schema.make(function(value: unknown, path: string): Decoded<T>
+		if type(value) ~= "table" then
+			return failure(path, "expected a table")
+		end
+		return schema.decode(value[name], `{path}.{name}`)
+	end)
+end
+
+function Schema.map<T, U>(schema: Schema<T>, transform: (T) -> U): Schema<U>
+	return Schema.make(function(value: unknown, path: string): Decoded<U>
+		return Result.map(schema.decode(value, path), transform)
+	end)
+end
+
+function Schema.refine<T>(schema: Schema<T>, holds: (T) -> boolean, message: string): Schema<T>
+	return Schema.make(function(value: unknown, path: string): Decoded<T>
+		local decoded = schema.decode(value, path)
+		if decoded.ok and not holds(decoded.value) then
+			return failure(path, message)
+		end
+		return decoded
+	end)
+end
+
+function Schema.map2<A, B, R>(a: Schema<A>, b: Schema<B>, construct: (A, B) -> R): Schema<R>
+	return Schema.make(function(value: unknown, path: string): Decoded<R>
+		local first = try a.decode(value, path)
+		local second = try b.decode(value, path)
+		return Result.ok(construct(first, second))
+	end)
+end
+
+function Schema.map3<A, B, C, R>(a: Schema<A>, b: Schema<B>, c: Schema<C>, construct: (A, B, C) -> R): Schema<R>
+	return Schema.make(function(value: unknown, path: string): Decoded<R>
+		local first = try a.decode(value, path)
+		local second = try b.decode(value, path)
+		local third = try c.decode(value, path)
+		return Result.ok(construct(first, second, third))
+	end)
+end
+
+function Schema.map4<A, B, C, D, R>(
+	a: Schema<A>,
+	b: Schema<B>,
+	c: Schema<C>,
+	d: Schema<D>,
+	construct: (A, B, C, D) -> R
+): Schema<R>
+	return Schema.make(function(value: unknown, path: string): Decoded<R>
+		local first = try a.decode(value, path)
+		local second = try b.decode(value, path)
+		local third = try c.decode(value, path)
+		local fourth = try d.decode(value, path)
+		return Result.ok(construct(first, second, third, fourth))
+	end)
+end
+
+function Schema.map5<A, B, C, D, E, R>(
+	a: Schema<A>,
+	b: Schema<B>,
+	c: Schema<C>,
+	d: Schema<D>,
+	e: Schema<E>,
+	construct: (A, B, C, D, E) -> R
+): Schema<R>
+	return Schema.make(function(value: unknown, path: string): Decoded<R>
+		local first = try a.decode(value, path)
+		local second = try b.decode(value, path)
+		local third = try c.decode(value, path)
+		local fourth = try d.decode(value, path)
+		local fifth = try e.decode(value, path)
+		return Result.ok(construct(first, second, third, fourth, fifth))
+	end)
+end
+
+function Schema.map6<A, B, C, D, E, F, R>(
+	a: Schema<A>,
+	b: Schema<B>,
+	c: Schema<C>,
+	d: Schema<D>,
+	e: Schema<E>,
+	f: Schema<F>,
+	construct: (A, B, C, D, E, F) -> R
+): Schema<R>
+	return Schema.make(function(value: unknown, path: string): Decoded<R>
+		local first = try a.decode(value, path)
+		local second = try b.decode(value, path)
+		local third = try c.decode(value, path)
+		local fourth = try d.decode(value, path)
+		local fifth = try e.decode(value, path)
+		local sixth = try f.decode(value, path)
+		return Result.ok(construct(first, second, third, fourth, fifth, sixth))
+	end)
+end
+
+return table.freeze(Schema)

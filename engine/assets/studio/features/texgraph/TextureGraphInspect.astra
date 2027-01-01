@@ -1,0 +1,442 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local InspectorParts = require("@studio-internal/ui/InspectorParts")
+local Subject = require("@studio-internal/shell/Subject")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local TextureGraph = require("./TextureGraph")
+local TextureGraphHost = require("@studio-internal/host/generated/TextureGraphHost")
+local Model = require("./TextureGraphModel")
+
+local h = Astrux.h
+local tr = UI.tr
+local t = UI.tokens
+
+local TextureGraphInspect = {}
+
+type View = TextureGraphHost.GraphView
+type NodeView = TextureGraphHost.NodeView
+type ValueSpec = TextureGraphHost.ValueSpec
+type Row = { [string]: unknown }
+type Images = { { read source: string, read label: string } }
+
+local SIZES = { "128", "256", "512", "1024", "2048", "4096" }
+local PICTURE = 168
+local CODE = 220
+
+local COALESCE_WINDOW = 0.6
+local lastEdit = { key = "", at = 0, serial = 0 }
+local function coalesceKey(key: string): string
+	local now = os.clock()
+	if key ~= lastEdit.key or now - lastEdit.at > COALESCE_WINDOW then
+		lastEdit.serial += 1
+	end
+	lastEdit.key, lastEdit.at = key, now
+	return `{key}#{lastEdit.serial}`
+end
+
+local function valueRow(node: NodeView, spec: ValueSpec, images: Images): Row
+	local bound = Model.bound(node, spec.name)
+	local value = Model.value(node, spec)
+	if bound then
+		return {
+			name = spec.name, kind = "text", value = `→ {bound}`, readOnly = true,
+			lockedBecause = tr("texgraph.messages.set_by_parameter", { name = bound }),
+			action = { id = "unexpose", label = tr("texgraph.actions.unbind") },
+		}
+	end
+	if spec.kind == "number" or spec.kind == "whole" then
+		return { name = spec.name, kind = "number", value = value, min = spec.min, max = spec.max }
+	elseif spec.kind == "choice" then
+		return { name = spec.name, kind = "select", value = value, options = spec.options }
+	elseif spec.kind == "bool" then
+		return { name = spec.name, kind = "bool", value = value }
+	elseif spec.kind == "color" then
+		return { name = spec.name, kind = "color", value = Model.bytes(value) }
+	elseif spec.kind == "image" then
+		local options: { string } = { "" }
+		for _, image in images do
+			table.insert(options, image.source)
+		end
+		return { name = spec.name, kind = "select", value = value, options = options }
+	end
+	return { name = spec.name, kind = "text", value = if type(value) == "string" then value else "" }
+end
+
+local function fromRow(spec: ValueSpec, value: unknown, current: unknown): unknown
+	if spec.kind == "color" then
+		return Model.fromBytes(value, Model.channels(current)[4]) or current
+	end
+	if (spec.kind == "number" or spec.kind == "whole") and type(value) == "string" then
+		return tonumber(value) or current
+	end
+	return value
+end
+
+local CodeBox = Astrux.component<<{ read key: string?, read label: string, read text: string, read onCommit: (string) -> () }>>(
+	"TextureGraphInspect.CodeBox", function(self)
+		local boxRef = Astrux.ref<<GuiObject>>()
+		return function(props)
+			return UI.Frame({
+				key = props.key,
+				Name = "TexGraphCode",
+				Size = UDim2.fromScale(1, 1),
+				children = {
+					UI.inset({ left = t.space.md, right = t.space.md, top = t.space.xs, bottom = t.space.sm }),
+					UI.Text({
+						key = "label",
+						Text = props.label,
+						TextSize = t.type.caption,
+						FontWeight = t.font.medium,
+						TextColor = t.color.textMuted,
+						Size = UDim2.new(1, 0, 0, 20),
+					}),
+					UI.Well({
+						key = "well",
+						control = true,
+						Position = UDim2.fromOffset(0, 22),
+						Size = UDim2.new(1, 0, 1, -22),
+						CornerRadius = t.radius.cell,
+						children = {
+							UI.inset({ x = 8, y = 6 }),
+							h("TextBox", {
+								key = "box",
+								Name = "TexGraphCodeBox",
+								Size = UDim2.fromScale(1, 1),
+								BackgroundTransparency = 1,
+								BorderSizePixel = 0,
+								ClearTextOnFocus = false,
+								MultiLine = true,
+								Text = props.text,
+								TextSize = t.type.caption,
+								FontMono = true,
+								TextColor = t.color.text,
+								TextXAlignment = Enum.TextXAlignment.Left,
+								TextYAlignment = Enum.TextYAlignment.Top,
+								[Astrux.Ref] = boxRef,
+								[Astrux.Event.FocusLost] = function()
+									local box = boxRef.current
+									if box and box:IsA("TextBox") and box.Text ~= props.text then
+										props.onCommit(box.Text)
+									end
+								end,
+							}),
+						},
+					}),
+				},
+			})
+		end
+	end
+)
+
+local function codeBlock(graph: TextureGraph.Service, node: NodeView, specs: { ValueSpec }): Inspector.Block?
+	if #specs == 0 then
+		return nil
+	end
+	return {
+		height = function(): number
+			return #specs * CODE
+		end,
+		draw = function(): Astrux.Element
+			local boxes: { Astrux.Element } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }) }
+			for index, spec in specs do
+				local current = Model.value(node, spec)
+				table.insert(boxes, UI.Frame({
+					key = spec.name,
+					LayoutOrder = index,
+					Size = UDim2.new(1, 0, 0, CODE),
+					children = {
+						box = CodeBox({
+							key = "box",
+							label = spec.name,
+							text = if type(current) == "string" then current else "",
+							onCommit = function(text: string)
+								graph.setValue(node.id, spec.name, text, nil)
+							end,
+						}),
+					},
+				}))
+			end
+			return UI.Frame({ key = "code", Size = UDim2.fromScale(1, 1), children = boxes })
+		end,
+	}
+end
+
+local function nodePage(graph: TextureGraph.Service, view: View, node: NodeView, subject: Subject.Subject): Inspector.Page
+	local kind = graph.kind(node.kind)
+	local images = graph.images()
+	local category = if kind then kind.category else ""
+	local about: Row = {
+		name = "Node",
+		label = tr("texgraph.labels.node"),
+		icon = "info",
+		notes = {},
+		properties = {
+			{
+				name = "picture", label = tr("texgraph.labels.picture"), kind = "text",
+				value = `{view.width} × {view.height}`, readOnly = true,
+				action = { id = "show", label = tr("texgraph.actions.open_in_2d") },
+			},
+		},
+	}
+	local notes: { Row } = {}
+	if kind and kind.doc ~= "" then
+		table.insert(notes, { text = kind.doc, tone = "doc" })
+	end
+	if node.issue then
+		table.insert(notes, { text = node.issue, tone = "warning" })
+	end
+	about.notes = notes
+	local values: { Row } = {}
+	local code: { ValueSpec } = {}
+	local specs: { [string]: ValueSpec } = {}
+	for _, spec in (if kind then kind.values else {}) do
+		specs[spec.name] = spec
+		if spec.kind == "code" then
+			table.insert(code, spec)
+		elseif spec.kind == "stops" then
+			local stops = Model.stops(Model.value(node, spec))
+			for index, stop in stops do
+				table.insert(values, {
+					name = `stop:{spec.name}:{index}:at`, label = tr("texgraph.labels.stop_at", { index = index }),
+					kind = "number", value = stop.at, min = 0, max = 1, removable = #stops > 1,
+				})
+				table.insert(values, {
+					name = `stop:{spec.name}:{index}:color`, label = tr("texgraph.labels.stop_color", { index = index }),
+					kind = "color", value = Model.bytes(stop.color),
+				})
+			end
+			table.insert(values, {
+				name = `stops:{spec.name}`, label = spec.name, kind = "text",
+				value = tr("texgraph.labels.stop_count", { count = #stops }), readOnly = true,
+				action = { id = "addStop", label = tr("texgraph.actions.add_stop") },
+			})
+		else
+			table.insert(values, valueRow(node, spec, images))
+		end
+	end
+	local groups: { Row } = { about }
+	if #values > 0 then
+		table.insert(groups, { name = "Values", label = tr("texgraph.labels.values"), icon = "sliders", properties = values })
+	end
+
+	local function stopEdit(name: string, change: (stops: { Model.Stop }, index: number, value: unknown) -> boolean, value: unknown)
+		local specName, at = string.match(name, "^stop:(.+):(%d+):%a+$")
+		local spec = if specName then specs[specName] else nil
+		local index = tonumber(at)
+		if not spec or not index then
+			return
+		end
+		local stops = table.clone(Model.stops(Model.value(node, spec)))
+		if stops[index] and change(stops, index, value) then
+			graph.setValue(node.id, spec.name, stops, coalesceKey(`{node.id}:{name}`))
+		end
+	end
+
+	return {
+		subject = subject,
+		title = Model.title(view, node),
+		kind = if category ~= "" then tr("texgraph.labels.node_of", { category = category }) else tr("texgraph.labels.node"),
+		detail = view.name,
+		icon = "class/graph",
+		tint = Model.color(category),
+		lead = InspectorParts.pictureBlock("TexGraphPicture", node.thumbnail, PICTURE),
+		groups = groups,
+		tail = codeBlock(graph, node, code),
+		onChange = function(name: string, value: unknown)
+			if string.match(name, ":at$") then
+				stopEdit(name, function(stops, index, raw)
+					local number = tonumber(raw)
+					if not number then
+						return false
+					end
+					stops[index] = { at = math.clamp(number, 0, 1), color = stops[index].color }
+					return true
+				end, value)
+			elseif string.match(name, ":color$") then
+				stopEdit(name, function(stops, index, raw)
+					local color = Model.fromBytes(raw, stops[index].color[4])
+					if not color then
+						return false
+					end
+					stops[index] = { at = stops[index].at, color = color }
+					return true
+				end, value)
+			else
+				local spec = specs[name]
+				if spec then
+					graph.setValue(node.id, name, fromRow(spec, value, Model.value(node, spec)), coalesceKey(`{node.id}:{name}`))
+				end
+			end
+		end,
+		onAction = function(name: string, action: string)
+			if action == "show" then
+				graph.show(node.id)
+			elseif action == "unexpose" then
+				graph.unexpose(node.id, name)
+			elseif action == "addStop" then
+				local spec = specs[string.match(name, "^stops:(.+)$") or ""]
+				if spec then
+					local stops = table.clone(Model.stops(Model.value(node, spec)))
+					table.insert(stops, { at = 0.5, color = { 0.5, 0.5, 0.5, 1 } })
+					graph.setValue(node.id, spec.name, stops, nil)
+				end
+			elseif action == "remove" then
+				stopEdit(name, function(stops, index)
+					table.remove(stops, index)
+					return true
+				end, nil)
+			end
+		end,
+	}
+end
+
+local function parameterRow(parameter: TextureGraphHost.ParameterView): Row
+	local value = parameter.default
+	local name = `parameter:{parameter.name}`
+	if parameter.kind == "color" then
+		return { name = name, label = parameter.name, kind = "color", value = Model.bytes(value), removable = true }
+	elseif parameter.kind == "number" then
+		return { name = name, label = parameter.name, kind = "number", value = value, min = parameter.min, max = parameter.max, removable = true }
+	elseif parameter.kind == "bool" then
+		return { name = name, label = parameter.name, kind = "bool", value = value, removable = true }
+	end
+	return { name = name, label = parameter.name, kind = "text", value = if type(value) == "string" then value else "", removable = true }
+end
+
+local function graphPage(graph: TextureGraph.Service, view: View, subject: Subject.Subject): Inspector.Page
+	local parameters: { Row } = {}
+	for _, parameter in view.parameters do
+		table.insert(parameters, parameterRow(parameter))
+	end
+	local outputs: { Row } = {}
+	for _, node in view.nodes do
+		if node.output then
+			local source: string? = nil
+			for _, from in node.inputs do
+				local feeding = Model.node(view, from)
+				source = if feeding then Model.title(view, feeding) else nil
+			end
+			table.insert(outputs, {
+				name = `output:{node.id}`, label = node.output, kind = "text",
+				value = if source then tr("texgraph.labels.from_node", { node = source }) else tr("texgraph.labels.unconnected"),
+				readOnly = true,
+				action = { id = "show", label = tr("texgraph.actions.open_in_2d") },
+			})
+		end
+	end
+	local exports: { Row } = {}
+	local stale = 0
+	for index, export in view.exports do
+		if export.stale then
+			stale += 1
+		end
+		table.insert(exports, {
+			name = `export:{index}`, label = export.output, kind = "text", value = export.file, readOnly = true,
+			lockedBecause = if export.stale then tr("texgraph.messages.export_stale", { file = export.file }) else nil,
+		})
+	end
+	local groups: { Row } = {
+		{
+			name = "Texture", label = tr("texgraph.labels.texture"), icon = "class/image",
+			properties = {
+				{ name = "Width", label = tr("texgraph.labels.width"), kind = "select", value = tostring(view.width), options = SIZES },
+				{ name = "Height", label = tr("texgraph.labels.height"), kind = "select", value = tostring(view.height), options = SIZES },
+				{ name = "Seed", label = tr("texgraph.labels.seed"), kind = "number", value = view.seed, min = 0 },
+			},
+		},
+		{
+			name = "Parameters", label = tr("texgraph.labels.parameters_card"), icon = "sliders",
+			notes = if #parameters == 0 then { { text = tr("texgraph.messages.no_parameters"), tone = "doc" } } else nil,
+			properties = parameters,
+		},
+		{ name = "Outputs", label = tr("texgraph.labels.outputs_card"), icon = "export", properties = outputs },
+	}
+	local nodes: { Row } = {}
+	for _, node in view.nodes do
+		local nodeSubject = Subject.node(view.path, node.id)
+		table.insert(nodes, {
+			name = `node:{node.id}`, label = node.kind, kind = "content", readOnly = true, value = nodeSubject,
+			target = { source = "project", name = Model.title(view, node), contentId = nodeSubject },
+		})
+	end
+	if #nodes > 0 then
+		table.insert(groups, { name = "Nodes", label = tr("texgraph.labels.nodes_card"), icon = "class/graph", collapsed = #nodes > 12, properties = nodes })
+	end
+	if #exports > 0 then
+		table.insert(exports, {
+			name = "exportAgain", label = tr("texgraph.labels.files"), kind = "text",
+			value = if stale > 0 then tr("texgraph.labels.stale_count", { count = stale }) else tr("texgraph.labels.current"),
+			readOnly = true, action = { id = "exportAgain", label = tr("texgraph.actions.export_again") },
+		})
+		table.insert(groups, { name = "Exports", label = tr("texgraph.labels.exports_card"), icon = "download", properties = exports })
+	end
+	return {
+		subject = subject,
+		title = view.name,
+		kind = tr("texgraph.labels.graph_kind"),
+		detail = `{view.width} × {view.height}`,
+		icon = "class/graph",
+		tint = Model.color("Output"),
+		groups = groups,
+		onChange = function(name: string, value: unknown)
+			local number = tonumber(value)
+			if name == "Width" and number then
+				graph.settings(number, nil, nil)
+			elseif name == "Height" and number then
+				graph.settings(nil, number, nil)
+			elseif name == "Seed" and number then
+				graph.settings(nil, nil, number)
+			end
+			local parameterName = string.match(name, "^parameter:(.+)$")
+			for _, parameter in view.parameters do
+				if parameter.name == parameterName then
+					local next: unknown = value
+					if parameter.kind == "color" then
+						next = Model.fromBytes(value, Model.channels(parameter.default)[4])
+					elseif parameter.kind == "number" then
+						next = number
+					end
+					if next ~= nil then
+						graph.setParameter(parameter.name, next, coalesceKey(name))
+					end
+				end
+			end
+		end,
+		onAction = function(name: string, action: string)
+			local parameterName = string.match(name, "^parameter:(.+)$")
+			if action == "remove" and parameterName then
+				graph.removeParameter(parameterName)
+			elseif action == "show" then
+				graph.show(tonumber(string.match(name, "^output:(%d+)$")) or 0)
+			elseif action == "exportAgain" then
+				graph.export("Auto")
+			end
+		end,
+	}
+end
+
+function TextureGraphInspect.page(graph: TextureGraph.Service, subject: Subject.Subject): Inspector.Page?
+	local view = graph.state().view
+	local parsed = Subject.parse(subject)
+	if not view or not parsed or parsed.path ~= view.path then
+		return nil
+	end
+	if parsed.kind == "node" then
+		local node = Model.node(view, parsed.node or 0)
+		return if node then nodePage(graph, view, node, subject) else nil
+	end
+	return if parsed.kind == "asset" or parsed.kind == "output" then graphPage(graph, view, subject) else nil
+end
+
+function TextureGraphInspect.chosen(graph: TextureGraph.Service): Subject.Subject?
+	local view = graph.state().view
+	if not view then
+		return nil
+	end
+	local ids = graph.selectedIds()
+	return if #ids == 1 then Subject.node(view.path, ids[1]) else view.path
+end
+
+return table.freeze(TextureGraphInspect)

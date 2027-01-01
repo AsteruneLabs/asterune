@@ -1,0 +1,198 @@
+--!strict
+
+local UI = require("@studio-internal/ui/StudioUI")
+local Updates = require("@studio-internal/features/updates/Updates")
+local UpdatesNews = require("@studio-internal/features/updates/UpdatesNews")
+local UpdatesText = require("@studio-internal/features/updates/UpdatesText")
+local Kit = require("./SettingsKit")
+local Specs = require("./SettingsSpecs")
+local tr = UI.tr
+
+local UpdatesPage = {}
+
+UpdatesPage.PAGE = {
+	id = "updates",
+	desktop = true,
+	label = UI.mark("settings.updates.updates"),
+	icon = "download",
+	group = "more",
+	window = "studio",
+	caption = UI.mark("settings.updates.caption"),
+}
+
+local CHANNEL_HINTS: { [string]: string } = table.freeze({
+	stable = UI.mark("settings.updates.channel_stable_hint"),
+	beta = UI.mark("settings.updates.channel_beta_hint"),
+	nightly = UI.mark("settings.updates.channel_nightly_hint"),
+})
+
+local CHECK = "updates.check"
+local DOWNLOAD = "updates.download"
+
+local function next(context: Specs.Context, status: Specs.UpdatesStatus): Specs.Action?
+	local act = context.act
+	local phase = status.phase
+	if status.unavailable then
+		return nil
+	elseif phase.kind == "available" then
+		if phase.inPlace then
+			return { label = tr("updates.actions.update"), icon = "download", kind = "primary", run = act.downloadUpdate }
+		elseif status.manager then
+			return nil
+		end
+		return {
+			label = tr("updates.actions.download"),
+			icon = "link",
+			kind = "primary",
+			run = function() act.openUrl(UpdatesNews.downloadPage(status.channel)) end,
+		}
+	elseif phase.kind == "yanked" and phase.offer and phase.inPlace and UpdatesNews.inPlace(status) then
+		return { label = tr("updates.actions.update"), icon = "download", kind = "primary", run = act.downloadUpdate }
+	elseif phase.kind == "yanked" and phase.offer and not status.manager then
+		return {
+			label = tr("updates.actions.download"),
+			icon = "link",
+			kind = "primary",
+			run = function() act.openUrl(UpdatesNews.downloadPage(status.channel)) end,
+		}
+	elseif phase.kind == "ready" then
+		return { label = tr("updates.actions.restart"), icon = "reset", kind = "primary", run = act.restartForUpdate }
+	elseif not Updates.mayCheck(status) then
+		return nil
+	end
+	return {
+		label = tr("settings.updates.check_now"),
+		icon = "reset",
+		kind = "secondary",
+		run = act.checkUpdates,
+		disabled = Updates.busy(status),
+	}
+end
+
+function UpdatesPage.describe(context: Specs.Context): Specs.Summary
+	local status = context.updates
+	if not status then
+		return {}
+	end
+	local phase = status.phase
+	local summary: Specs.Summary = {}
+	if phase.kind == "available" or phase.kind == "ready" then
+		summary.badge, summary.badgeTone = tr("settings.updates.badge_new"), "brand"
+	elseif phase.kind == "yanked" then
+		summary.badge, summary.badgeTone = tr("settings.updates.badge_withdrawn"), "warning"
+	elseif status.mode == "off" then
+		summary.badge, summary.badgeTone = tr("settings.updates.off"), "neutral"
+	end
+	summary.status = if status.unavailable then nil else UpdatesText.line(status)
+	summary.statusTone = if status.unavailable then "neutral"
+		elseif phase.kind == "upToDate" then "success"
+		elseif phase.kind == "yanked" then "warning"
+		elseif status.error then "error"
+		elseif phase.kind == "available" or phase.kind == "ready" or phase.kind == "downloading" then "brand"
+		else "neutral"
+	local running = tr("settings.updates.running", { version = status.version, channel = UpdatesText.channel(status.channel) })
+	local detail = UpdatesText.detail(status)
+	summary.caption = if detail then `{running} · {detail}` else running
+	local action = next(context, status)
+	if action then
+		local fraction = if phase.kind == "downloading" then phase.fraction else nil
+		summary.actions = {
+			{
+				name = "UpdatesAction",
+				label = if fraction then UI.I18n.percent(fraction) else action.label,
+				icon = action.icon,
+				kind = action.kind,
+				run = action.run,
+				disabled = action.disabled or fraction ~= nil,
+			},
+		}
+	end
+	return summary
+end
+
+function UpdatesPage.sections(context: Specs.Context): { Specs.Section }
+	local status = context.updates
+	if not status then
+		return {
+			{ id = "missing", note = tr("settings.updates.not_running"), noteTone = "warning", rows = {} },
+		}
+	end
+	local act = context.act
+	local managed = Updates.managed(status)
+	local checking = Specs.read(context, "studio", CHECK) ~= false
+	local phase = status.phase
+
+	local sections: { Specs.Section } = {}
+
+	local how: { Specs.Spec } = {
+		Specs.pref(context, "studio", CHECK, {
+			kind = "switch",
+			title = tr("settings.updates.check"),
+			hint = tr("settings.updates.check_hint"),
+			icon = "reset",
+			disabled = managed or status.unavailable ~= nil,
+			keywords = UI.I18n.keywords("settings.updates.keywords"),
+		}),
+	}
+	if UpdatesNews.inPlace(status) then
+		how[#how + 1] = Specs.pref(context, "studio", DOWNLOAD, {
+			kind = "switch",
+			title = tr("settings.updates.download"),
+			hint = tr("settings.updates.download_hint"),
+			icon = "download",
+			disabled = managed or not checking,
+			keywords = UI.I18n.keywords("settings.updates.keywords"),
+		})
+	end
+	sections[#sections + 1] = {
+		id = "how",
+		title = tr("settings.updates.how"),
+		note = if managed
+			then (if status.decidedBy == "machine"
+				then tr("settings.updates.managed_machine")
+				else tr("settings.updates.managed_environment"))
+			elseif status.manager then tr("updates.status.by_manager", { manager = status.manager })
+			else tr("settings.updates.what_is_sent"),
+		noteTone = if managed then "warning" else nil,
+		rows = how,
+	}
+
+	if status.rollback and UpdatesNews.inPlace(status) then
+		local rollback = status.rollback
+		how[#how + 1] = {
+			id = "rollback",
+			kind = "action",
+			title = tr("settings.updates.roll_back", { version = rollback }),
+			hint = tr("settings.updates.roll_back_hint"),
+			icon = "reset",
+			action = {
+				label = tr("settings.updates.roll_back_action"),
+				run = act.rollBackUpdate,
+				disabled = phase.kind == "ready",
+			},
+		}
+	end
+
+	local others: { Specs.Spec } = {}
+	for _, other in status.channels do
+		local url = other.url
+		others[#others + 1] = {
+			id = `channel_{other.channel}`,
+			kind = "action",
+			title = other.name,
+			hint = if CHANNEL_HINTS[other.channel] then tr(CHANNEL_HINTS[other.channel]) else nil,
+			icon = "class/broadcast",
+			action = { label = tr("updates.actions.download"), icon = "link", run = function() act.openUrl(url) end },
+		}
+	end
+	if #others > 0 then
+		sections[#sections + 1] = {
+			id = "channels",
+			title = tr("settings.updates.other_channels"),
+			rows = others,
+		}
+	end
+	return sections
+end
+
+return UpdatesPage

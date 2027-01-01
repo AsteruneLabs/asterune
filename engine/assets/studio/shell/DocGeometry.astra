@@ -1,0 +1,316 @@
+--!strict
+
+local DocTree = require("./DocTree")
+
+local DocGeometry = {}
+
+type Rect = DocTree.Rect
+type Group = DocTree.Group
+type Docs = DocTree.Docs
+type Axis = DocTree.Axis
+type Side = DocTree.Side
+
+local WORLD = DocTree.WORLD
+local AXIS = DocTree.AXIS
+local FLOAT_MIN = DocTree.FLOAT_MIN
+local GRAB = 7
+local BAND = 0.3
+
+export type GroupView = {
+	id: string,
+	rect: Rect,
+	header: Rect,
+	content: Rect,
+	tabs: { string },
+	active: string,
+	floating: boolean,
+	z: number,
+}
+
+export type Splitter = {
+	id: string,
+	split: string,
+	a: number,
+	b: number,
+	axis: Axis,
+	rect: Rect,
+	extents: { [number]: number },
+}
+
+export type Measured = {
+	metrics: Metrics,
+	area: { read w: number, read h: number },
+	rect: Rect,
+	groups: { [string]: GroupView },
+	docked: { string },
+	floating: { string },
+	splitters: { Splitter },
+	hole: Rect?,
+	holeGroup: string?,
+}
+
+export type Target =
+	{ read kind: "tab", read group: string, read before: string?, read rect: Rect, read caret: Rect? }
+	| { read kind: "split", read group: string, read side: Side, read rect: Rect }
+	| { read kind: "float", read rect: Rect }
+
+export type TabRect = { panel: string, x: number, w: number }
+export type Metrics = { read gap: number, read header: number, read floatBar: number }
+
+local function along(rect: Rect, axis: Axis): number
+	return if axis == "x" then rect.w else rect.h
+end
+
+local function inside(rect: Rect, x: number, y: number): boolean
+	return x >= rect.x and y >= rect.y and x < rect.x + rect.w and y < rect.y + rect.h
+end
+
+local function groupView(node: Group, rect: Rect, floating: boolean, z: number, metrics: Metrics): GroupView
+	local top = if floating then metrics.floatBar else 0
+	local header = math.min(metrics.header, math.max(rect.h - top, 0))
+	return {
+		id = node.id,
+		rect = rect,
+		header = { x = rect.x, y = rect.y + top, w = rect.w, h = header },
+		content = { x = rect.x, y = rect.y + top + header, w = rect.w, h = math.max(rect.h - top - header, 0) },
+		tabs = node.tabs,
+		active = node.active,
+		floating = floating,
+		z = z,
+	}
+end
+
+local function place(node: DocTree.Node, rect: Rect, out: Measured, metrics: Metrics)
+	if node.kind == "group" then
+		local view = groupView(node, rect, false, 0, metrics)
+		out.groups[node.id] = view
+		table.insert(out.docked, node.id)
+		return
+	end
+	local axis: Axis = node.axis
+	local count = #node.children
+	local total = math.max(along(rect, axis) - metrics.gap * (count - 1), 0)
+	local sum = 0
+	for index = 1, count do
+		sum += math.max((node.sizes[index] or 1), 1)
+	end
+	local start = if axis == "x" then rect.x else rect.y
+	local finish = start + along(rect, axis)
+	local exact = start
+	local extents: { [number]: number } = {}
+	local pending: { Splitter } = {}
+	for index, child in node.children do
+		local from = math.floor(exact + 0.5)
+		exact += math.max((node.sizes[index] or 1), 1) / math.max(sum, 1) * total
+		local to = if index == count then finish else math.floor(exact + 0.5)
+		extents[index] = to - from
+		local part: Rect = if axis == "x"
+			then { x = from, y = rect.y, w = to - from, h = rect.h }
+			else { x = rect.x, y = from, w = rect.w, h = to - from }
+		place(child, part, out, metrics)
+		if index < count then
+			local middle = to + metrics.gap / 2
+			pending[#pending + 1] = {
+				id = `{node.id}:{index}`,
+				split = node.id,
+				a = index,
+				b = index + 1,
+				axis = axis,
+				rect = if axis == "x"
+					then { x = middle - GRAB / 2, y = rect.y, w = GRAB, h = rect.h }
+					else { x = rect.x, y = middle - GRAB / 2, w = rect.w, h = GRAB },
+				extents = extents,
+			}
+			exact += metrics.gap
+		end
+	end
+	for _, splitter in pending do
+		table.insert(out.splitters, splitter)
+	end
+end
+
+local function clampWindow(window: Rect, area: { read w: number, read h: number }, metrics: Metrics): Rect
+	local w = math.clamp(window.w, FLOAT_MIN.w, math.max(area.w, FLOAT_MIN.w))
+	local h = math.clamp(window.h, FLOAT_MIN.h, math.max(area.h, FLOAT_MIN.h))
+	return {
+		x = math.floor(math.clamp(window.x, 72 - w, math.max(area.w - 72, 72 - w))),
+		y = math.floor(math.clamp(window.y, 0, math.max(area.h - metrics.floatBar - metrics.header, 0))),
+		w = math.floor(w),
+		h = math.floor(h),
+	}
+end
+
+DocGeometry.clampWindow = clampWindow
+
+function DocGeometry.measure(docs: Docs, rect: Rect, area: { read w: number, read h: number }, metrics: Metrics): Measured
+	local out: Measured = {
+		metrics = metrics,
+		area = area,
+		rect = rect,
+		groups = {},
+		docked = {},
+		floating = {},
+		splitters = {},
+		hole = nil,
+		holeGroup = nil,
+	}
+	if docs.root then
+		place(docs.root, rect, out, metrics)
+	end
+	for position, window in docs.floating do
+		local view = groupView(window.group, clampWindow(window, area, metrics), true, position, metrics)
+		out.groups[view.id] = view
+		table.insert(out.floating, view.id)
+	end
+	for _, id in out.docked do
+		local view = out.groups[id]
+		if view.active == WORLD then
+			out.hole = view.content
+			out.holeGroup = id
+		end
+	end
+	return out
+end
+
+function DocGeometry.compass(rect: Rect): { [Side | "center"]: Rect }
+	local tile = 30
+	local cx = math.floor(rect.x + rect.w / 2)
+	local cy = math.floor(rect.y + rect.h / 2)
+	local half = tile / 2
+	local step = tile + 4
+	return {
+		center = { x = cx - half, y = cy - half, w = tile, h = tile },
+		left = { x = cx - half - step, y = cy - half, w = tile, h = tile },
+		right = { x = cx - half + step, y = cy - half, w = tile, h = tile },
+		top = { x = cx - half, y = cy - half - step, w = tile, h = tile },
+		bottom = { x = cx - half, y = cy - half + step, w = tile, h = tile },
+	}
+end
+
+local function part(rect: Rect, side: Side, metrics: Metrics): Rect
+	local axis = AXIS[side]
+	local extent = math.floor((along(rect, axis) - metrics.gap) / 2)
+	if side == "left" then
+		return { x = rect.x, y = rect.y, w = extent, h = rect.h }
+	elseif side == "right" then
+		return { x = rect.x + rect.w - extent, y = rect.y, w = extent, h = rect.h }
+	elseif side == "top" then
+		return { x = rect.x, y = rect.y, w = rect.w, h = extent }
+	end
+	return { x = rect.x, y = rect.y + rect.h - extent, w = rect.w, h = extent }
+end
+
+local function zone(rect: Rect, x: number, y: number): Side | "center"
+	local nx = (x - rect.x) / math.max(rect.w, 1)
+	local ny = (y - rect.y) / math.max(rect.h, 1)
+	local best: Side = "left"
+	local distance = nx
+	local distances: { [Side]: number } = { right = 1 - nx, top = ny, bottom = 1 - ny }
+	for side, value in distances do
+		if value < distance then
+			best, distance = side, value
+		end
+	end
+	return if distance < BAND then best else "center"
+end
+
+local function insertion(header: Rect, tabs: { TabRect }?, x: number): (string?, Rect)
+	local caretX = header.x + 8
+	local before: string? = nil
+	if tabs and #tabs > 0 then
+		caretX = tabs[#tabs].x + tabs[#tabs].w
+		for _, tab in tabs do
+			if x < tab.x + tab.w / 2 then
+				before = tab.panel
+				caretX = tab.x
+				break
+			end
+		end
+	end
+	return before, { x = caretX - 1, y = header.y + 8, w = 2, h = math.max(header.h - 16, 4) }
+end
+
+function DocGeometry.floatRect(x: number, y: number, size: { read w: number, read h: number }, grab: { read x: number, read y: number }, area: { read w: number, read h: number }, metrics: Metrics): Rect
+	local w = math.clamp(size.w, FLOAT_MIN.w, 760)
+	local h = math.clamp(size.h, FLOAT_MIN.h, 620)
+	local grabX = math.clamp(grab.x, 12, w - 12)
+	local grabY = math.clamp(grab.y, 8, metrics.floatBar + metrics.header - 8)
+	local rect = clampWindow({ x = x - grabX, y = y - grabY, w = w, h = h }, area, metrics)
+	return {
+		x = math.floor(math.clamp(rect.x, 0, math.max(area.w - rect.w, 0))),
+		y = math.floor(math.clamp(rect.y, 0, math.max(area.h - rect.h, 0))),
+		w = rect.w,
+		h = rect.h,
+	}
+end
+
+export type Drag = {
+	tab: string,
+	source: string,
+	x: number,
+	y: number,
+	grab: { read x: number, read y: number },
+	size: { read w: number, read h: number },
+}
+
+function DocGeometry.target(measured: Measured, drag: Drag, tabs: { [string]: { TabRect } }): (Target?, string?)
+	local x, y = drag.x, drag.y
+	local world = drag.tab == WORLD
+	local sourceView = measured.groups[drag.source]
+	local alone = sourceView ~= nil and #sourceView.tabs < 2
+
+	local candidates: { string } = {}
+	for index = #measured.floating, 1, -1 do
+		candidates[#candidates + 1] = measured.floating[index]
+	end
+	for _, id in measured.docked do
+		candidates[#candidates + 1] = id
+	end
+	for _, id in candidates do
+		local view = measured.groups[id]
+		if not inside(view.rect, x, y) then
+			continue
+		end
+		local own = id == drag.source
+		if view.floating and world then
+			return nil, id
+		end
+		if inside(view.header, x, y) or (view.floating and y < view.header.y) then
+			if own and alone then
+				return nil, id
+			end
+			local before, caret = insertion(view.header, tabs[id], x)
+			return { kind = "tab", group = id, before = before, rect = view.content, caret = caret }, id
+		end
+		local content = view.content
+		local chosen: (Side | "center")? = nil
+		if not view.floating then
+			if content.w > 110 and content.h > 110 then
+				for side, tile in DocGeometry.compass(content) do
+					if inside(tile, x, y) then
+						chosen = side
+					end
+				end
+			end
+			chosen = chosen or zone(content, x, y)
+		else
+			chosen = "center"
+		end
+		if not chosen or chosen == "center" then
+			if own then
+				return nil, id
+			end
+			return { kind = "tab", group = id, rect = content }, id
+		end
+		if own and alone then
+			return nil, id
+		end
+		return { kind = "split", group = id, side = chosen, rect = part(content, chosen, measured.metrics) }, id
+	end
+	if world then
+		return nil, nil
+	end
+	return { kind = "float", rect = DocGeometry.floatRect(x, y, drag.size, drag.grab, measured.area, measured.metrics) }, nil
+end
+
+return table.freeze(DocGeometry)

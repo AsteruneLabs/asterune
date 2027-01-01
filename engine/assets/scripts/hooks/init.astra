@@ -1,0 +1,309 @@
+--!strict
+
+
+local Runtime = require("@asterune/runtime")
+local Astrux = require("@asterune/astrux")
+
+type Child = Astrux.Child
+type Element = Astrux.Element
+type Fiber = Astrux.Fiber
+type Props = Astrux.Props
+type Dependencies = { unknown }
+type Hook = {
+	read kind: string,
+	initialized: boolean?,
+	value: unknown,
+	dependencies: Dependencies?,
+	cleanup: (() -> ())?,
+}
+
+export type CreateElement =
+	Astrux.CreateElement
+	& (<P>(component: (P) -> Child, props: P, ...Child) -> Element)
+	& ((component: () -> Child, props: nil?, ...Child) -> Element)
+
+local Scope = Runtime.Scope
+local Hooks = {}
+
+local function unchecked<T>(value: unknown): T
+	return (value :: any) :: T
+end
+local memoized: { [unknown]: ((Props, Props) -> boolean)? } = {}
+setmetatable(memoized, { __mode = "k" })
+
+local currentFiber: Fiber? = nil
+local currentHook = 0
+local mounts: { [Fiber]: { Hook }? } = {}
+setmetatable(mounts, { __mode = "k" })
+
+local function depsChanged(previous: Dependencies?, nextDeps: Dependencies?): boolean
+	if previous == nil or nextDeps == nil or #previous ~= #nextDeps then
+		return true
+	end
+	for index, value in nextDeps do
+		if previous[index] ~= value then
+			return true
+		end
+	end
+	return false
+end
+
+local function describe(fiber: Fiber): string
+	local element = fiber.element
+	if element.variant == "legacy" then
+		local render = element.type
+		if type(render) == "function" then
+			local source, line = debug.info(render, "sl")
+			return `the component at {tostring(source)}:{tostring(line)}`
+		end
+	end
+	return `the component keyed {tostring(fiber.key)}`
+end
+
+local function hook(kind: string): (Fiber, Hook)
+	local fiber = currentFiber
+	assert(fiber ~= nil, kind .. " must be called while rendering an Astrux component")
+	currentHook += 1
+	local hooks = mounts[fiber]
+	assert(hooks, "Astrux lost the legacy component's hooks")
+	local value = hooks[currentHook]
+	if not value then
+		value = { kind = kind }
+		hooks[currentHook] = value
+	elseif value.kind ~= kind then
+		error(`Astrux hook order changed between renders of {describe(fiber)}: hook {currentHook} was {value.kind}, now {kind}`)
+	end
+	return fiber, value
+end
+
+function Hooks.useState<T>(initialValue: T | (() -> T)): (T, (T | ((T) -> T)) -> ())
+	local fiber, state = hook("state")
+	if not state.initialized then
+		state.initialized = true
+		local initial: unknown = initialValue
+		state.value = if type(initial) == "function" then initial() else initial
+	end
+	local function setState(nextValue: T | ((T) -> T))
+		local next: unknown = nextValue
+		local resolved = if type(next) == "function" then next(state.value) else next
+		if resolved ~= state.value then
+			state.value = resolved
+			fiber.scheduler.invalidate(fiber)
+		end
+	end
+	return unchecked(state.value), setState
+end
+
+function Hooks.useRef<T>(initialValue: T): { current: T }
+	local _, state = hook("ref")
+	if not state.initialized then
+		state.initialized = true
+		state.value = { current = initialValue }
+	end
+	return unchecked(state.value)
+end
+
+function Hooks.useMemo<T>(factory: () -> T, dependencies: Dependencies?): T
+	local _, state = hook("memo")
+	if not state.initialized or depsChanged(state.dependencies, dependencies) then
+		state.initialized = true
+		state.dependencies = dependencies
+		state.value = factory()
+	end
+	return unchecked(state.value)
+end
+
+function Hooks.useEffect(effect: () -> (() -> ())?, dependencies: Dependencies?)
+	local fiber, state = hook("effect")
+	if not state.initialized or depsChanged(state.dependencies, dependencies) then
+		state.initialized = true
+		state.dependencies = dependencies
+		fiber.scheduler.afterCommit(function()
+			if fiber.dead then
+				return
+			end
+			if state.cleanup then
+				local cleanup = state.cleanup
+				state.cleanup = nil
+				cleanup()
+			end
+			if not fiber.dead and not fiber.scheduler.stopped then
+				state.cleanup = effect()
+			end
+		end)
+	end
+end
+
+function Hooks.useScopedEffect(effect: (Runtime.Scope) -> (() -> ())?, dependencies: Dependencies?)
+	Hooks.useEffect(function()
+		local scope = Scope.new()
+		local ok, cleanup = pcall(effect, scope)
+		if not ok then
+			scope:close()
+			error(cleanup, 0)
+		end
+		if cleanup then
+			scope:add(cleanup)
+		end
+		return function()
+			scope:close()
+		end
+	end, dependencies)
+end
+
+function Hooks.useStore<T>(store: Runtime.Store<T>): T
+	local _, update = Hooks.useState(0)
+	Hooks.useEffect(function()
+		local unsubscribe = store.subscribe(function()
+			update(function(version)
+				return version + 1
+			end)
+		end)
+		update(function(version)
+			return version + 1
+		end)
+		return unsubscribe
+	end, { store })
+	return store.get()
+end
+
+local function drop(fiber: Fiber)
+	local hooks = mounts[fiber]
+	mounts[fiber] = nil
+	if not hooks then
+		return
+	end
+	for _, state in hooks do
+		if state.kind == "effect" and state.cleanup then
+			local ok, problem = pcall(state.cleanup)
+			state.cleanup = nil
+			if not ok then
+				warn(`Astrux effect cleanup failed: {problem}`)
+			end
+		end
+	end
+end
+
+local function sameChildren(a: unknown, b: unknown): boolean
+	if a == b then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+		return false
+	end
+	for index, value in a do
+		if b[index] ~= value then
+			return false
+		end
+	end
+	return true
+end
+
+function Hooks.shallowEqual(a: { [unknown]: unknown }, b: { [unknown]: unknown }): boolean
+	if a == b then
+		return true
+	end
+	for key, value in a do
+		local other = b[key]
+		if other ~= value and not (key == "children" and sameChildren(value, other)) then
+			return false
+		end
+	end
+	for key in b do
+		if a[key] == nil then
+			return false
+		end
+	end
+	return true
+end
+
+local function deepEqual(a: unknown, b: unknown, seen: { [unknown]: { [unknown]: boolean }? }): boolean
+	if a == b then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" or getmetatable(a) ~= getmetatable(b) then
+		return false
+	end
+	local pairsOf = seen[a]
+	if pairsOf and pairsOf[b] then
+		return true
+	end
+	pairsOf = pairsOf or {}
+	pairsOf[b] = true
+	seen[a] = pairsOf
+	for key, value in a do
+		if not deepEqual(value, b[key], seen) then
+			return false
+		end
+	end
+	for key in b do
+		if a[key] == nil then
+			return false
+		end
+	end
+	return true
+end
+
+function Hooks.deepEqual(a: unknown, b: unknown): boolean
+	return deepEqual(a, b, {})
+end
+
+function Hooks.memo<P>(component: (P) -> Child, equal: ((P, P) -> boolean)?): (P) -> Child
+	local function memo(props: P): Child
+		return component(props)
+	end
+	memoized[memo] = if equal then unchecked(equal) else Hooks.shallowEqual
+	return memo
+end
+
+local function draw(fiber: Fiber, props: Props): Child
+	if not mounts[fiber] then
+		mounts[fiber] = {}
+	end
+	local priorFiber, priorHook = currentFiber, currentHook
+	currentFiber, currentHook = fiber, 0
+	local render = fiber.element.type
+	assert(type(render) == "function", "a legacy element renders with a function")
+	local ok, rendered = pcall(render, props)
+	currentFiber, currentHook = priorFiber, priorHook
+	if not ok then
+		error(tostring(rendered), 0)
+	end
+	return unchecked(rendered)
+end
+
+local function createElement(kind: Astrux.PrimitiveType | (Props) -> Child, props: Props?, ...: Child): Element
+	local marked: Child = if props then unchecked(props[Astrux.Children]) else nil
+	if type(kind) ~= "function" then
+		if marked ~= nil then
+			return Astrux.h(kind, props, marked, ...)
+		end
+		return Astrux.h(kind, props, ...)
+	end
+
+	local children = Astrux.collect(marked, ...)
+	local copied: Props = {}
+	if props then
+		for key, value in props do
+			if key ~= Astrux.Children then
+				copied[key] = value
+			end
+		end
+	end
+	copied.children = children
+
+	return {
+		kind = "element",
+		variant = "legacy",
+		type = kind,
+		key = copied.key,
+		props = copied,
+		draw = draw,
+		same = memoized[kind],
+		drop = drop,
+	}
+end
+
+Hooks.createElement = unchecked<<CreateElement>>(createElement)
+
+return table.freeze(Hooks)

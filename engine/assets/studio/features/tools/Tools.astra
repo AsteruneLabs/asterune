@@ -1,0 +1,177 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+local ToolsModel = require("./ToolsModel")
+local ToolCatalog = require("@studio-internal/catalogs/ToolCatalog")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark = I18n.mark
+
+local Tools = {}
+
+export type Row = ToolsModel.Row
+export type Section = ToolsModel.Section
+
+export type Shell = {
+	read card: () -> ToolsModel.Card?,
+	read reveal: () -> (),
+	read agentsOn: () -> boolean,
+	read agents: AgentsHost.Client,
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read write: (SettingsHost.Edit) -> Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type State = { read query: string, read pinned: { string }, read recent: { string } }
+
+export type Service = {
+	read state: () -> State,
+	read kind: () -> ToolsModel.Kind?,
+	read sections: () -> { Section },
+	read top: (kind: ToolsModel.Kind, count: number) -> { Row },
+	read groups: (groups: { ToolCatalog.Group }) -> { Row },
+	read runKey: (key: string) -> (),
+	read setQuery: (string) -> (),
+	read run: (Row) -> (),
+	read togglePin: (key: string) -> (),
+	read restore: (unknown) -> (),
+	read tick: (delta: number) -> (),
+	read runForAgent: (StudioEventsHost.RunCommand) -> (),
+}
+
+local RECENT_KEPT = 12
+local PUBLISH_EVERY = 2
+
+local SAVED = Schema.map2(
+	Schema.field("pinned", Schema.optional(Schema.array(Schema.string()))),
+	Schema.field("recent", Schema.optional(Schema.array(Schema.string()))),
+	function(pinned: { string }?, recent: { string }?): { pinned: { string }, recent: { string } }
+		return { pinned = pinned or {}, recent = recent or {} }
+	end
+)
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local registry = deps.commands
+	local state: State = table.freeze({ query = "", pinned = {}, recent = {} })
+
+	local function set(next: State, save: boolean)
+		state = table.freeze(next)
+		deps.region.mark()
+		if save then
+			local saved = deps.write({
+				kind = "object", key = "tools.settings",
+				value = { pinned = state.pinned, recent = state.recent },
+			})
+			if not saved.ok then
+				deps.notify(Notice.make(I18n.tr("tools.messages.not_saved"), "error"))
+			end
+		end
+	end
+
+	local function kind(): ToolsModel.Kind?
+		return ToolsModel.kind(deps.shell.card())
+	end
+
+	local sincePublished = math.huge
+
+	local function publish()
+		local commands: { AgentsHost.CommandInfo } = {}
+		for _, id in registry.ids() do
+			local description = registry.describe(id)
+			if description then
+				local availability = registry.available(id, "palette", nil)
+				table.insert(commands, {
+					id = id,
+					title = I18n.tr(description.title),
+					ready = availability.kind == "ready",
+					reason = if availability.kind == "blocked" then I18n.tr(availability.reason) else nil,
+				})
+			end
+		end
+		local _ = deps.shell.agents.publishCommands(commands)
+	end
+
+	local service: Service
+	service = {
+		state = function() return state end,
+		kind = kind,
+		top = function(kind: ToolsModel.Kind, count: number): { Row }
+			return ToolsModel.top(registry, kind, state.pinned, state.recent, count)
+		end,
+		groups = function(groups: { ToolCatalog.Group }): { Row }
+			return ToolsModel.groups(registry, groups, state.pinned)
+		end,
+		runKey = function(key: string)
+			local row = ToolsModel.row(registry, key, {})
+			if row then
+				service.run(row)
+			end
+		end,
+		sections = function(): { Section }
+			return ToolsModel.build(registry, {
+				kind = kind(), query = state.query, pinned = state.pinned, recent = state.recent,
+			})
+		end,
+		setQuery = function(query: string)
+			if query ~= state.query then
+				set({ query = query, pinned = state.pinned, recent = state.recent }, false)
+			end
+		end,
+		run = function(row: Row)
+			if registry.run(row.command, "palette", row.target) then
+				set({
+					query = state.query, pinned = state.pinned,
+					recent = ToolsModel.remember(state.recent, row.key, RECENT_KEPT),
+				}, true)
+			end
+		end,
+		togglePin = function(key: string)
+			set({ query = state.query, pinned = ToolsModel.togglePin(state.pinned, key), recent = state.recent }, true)
+		end,
+		tick = function(delta: number)
+			sincePublished += delta
+			if sincePublished >= PUBLISH_EVERY and deps.shell.agentsOn() then
+				sincePublished = 0
+				publish()
+			end
+		end,
+		runForAgent = function(request: StudioEventsHost.RunCommand)
+			local availability = registry.available(request.id, "palette", request.target)
+			local ran = availability.kind == "ready" and registry.run(request.id, "palette", request.target)
+			local reason = if availability.kind == "blocked" then I18n.tr(availability.reason) else nil
+			local _ = deps.shell.agents.commandRan(request.request, request.id, ran, reason)
+			sincePublished = math.huge
+		end,
+		restore = function(value: unknown)
+			local saved = SAVED.decode(value, "tools.settings")
+			if saved.ok then
+				set({ query = state.query, pinned = saved.value.pinned, recent = saved.value.recent }, false)
+			end
+		end,
+	}
+
+	Commands.action(registry, scope, { id = "tools.show", title = mark("tools.labels.find_a_tool"), icon = "search" },
+		deps.shell.reveal)
+	Commands.choice(registry, scope, { id = "tools.pin", title = mark("tools.actions.pin"), icon = "pin" },
+		Schema.string(), service.togglePin)
+	return table.freeze(service)
+end
+
+Tools.layer = Layer.make("tools", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Tools)

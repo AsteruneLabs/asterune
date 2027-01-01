@@ -1,0 +1,158 @@
+--!strict
+
+local Language = require("@studio-internal/shell/Language")
+local RustSyntax = require("./RustSyntax")
+local WgslSyntax = require("./WgslSyntax")
+
+local LocalHighlighter = {}
+
+export type Carry = RustSyntax.Carry | boolean | nil
+
+export type Syntax = {
+	scan: (string, Carry) -> ({ Language.HighlightToken }, Carry),
+	carryKey: (Carry) -> string,
+}
+
+local RUST: Syntax = {
+	scan = function(text, carry)
+		return RustSyntax.scan(text, if type(carry) == "table" then carry else nil)
+	end,
+	carryKey = function(carry)
+		return RustSyntax.carryKey(if type(carry) == "table" then carry else nil)
+	end,
+}
+
+local WGSL: Syntax = {
+	scan = function(text, carry)
+		return WgslSyntax.scan(text, carry == true)
+	end,
+	carryKey = function(carry)
+		return WgslSyntax.carryKey(carry == true)
+	end,
+}
+
+function LocalHighlighter.syntax(language: string?): Syntax?
+	return if language == "rust" then RUST elseif language == "wgsl" then WGSL else nil
+end
+
+type Entry = { tokens: { Language.HighlightToken }, carry: Carry, key: string }
+
+export type State = {
+	syntax: Syntax,
+	memo: { [string]: { [string]: Entry } },
+	texts: { [number]: string },
+	opening: { [number]: string },
+	entries: { [number]: Entry },
+	remembered: number,
+	resume: number,
+	resumeCarry: Carry,
+	resumeKey: string,
+	done: boolean,
+}
+
+local BUDGET = 0.004
+local STRIDE = 64
+
+function LocalHighlighter.new(syntax: Syntax): State
+	return {
+		syntax = syntax,
+		memo = {},
+		texts = {},
+		opening = {},
+		entries = {},
+		remembered = 0,
+		resume = 1,
+		resumeCarry = nil,
+		resumeKey = "",
+		done = false,
+	}
+end
+
+function LocalHighlighter.invalidate(state: State)
+	state.resume = 1
+	state.resumeCarry = nil
+	state.resumeKey = ""
+	state.done = false
+end
+
+function LocalHighlighter.update(
+	state: State,
+	lines: { string },
+	highlights: { [number]: { Language.HighlightToken } },
+	seen: { [number]: string }
+): boolean
+	if state.done then
+		return true
+	end
+	local syntax = state.syntax
+	local memo: { [string]: { [string]: Entry } } = state.memo
+	local line = state.resume
+	local texts, opening, entries = state.texts, state.opening, state.entries
+	local count = #lines
+	if line == 1 and state.remembered > 4 * count + 2048 then
+		memo = {}
+		state.memo = memo
+		state.remembered = 0
+	end
+	local carry: Carry = state.resumeCarry
+	local key: string = state.resumeKey
+	local started = os.clock()
+	local sinceClock = 0
+	while line <= count do
+		local text = lines[line]
+		if texts[line] ~= text or opening[line] ~= key then
+			local byText: { [string]: Entry }? = memo[key]
+			if byText == nil then
+				byText = {}
+				memo[key] = byText
+			end
+			local cached: Entry? = byText[text]
+			local entry: Entry
+			if cached then
+				entry = cached
+			else
+				local tokens, after = syntax.scan(text, carry)
+				entry = { tokens = tokens, carry = after, key = syntax.carryKey(after) }
+				byText[text] = entry
+				state.remembered += 1
+				sinceClock += 1
+			end
+			highlights[line] = entry.tokens
+			seen[line] = text
+			texts[line] = text
+			opening[line] = key
+			entries[line] = entry
+			carry, key = entry.carry, entry.key
+		else
+			local entry = entries[line]
+			carry, key = entry.carry, entry.key
+		end
+		line += 1
+		if sinceClock >= STRIDE then
+			sinceClock = 0
+			if os.clock() - started > BUDGET and line <= count then
+				state.resume, state.resumeCarry, state.resumeKey = line, carry, key
+				return false
+			end
+		end
+	end
+	for gone = count + 1, #texts do
+		texts[gone] = nil
+		opening[gone] = nil
+		entries[gone] = nil
+		highlights[gone] = nil
+		seen[gone] = nil
+	end
+	state.done = true
+	return true
+end
+
+function LocalHighlighter.tokens(state: State, line: number, text: string): { Language.HighlightToken }?
+	local entry = state.entries[line]
+	if entry and state.texts[line] == text then
+		return entry.tokens
+	end
+	return nil
+end
+
+return table.freeze(LocalHighlighter)

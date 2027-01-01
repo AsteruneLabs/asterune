@@ -1,0 +1,498 @@
+--!strict
+
+
+local AsteruneUI = require("@asterune/ui")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local Problems = require("./Problems")
+local ProblemsState = require("./ProblemsState")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local AstraRules = require("@studio-internal/catalogs/AstraRules")
+local ProblemsRows = require("./ProblemsRows")
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+
+local ProblemsPanel = {}
+
+local WELL_INSET = 8
+local GROUP, ROW, PREVIEW = ProblemsRows.GROUP, ProblemsRows.ROW, ProblemsRows.PREVIEW
+local SPARE = 240
+
+export type Problem = LanguageHost.Problem
+export type ScriptProblems = LanguageHost.ScriptProblems
+export type Entry = ProblemsState.Entry
+type Group = ProblemsRows.Group
+type Line = ProblemsRows.Line
+export type Props = {
+	read Size: UDim2?,
+	read docked: boolean?,
+	read sections: { string }?,
+	read section: string?,
+	read onSection: ((string) -> ())?,
+	read service: Problems.Service,
+	read currentScript: number?,
+	read stamp: number,
+}
+
+local SEVERITIES = {
+	{ id = "error", label = UI.mark("common.labels.errors"), icon = "error", detail = UI.mark("diagnostics.labels.compile_failures_definite_errors") },
+	{ id = "warning", label = UI.mark("common.labels.warnings"), icon = "warning", detail = UI.mark("diagnostics.labels.potential_errors") },
+	{ id = "info", label = UI.mark("common.labels.information"), icon = "info", detail = UI.mark("diagnostics.labels.information") },
+	{ id = "hint", label = UI.mark("common.labels.hints"), icon = "class/lightbulb", detail = UI.mark("diagnostics.labels.unused_variables_minor_diagnostics") },
+}
+UI.I18n.lazy(SEVERITIES, { "label", "detail" })
+
+local RANK: { [string]: number } = { error = 1, warning = 2, info = 3, hint = 4 }
+
+local function passes(problem: Problem, group: ScriptProblems, severities: { [string]: boolean }, needle: string): boolean
+	if severities[problem.severity] == false or (problem.severity == "hint" and severities.hint ~= true) then
+		return false
+	end
+	if needle == "" then
+		return true
+	end
+	local rule = string.lower(AstraRules.title(problem.code))
+	return string.find(string.lower(problem.text), needle, 1, true) ~= nil
+		or string.find(string.lower(problem.code), needle, 1, true) ~= nil
+		or string.find(rule, needle, 1, true) ~= nil
+		or string.find(string.lower(group.path), needle, 1, true) ~= nil
+end
+
+local function counted(problems: { Entry }): { [string]: number }
+	local counts = { error = 0, warning = 0, info = 0, hint = 0 }
+	for _, entry in problems do
+		counts[entry.problem.severity] = (counts[entry.problem.severity] or 0) + 1
+	end
+	return counts
+end
+
+function ProblemsPanel.entries(snapshot: ProblemsState.Snapshot, currentScript: number?): ({ Group }, number)
+	local problems = snapshot.problems
+	local severities = snapshot.severities
+	local needle = string.lower(snapshot.query)
+	local only = if snapshot.scope == "script" then currentScript else nil
+	if snapshot.scope == "script" and not only then
+		return {}, 0
+	end
+	local total = 0
+	local byScript: { Group } = {}
+	local byRule: { [string]: { Entry } } = {}
+	local order: { string } = {}
+	for _, group in problems.scripts do
+		if only and group.id ~= only then
+			continue
+		end
+		local kept: { Entry } = {}
+		local seen: { [string]: number } = {}
+		for _, problem in group.problems do
+			local key = ProblemsState.key(group, problem)
+			local repeats = (seen[key] or 0) + 1
+			seen[key] = repeats
+			if repeats > 1 then
+				key = `{key}#{repeats}`
+			end
+			if passes(problem, group, severities, needle) then
+				local entry = { key = key, problem = problem, group = group }
+				kept[#kept + 1] = entry
+				if not byRule[problem.code] then
+					byRule[problem.code] = {}
+					order[#order + 1] = problem.code
+				end
+				table.insert(byRule[problem.code], entry)
+			end
+		end
+		if #kept > 0 then
+			table.sort(kept, function(a, b)
+				if a.problem.line ~= b.problem.line then
+					return a.problem.line < b.problem.line
+				end
+				return a.problem.column < b.problem.column
+			end)
+			total += #kept
+			byScript[#byScript + 1] = { kind = "script", key = `s{group.id}`, script = group, entries = kept }
+		end
+	end
+	if snapshot.group ~= "rule" then
+		return byScript, total
+	end
+	local rules: { ProblemsRows.RuleGroup } = {}
+	for _, code in order do
+		rules[#rules + 1] = { kind = "rule", key = `r{code}`, code = code, entries = byRule[code] }
+	end
+	table.sort(rules, function(a, b)
+		local left, right = RANK[ProblemsRows.worst(counted(a.entries))] or 0, RANK[ProblemsRows.worst(counted(b.entries))] or 0
+		if left ~= right then
+			return left < right
+		end
+		if #a.entries ~= #b.entries then
+			return #a.entries > #b.entries
+		end
+		return a.code < b.code
+	end)
+	local out: { Group } = {}
+	for _, rule in rules do table.insert(out, rule) end
+	return out, total
+end
+
+local function layout(groups: { Group }, snapshot: ProblemsState.Snapshot, preview: boolean): { Line }
+	local lines: { Line } = {}
+	local top = t.space.xs
+	local folded = snapshot.folded
+	local selected = snapshot.selected
+	for _, group in groups do
+		local key, entries = group.key, group.entries
+		local isFolded = folded[key] == true
+		lines[#lines + 1] = {
+			kind = "group",
+			top = top,
+			height = GROUP,
+			key = key,
+			subject = group,
+			counts = counted(entries),
+			folded = isFolded,
+		}
+		top += GROUP
+		if not isFolded then
+			for _, entry in entries do
+				local chosen = entry.key == selected
+				local height = if chosen and preview and entry.problem.lineText and entry.problem.lineText ~= ""
+					then ROW + PREVIEW
+					else ROW
+				lines[#lines + 1] = {
+					kind = "problem",
+					top = top,
+					height = height,
+					key = entry.key,
+					entry = entry,
+					selected = chosen,
+				}
+				top += height
+			end
+		end
+	end
+	return lines
+end
+
+local function empty(props: Props, snapshot: ProblemsState.Snapshot, total: number): EmptyState.Props
+	local problems = snapshot.problems
+	local query = snapshot.query
+	local setScope = props.service.actions.scope
+	local all = problems.errors + problems.warnings + problems.infos
+
+	if snapshot.scope == "script" and props.currentScript == nil then
+		return {
+			icon = "code",
+			title = tr("common.labels.no_script_open"),
+			text = tr("diagnostics.messages.open_script_display_diagnostics_display_diagnostics_entire"),
+			actions = {
+				{ name = "ProblemsWholeScene", label = tr("diagnostics.actions.show_whole_place"), icon = "tree", run = function()
+					setScope("place")
+				end },
+			},
+		}
+	end
+	if all == 0 and (problems.hints or 0) == 0 and query == "" then
+		local checked = problems.checked or 0
+		return {
+			icon = "success",
+			tone = "success",
+			density = "inline",
+			align = "top",
+			justify = "start",
+			inline = if checked > 0
+				then tr("diagnostics.counts.no_problems_in_scripts", { count = checked })
+				else tr("diagnostics.messages.no_script_diagnostics_place"),
+		}
+	end
+	if query ~= "" then
+		return {
+			icon = "filter",
+			badge = "close",
+			title = tr("common.labels.nothing_matches"),
+			text = tr("diagnostics.messages.no_visible_diagnostics_match_query", { query = query }),
+		}
+	end
+	local hidden = total == 0 and all == 0 and (problems.hints or 0) > 0
+	return {
+		icon = if hidden then "class/lightbulb" else "filter",
+		badge = "close",
+		title = if snapshot.scope == "script" then tr("diagnostics.labels.no_results_script") else tr("diagnostics.labels.no_data_display"),
+		text = if hidden
+			then tr("diagnostics.labels.only_hidden_hints_remain")
+			else tr("diagnostics.messages.remaining_diagnostics_hidden_severity_filters"),
+	}
+end
+
+ProblemsPanel.ProblemsPanel = Astrux.component<<Props>>("ProblemsPanel", function(self)
+	local rootRef = Astrux.ref<<Frame>>()
+	local scrollRef = Astrux.ref<<ScrollingFrame>>()
+	local window = self.state(Vector2.new(0, 600))
+	local width = self.state(1000)
+	AsteruneUI.LayoutReads.watch(self.scope, function()
+		local root = rootRef.current
+		local measured = if root then math.floor(root.AbsoluteSize.X) else 0
+		local resized = measured > 0 and measured ~= width.get()
+		local view = scrollRef.current
+		local now: Vector2? = nil
+		if view then
+			local here = Vector2.new(view.CanvasPosition.Y, view.AbsoluteSize.Y)
+			local last = window.get()
+			if math.abs(here.X - last.X) >= ROW * 4 or math.abs(here.Y - last.Y) >= 1 then
+				now = here
+			end
+		end
+		if not resized and not now then
+			return nil
+		end
+		return function()
+			if resized then
+				width.set(measured)
+			end
+			if now then
+				window.set(now)
+			end
+		end
+	end)
+
+	return function(props)
+		local window = window.get()
+		local width = width.get()
+		local service = props.service
+		local snapshot = service.state.get()
+		local actions = service.actions
+		local problems, severities, query = snapshot.problems, snapshot.severities, snapshot.query
+		local groups, shown = ProblemsPanel.entries(snapshot, props.currentScript)
+		local lines = layout(groups, snapshot, true)
+		local canvas = t.space.xs
+		for _, line in lines do
+			canvas = math.max(canvas, line.top + line.height)
+		end
+		canvas += t.space.xs
+
+		local chooseProblem = actions.choose
+		local function choose(entry: Entry)
+			chooseProblem(entry.key)
+		end
+
+		local from = window.X - SPARE
+		local to = window.X + window.Y + SPARE
+		local drawn: { Astrux.Element } = {}
+		for _, line in lines do
+			if line.top + line.height < from or line.top > to then
+				continue
+			end
+			if line.kind == "group" then
+				drawn[#drawn + 1] = ProblemsRows.Group({ key = `group-{line.key}`, line = line, onFold = actions.fold })
+			else
+				drawn[#drawn + 1] = ProblemsRows.Row({
+					key = `row-{line.key}`,
+					line = line,
+					byRule = snapshot.group == "rule",
+					compact = width < 700,
+					onChoose = choose,
+				})
+			end
+		end
+
+		local anyOpen = false
+		for _, line in lines do
+			if line.kind == "group" and not line.folded then
+				anyOpen = true
+				break
+			end
+		end
+		local groupKeys: { string } = {}
+		for _, group in groups do
+			groupKeys[#groupKeys + 1] = group.key
+		end
+
+		local counts = {
+			error = problems.errors or 0,
+			warning = problems.warnings or 0,
+			info = problems.infos or 0,
+			hint = problems.hints or 0,
+		}
+		if snapshot.scope == "script" then
+			counts = { error = 0, warning = 0, info = 0, hint = 0 }
+			for _, group in problems.scripts do
+				if group.id == props.currentScript then
+					counts = {
+						error = group.errors or 0,
+						warning = group.warnings or 0,
+						info = group.infos or 0,
+						hint = group.hints or 0,
+					}
+				end
+			end
+		end
+		local items: { UI.BarItem } = {
+			{
+				id = "refresh",
+				name = "ProblemsRefresh",
+				icon = "reset",
+				group = "list",
+				priority = 30,
+				hint = { label = tr("common.labels.check_again"), detail = tr("diagnostics.labels.all_scripts_place") },
+				onActivated = actions.refresh,
+			},
+			{
+				id = "fold",
+				name = "ProblemsFoldAll",
+				icon = if anyOpen then "collapse" else "chevron-down",
+				group = "list",
+				priority = 20,
+				disabled = #lines == 0,
+				hint = { label = if anyOpen then tr("diagnostics.labels.fold_every_group") else tr("diagnostics.labels.unfold_every_group") },
+				onActivated = function()
+					local foldAll = actions.foldAll
+					foldAll({ fold = anyOpen, keys = groupKeys })
+				end,
+			},
+			{
+				id = "scope",
+				kind = "toggle",
+				name = "ProblemsScope",
+				group = "view",
+				priority = 45,
+				icon = "code",
+				label = tr("diagnostics.actions.open_script"),
+				active = snapshot.scope == "script",
+				hint = if snapshot.scope == "script"
+					then { label = tr("diagnostics.labels.only_open_script"), detail = tr("diagnostics.messages.press_show_whole_place") }
+					else { label = tr("diagnostics.labels.entire_place"), detail = tr("diagnostics.messages.press_show_only_open_script") },
+				onActivated = function()
+					local setScope = actions.scope
+					setScope(if snapshot.scope == "script" then "place" else "script")
+				end,
+			},
+			{
+				id = "group",
+				kind = "toggle",
+				name = "ProblemsGroupBy",
+				group = "view",
+				priority = 40,
+				icon = if snapshot.group == "rule" then "class/list-bullets" else "class/file-code",
+				label = if snapshot.group == "rule" then tr("diagnostics.labels.rule") else tr("diagnostics.labels.script"),
+				active = snapshot.group == "rule",
+				hint = if snapshot.group == "rule"
+					then { label = tr("diagnostics.labels.grouped_rule"), detail = tr("diagnostics.labels.press_group_script") }
+					else { label = tr("diagnostics.labels.grouped_script"), detail = tr("diagnostics.labels.press_group_rule") },
+				onActivated = function()
+					local setGroup = actions.group
+					setGroup(if snapshot.group == "rule" then "script" else "rule")
+				end,
+			},
+			{
+				id = "search",
+				kind = "search",
+				name = "ProblemsSearch",
+				search = {
+					boxName = "ProblemsBox",
+					icon = "filter",
+					placeholder = tr("diagnostics.messages.filter_message_rule_script"),
+					value = query,
+					delay = 0.1,
+					count = if query ~= "" then tr("diagnostics.messages.count_shown", { count = shown }) else nil,
+					onChange = actions.query,
+					onSubmit = actions.query,
+				},
+			},
+		}
+		for _, severity in SEVERITIES do
+			if severity.id == "info" and counts.info == 0 then
+				continue
+			end
+			local on = if severity.id == "hint" then severities.hint == true else severities[severity.id] ~= false
+			items[#items + 1] = {
+				id = severity.id,
+				kind = "filter",
+				name = `ProblemsShow_{severity.id}`,
+				zone = "end",
+				group = "severities",
+				icon = severity.icon,
+				label = severity.label,
+				tint = ProblemsRows.tint(severity.id),
+				count = counts[severity.id],
+				active = on,
+				hint = { label = severity.label, detail = if on then severity.detail else tr("diagnostics.labels.hidden_press_show") },
+				onActivated = function()
+					local toggle = actions.severity
+					toggle(severity.id)
+				end,
+			}
+		end
+		if problems.checked then
+			items[#items + 1] = {
+				id = "status",
+				kind = "readout",
+				name = "ProblemsStatus",
+				zone = "end",
+				group = "status",
+				label = tr("diagnostics.counts.scripts_checked", { count = problems.checked }),
+			}
+		end
+
+		local listWidth = 0
+		local body: { Astrux.Element } = {
+			UI.Frame({
+				key = "content",
+				Name = "ProblemsContent",
+				Size = UDim2.new(1, listWidth, 1, 0),
+				ClipsDescendants = true,
+				children = {
+					if #lines == 0
+						then UI.emptyState(empty(props, snapshot, shown), { key = "empty", Name = "ProblemsEmpty" })
+						else UI.ScrollArea({
+							key = "list",
+							Name = "ProblemsList",
+							Size = UDim2.fromScale(1, 1),
+							CanvasSize = UDim2.new(1, 0, 0, canvas),
+							[Astrux.Ref] = scrollRef,
+							children = {
+								UI.Frame({
+									key = "canvas",
+									Name = "ProblemsRows",
+									Size = UDim2.new(1, 0, 0, canvas),
+									children = { drawn },
+								}),
+							},
+						}),
+				},
+			}),
+		}
+
+		return UI.Frame({
+			Name = "ProblemsPanel",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = props.Size or UDim2.new(1, 0, 0, m.consolePanel),
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = props.sections or { "Problems" },
+					value = props.section,
+					onChange = props.onSection,
+				}),
+				UI.PanelBar({
+					key = "bar",
+					Name = "ProblemsBar",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					items = items,
+				}),
+				UI.Frame({
+					key = "body",
+					Name = "ProblemsBody",
+					Position = UDim2.fromOffset(WELL_INSET, m.tabStrip + m.bar),
+					Size = UDim2.new(1, -WELL_INSET * 2, 1, -m.tabStrip - m.bar - WELL_INSET),
+					children = { body },
+				}),
+			},
+		})
+	end
+end)
+return table.freeze(ProblemsPanel)

@@ -1,0 +1,244 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local FeatureCommands = require("./FoliageCommands")
+local FoliageHost = require("@studio-internal/host/generated/FoliageHost")
+local FoliagePanel = require("./FoliagePanel")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Island = require("@studio-internal/ui/Island")
+local MenuList = require("@studio-internal/ui/MenuList")
+local PlacementEditing = require("./FoliagePlacementEditing")
+local Runtime = require("@asterune/runtime")
+local State = require("./FoliageState")
+local TypeEditing = require("./FoliageTypeEditing")
+local Types = require("./FoliageTypes")
+
+local Layer = Runtime.Layer
+
+local Foliage = {}
+
+export type Shell = Types.Shell
+export type Requires = { read shell: Shell, read host: FoliageHost.Client, read commands: Commands.Registry }
+export type Service = Types.Service
+export type PanelProps = FoliagePanel.IslandProps
+
+Foliage.Panel = FoliagePanel.Island
+
+local REFRESH_EVERY = 0.5
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host = deps.shell, deps.host
+	local island: Types.IslandController = Island.redraw()
+	local state = State.create(scope)
+	local model = state.draft
+	local panelHost: GuiObject? = nil
+	local revision = -1
+	local refreshClock = 0
+	local clock = 0
+	local refreshPlacement: () -> () = function() end
+
+	local function redraw()
+		state.publish()
+		island.draw()
+	end
+
+	local function current(): FoliageHost.Entry?
+		local info = model.info
+		if not info then
+			return nil
+		end
+		local wanted = model.id or info.target
+		for _, entry in info.foliages or {} do
+			if entry.id == wanted then
+				return entry
+			end
+		end
+		return (info.foliages or {})[1]
+	end
+
+	local function chosen(): number
+		return shell.brushKind()
+	end
+
+	local function typeAt(index: number): FoliageHost.TypeRow?
+		local entry = current()
+		for _, kind in if entry then entry.types or {} else {} do
+			if kind.index == index then
+				return kind
+			end
+		end
+		return nil
+	end
+
+	local function refresh()
+		local reply = host.state()
+		if reply.ok then
+			model.info = reply.value
+		end
+		local entry = current()
+		if entry and model.id and entry.id ~= model.id then
+			model.id = nil
+		end
+		if entry then
+			local count = #(entry.types or {})
+			if count > 0 and chosen() >= count then
+				shell.setBrushKind(count - 1)
+			end
+		end
+		refreshPlacement()
+		revision = shell.documentRevision()
+		state.publish()
+	end
+
+	local function changed()
+		refresh()
+		shell.onTypesChanged()
+		redraw()
+	end
+
+	local context: Types.Context = table.freeze({
+		shell = shell,
+		host = host,
+		commands = deps.commands,
+		model = model,
+		setFailure = state.setFailure,
+		selectInstance = state.selectInstance,
+		redraw = redraw,
+		refresh = refresh,
+		changed = changed,
+		current = current,
+		chosen = chosen,
+		typeAt = typeAt,
+		now = function(): number return clock end,
+		showing = shell.panelShowing,
+		show = shell.showPanel,
+	})
+	local editing = TypeEditing.create(context)
+	local placing = PlacementEditing.create(context, editing)
+	refreshPlacement = placing.refreshPlacement
+
+	local function selectFoliage(id: FoliageHost.InstanceId)
+		model.id = id
+		editing.cancelDraft()
+		shell.select({ InstanceId.encode(id) })
+		refresh()
+		redraw()
+	end
+
+	local function openFoliages(anchor: Instance?)
+		local info = model.info
+		if not info then
+			return
+		end
+		local shown = current()
+		local entries: { MenuList.Entry } = {}
+		for _, entry in info.foliages or {} do
+			entries[#entries + 1] = {
+				id = `foliage-{entry.id}`,
+				label = entry.name,
+				icon = "class/tree-evergreen",
+				checked = shown ~= nil and entry.id == shown.id,
+				run = function() selectFoliage(entry.id) end,
+			}
+		end
+		shell.showMenu(entries, anchor)
+	end
+
+	local function tick(delta: number)
+		clock += delta or 0
+		placing.tick()
+		editing.tick()
+		if not shell.panelShowing() then
+			return
+		end
+		refreshClock += delta or 0
+		local stale = revision ~= shell.documentRevision()
+		if model.info == nil or (stale and refreshClock >= 0.05) or refreshClock >= REFRESH_EVERY then
+			refreshClock = 0
+			if not editing.drafting() then
+				local before = model.info
+				refresh()
+				if stale or not Runtime.Equal.deep(before, model.info) then
+					redraw()
+				end
+			end
+		end
+		local widget = panelHost
+		if widget then
+			local size = widget.AbsoluteSize
+			local width, height = math.floor(size.X), math.floor(size.Y)
+			if width > 0 and (width ~= model.width or height ~= model.height) then
+				state.setSize(width, height)
+				redraw()
+			end
+		end
+	end
+
+	FeatureCommands.register(scope, deps.commands, {
+		current = current,
+		typeAt = typeAt,
+		create = editing.create,
+		addType = editing.addType,
+		duplicateType = editing.duplicateType,
+		removeType = editing.removeType,
+	})
+	local function run(id: string, target: unknown)
+		deps.commands.run(id, "menu", target)
+	end
+
+	return table.freeze({
+		island = island,
+		state = state.reader,
+		model = state.reader.get,
+		showing = shell.panelShowing,
+		show = shell.showPanel,
+		settings = editing.settings,
+		selectFoliage = selectFoliage,
+		openFoliages = openFoliages,
+		chooseType = editing.chooseType,
+		paint = editing.paint,
+		create = function() deps.commands.run("foliage.create", "view", nil) end,
+		addType = function(preset: string) run("foliage.addType", preset) end,
+		openAdd = editing.openAdd,
+		duplicateType = function(index: number)
+			local entry = current()
+			if entry then run("foliage.duplicateType", { id = entry.id, index = index }) end
+		end,
+		removeType = function(index: number)
+			local entry = current()
+			if entry then run("foliage.removeType", { id = entry.id, index = index }) end
+		end,
+		openTypeMenu = editing.openTypeMenu,
+		patch = editing.patch,
+		patchPart = editing.patchPart,
+		commit = editing.commit,
+		addPart = editing.addPart,
+		removePart = editing.removePart,
+		togglePart = editing.togglePart,
+		toggleGroup = editing.toggleGroup,
+		pickColour = editing.pickColour,
+		openTemplates = editing.openTemplates,
+		onPicked = placing.onPicked,
+		picked = function(): Types.Pick? return state.reader.get().picked end,
+		clearPick = placing.clearPick,
+		editPlacement = placing.editPlacement,
+		commitPlacement = placing.commitPlacement,
+		deletePicked = placing.deletePicked,
+		openPlacementTypes = placing.openPlacementTypes,
+		framePicked = placing.framePicked,
+		attach = function(instance: Instance?)
+			panelHost = if instance and instance:IsA("GuiObject") then instance else nil
+		end,
+		tick = tick,
+		current = current,
+		chosen = chosen,
+		typeAt = typeAt,
+		refresh = refresh,
+	})
+end
+
+Foliage.layer = Layer.make("foliage", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Foliage)

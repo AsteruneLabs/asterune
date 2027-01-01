@@ -1,0 +1,170 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local LiveHost = require("@studio-internal/host/generated/LiveHost")
+local LiveTypes = require("./LiveTypes")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local tr = I18n.tr
+
+local LivePlayback = {}
+
+type Stage = LiveTypes.Stage
+
+export type Playback = {
+	read paused: () -> boolean,
+	read inspected: () -> boolean,
+	read pause: () -> (),
+	read stop: () -> (),
+	read resume: () -> (),
+	read togglePause: () -> (),
+	read step: (frames: number?) -> (),
+	read setSpeed: (speed: number) -> (),
+	read openSpeedMenu: (anchor: Instance?) -> (),
+	read openViewMenu: (anchor: Instance?) -> (),
+	read showView: (label: string) -> (),
+	read setCaptured: (captured: boolean) -> (),
+	read refresh: () -> (),
+	read unloadScene: (handle: number) -> (),
+	read reloadScene: (handle: number) -> (),
+	read solo: (rig: number?) -> (),
+	read scrubCamera: (time: number?) -> (),
+	read viewProps: () -> Stage?,
+	read shownView: () -> LiveTypes.View?,
+	read fps: () -> number,
+	read status: () -> (LiveTypes.Status, string),
+}
+
+export type Ports = {
+	read forgetPanel: () -> (),
+	read setPlayView: (Stage?) -> (),
+	read stage: (label: string, content: string) -> Stage,
+}
+
+local SPEEDS = { 0.25, 0.5, 1, 2, 4 }
+
+function LivePlayback.create(context: LiveTypes.Context, ports: Ports): Playback
+	local model, shell = context.model, context.shell
+
+	local function problemOf<T>(answer: Runtime.Result<T, LiveHost.Failure>): string?
+		return if answer.ok then nil else Transport.message(answer.error)
+	end
+
+	local function command(asked: LiveHost.Command)
+		if not model.inspected then
+			return
+		end
+		context.say(problemOf(context.host.command(asked, context.process())))
+		context.poke()
+	end
+
+	local function paused(): boolean
+		return model.clock ~= nil and model.clock.paused == true
+	end
+
+	local function shownView(): LiveTypes.View?
+		local shown = model.shown or (model.views[1] and model.views[1].label)
+		for _, view in model.views do
+			if view.label == shown then
+				return view
+			end
+		end
+		return nil
+	end
+
+	local function viewProps(): Stage?
+		if not model.running then
+			return nil
+		end
+		for _, view in model.views do
+			if view.label == (model.shown or model.views[1].label) then
+				return ports.stage(view.label, view.content)
+			end
+		end
+		return nil
+	end
+
+	local function showView(label: string)
+		if label == model.shown then
+			return
+		end
+		context.say(problemOf(context.host.showView(label)))
+		model.shown = label
+		ports.forgetPanel()
+		context.poke()
+		ports.setPlayView(viewProps())
+		context.redraw()
+	end
+
+	return table.freeze({
+		paused = paused,
+		inspected = function(): boolean return model.running and model.inspected end,
+		pause = function() command({ op = "pause" }) end,
+		stop = function() shell.playtest.stop() end,
+		resume = function() command({ op = "resume" }) end,
+		togglePause = function()
+			command({ op = if paused() then "resume" else "pause" })
+		end,
+		step = function(frames: number?) command({ op = "step", frames = frames or 1 }) end,
+		setSpeed = function(speed: number) command({ op = "speed", value = speed }) end,
+		openSpeedMenu = function(anchor: Instance?)
+			local current = if model.clock then model.clock.speed else 1
+			local entries: { MenuEntry.Entry } = {}
+			for _, speed in SPEEDS do
+				entries[#entries + 1] = {
+					id = `speed-{speed}`,
+					label = string.format("%g×", speed),
+					checked = math.abs(speed - current) < 1e-3,
+					run = function() command({ op = "speed", value = speed }) end,
+				}
+			end
+			shell.menus.show(entries, anchor)
+		end,
+		openViewMenu = function(anchor: Instance?)
+			local shown = model.shown or (model.views[1] and model.views[1].label)
+			local entries: { MenuEntry.Entry } = {}
+			for _, view in model.views do
+				entries[#entries + 1] = {
+					id = `view-{view.label}`,
+					label = view.label,
+					icon = "class/monitor",
+					checked = view.label == shown,
+					run = function() showView(view.label) end,
+				}
+			end
+			shell.menus.show(entries, anchor)
+		end,
+		showView = showView,
+		setCaptured = function(captured: boolean)
+			if model.captured ~= captured then
+				model.captured = captured
+				context.redraw()
+			end
+		end,
+		refresh = function() command({ op = "snapshot" }) end,
+		unloadScene = function(handle: number) command({ op = "unloadScene", handle = handle }) end,
+		reloadScene = function(handle: number) command({ op = "reloadScene", handle = handle }) end,
+		solo = function(rig: number?) command({ op = "solo", id = rig }) end,
+		scrubCamera = function(time: number?) command({ op = "scrubCamera", time = time }) end,
+		viewProps = viewProps,
+		shownView = shownView,
+		fps = function(): number
+			local view = shownView()
+			return if view then view.fps else 0
+		end,
+		status = function(): (LiveTypes.Status, string)
+			if model.clock and model.clock.paused then
+				return "paused", tr("playtest.live.status_paused")
+			end
+			local view = shownView()
+			if model.clock or (view ~= nil and view.ready == true) then
+				return "playing", tr("playtest.live.status_playing")
+			end
+			return "starting", tr("playtest.live.status_starting")
+		end,
+	})
+end
+
+return table.freeze(LivePlayback)

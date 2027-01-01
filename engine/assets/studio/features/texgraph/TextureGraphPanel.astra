@@ -1,0 +1,288 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local AsteruneUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local NodeCanvas = require("@studio-internal/ui/graph/NodeCanvas")
+local TextureGraphHost = require("@studio-internal/host/generated/TextureGraphHost")
+local TextureGraph = require("./TextureGraph")
+local Model = require("./TextureGraphModel")
+
+local h = Astrux.h
+local tr = UI.tr
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local SetupIsland = require("@studio-internal/ui/Island")
+local t = UI.tokens
+local m = UI.metrics
+
+local TextureGraphPanel = {}
+
+export type Props = {
+	read key: string?,
+	read graph: TextureGraph.Service,
+	read state: TextureGraph.State,
+}
+
+type Report = AsteruneUI.Report
+type View = TextureGraphHost.GraphView
+
+
+local function toolbar(props: Props): Astrux.Element
+	local graph, view = props.graph, props.state.view
+	local none = view == nil
+	local items: { UI.BarItem } = {
+		{
+			id = "Graph",
+			name = "TexGraph_Graph",
+			group = "graph",
+			pinned = true,
+			keepLabel = true,
+			icon = "class/graph",
+			label = if view then view.name else tr("texgraph.labels.choose_graph"),
+			chevron = true,
+			hint = tr("texgraph.labels.choose_graph"),
+			onActivated = graph.openGraphMenu,
+		},
+		{
+			id = "Add",
+			name = "TexGraph_Add",
+			group = "edit",
+			priority = 60,
+			icon = "plus",
+			label = tr("texgraph.actions.add_node"),
+			chevron = true,
+			disabled = none,
+			hint = tr("texgraph.actions.add_node"),
+			onActivated = function(anchor: Instance?)
+				if view then
+					local chosen = graph.selectedIds()
+					graph.openAddMenu(Model.freeSpot(view), if #chosen == 1 then chosen[1] else nil, nil, anchor)
+				end
+			end,
+		},
+		{
+			id = "Frame",
+			name = "TexGraph_Frame",
+			group = "edit",
+			priority = 30,
+			icon = "fullscreen",
+			disabled = none,
+			hint = { label = tr("texgraph.actions.frame_graph"), shortcut = "F" },
+			onActivated = function()
+				graph.frame()
+			end,
+		},
+		{
+			id = "Preview",
+			kind = "toggle",
+			name = "TexGraph_Preview",
+			group = "result",
+			icon = "eye",
+			label = tr("texgraph.labels.preview"),
+			active = view ~= nil and view.previewing,
+			disabled = none,
+			hint = tr("texgraph.actions.preview_on_selection"),
+			onActivated = function()
+				graph.preview(not (view and view.previewing), nil)
+			end,
+		},
+	}
+	if view and view.previewing then
+		items[#items + 1] = {
+			id = "Keep",
+			name = "TexGraph_Keep",
+			group = "result",
+			icon = "check",
+			label = tr("texgraph.labels.keep"),
+			hint = tr("texgraph.actions.keep_preview"),
+			onActivated = function()
+				graph.preview(false, true)
+			end,
+		}
+	end
+	items[#items + 1] = {
+		id = "Apply",
+		name = "TexGraph_Apply",
+		group = "result",
+		icon = "material",
+		label = tr("texgraph.labels.apply"),
+		disabled = none,
+		hint = tr("texgraph.actions.apply_to_selection"),
+		onActivated = function()
+			graph.apply()
+		end,
+	}
+	items[#items + 1] = {
+		id = "Export",
+		name = "TexGraph_Export",
+		zone = "end",
+		icon = "export",
+		label = tr("texgraph.actions.export"),
+		chevron = true,
+		disabled = none,
+		hint = tr("texgraph.actions.export"),
+		onActivated = graph.openExportMenu,
+	}
+	return UI.PanelBar({ key = "bar", Name = "TexGraphBar", Position = UDim2.fromOffset(0, m.tabStrip), items = items })
+end
+
+local function picture(content: string?, width: number, height: number): Astrux.Element
+	return h("ImageLabel", {
+		Name = "NodePicture",
+		Image = content or "",
+		BackgroundColor = t.color.well,
+		BackgroundTransparency = 0,
+		Size = UDim2.fromOffset(width, height),
+		ResampleMode = Enum.ResamplerMode.Default,
+		CatchesPointer = false,
+	})
+end
+
+local function canvasNodes(props: Props, view: View): { NodeCanvas.Node }
+	local graph = props.graph
+	local thumb = Model.thumbHeight(view)
+	local nodes: { NodeCanvas.Node } = {}
+	for _, node in view.nodes do
+		local kind = graph.kind(node.kind)
+		local inputs: { NodeCanvas.Port } = {}
+		for _, input in (if kind then kind.inputs else {}) do
+			table.insert(inputs, { name = input })
+		end
+		local thumbnail = node.thumbnail
+		table.insert(nodes, {
+			id = tostring(node.id),
+			title = if node.output then node.output else node.kind,
+			subtitle = if node.output then tr("texgraph.labels.output") elseif kind then kind.category else nil,
+			at = node.at,
+			color = Model.color(if kind then kind.category else ""),
+			inputs = inputs,
+			output = node.kind ~= "Output",
+			bodyHeight = thumb,
+			body = function(zoom: number, width: number): Astrux.Element
+				return picture(thumbnail, width, thumb * zoom)
+			end,
+			issue = node.issue,
+		})
+	end
+	return nodes
+end
+
+local function empty(): Astrux.Element
+	return UI.emptyState({
+		icon = "class/graph",
+		title = tr("texgraph.labels.no_graph_open"),
+		text = tr("texgraph.messages.open_or_create"),
+		density = "compact",
+		align = "top",
+	}, {
+		key = "empty",
+		Name = "TexGraphEmpty",
+		Position = UDim2.fromOffset(t.space.md, m.tabStrip + m.bar + t.space.md),
+		Size = UDim2.new(1, -2 * t.space.md, 1, -(m.tabStrip + m.bar + 2 * t.space.md)),
+	})
+end
+
+TextureGraphPanel.TextureGraphPanel = Astrux.component<<Props>>("TextureGraphPanel.TextureGraphPanel", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local sink: { current: Report? } = { current = nil }
+	local report = AsteruneUI.tooltipRelay(sink)
+	return function(props: Props)
+		local graph, state = props.graph, props.state
+		local view = state.view
+		local children: { Astrux.Element } = { toolbar(props) }
+		if view then
+			table.insert(children, UI.Well({
+				key = "canvas",
+				Name = "TexGraphCanvas",
+				Position = UDim2.fromOffset(t.space.sm, m.tabStrip + m.bar + 2 * t.space.xs),
+				Size = UDim2.new(1, -2 * t.space.sm, 1, -(m.tabStrip + m.bar + 3 * t.space.xs)),
+				CornerRadius = t.radius.tight,
+				ClipsDescendants = true,
+				children = {
+					NodeCanvas.Canvas({
+						key = "nodes",
+						nodes = canvasNodes(props, view),
+						wires = Model.wires(view),
+						selected = state.selected,
+						fitKey = state.fitKey,
+						held = graph.held,
+						report = report,
+						onSelect = graph.select,
+						onMove = function(moves: { NodeCanvas.Move })
+							local placed = {}
+							for _, each in moves do
+								table.insert(placed, { id = tonumber(each.id) or 0, at = each.at })
+							end
+							graph.move(placed)
+						end,
+						onConnect = function(from: string, to: string, input: string)
+							graph.connect(tonumber(from) or 0, tonumber(to) or 0, input)
+						end,
+						onDisconnect = function(to: string, input: string)
+							graph.disconnect(tonumber(to) or 0, input)
+						end,
+						onMenu = graph.openMenu,
+						onOpen = function(id: string) graph.show(tonumber(id) or 0) end,
+						onDropWire = function(from: string, at: { number }, screen: Vector2)
+							graph.openAddMenu(at, tonumber(from), screen, nil)
+						end,
+						onAddAt = function(at: { number }, screen: Vector2)
+							graph.openAddMenu(at, nil, screen, nil)
+						end,
+						onSplice = function(move: NodeCanvas.Move, wire: NodeCanvas.Wire)
+							graph.splice(tonumber(move.id) or 0, move.at, tonumber(wire.from) or 0, tonumber(wire.to) or 0, wire.input)
+						end,
+						acceptsDrop = graph.takesImage,
+						onDropItem = function(payload: DragDrop.Payload, at: { number })
+							if payload.contentId then
+								graph.addImage(payload.contentId, at)
+							end
+						end,
+						dropHint = function(): string?
+							return tr("texgraph.messages.drop_as_image_node")
+						end,
+					}),
+				},
+			}))
+		else
+			table.insert(children, empty())
+		end
+		table.insert(children, AsteruneUI.RelayedTooltip({ key = "hint", Name = "TexGraphHint", ZIndex = 80, host = hostRef, sink = sink }))
+		return UI.Frame({
+			key = props.key,
+			Name = "TextureGraphPanel",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			[Astrux.Ref] = hostRef,
+			children = children,
+		})
+	end
+end)
+
+export type IslandProps = {
+	read key: string?,
+	read graph: TextureGraph.Service,
+}
+
+local function fromService(source: IslandProps): Astrux.Element
+	return TextureGraphPanel.TextureGraphPanel({ graph = source.graph, state = source.graph.state() })
+end
+
+local PanelIsland = SetupIsland.define<<IslandProps, nil>>("TextureGraphPanel.Body")
+
+TextureGraphPanel.Island = Astrux.view<<IslandProps>>("TextureGraphPanel.Island", function(props: IslandProps)
+	return PanelIsland({
+		key = props.key,
+		Name = "TextureGraphIsland",
+		rootName = "TextureGraphRoot",
+		Size = UDim2.fromScale(1, 1),
+		attach = function(scope, draw)
+			props.graph.redraws(scope, draw)
+		end,
+		source = props,
+		render = fromService,
+	})
+end)
+
+return table.freeze(TextureGraphPanel)

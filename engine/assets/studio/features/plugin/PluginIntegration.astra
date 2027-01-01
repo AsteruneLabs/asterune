@@ -1,0 +1,258 @@
+--!strict
+
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local PluginError = require("./PluginError")
+local PluginCommands = require("./PluginCommands")
+local PluginExecution = require("./PluginExecution")
+local Commands = require("@studio-internal/shell/Commands")
+local PluginWhen = require("@studio-internal/plugins/PluginWhen")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local Api = require("@studio-internal/plugins/PluginApi")
+local GenerationContext = require("@studio-internal/plugins/PluginGenerationContext")
+local Registrations = require("@studio-internal/plugins/PluginRegistrationTypes")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local Runtime = require("@asterune/runtime")
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+
+local PluginIntegration = {}
+
+type Generation = PluginExecution.Generation
+
+export type ImporterMatch = { read runtime: Generation, read importer: Registrations.Importer }
+export type ExporterMatch = { read runtime: Generation, read exporter: Registrations.Exporter }
+export type Property = { read name: string, read kind: string?, read label: string? }
+export type PropertyEditorMatch = {
+	read runtime: Generation,
+	read drive: Api.Drive,
+	read kit: Kit.Internal,
+	read editor: Registrations.Editor,
+}
+
+export type Requires = {
+	read running: () -> { [string]: Generation? },
+	read host: PluginsHost.Client,
+	read isA: (string, string) -> boolean,
+	read ordered: () -> { Generation },
+	read available: (PluginCommands.Owner, PluginWhen.Rule?) -> Commands.Availability,
+	read contextFor: (PluginCommands.Owner, PluginCommands.ContextSource) -> unknown,
+	read notify: (Generation, string, GenerationContext.Notification, GenerationContext.NotificationAction?) -> (),
+	read report: (PluginsHost.Failure) -> (),
+	read say: (OutputHost.Message) -> (),
+}
+
+export type ImportRequires = {
+	read open: (string) -> Runtime.Result<PluginsHost.FilePayload, PluginsHost.Failure>,
+	read live: () -> boolean,
+	read position: () -> Vector3,
+}
+
+function PluginIntegration.importFile(
+	deps: ImportRequires, owner: Sandbox.Runtime, importer: Registrations.Importer, path: string
+): PluginError.Outcome<Runtime.Unit>
+	local Result = Runtime.Result
+	if not deps.live() then
+		return Result.err(PluginError.unavailable())
+	end
+	local contents = try deps.open(path) |> Result.mapError(PluginError.host)
+	local context = table.freeze({ position = deps.position() })
+	local file = Api.file(contents)
+	local run = importer.import
+	local ok, problem = Sandbox.call(owner, function()
+		run(file, context)
+	end)
+	if not ok then
+		return Result.err({ kind = "execution", text = tostring(problem) })
+	end
+	return Result.ok(Result.unit)
+end
+
+function PluginIntegration.create(deps: Requires)
+	local tr = I18n.tr
+	local host, running, ordered = deps.host, deps.running, deps.ordered
+	local contextFor, reportHostFailure = deps.contextFor, deps.report
+	local function importers(): { ImporterMatch }
+		local list: { ImporterMatch } = {}
+		for _, runtime in ordered() do
+			for _, importer in runtime.registry.importers do
+				if not importer then continue end
+				list[#list + 1] = { runtime = runtime, importer = importer }
+			end
+		end
+		return list
+	end
+
+	local function importerFor(extension: string): ImporterMatch?
+		local wanted = string.lower(extension)
+		for _, found in importers() do
+			for _, claimed in found.importer.extensions do
+				if string.lower((string.gsub(claimed, "^%.", ""))) == wanted then
+					return found
+				end
+			end
+		end
+		return nil
+	end
+
+	local function importPath(runtime: Generation, importer: Registrations.Importer, path: string): PluginError.Outcome<Runtime.Unit>
+		return PluginIntegration.importFile({
+			open = host.importFile,
+			live = function(): boolean
+				return running()[runtime.id] == runtime and runtime.registry.importers[importer.id] == importer
+			end,
+			position = function(): Vector3
+				local placement = DocumentView.placement()
+				local point = if placement then placement.point else nil
+				return if point then Vector3.new(point[1], point[2], point[3]) else Vector3.zero
+			end,
+		}, runtime, importer, path)
+	end
+
+	local function exporters(): { ExporterMatch }
+		local list: { ExporterMatch } = {}
+		for _, runtime in ordered() do
+			for _, exporter in runtime.registry.exporters do
+				if not exporter then continue end
+				list[#list + 1] = { runtime = runtime, exporter = exporter }
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.exporter.label < b.exporter.label
+		end)
+		return list
+	end
+
+	local function saveExport(runtime: Generation, exporter: Registrations.Exporter, contents: string, name: string)
+		local answer = host.pickFile(
+			tr("plugins.actions.export_what", { what = exporter.label }),
+			exporter.extensions, nil, name, Api.contents(contents)
+		)
+		if not answer.ok then
+			reportHostFailure(answer.error)
+			return
+		end
+		local token = answer.value.token
+		task.spawn(function()
+			while true do
+				local result = host.pickPoll(token)
+				if not result.ok then
+					reportHostFailure(result.error)
+					return
+				end
+				local picked = result.value
+				if picked.kind == "saved" then
+					local said = tr("plugins.messages.exported_what_file", { what = exporter.label, file = picked.saved })
+					deps.say({ text = said, severity = "info", source = runtime.name })
+					deps.notify(runtime, said, "success", nil)
+					return
+				elseif picked.kind ~= "pending" then
+					return
+				end
+				task.wait(0.05)
+			end
+		end)
+	end
+
+	local function runExporter(runtime: Generation, exporter: Registrations.Exporter, source: PluginCommands.ContextSource)
+		if running()[runtime.id] ~= runtime or runtime.registry.exporters[exporter.id] ~= exporter then
+			return
+		end
+		local availability = deps.available(runtime, exporter.when)
+		if availability.kind == "blocked" then
+			deps.say({ text = `{exporter.label}: {availability.reason}`, severity = "info", source = runtime.name })
+			return
+		end
+		local context = contextFor(runtime, source)
+		Sandbox.call(runtime, function()
+			local contents, name = exporter.export(context)
+			if contents == nil then
+				return
+			end
+			if type(contents) ~= "string" then
+				error(`{exporter.label}: export must return file contents as a string, optionally followed by a filename`, 0)
+			end
+			local fileName = if type(name) == "string" and name ~= ""
+				then name
+				else `{exporter.name or "export"}.{exporter.extensions[1]}`
+			runtime.defer(function()
+				saveExport(runtime, exporter, contents, fileName)
+			end)
+		end)
+	end
+
+	local function exportEntries(source: PluginCommands.ContextSource): { MenuEntry.Entry }
+		local entries: { MenuEntry.Entry } = {}
+		for _, found in exporters() do
+			local runtime, exporter = found.runtime, found.exporter
+			local kinds = {}
+			for _, extension in exporter.extensions do
+				kinds[#kinds + 1] = `.{extension}`
+			end
+			entries[#entries + 1] = {
+				id = `plugin-export-{runtime.id}-{exporter.id}`,
+				label = `{exporter.label}…`,
+				hint = `{table.concat(kinds, ", ")} · {runtime.name}`,
+				icon = Kit.icon(exporter.icon or "export"),
+				disabled = deps.available(runtime, exporter.when).kind == "blocked",
+				run = function()
+					runExporter(runtime, exporter, source)
+				end,
+			}
+		end
+		return entries
+	end
+
+	local function propertyEditor(entry: Property, className: string, attribute: boolean): PropertyEditorMatch?
+		for _, runtime in ordered() do
+			for _, editor in runtime.registry.editors do
+				if not editor then continue end
+				local match = editor.match
+				local hit = false
+				if type(match) == "function" then
+					hit = match({
+						className = className,
+						name = entry.name,
+						kind = entry.kind or "text",
+						attribute = attribute,
+					}) == true
+				else
+					hit = true
+					if match.attribute ~= nil then
+						hit = attribute and match.attribute == entry.name
+					elseif attribute then
+						hit = false
+					end
+					if hit and match.property ~= nil then
+						hit = match.property == entry.name or match.property == entry.label
+					end
+					if hit and match.kind ~= nil then
+						hit = match.kind == entry.kind
+					end
+					if hit and match.className ~= nil then
+						hit = className == match.className
+							or (className ~= "" and deps.isA(className, match.className))
+					end
+				end
+				local drive, kit = runtime.drive, runtime.kit
+				if hit and drive and kit then
+					return { editor = editor, runtime = runtime, drive = drive, kit = kit }
+				end
+			end
+		end
+		return nil
+	end
+
+
+	return table.freeze({
+		importers = importers,
+		importerFor = importerFor,
+		importPath = importPath,
+		exporters = exporters,
+		exportEntries = exportEntries,
+		propertyEditor = propertyEditor,
+	})
+end
+
+return table.freeze(PluginIntegration)

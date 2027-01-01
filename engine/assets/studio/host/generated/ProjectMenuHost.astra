@@ -1,0 +1,195 @@
+--!strict
+
+-- Generated from crates/studio/src/host/home.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Lists recent projects, switches projects and opens the project folder.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- Destination after this window closes.
+export type LeaveTo = "home" | "new" | "open"
+
+-- The projects opened lately, and now (for "2 hours ago").
+export type Recent = {
+	read recent: { RecentEntry },
+	read now: number,
+}
+
+-- A project opened lately.
+export type RecentEntry = {
+	read path: string,
+	read name: string,
+	-- Last open time in Unix seconds.
+	read opened: number,
+	read pinned: boolean,
+	-- Still there, and still a project.
+	read available: boolean,
+}
+
+export type Client = {
+	-- The projects opened lately, this one aside.
+	read recent: () -> Runtime.Result<Recent, Failure>,
+	-- Sets the destination after closing. Omit it to close without reopening.
+	read leave: (to: LeaveTo?, path: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Opens a project folder picker and reports the selection through `projectChosen`.
+	read chooseProject: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Shows this project's folder in the file manager.
+	read reveal: () -> Runtime.Result<Runtime.Unit, Failure>,
+}
+
+local ProjectMenuHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeLeaveTo: (value: unknown) -> Decoded<LeaveTo>
+local decodeRecent: (value: unknown) -> Decoded<Recent>
+local decodeRecentEntry: (value: unknown) -> Decoded<RecentEntry>
+
+local LeaveToValues: { [string]: LeaveTo } = table.freeze({ ["home"] = "home", ["new"] = "new", ["open"] = "open" })
+decodeLeaveTo = function(value: unknown): Decoded<LeaveTo>
+	local found = if type(value) == "string" then LeaveToValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeRecent = function(value: unknown): Decoded<Recent>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_recent = try within(list(value.recent, decodeRecentEntry), ".recent")
+	local f_now = value.now
+	if type(f_now) ~= "number" then
+		return invalid(".now", "expected a number")
+	end
+	return Result.ok(table.freeze({ recent = f_recent, now = f_now }))
+end
+
+decodeRecentEntry = function(value: unknown): Decoded<RecentEntry>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_opened = value.opened
+	if type(f_opened) ~= "number" then
+		return invalid(".opened", "expected a number")
+	end
+	local f_pinned = value.pinned
+	if type(f_pinned) ~= "boolean" then
+		return invalid(".pinned", "expected a boolean")
+	end
+	local f_available = value.available
+	if type(f_available) ~= "boolean" then
+		return invalid(".available", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ path = f_path, name = f_name, opened = f_opened, pinned = f_pinned, available = f_available }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+ProjectMenuHost.schema = table.freeze({
+	LeaveTo = Runtime.Schema.make(function(value: unknown, at: string): Decoded<LeaveTo>
+		return within(decodeLeaveTo(value), at)
+	end),
+	Recent = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Recent>
+		return within(decodeRecent(value), at)
+	end),
+	RecentEntry = Runtime.Schema.make(function(value: unknown, at: string): Decoded<RecentEntry>
+		return within(decodeRecentEntry(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function ProjectMenuHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		recent = function(): Runtime.Result<Recent, Failure>
+			local answer = transport.call("home.recent", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Recent> = within(decodeRecent(answer.value), "home.recent")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		leave = function(to: LeaveTo?, path: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("home.leave", { to = to, path = path })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "home.leave")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		chooseProject = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("home.chooseProject", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "home.chooseProject")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		reveal = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("home.reveal", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "home.reveal")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(ProjectMenuHost)

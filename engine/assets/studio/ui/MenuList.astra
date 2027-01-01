@@ -1,0 +1,515 @@
+--!strict
+
+local Text = game:GetService("Text")
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local Fill = require("./Fill")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local ActiveRow = require("./ActiveRow")
+local t = UI.tokens
+local UIService = game:GetService("UI")
+
+local MenuList = {}
+
+export type Entry = MenuEntry.Entry
+
+export type Bounds = { x: number, y: number, width: number, height: number }
+
+type Element = UI.Element
+
+local ROW = 28
+local SEPARATOR = 11
+local PAD = UI.MENU_PAD
+local ICON_COLUMN = t.size.iconSmall + t.space.md
+local SHORTCUT_GAP = t.space.xxl
+local MIN_WIDTH = 168
+local MAX_WIDTH = 420
+local FLYOUT_GAP = 2
+local MARGIN = 8
+
+function MenuList.tidy(entries: { Entry }): { Entry }
+	local kept: { Entry } = {}
+	for _, entry in entries do
+		local items = entry.items
+		if not entry.label then
+			if #kept == 0 or not kept[#kept].label then
+				continue
+			end
+		elseif items then
+			entry = table.clone(entry)
+			entry.items = MenuList.tidy(items)
+		end
+		kept[#kept + 1] = entry
+	end
+	while #kept > 0 and not kept[#kept].label do
+		kept[#kept] = nil
+	end
+	return kept
+end
+
+function MenuList.measure(entries: { Entry }): Vector2
+	local height = PAD * 2
+	local widest = 0
+	for _, entry in entries do
+		if not entry.label then
+			height += SEPARATOR
+			continue
+		end
+		height += ROW
+		local label = Text:GetTextSize(
+			entry.label,
+			t.type.body,
+			t.font.regular,
+			Vector2.new(MAX_WIDTH, 0)
+		)
+		local width = label.X
+		if entry.submenu or entry.items then
+			width += t.space.md + t.size.iconSmall
+		end
+		if entry.shortcut then
+			local shortcut = Text:GetTextSize(
+				I18n.keys(entry.shortcut),
+				t.type.micro,
+				t.font.regular,
+				Vector2.new(MAX_WIDTH, 0),
+				false,
+				true
+			)
+			width += SHORTCUT_GAP + shortcut.X
+		end
+		widest = math.max(widest, width)
+	end
+	local width = math.clamp(
+		widest + ICON_COLUMN + t.space.md * 2 + t.space.sm,
+		MIN_WIDTH,
+		MAX_WIDTH
+	)
+	return Vector2.new(width, height)
+end
+
+local function separator(key: string): Element
+	return UI.Frame({
+		key = key,
+		Name = "MenuSeparator",
+		Size = UDim2.new(1, 0, 0, SEPARATOR),
+		children = {
+			UI.Divider({
+				key = "line",
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.new(1, -t.space.md * 2, 0, 1),
+			}),
+		},
+	})
+end
+
+local function offsets(entries: { Entry }): { number }
+	local tops: { number } = {}
+	local y = PAD
+	for index, entry in entries do
+		tops[index] = y
+		y += if entry.label then ROW else SEPARATOR
+	end
+	return tops
+end
+
+type RowProps = {
+	key: string?,
+	entry: Entry,
+	top: number,
+	open: boolean,
+	onChoose: (Entry) -> (),
+	onEnter: (Entry, number, boolean?) -> (),
+}
+
+local MenuRow = Astrux.component<<RowProps>>("MenuRow", function()
+	local labelRef = Astrux.ref<<TextLabel>>()
+	local glyphRef = Astrux.ref<<ImageLabel>>()
+
+	return function(config: RowProps)
+		local entry = config.entry
+		local leads = entry.items ~= nil or entry.submenu == true
+		local disabled: boolean = entry.disabled == true or (entry.run == nil and entry.command == nil and entry.items == nil)
+		local restIcon = if disabled then t.color.textSubtle else (entry.tint or t.color.icon)
+		local function draw(state: UI.State)
+			local hot = (state.hovered or state.pressed or config.open) and not disabled
+			local label = labelRef.current
+			if label then
+				label.TextColor = if disabled then t.color.textSubtle elseif hot then t.color.text else t.color.textSoft
+			end
+			local glyph = glyphRef.current
+			if glyph and entry.checked == nil then
+				glyph.ImageColor = if hot and not entry.tint then t.color.accentText else restIcon
+			end
+		end
+		local children: { Element? } = {
+			UI.stack({ flow = "row", gap = t.space.sm + 2, align = "center" }),
+			UI.inset({ left = t.space.sm + 2, right = t.space.sm + 2 }),
+			UI.Frame({
+				key = "glyph",
+				Name = "MenuIcon",
+				LayoutOrder = 10,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				children = {
+					if entry.checked ~= nil
+						then (if entry.checked
+							then UI.Icon({
+								key = "check",
+								name = "check",
+								color = t.color.accentText,
+								Size = UDim2.fromScale(1, 1),
+							})
+							else nil)
+						elseif entry.icon then UI.Icon({
+							key = "icon",
+							name = entry.icon,
+							color = restIcon,
+							Size = UDim2.fromScale(1, 1),
+							[Astrux.Ref] = glyphRef,
+						})
+						else nil,
+				},
+			}),
+			UI.Text({
+				key = "label",
+				Name = "MenuLabel",
+				LayoutOrder = 20,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				Text = entry.label or "",
+				TextSize = t.type.body - 1,
+				TextColor = if disabled then t.color.textSubtle else t.color.textSoft,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				[Astrux.Ref] = labelRef,
+			}),
+		}
+		if entry.shortcut then
+			children[#children + 1] = UI.Text({
+				key = "shortcut",
+				Name = "MenuShortcut",
+				AccessibleHidden = true,
+				LayoutOrder = 30,
+				Text = I18n.keys(entry.shortcut),
+				TextSize = t.type.micro,
+				FontMono = true,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextXAlignment = Enum.TextXAlignment.Right,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			})
+		end
+		if leads then
+			children[#children + 1] = UI.Icon({
+				key = "more",
+				Name = "MenuMore",
+				LayoutOrder = 40,
+				name = "chevron",
+				color = t.color.textSubtle,
+				Size = UDim2.fromOffset(12, 12),
+			})
+		end
+		return UI.Pressable({
+			Name = `MenuEntry_{entry.id}`,
+			AccessibleRole = Enum.AccessibleRole.MenuItem,
+			AccessibleChecked = if entry.checked == nil then Enum.AccessibleChecked.None
+				elseif entry.checked then Enum.AccessibleChecked.On
+				else Enum.AccessibleChecked.Off,
+			AccessibleExpanded = if leads then Enum.AccessibleExpanded.Collapsed else Enum.AccessibleExpanded.None,
+			AccessibleDescription = if entry.shortcut then I18n.keys(entry.shortcut) else "",
+			Size = UDim2.new(1, 0, 0, ROW),
+			CornerRadius = UI.menuRowRadius(),
+			disabled = disabled,
+			onHover = function()
+				config.onEnter(entry, config.top)
+			end,
+			onActivated = if disabled then nil else function()
+				if entry.items then
+					config.onEnter(entry, config.top, true)
+					return
+				end
+				config.onChoose(entry)
+			end,
+			paint = function(state)
+				return UI.menuRowPaint(state, config.open)
+			end,
+			onState = draw,
+			deps = { config.open },
+			children = { children },
+		})
+	end
+end)
+
+local function row(config: RowProps): Element
+	config.key = config.entry.id
+	return MenuRow(config)
+end
+
+type PanelProps = {
+	key: string,
+	name: string,
+	entries: { Entry },
+	onChoose: (Entry) -> (),
+	onEnter: ((Entry, number, boolean?) -> ())?,
+	open: string?,
+	Position: UDim2?,
+	Size: UDim2?,
+	keys: (Enum.KeyCode, UI.KeyModifiers) -> boolean,
+	place: (Instance?) -> (),
+}
+
+local function enabled(entry: Entry): boolean
+	return entry.label ~= nil
+		and entry.disabled ~= true
+		and (entry.run ~= nil or entry.command ~= nil or entry.items ~= nil)
+end
+
+local function focusedEntry(entries: { Entry }): (Entry?, number?)
+	local focused = UIService.FocusedObject
+	if not focused then
+		return nil, nil
+	end
+	for index, entry in entries do
+		if entry.label and focused.Name == `MenuEntry_{entry.id}` then
+			return entry, index
+		end
+	end
+	return nil, nil
+end
+
+local function panelKeys(
+	entries: () -> { Entry },
+	host: () -> Instance?,
+	onKey: (Enum.KeyCode, UI.KeyModifiers) -> boolean
+): (Enum.KeyCode, UI.KeyModifiers) -> boolean
+	local typeahead = UI.typeahead(function(): { string }
+		local names: { string } = {}
+		for index, entry in entries() do
+			names[index] = if enabled(entry) then entry.label or "" else ""
+		end
+		return names
+	end, function(): number?
+		local _, index = focusedEntry(entries())
+		return index
+	end, function(index: number)
+		local entry = entries()[index]
+		local found = if entry then ActiveRow.find(host(), `MenuEntry_{entry.id}`) else nil
+		if found then
+			UIService.FocusedObject = found
+		end
+	end)
+	return function(key: Enum.KeyCode, modifiers: UI.KeyModifiers): boolean
+		if onKey(key, modifiers) then
+			return true
+		end
+		return typeahead.key(key, modifiers)
+	end
+end
+
+local function panel(config: PanelProps): Element
+	local children: { Element } = {
+		UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+		UI.inset(PAD),
+	}
+	local tops = offsets(config.entries)
+	for index, entry in config.entries do
+		children[#children + 1] = if entry.label
+			then row({
+				entry = entry,
+				top = tops[index],
+				open = config.open == entry.id,
+				onChoose = config.onChoose,
+				onEnter = config.onEnter or function() end,
+			})
+			else separator(`separator-{index}`)
+	end
+	return UI.MenuPanel({
+		key = config.key,
+		Name = config.name,
+		AccessibleRole = Enum.AccessibleRole.Menu,
+		Position = config.Position,
+		Size = config.Size or UDim2.fromScale(1, 1),
+		FocusScope = Enum.FocusScope.Group,
+		ArrowKeys = Enum.ArrowKeys.Vertical,
+		[Astrux.Event.KeyDown] = config.keys,
+		[Astrux.Ref] = config.place,
+		children = children,
+	})
+end
+
+local function placeFlyout(host: GuiObject?, bounds: Bounds?, top: number, size: Vector2): (boolean, number)
+	if not host or not bounds then
+		return false, top - PAD
+	end
+	local listPosition = host.AbsolutePosition
+	local listSize = host.AbsoluteSize
+	local left = bounds.x + MARGIN
+	local right = bounds.x + bounds.width - MARGIN
+	local flip = listPosition.X + listSize.X + FLYOUT_GAP + size.X > right
+		and listPosition.X - FLYOUT_GAP - size.X >= left
+	local offset = top - PAD
+	local bottom = bounds.y + bounds.height - MARGIN
+	if listPosition.Y + offset + size.Y > bottom then
+		offset = bottom - size.Y - listPosition.Y
+	end
+	if listPosition.Y + offset < bounds.y + MARGIN then
+		offset = bounds.y + MARGIN - listPosition.Y
+	end
+	return flip, offset
+end
+
+export type Props = {
+	entries: { Entry }?,
+	onChoose: ((Entry) -> ())?,
+	bounds: Bounds?,
+}
+
+type Flyout = { id: string, items: { Entry }, size: Vector2, flip: boolean, offset: number }
+
+local empty: { Entry } = table.freeze({})
+
+MenuList.MenuList = Astrux.component<<Props>>("MenuList", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local open = self.state<<Flyout?>>(nil)
+	local flyoutPanel: Instance? = nil
+	local listPanel: Instance? = nil
+	local focusFlyout = false
+	local refocus: string? = nil
+	local listEntries: { Entry } = empty
+	local flyoutEntries: { Entry } = empty
+	local listKey: (Enum.KeyCode, UI.KeyModifiers) -> boolean = function()
+		return false
+	end
+	local flyoutKey: (Enum.KeyCode, UI.KeyModifiers) -> boolean = listKey
+	local listKeys = panelKeys(function()
+		return listEntries
+	end, function()
+		return listPanel
+	end, function(key, modifiers)
+		return listKey(key, modifiers)
+	end)
+	local flyoutKeys = panelKeys(function()
+		return flyoutEntries
+	end, function()
+		return flyoutPanel
+	end, function(key, modifiers)
+		return flyoutKey(key, modifiers)
+	end)
+	local function holdList(instance: Instance?)
+		listPanel = instance
+	end
+	local function holdFlyout(instance: Instance?)
+		flyoutPanel = instance
+	end
+	self.afterDraw(function()
+		if focusFlyout and flyoutPanel then
+			focusFlyout = false
+			UIService:FocusFirst(flyoutPanel)
+		end
+		local id = refocus
+		if id and listPanel then
+			refocus = nil
+			local row = ActiveRow.find(listPanel, `MenuEntry_{id}`)
+			if row then
+				UIService.FocusedObject = row
+			end
+		end
+	end)
+
+	self.watch(function(props) return props.entries end, function()
+		open.set(nil)
+	end)
+
+	return function(props: Props)
+		local entries = props.entries or empty
+		local onChoose = props.onChoose or function(_: Entry) end
+		local bounds = props.bounds
+		local flyout = open.get()
+		listEntries = entries
+		flyoutEntries = if flyout then flyout.items else empty
+
+		local function enter(entry: Entry, top: number, activated: boolean?)
+			local items = entry.items
+			if items and activated and UIService.FocusVisible then
+				focusFlyout = true
+				if flyout and flyout.id == entry.id and flyoutPanel then
+					focusFlyout = false
+					UIService:FocusFirst(flyoutPanel)
+				end
+			end
+			if not items then
+				if flyout then
+					open.set(nil)
+				end
+				return
+			end
+			if flyout and flyout.id == entry.id then
+				return
+			end
+			local size = MenuList.measure(items)
+			local flip, offset = placeFlyout(hostRef.current, bounds, top, size)
+			open.set({ id = entry.id, items = items, size = size, flip = flip, offset = offset })
+		end
+
+		listKey = function(key: Enum.KeyCode, _: UI.KeyModifiers): boolean
+			if key ~= Enum.KeyCode.Right then
+				return false
+			end
+			local entry, index = focusedEntry(entries)
+			if not entry or not entry.items then
+				return false
+			end
+			enter(entry, offsets(entries)[index or 1], true)
+			return true
+		end
+		flyoutKey = function(key: Enum.KeyCode, _: UI.KeyModifiers): boolean
+			if key ~= Enum.KeyCode.Left and key ~= Enum.KeyCode.Escape then
+				return false
+			end
+			if flyout then
+				refocus = flyout.id
+				open.set(nil)
+			end
+			return true
+		end
+
+		return UI.Frame({
+			Name = "MenuSurface",
+			Size = UDim2.fromScale(1, 1),
+			CatchesPointer = false,
+			[Astrux.Ref] = hostRef,
+			children = {
+				panel({
+					key = "list",
+					name = "MenuList",
+					entries = entries,
+					onChoose = onChoose,
+					onEnter = enter,
+					open = if flyout then flyout.id else nil,
+					keys = listKeys,
+					place = holdList,
+				}),
+				if not flyout
+					then nil
+					else panel({
+						key = "flyout",
+						name = "MenuFlyout",
+						entries = flyout.items,
+						onChoose = onChoose,
+						keys = flyoutKeys,
+						place = holdFlyout,
+						Position = if flyout.flip
+							then UDim2.new(0, -(flyout.size.X + FLYOUT_GAP), 0, flyout.offset)
+							else UDim2.new(1, FLYOUT_GAP, 0, flyout.offset),
+						Size = UDim2.fromOffset(flyout.size.X, flyout.size.Y),
+					}),
+			},
+		})
+	end
+end)
+
+return table.freeze(MenuList)

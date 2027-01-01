@@ -1,0 +1,703 @@
+--!strict
+
+-- Generated from crates/studio/src/host/collaborate_history.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Browses project history, attributes edits and restores versions.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+export type HistoryView = {
+	read rows: { Row },
+	read versions: { VersionRow },
+	read more: boolean,
+	read asking: boolean,
+	read filter: FilterView,
+	read pasts: { PastView },
+	-- The entry the open scene previews the project after (read-only).
+	read previewing: number?,
+}
+
+-- A burst of one person's edits.
+export type Row = {
+	read firstSeq: number,
+	read lastSeq: number,
+	read account: number,
+	read name: string,
+	read colour: string,
+	-- Milliseconds since 1970.
+	read start: number,
+	read last: number,
+	read labels: { Label },
+	-- Affected items visible in this window.
+	read instances: { number },
+	-- Total number of affected records.
+	read records: number,
+	read ops: number,
+	-- An agent's edits.
+	read agent: boolean,
+}
+
+export type Label = {
+	read label: string,
+	read count: number,
+}
+
+export type VersionRow = {
+	read id: number,
+	read name: string,
+	read seq: number,
+	read who: string,
+	read time: number,
+}
+
+export type FilterView = {
+	read account: number?,
+	read instance: number?,
+}
+
+export type PastView = {
+	read seq: number,
+	-- `fetching`, `ready` or `failed`.
+	read state: string,
+	read error: string?,
+}
+
+-- Last editor of an object field.
+export type FieldBlame = {
+	-- `name`, `parent`, a property's name, …
+	read field: string,
+	read account: number,
+	read name: string,
+	read colour: string,
+	read time: number,
+	read seq: number,
+}
+
+-- Primary author of a script line. Line numbers start at 1.
+export type LineBlame = {
+	read line: number,
+	read account: number?,
+	read name: string,
+	read colour: string,
+}
+
+export type VersionView = {
+	read seq: number,
+	-- `fetching`, `ready` or `failed`.
+	read state: string,
+	read error: string?,
+	read tree: { TreeRow },
+	read others: { OtherChange },
+}
+
+-- A record of a past state, as its tree shows it.
+export type TreeRow = {
+	read record: string,
+	read name: string,
+	read class: string,
+	read depth: number,
+	-- The instance here, when it still is.
+	read instance: number?,
+	-- `same`, `changed`, `removed` (gone since) or `added` (made since:
+	-- not in the version).
+	read change: string,
+}
+
+-- Another difference between a version and now.
+export type OtherChange = {
+	-- `file`, `setting` or `text`.
+	read kind: string,
+	read label: string,
+}
+
+export type Restored = {
+	-- Objects brought back or changed.
+	read objects: number,
+	-- Files, settings and texts outside scenes.
+	read others: number,
+}
+
+export type Reverted = {
+	-- `fetching` (the states around it are on their way: ask again once
+	-- `onChanged` says so) or `done`.
+	read state: string,
+	read objects: number,
+	read others: number,
+	-- Fields preserved because later edits changed them.
+	read kept: { string },
+}
+
+export type Client = {
+	-- The timeline and versions as last heard.
+	read state: () -> Runtime.Result<HistoryView, Failure>,
+	-- Requests the latest timeline page or the preceding page of older entries.
+	read ask: (older: boolean?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Shows one person's edits, or one object's (none: everyone's).
+	read filter: (account: number?, instance: number?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Names the current project version.
+	read saveVersion: (name: string) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Returns the last editor of each field. Missing data arrives through `onChanged`.
+	read blame: (id: number) -> Runtime.Result<{ FieldBlame }?, Failure>,
+	-- Returns line authorship for a shared script.
+	read lines: (id: number) -> Runtime.Result<{ LineBlame }, Failure>,
+	-- The project after entry `seq`, as a tree marked against now (fetched once: `fetching` until `onChanged`).
+	read version: (seq: number) -> Runtime.Result<VersionView, Failure>,
+	-- Restores a version or selected objects from it in one undo step.
+	read restore: (seq: number, records: { string }?, label: string) -> Runtime.Result<Restored, Failure>,
+	-- Reverts a group of edits in one undo step and preserves subsequent changes.
+	read revert: (firstSeq: number, lastSeq: number, label: string) -> Runtime.Result<Reverted, Failure>,
+	-- Toggles a read-only preview of the scene after entry `seq`. The state remains `fetching` until `onChanged`.
+	read preview: (seq: number?) -> Runtime.Result<PastView, Failure>,
+	-- The timeline, versions, blame or a fetched version changed: ask again.
+	read onChanged: (scope: Runtime.Scope, handler: (Runtime.Unit) -> ()) -> (),
+}
+
+local CollaborateHistoryHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeHistoryView: (value: unknown) -> Decoded<HistoryView>
+local decodeRow: (value: unknown) -> Decoded<Row>
+local decodeLabel: (value: unknown) -> Decoded<Label>
+local decodeVersionRow: (value: unknown) -> Decoded<VersionRow>
+local decodeFilterView: (value: unknown) -> Decoded<FilterView>
+local decodePastView: (value: unknown) -> Decoded<PastView>
+local decodeFieldBlame: (value: unknown) -> Decoded<FieldBlame>
+local decodeLineBlame: (value: unknown) -> Decoded<LineBlame>
+local decodeVersionView: (value: unknown) -> Decoded<VersionView>
+local decodeTreeRow: (value: unknown) -> Decoded<TreeRow>
+local decodeOtherChange: (value: unknown) -> Decoded<OtherChange>
+local decodeRestored: (value: unknown) -> Decoded<Restored>
+local decodeReverted: (value: unknown) -> Decoded<Reverted>
+
+decodeHistoryView = function(value: unknown): Decoded<HistoryView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_rows = try within(list(value.rows, decodeRow), ".rows")
+	local f_versions = try within(list(value.versions, decodeVersionRow), ".versions")
+	local f_more = value.more
+	if type(f_more) ~= "boolean" then
+		return invalid(".more", "expected a boolean")
+	end
+	local f_asking = value.asking
+	if type(f_asking) ~= "boolean" then
+		return invalid(".asking", "expected a boolean")
+	end
+	local f_filter = try within(decodeFilterView(value.filter), ".filter")
+	local f_pasts = try within(list(value.pasts, decodePastView), ".pasts")
+	local f_previewing = value.previewing
+	if f_previewing ~= nil and type(f_previewing) ~= "number" then
+		return invalid(".previewing", "expected a number")
+	end
+	return Result.ok(table.freeze({ rows = f_rows, versions = f_versions, more = f_more, asking = f_asking, filter = f_filter, pasts = f_pasts, previewing = f_previewing }))
+end
+
+decodeRow = function(value: unknown): Decoded<Row>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_firstSeq = value.firstSeq
+	if type(f_firstSeq) ~= "number" then
+		return invalid(".firstSeq", "expected a number")
+	end
+	local f_lastSeq = value.lastSeq
+	if type(f_lastSeq) ~= "number" then
+		return invalid(".lastSeq", "expected a number")
+	end
+	local f_account = value.account
+	if type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_start = value.start
+	if type(f_start) ~= "number" then
+		return invalid(".start", "expected a number")
+	end
+	local f_last = value.last
+	if type(f_last) ~= "number" then
+		return invalid(".last", "expected a number")
+	end
+	local f_labels = try within(list(value.labels, decodeLabel), ".labels")
+	local f_instances = try within(numbers(value.instances), ".instances")
+	local f_records = value.records
+	if type(f_records) ~= "number" then
+		return invalid(".records", "expected a number")
+	end
+	local f_ops = value.ops
+	if type(f_ops) ~= "number" then
+		return invalid(".ops", "expected a number")
+	end
+	local f_agent = value.agent
+	if type(f_agent) ~= "boolean" then
+		return invalid(".agent", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ firstSeq = f_firstSeq, lastSeq = f_lastSeq, account = f_account, name = f_name, colour = f_colour, start = f_start, last = f_last, labels = f_labels, instances = f_instances, records = f_records, ops = f_ops, agent = f_agent }))
+end
+
+decodeLabel = function(value: unknown): Decoded<Label>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_count = value.count
+	if type(f_count) ~= "number" then
+		return invalid(".count", "expected a number")
+	end
+	return Result.ok(table.freeze({ label = f_label, count = f_count }))
+end
+
+decodeVersionRow = function(value: unknown): Decoded<VersionRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_who = value.who
+	if type(f_who) ~= "string" then
+		return invalid(".who", "expected a string")
+	end
+	local f_time = value.time
+	if type(f_time) ~= "number" then
+		return invalid(".time", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name, seq = f_seq, who = f_who, time = f_time }))
+end
+
+decodeFilterView = function(value: unknown): Decoded<FilterView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_account = value.account
+	if f_account ~= nil and type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_instance = value.instance
+	if f_instance ~= nil and type(f_instance) ~= "number" then
+		return invalid(".instance", "expected a number")
+	end
+	return Result.ok(table.freeze({ account = f_account, instance = f_instance }))
+end
+
+decodePastView = function(value: unknown): Decoded<PastView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_state = value.state
+	if type(f_state) ~= "string" then
+		return invalid(".state", "expected a string")
+	end
+	local f_error = value.error
+	if f_error ~= nil and type(f_error) ~= "string" then
+		return invalid(".error", "expected a string")
+	end
+	return Result.ok(table.freeze({ seq = f_seq, state = f_state, error = f_error }))
+end
+
+decodeFieldBlame = function(value: unknown): Decoded<FieldBlame>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_field = value.field
+	if type(f_field) ~= "string" then
+		return invalid(".field", "expected a string")
+	end
+	local f_account = value.account
+	if type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_time = value.time
+	if type(f_time) ~= "number" then
+		return invalid(".time", "expected a number")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	return Result.ok(table.freeze({ field = f_field, account = f_account, name = f_name, colour = f_colour, time = f_time, seq = f_seq }))
+end
+
+decodeLineBlame = function(value: unknown): Decoded<LineBlame>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_account = value.account
+	if f_account ~= nil and type(f_account) ~= "number" then
+		return invalid(".account", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	return Result.ok(table.freeze({ line = f_line, account = f_account, name = f_name, colour = f_colour }))
+end
+
+decodeVersionView = function(value: unknown): Decoded<VersionView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_state = value.state
+	if type(f_state) ~= "string" then
+		return invalid(".state", "expected a string")
+	end
+	local f_error = value.error
+	if f_error ~= nil and type(f_error) ~= "string" then
+		return invalid(".error", "expected a string")
+	end
+	local f_tree = try within(list(value.tree, decodeTreeRow), ".tree")
+	local f_others = try within(list(value.others, decodeOtherChange), ".others")
+	return Result.ok(table.freeze({ seq = f_seq, state = f_state, error = f_error, tree = f_tree, others = f_others }))
+end
+
+decodeTreeRow = function(value: unknown): Decoded<TreeRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_record = value.record
+	if type(f_record) ~= "string" then
+		return invalid(".record", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_class = value.class
+	if type(f_class) ~= "string" then
+		return invalid(".class", "expected a string")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	local f_instance = value.instance
+	if f_instance ~= nil and type(f_instance) ~= "number" then
+		return invalid(".instance", "expected a number")
+	end
+	local f_change = value.change
+	if type(f_change) ~= "string" then
+		return invalid(".change", "expected a string")
+	end
+	return Result.ok(table.freeze({ record = f_record, name = f_name, class = f_class, depth = f_depth, instance = f_instance, change = f_change }))
+end
+
+decodeOtherChange = function(value: unknown): Decoded<OtherChange>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	return Result.ok(table.freeze({ kind = f_kind, label = f_label }))
+end
+
+decodeRestored = function(value: unknown): Decoded<Restored>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_objects = value.objects
+	if type(f_objects) ~= "number" then
+		return invalid(".objects", "expected a number")
+	end
+	local f_others = value.others
+	if type(f_others) ~= "number" then
+		return invalid(".others", "expected a number")
+	end
+	return Result.ok(table.freeze({ objects = f_objects, others = f_others }))
+end
+
+decodeReverted = function(value: unknown): Decoded<Reverted>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_state = value.state
+	if type(f_state) ~= "string" then
+		return invalid(".state", "expected a string")
+	end
+	local f_objects = value.objects
+	if type(f_objects) ~= "number" then
+		return invalid(".objects", "expected a number")
+	end
+	local f_others = value.others
+	if type(f_others) ~= "number" then
+		return invalid(".others", "expected a number")
+	end
+	local f_kept = try within(texts(value.kept), ".kept")
+	return Result.ok(table.freeze({ state = f_state, objects = f_objects, others = f_others, kept = f_kept }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+CollaborateHistoryHost.schema = table.freeze({
+	HistoryView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<HistoryView>
+		return within(decodeHistoryView(value), at)
+	end),
+	Row = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Row>
+		return within(decodeRow(value), at)
+	end),
+	Label = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Label>
+		return within(decodeLabel(value), at)
+	end),
+	VersionRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<VersionRow>
+		return within(decodeVersionRow(value), at)
+	end),
+	FilterView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<FilterView>
+		return within(decodeFilterView(value), at)
+	end),
+	PastView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<PastView>
+		return within(decodePastView(value), at)
+	end),
+	FieldBlame = Runtime.Schema.make(function(value: unknown, at: string): Decoded<FieldBlame>
+		return within(decodeFieldBlame(value), at)
+	end),
+	LineBlame = Runtime.Schema.make(function(value: unknown, at: string): Decoded<LineBlame>
+		return within(decodeLineBlame(value), at)
+	end),
+	VersionView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<VersionView>
+		return within(decodeVersionView(value), at)
+	end),
+	TreeRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TreeRow>
+		return within(decodeTreeRow(value), at)
+	end),
+	OtherChange = Runtime.Schema.make(function(value: unknown, at: string): Decoded<OtherChange>
+		return within(decodeOtherChange(value), at)
+	end),
+	Restored = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Restored>
+		return within(decodeRestored(value), at)
+	end),
+	Reverted = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Reverted>
+		return within(decodeReverted(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CollaborateHistoryHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<HistoryView, Failure>
+			local answer = transport.call("collaborateHistory.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<HistoryView> = within(decodeHistoryView(answer.value), "collaborateHistory.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		ask = function(older: boolean?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateHistory.ask", { older = older })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateHistory.ask")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		filter = function(account: number?, instance: number?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateHistory.filter", { account = account, instance = instance })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateHistory.filter")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		saveVersion = function(name: string): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateHistory.saveVersion", { name = name })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateHistory.saveVersion")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		blame = function(id: number): Runtime.Result<{ FieldBlame }?, Failure>
+			local answer = transport.call("collaborateHistory.blame", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ FieldBlame }?> = within(optional(answer.value, function(item: unknown): Decoded<{ FieldBlame }> return list(item, decodeFieldBlame) end), "collaborateHistory.blame")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		lines = function(id: number): Runtime.Result<{ LineBlame }, Failure>
+			local answer = transport.call("collaborateHistory.lines", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ LineBlame }> = within(list(answer.value, decodeLineBlame), "collaborateHistory.lines")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		version = function(seq: number): Runtime.Result<VersionView, Failure>
+			local answer = transport.call("collaborateHistory.version", { seq = seq })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<VersionView> = within(decodeVersionView(answer.value), "collaborateHistory.version")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		restore = function(seq: number, records: { string }?, label: string): Runtime.Result<Restored, Failure>
+			local answer = transport.call("collaborateHistory.restore", { seq = seq, records = records, label = label })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Restored> = within(decodeRestored(answer.value), "collaborateHistory.restore")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		revert = function(firstSeq: number, lastSeq: number, label: string): Runtime.Result<Reverted, Failure>
+			local answer = transport.call("collaborateHistory.revert", { firstSeq = firstSeq, lastSeq = lastSeq, label = label })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Reverted> = within(decodeReverted(answer.value), "collaborateHistory.revert")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		preview = function(seq: number?): Runtime.Result<PastView, Failure>
+			local answer = transport.call("collaborateHistory.preview", { seq = seq })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<PastView> = within(decodePastView(answer.value), "collaborateHistory.preview")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onChanged = function(scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+			transport.subscribe("collaborateHistoryChanged", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateHistoryChanged")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(CollaborateHistoryHost)

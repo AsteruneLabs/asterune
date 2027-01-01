@@ -1,0 +1,564 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local TaskId = require("@studio-internal/host/ids/TaskId")
+local Tasks = require("@studio-internal/features/tasks/Tasks")
+local TasksHost = require("@studio-internal/host/generated/TasksHost")
+local Transport = require("@studio-internal/host/Transport")
+
+type Wire = { [string]: unknown }
+
+local function wire(id: number, state: string, fields: Wire?): Wire
+	local row: Wire = {
+		id = id,
+		kind = "place.open",
+		title = `Task {id}`,
+		icon = "clock",
+		owner = { kind = "studio" },
+		state = state,
+		hasLog = false,
+		elapsed = 1,
+		cancellable = state == "running" or state == "queued",
+		retry = state == "failed" or state == "cancelled",
+		stalled = false,
+		precious = false,
+	}
+	for key, value in fields or {} do
+		row[key] = value
+	end
+	return row
+end
+
+type Scripted = {
+	rows: { Wire },
+	queued: { unknown },
+	calls: { string },
+	refuse: { [string]: { code: string, message: string } },
+	bridge: { read call: (method: string, payload: unknown) -> (boolean, unknown), read poll: () -> { unknown } },
+	snapshot: () -> Wire,
+	send: (event: unknown) -> (),
+	publish: () -> (),
+}
+
+local function scripted(rows: { Wire }): Scripted
+	local host: Scripted
+	local function find(id: unknown): Wire?
+		for _, row in host.rows do
+			if row.id == id then
+				return row
+			end
+		end
+		return nil
+	end
+	local function snapshot(): Wire
+		local live, finished = {}, {}
+		for _, row in host.rows do
+			local state = row.state
+			if state == "done" or state == "failed" or state == "cancelled" then
+				table.insert(finished, row)
+			else
+				table.insert(live, row)
+			end
+		end
+		return { live = live, finished = finished, taskbar = { state = if #live > 0 then "normal" else "none" } }
+	end
+	local nextId = 100
+	local answers: { [string]: (payload: { [string]: unknown }) -> (boolean, unknown) } = {
+		["tasks.list"] = function()
+			return true, snapshot()
+		end,
+		["tasks.cancel"] = function(payload)
+			local row = find(payload.id)
+			if not row then
+				return true, "absent"
+			elseif row.state == "cancelling" then
+				return true, "alreadyCancelling"
+			elseif not row.cancellable then
+				return true, "notCancellable"
+			end
+			row.state = "cancelling"
+			return true, "requested"
+		end,
+		["tasks.cancelAll"] = function()
+			local count = 0
+			for _, row in host.rows do
+				if row.cancellable and row.state ~= "cancelling" then
+					row.state = "cancelling"
+					count += 1
+				end
+			end
+			return true, count
+		end,
+		["tasks.detail"] = function(payload)
+			local row = find(payload.id)
+			if not row then
+				return false, { code = "noSuchTask", message = "no such task" }
+			end
+			return true, { title = row.title, error = row.error, log = { "first", "second" } }
+		end,
+		["tasks.dismiss"] = function(payload)
+			local row = find(payload.id)
+			if row then
+				table.remove(host.rows, table.find(host.rows, row))
+			end
+			return true, nil
+		end,
+		["tasks.track"] = function(payload)
+			nextId += 1
+			table.insert(host.rows, wire(nextId, "running", { kind = "plugin.job", title = payload.title, owner = { kind = "plugin", name = payload.plugin } }))
+			return true, nextId
+		end,
+		["tasks.report"] = function()
+			return true, nil
+		end,
+		["tasks.end"] = function(payload)
+			local row = find(payload.id)
+			if row then
+				row.state = payload.state
+			end
+			return true, nil
+		end,
+		["tasks.unfinished"] = function()
+			return true, {}
+		end,
+	}
+	host = {
+		rows = rows,
+		queued = {},
+		calls = {},
+		refuse = {},
+		bridge = {
+			call = function(method: string, payload: unknown): (boolean, unknown)
+				table.insert(host.calls, method)
+				local refusal = host.refuse[method]
+				if refusal then
+					return false, refusal
+				end
+				local answer = answers[method]
+				assert(answer, `the scripted host has no {method}`)
+				return answer(if type(payload) == "table" then payload else {})
+			end,
+			poll = function(): { unknown }
+				local events = host.queued
+				host.queued = {}
+				return events
+			end,
+		},
+		snapshot = snapshot,
+		send = function(event: unknown)
+			table.insert(host.queued, event)
+		end,
+		publish = function()
+			local event = snapshot()
+			event.kind = "tasks"
+			table.insert(host.queued, event)
+		end,
+	}
+	return host
+end
+
+type Shell = {
+	scope: Runtime.Scope,
+	transport: Transport.Transport,
+	commands: Commands.Registry,
+	invalidate: Invalidate.Coordinator,
+	notices: { Tasks.Notice },
+	announced: { string },
+	feeds: { Inbox.Feed },
+	taskbar: { string },
+	requires: Tasks.Requires,
+}
+
+local function recording(client: TasksHost.Client, called: { string }): TasksHost.Client
+	return table.freeze({
+		list = function()
+			table.insert(called, "list")
+			return client.list()
+		end,
+		detail = function(id)
+			table.insert(called, "detail")
+			return client.detail(id)
+		end,
+		cancel = function(id)
+			table.insert(called, "cancel")
+			return client.cancel(id)
+		end,
+		cancelAll = function()
+			table.insert(called, "cancelAll")
+			return client.cancelAll()
+		end,
+		retry = function(id)
+			table.insert(called, "retry")
+			return client.retry(id)
+		end,
+		dismiss = function(id)
+			table.insert(called, "dismiss")
+			return client.dismiss(id)
+		end,
+		clear = function(keep)
+			table.insert(called, "clear")
+			return client.clear(keep)
+		end,
+		reveal = function(id)
+			table.insert(called, "reveal")
+			return client.reveal(id)
+		end,
+		unfinished = function()
+			table.insert(called, "unfinished")
+			return client.unfinished()
+		end,
+		stalls = client.stalls,
+		track = function(title, detail, plugin, cancellable)
+			table.insert(called, "track")
+			return client.track(title, detail, plugin, cancellable)
+		end,
+		report = function(id, progress, stage)
+			table.insert(called, "report")
+			return client.report(id, progress, stage)
+		end,
+		finish = function(id, state, message)
+			table.insert(called, "finish")
+			return client.finish(id, state, message)
+		end,
+		onSnapshot = client.onSnapshot,
+		onCancelRequested = client.onCancelRequested,
+	})
+end
+
+local function shell(host: Scripted, called: { string }): Shell
+	local transport = Transport.over(host.bridge)
+	local commands = Commands.registry()
+	local invalidate = Invalidate.coordinator()
+	local notices: { Tasks.Notice } = {}
+	local announced: { string } = {}
+	local feeds: { Inbox.Feed } = {}
+	local taskbar: { string } = {}
+	return {
+		scope = Runtime.Scope.new("tasks test"),
+		transport = transport,
+		commands = commands,
+		invalidate = invalidate,
+		notices = notices,
+		announced = announced,
+		feeds = feeds,
+		taskbar = taskbar,
+		requires = {
+			host = recording(TasksHost.client(transport), called),
+			region = invalidate.region("tasks"),
+			commands = commands,
+			notify = function(notice: Tasks.Notice)
+				table.insert(notices, notice)
+			end,
+			inbox = {
+				feed = function(_scope: Runtime.Scope, feed: Inbox.Feed)
+					table.insert(feeds, feed)
+				end,
+				announce = function(key: string, _quiet: boolean?)
+					table.insert(announced, key)
+				end,
+				withdraw = function(_key: string) end,
+				now = function(): number
+					return 0
+				end,
+			},
+			taskbar = function(state: TasksHost.TaskbarState, _progress: number?)
+				table.insert(taskbar, state)
+			end,
+			preferences = {
+				toasts = function(): boolean
+					return true
+				end,
+				taskbar = function(): boolean
+					return true
+				end,
+			},
+		},
+	}
+end
+
+local function launch(s: Shell): (Tasks.Service, Runtime.StartError?)
+	local built = Tasks.layer.build(s.requires, s.scope)
+	local start = built.start
+	local failed: Runtime.StartError? = nil
+	if start then
+		local started = start()
+		if not started.ok then
+			failed = started.error
+		end
+	end
+	return built.service, failed
+end
+
+local function id(n: number): TaskId.TaskId
+	local decoded = TaskId.decode(n, "test")
+	assert(decoded.ok, "a task id")
+	return decoded.value
+end
+
+local function entry(s: Shell, n: number): Inbox.Entry?
+	for _, made in s.feeds[1].entries() do
+		if made.key == `task:{n}` then
+			return made
+		end
+	end
+	return nil
+end
+
+local function count(list: { string }, name: string): number
+	local n = 0
+	for _, item in list do
+		if item == name then
+			n += 1
+		end
+	end
+	return n
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["rebuild on a populated host"] = function()
+	local host = scripted({ wire(1, "running"), wire(2, "done", { elapsed = 30 }), wire(3, "failed", { error = "boom" }) })
+	for round = 1, 2 do
+		local s = shell(host, {})
+		local service, failed = launch(s)
+		assert(failed == nil, "it starts")
+		local snapshot = service.state.snapshot()
+		assert(#snapshot.live == 1 and #snapshot.finished == 2, `round {round}: the host's tasks are shown`)
+		assert(#s.announced == 0, `round {round}: history is not news`)
+		assert(#s.feeds[1].entries() == 3, `round {round}: the inbox is lent every task`)
+		assert(s.commands.has("tasks.cancel"), `round {round}: its commands are registered`)
+		s.scope:close()
+		assert(not s.commands.has("tasks.cancel"), `round {round}: closing takes its commands away`)
+	end
+end
+
+cases["a failed seed starts degraded and recovers"] = function()
+	local host = scripted({ wire(1, "running") })
+	host.refuse["tasks.list"] = { code = "failed", message = "the hub is busy" }
+	local s = shell(host, {})
+	local service, failed = launch(s)
+	assert(failed and failed.layer == "tasks", "the start says it failed")
+	assert(failed.message == "the hub is busy", "with the host's reason")
+	assert(#service.state.snapshot().live == 0, "empty until the host speaks")
+	host.publish()
+	s.transport.pump()
+	assert(#service.state.snapshot().live == 1, "the next snapshot fills it")
+	s.scope:close()
+end
+
+cases["the first snapshot is silent, later endings are news"] = function()
+	local host = scripted({ wire(1, "failed", { error = "old" }), wire(2, "running") })
+	local s = shell(host, {})
+	local service = launch(s)
+	local ended: { Tasks.TaskRow } = {}
+	service.onEnded(s.scope, function(row)
+		table.insert(ended, row)
+	end)
+	host.publish()
+	s.transport.pump()
+	assert(#s.announced == 0 and #ended == 0, "the same list again says nothing")
+	host.rows[2].state = "failed"
+	host.rows[2].error = "it broke"
+	host.publish()
+	s.transport.pump()
+	assert(#s.announced == 1 and s.announced[1] == "task:2", "the failure is news for the inbox")
+	assert(#ended == 1 and TaskId.encode(ended[1].id) == 2, "the ending is heard once")
+	s.scope:close()
+end
+
+cases["a plugin job hears its cancel exactly once"] = function()
+	local host = scripted({})
+	local called = {}
+	local s = shell(host, called)
+	local service = launch(s)
+	local heard = 0
+	service.plugins.track({
+		title = function()
+			return "Scatter"
+		end,
+		detail = function()
+			return nil
+		end,
+		plugin = function()
+			return "scatter-brush"
+		end,
+		cancellable = function()
+			return true
+		end,
+		progress = function()
+			return nil
+		end,
+		cancelled = function()
+			heard += 1
+		end,
+	})
+	service.tick(0)
+	assert(count(called, "track") == 1 and #host.rows == 1, "the job is told to the host at the frame")
+	local wireId = host.rows[1].id
+	host.send({ kind = "taskCancel", id = wireId })
+	host.send({ kind = "taskCancel", id = wireId })
+	s.transport.pump()
+	assert(heard == 1, `the job heard its cancel {heard} times`)
+	s.scope:close()
+end
+
+cases["a duplicate cancel says nothing"] = function()
+	local host = scripted({ wire(1, "running") })
+	local s = shell(host, {})
+	local service = launch(s)
+	assert(s.commands.run("tasks.cancel", "view", 1), "the first cancel runs")
+	host.publish()
+	s.transport.pump()
+	local again = service.cancel(id(1))
+	assert(again.ok and again.value == "alreadyCancelling", "the host says it is already stopping")
+	s.commands.run("tasks.cancel", "view", 1)
+	assert(#s.notices == 0, "neither cancel is worth a notice")
+	s.scope:close()
+end
+
+cases["the inbox's Cancel All is one host call for every task"] = function()
+	local host = scripted({ wire(1, "running"), wire(2, "queued") })
+	local called: { string } = {}
+	local s = shell(host, called)
+	launch(s)
+	s.feeds[1].cancelAll()
+	assert(count(called, "cancelAll") == 1 and count(called, "cancel") == 0, "one cancelAll, no cancel per task")
+	assert(#s.notices == 1 and s.notices[1].severity == "info", "and it says how many it stopped")
+	s.scope:close()
+end
+
+cases["a missing id is refused before the host is asked"] = function()
+	local host = scripted({ wire(1, "running") })
+	local called = {}
+	local s = shell(host, called)
+	launch(s)
+	local available = s.commands.available("tasks.cancel", "view", 99)
+	assert(available.kind == "blocked", "a task that is not there can't be cancelled")
+	assert(not s.commands.run("tasks.cancel", "view", 99), "so the command does not run")
+	assert(not s.commands.run("tasks.cancel", "view", "seven"), "nor for a target that is not an id")
+	assert(count(called, "cancel") == 0, "and the host was not asked")
+	local asked = launch(shell(host, {})).cancel(id(99))
+	assert(asked.ok and asked.value == "absent", "the host says it is not there")
+	assert(#s.notices == 0, "nothing to say")
+	s.scope:close()
+end
+
+cases["bad traffic becomes InvalidReply and D15"] = function()
+	local host = scripted({ wire(1, "running") })
+	local s = shell(host, {})
+	local service = launch(s)
+	host.rows[1].state = "sideways"
+	local listed = s.requires.host.list()
+	assert(not listed.ok and listed.error.kind == "InvalidReply", "a bad row is an invalid reply")
+	assert(string.find(listed.error.path, "tasks.list.live[1].state", 1, true), `the path is {listed.error.path}`)
+	host.rows[1].state = "running"
+	local before = service.state.snapshot()
+	host.send({ kind = "tasks", live = "nope" })
+	host.send({ kind = "tasks", live = "nope again" })
+	s.transport.pump()
+	assert(service.state.snapshot() == before, "the last good snapshot stays")
+	assert(s.transport.malformed() == 1, "reported once")
+	host.send({ kind = "tasks", live = 5 })
+	table.insert(host.rows, wire(2, "running"))
+	host.publish()
+	s.transport.pump()
+	assert(#service.state.snapshot().live == 2, "a good event in the same poll still lands")
+	assert(s.transport.malformed() == 1, "still reported once")
+	s.scope:close()
+end
+
+cases["a save that can't be cancelled"] = function()
+	local host = scripted({ wire(1, "running", { kind = "project.save", precious = true, cancellable = false }) })
+	local s = shell(host, {})
+	local service = launch(s)
+	local available = s.commands.available("tasks.cancel", "view", 1)
+	assert(available.kind == "blocked", "the command is blocked for a save")
+	assert(not service.state.isCancellable(id(1)), "the state agrees")
+	local asked = service.cancel(id(1))
+	assert(asked.ok and asked.value == "notCancellable", "and the host refuses it")
+	host.rows[1].cancellable = true
+	host.publish()
+	s.transport.pump()
+	host.rows[1].cancellable = false
+	assert(s.commands.run("tasks.cancel", "view", 1), "it runs with a stale row")
+	assert(#s.notices == 1 and s.notices[1].severity == "warning", "and says it can't stop now")
+	s.scope:close()
+end
+
+cases["an entry's actions run the commands"] = function()
+	local host = scripted({ wire(1, "running") })
+	local called = {}
+	local s = shell(host, called)
+	launch(s)
+	host.rows[1].state = "failed"
+	host.rows[1].error = "it broke"
+	host.rows[1].retry = true
+	host.publish()
+	s.transport.pump()
+	assert(#s.announced == 1, "the failure is announced")
+	local failed = entry(s, 1)
+	assert(failed and failed.tone == "error", "its entry says it failed")
+	local retry: (() -> ())? = nil
+	for _, action in failed.actions do
+		if action.name == "TaskToastRetry" then
+			retry = action.run
+		end
+	end
+	assert(retry, "a failed task's entry offers Retry")
+	host.refuse["tasks.retry"] = { code = "failed", message = "the hub is busy" }
+	retry()
+	assert(count(called, "retry") == 1, "Retry asked the host once")
+	assert(#s.notices == 1 and s.notices[1].text == "the hub is busy", "and the command said why it was refused")
+	s.scope:close()
+end
+
+cases["a refused detail is said, not swallowed"] = function()
+	local host = scripted({ wire(1, "failed", { error = "boom" }) })
+	local s = shell(host, {})
+	launch(s)
+	local failed = entry(s, 1)
+	local detail = if failed then failed.detail else nil
+	assert(detail, "a failure has more to say")
+	host.refuse["tasks.detail"] = { code = "failed", message = "the log is gone" }
+	assert(detail() == nil, "nothing to show")
+	assert(#s.notices == 1 and s.notices[1].text == "the log is gone", "and Output says why")
+	host.refuse["tasks.detail"] = nil
+	assert(detail() ~= nil, "asked again, it shows")
+	s.scope:close()
+end
+
+cases["teardown with a queued event"] = function()
+	local host = scripted({ wire(1, "running") })
+	local s = shell(host, {})
+	local service = launch(s)
+	local ended = 0
+	service.onEnded(s.scope, function()
+		ended += 1
+	end)
+	host.rows[1].state = "failed"
+	host.publish()
+	host.send({ kind = "taskCancel", id = 1 })
+	s.scope:close()
+	s.transport.pump()
+	assert(ended == 0 and #s.announced == 0, "a closed feature hears nothing")
+	assert(#service.state.snapshot().live == 1, "and keeps what it had")
+	assert(not s.commands.has("tasks.cancel"), "its commands are gone")
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`tasks feature: {#names} cases passed`)

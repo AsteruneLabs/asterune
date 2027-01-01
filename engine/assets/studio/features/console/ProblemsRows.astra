@@ -1,0 +1,395 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local AstraRules = require("@studio-internal/catalogs/AstraRules")
+local UI = require("@studio-internal/ui/StudioUI")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local ProblemsState = require("./ProblemsState")
+local Inspector = require("./ProblemsInspector")
+
+local ProblemsRows = {}
+local t = UI.tokens
+local m = UI.metrics
+local tr = UI.tr
+
+type ScriptProblems = LanguageHost.ScriptProblems
+type Entry = ProblemsState.Entry
+
+ProblemsRows.GROUP = 30
+ProblemsRows.ROW = 26
+ProblemsRows.PREVIEW = 22
+local GROUP, ROW, PREVIEW = ProblemsRows.GROUP, ProblemsRows.ROW, ProblemsRows.PREVIEW
+
+type ScriptGroup = { kind: "script", key: string, script: ScriptProblems, entries: { Entry } }
+export type RuleGroup = { kind: "rule", key: string, code: string, entries: { Entry } }
+export type Group = ScriptGroup | RuleGroup
+
+export type GroupLine = {
+	kind: "group", top: number, height: number, key: string,
+	subject: Group, counts: { [string]: number }, folded: boolean,
+}
+export type ProblemLine = {
+	kind: "problem", top: number, height: number, key: string, entry: Entry, selected: boolean,
+}
+export type Line = GroupLine | ProblemLine
+
+export type GroupProps = { read key: string, read line: GroupLine, read onFold: (string) -> () }
+export type RowProps = {
+	read key: string, read line: ProblemLine, read onChoose: (Entry) -> (), read byRule: boolean, read compact: boolean,
+}
+type ChipLook = {
+	read Name: string?, read mono: boolean?, read weight: Enum.FontWeight?,
+	read color: Color?, read background: Color?, read transparency: number?,
+}
+
+function ProblemsRows.tint(severity: string): Color
+	if severity == "error" then
+		return t.color.danger
+	elseif severity == "warning" then
+		return t.color.warning
+	elseif severity == "hint" then
+		return t.color.textMuted
+	end
+	return t.color.info
+end
+
+
+local function glyph(severity: string): string
+	if severity == "error" then
+		return "error"
+	elseif severity == "warning" then
+		return "warning"
+	elseif severity == "hint" then
+		return "class/lightbulb"
+	end
+	return "info"
+end
+
+
+local function escape(text: string): string
+	return (string.gsub(string.gsub(string.gsub(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"))
+end
+
+local function hex(colour: Color): string
+	return string.format("#%02X%02X%02X", math.round(colour.R * 255), math.round(colour.G * 255), math.round(colour.B * 255))
+end
+
+local function richMessage(text: string, muted: boolean?): string
+	local colour = hex(if muted then t.color.textSoft else t.color.accentText)
+	local out = string.gsub(escape(text), "'([^']*)'", function(name: string)
+		return `<font face="mono" color="{colour}">{name}</font>`
+	end)
+	return out
+end
+
+function ProblemsRows.worst(counts: { [string]: number }): string
+	for _, severity in { "error", "warning", "info", "hint" } do
+		if (counts[severity] or 0) > 0 then
+			return severity
+		end
+	end
+	return "info"
+end
+
+local function pill(key: string, order: number, count: number, severity: string): Astrux.Element
+	local colour = ProblemsRows.tint(severity)
+	return UI.Frame({
+		key = key,
+		Name = `ProblemsCount_{key}`,
+		LayoutOrder = order,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 18),
+		BackgroundColor = colour,
+		BackgroundTransparency = 0.86,
+		CornerRadius = t.radius.pill,
+		children = {
+			UI.stack({ flow = "row", gap = 3, align = "center" }),
+			UI.inset({ left = 5, right = 7 }),
+			UI.Icon({
+				key = "icon",
+				LayoutOrder = 1,
+				name = glyph(severity),
+				color = colour,
+				Size = UDim2.fromOffset(11, 11),
+			}),
+			UI.Text({
+				key = "count",
+				LayoutOrder = 2,
+				Text = UI.I18n.number(count, 0),
+				TextSize = t.type.micro,
+				FontWeight = t.font.semibold,
+				TextColor = colour,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local function chip(key: string, order: number, text: string, props: ChipLook?): Astrux.Element
+	local look: ChipLook = props or {}
+	return UI.Text({
+		key = key,
+		Name = look.Name,
+		LayoutOrder = order,
+		Text = text,
+		TextSize = t.type.micro,
+		FontMono = look.mono ~= false,
+		FontWeight = look.weight,
+		TextColor = look.color or t.color.textSubtle,
+		BackgroundColor = look.background or t.color.surfaceRaised,
+		BackgroundTransparency = look.transparency or 0,
+		CornerRadius = t.radius.tight,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 17),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		children = { UI.inset({ x = 5 }) },
+	})
+end
+
+ProblemsRows.Group = Astrux.view<<GroupProps>>("ProblemsRows.Group", function(props)
+	local line = props.line
+	local counts = line.counts
+	local subject = line.subject
+	local fold = props.onFold
+	local children: { Astrux.Element } = {
+		UI.stack({ flow = "row", gap = t.space.xs + 2, align = "center" }),
+		UI.inset({ left = t.space.xs, right = t.space.sm }),
+		UI.Icon({
+			key = "twisty",
+			Name = "GroupTwisty",
+			LayoutOrder = 1,
+			name = if line.folded then "chevron" else "chevron-down",
+			color = t.color.textMuted,
+			Size = UDim2.fromOffset(12, 12),
+		}),
+	}
+	local group = if subject.kind == "script" then subject.script else nil
+	if group then
+		children[#children + 1] = UI.Icon({
+			key = "glyph",
+			LayoutOrder = 2,
+			name = InsertCatalog.glyph(group.class, "code"),
+			color = InsertCatalog.tint(group.class) or t.color.icon,
+			Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+		})
+	else
+		local rule = AstraRules.get(if subject.kind == "rule" then subject.code else nil)
+		local severity = ProblemsRows.worst(counts)
+		children[#children + 1] = UI.Frame({
+			key = "glyph",
+			LayoutOrder = 2,
+			Size = UDim2.fromOffset(20, 20),
+			BackgroundColor = ProblemsRows.tint(severity),
+			BackgroundTransparency = 0.84,
+			CornerRadius = t.radius.tight,
+			children = {
+				UI.Icon({
+					key = "icon",
+					name = rule.icon,
+					color = ProblemsRows.tint(severity),
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(12, 12),
+				}),
+			},
+		})
+	end
+	children[#children + 1] = UI.Text({
+		key = "name",
+		Name = "GroupName",
+		LayoutOrder = 3,
+		Text = if subject.kind == "script" then subject.script.script else AstraRules.title(subject.code),
+		TextSize = t.type.caption,
+		FontWeight = t.font.semibold,
+		TextColor = t.color.text,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextYAlignment = Enum.TextYAlignment.Center,
+	})
+	if group then
+		if group.mode == "strict" then
+			children[#children + 1] = chip("mode", 4, "strict", {
+				Name = "GroupMode",
+				color = t.color.accentText,
+				background = t.color.accentSoft,
+				mono = false,
+				weight = t.font.semibold,
+			})
+		end
+		children[#children + 1] = UI.Text({
+			key = "path",
+			Name = "GroupPath",
+			LayoutOrder = 5,
+			Text = group.path,
+			TextSize = t.type.micro,
+			TextColor = t.color.textSubtle,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextYAlignment = Enum.TextYAlignment.Center,
+		})
+	else
+		children[#children + 1] = chip("code", 4, if subject.kind == "rule" then subject.code else "", { Name = "GroupCode" })
+		children[#children + 1] = UI.Frame({ key = "spring", LayoutOrder = 5, Grow = 1, Size = UDim2.new(0, 0, 1, 0) })
+	end
+	for index, severity in { "error", "warning", "info", "hint" } do
+		local count = counts[severity] or 0
+		if count > 0 then
+			children[#children + 1] = pill(severity, 10 + index, count, severity)
+		end
+	end
+	return UI.Pressable({
+		Name = if group then `ProblemsGroup_{group.id}` else `ProblemsRule_{if subject.kind == "rule" then subject.code else ""}`,
+		Position = UDim2.fromOffset(t.space.xs, line.top),
+		Size = UDim2.new(1, -t.space.xs * 2, 0, GROUP),
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			fold(line.key)
+		end,
+		paint = function(state)
+			return UI.fill(state)
+		end,
+		children = { children },
+	})
+end)
+
+ProblemsRows.Row = Astrux.view<<RowProps>>("ProblemsRows.Row", function(props)
+	local line = props.line
+	local entry = line.entry
+	local choose = props.onChoose
+	local problem = entry.problem
+	local colour = ProblemsRows.tint(problem.severity)
+	local chosen = line.selected == true
+	local muted = problem.tag == "unnecessary" or problem.severity == "hint"
+	local byRule = props.byRule == true
+	local head: { Astrux.Element } = {
+		UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+		UI.inset({ left = if byRule then 34 else 30, right = t.space.sm }),
+		UI.Icon({
+			key = "severity",
+			Name = "ProblemSeverity",
+			LayoutOrder = 1,
+			name = glyph(problem.severity),
+			color = colour,
+			Size = UDim2.fromOffset(13, 13),
+		}),
+		UI.Text({
+			key = "text",
+			Name = "ProblemText",
+			LayoutOrder = 2,
+			Grow = 1,
+			RichText = true,
+			Text = richMessage(problem.text, muted),
+			TextSize = t.type.caption,
+			TextColor = if muted then t.color.textMuted elseif chosen then t.color.text else t.color.textSoft,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+	}
+	if byRule then
+		head[#head + 1] = UI.Frame({
+			key = "script",
+			Name = "ProblemScript",
+			LayoutOrder = 3,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 18),
+			children = {
+				UI.stack({ flow = "row", gap = 4, align = "center" }),
+				UI.Icon({
+					key = "glyph",
+					LayoutOrder = 1,
+					name = InsertCatalog.glyph(entry.group.class, "code"),
+					color = InsertCatalog.tint(entry.group.class) or t.color.icon,
+					Size = UDim2.fromOffset(12, 12),
+				}),
+				UI.Text({
+					key = "name",
+					LayoutOrder = 2,
+					Text = entry.group.script,
+					TextSize = t.type.micro,
+					FontWeight = t.font.medium,
+					TextColor = t.color.textMuted,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	elseif not props.compact then
+		head[#head + 1] = chip("code", 3, problem.code, { Name = "ProblemCode" })
+	end
+	head[#head + 1] = UI.Text({
+		key = "where",
+		Name = "ProblemWhere",
+		LayoutOrder = 4,
+		Text = if problem.property
+			then problem.property
+			else tr("diagnostics.messages.line_column", { line = problem.line, column = problem.column }),
+		TextSize = t.type.micro,
+		FontMono = true,
+		TextColor = if chosen then t.color.accentText else t.color.textSubtle,
+		Size = UDim2.new(0, if problem.property then 96 else 48, 1, 0),
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextYAlignment = Enum.TextYAlignment.Center,
+	})
+	local children: { Astrux.Element } = {
+		UI.Frame({
+			key = "head",
+			Name = "ProblemHead",
+			Size = UDim2.new(1, 0, 0, ROW),
+			CatchesPointer = false,
+			children = { head },
+		}),
+	}
+	if line.height > ROW then
+		children[#children + 1] = UI.Text({
+			key = "preview",
+			Name = "ProblemPreview",
+			Position = UDim2.fromOffset(if byRule then 55 else 51, ROW - 3),
+			Size = UDim2.new(1, -(if byRule then 55 else 51) - t.space.sm, 0, PREVIEW - 2),
+			RichText = true,
+			Text = Inspector.richLine(problem.lineText or "", problem.column, if problem.endLine == problem.line then problem.endColumn else nil, problem.severity),
+			TextSize = t.type.micro + 1,
+			FontMono = true,
+			TextColor = t.color.textSoft,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextYAlignment = Enum.TextYAlignment.Center,
+			CatchesPointer = false,
+		})
+	end
+	if chosen then
+		children[#children + 1] = UI.Frame({
+			key = "marker",
+			Name = "SelectedEdge",
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 0, 0, ROW / 2),
+			Size = UDim2.fromOffset(m.rowMarker.width, m.rowMarker.height),
+			BackgroundColor = t.color.indicator,
+			BackgroundTransparency = 0,
+			CornerRadius = m.rowMarker.width / 2,
+			CatchesPointer = false,
+		})
+	end
+	return UI.Pressable({
+		Name = "ProblemRow",
+		Position = UDim2.fromOffset(t.space.xs, line.top),
+		Size = UDim2.new(1, -t.space.xs * 2, 0, line.height),
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			choose(entry)
+		end,
+		paint = function(state)
+			return UI.fill(state, if chosen then "selected" else nil)
+		end,
+		deps = { chosen },
+		children = { children },
+	})
+end)
+
+return table.freeze(ProblemsRows)

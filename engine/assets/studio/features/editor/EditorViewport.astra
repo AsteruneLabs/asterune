@@ -1,0 +1,322 @@
+--!strict
+
+local Island = require("@studio-internal/ui/Island")
+local CodeView = require("./CodeView")
+local EditorBuffer = require("./EditorBuffer")
+local EditorTheme = require("./EditorTheme")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorNavigation = require("./EditorNavigation")
+local EditorPorts = require("./EditorPorts")
+local TabsState = require("./TabsState")
+
+type Session = EditorSessions.Session
+
+local EditorViewport = {}
+local MARGIN_LINES = 3
+
+export type Service = {
+	read view: (string) -> CodeView.Controller,
+	read current: () -> Session?,
+	read hostRefOf: (string) -> CodeView.GuiRef,
+	read hostFrame: () -> GuiObject?,
+	read sizeOf: (string) -> Vector2,
+	read redraw: () -> (),
+	read redrawAll: () -> (),
+	read grid: () -> EditorTheme.Grid,
+	read tabSize: () -> number,
+	read options: () -> EditorBuffer.Options,
+	read geometry: (Session) -> CodeView.Geometry,
+	read visual: (Session, number, number) -> number,
+	read longest: (Session) -> number,
+	read revealCaret: (Session) -> (),
+	read scrollTo: (Session, number, number) -> (),
+	read applyDeferredCentre: (Session) -> (),
+	read invalidateMetrics: (Session) -> (),
+	read hit: (Session, number, number) -> (number, number, number, number),
+	read pixel: (Session, number, number) -> (number, number),
+	read centre: (Session, number) -> (),
+	read trackSize: (Session) -> (),
+	read forTab: (string, (InputObject) -> (), InputObject) -> (),
+	read forget: (string) -> (),
+	read mark: (string) -> (),
+	read draw: (string, string) -> (),
+	read dirty: (string) -> boolean,
+}
+
+function EditorViewport.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs
+): Service
+	local function tabs(): TabsState.Snapshot
+		return shell.tabs()
+	end
+
+	local hostRefs: { [string]: CodeView.GuiRef } = {}
+	local sizes: { [string]: Vector2 } = {}
+	local dirtyTabs: { [string]: boolean } = {}
+	local views: { [string]: CodeView.Controller } = {}
+	local viewing: string? = nil
+
+	local function hostRefOf(tab: string): CodeView.GuiRef
+		local ref = hostRefs[tab]
+		if not ref then
+			ref = { current = nil }
+			hostRefs[tab] = ref
+		end
+		return ref
+	end
+
+	local function hostFrame(): GuiObject?
+		local ref = hostRefs[viewing or tabs().tab]
+		return if ref then ref.current else nil
+	end
+
+	local function sizeOf(tab: string): Vector2
+		return sizes[tab] or Vector2.new(0, 0)
+	end
+
+	local function view(id: string): CodeView.Controller
+		local view = views[id]
+		if not view then
+			view = Island.redraw()
+			views[id] = view
+		end
+		return view
+	end
+	local function redraw()
+		dirtyTabs[viewing or tabs().tab] = true
+	end
+
+	local function redrawAll()
+		for tab in sessions.reader.get().open do
+			dirtyTabs[tab] = true
+		end
+	end
+
+	local function current(): Session?
+		return sessions.find(viewing or tabs().tab)
+	end
+
+
+	local function grid(): EditorTheme.Grid
+		return EditorTheme.grid(shell.preferences().scriptFontSize)
+	end
+
+	local function tabSize(): number
+		return (shell.preferences().editorSettings.tabSize) or 4
+	end
+
+	local function options(): EditorBuffer.Options
+		local settings = shell.preferences().editorSettings
+		return {
+			tabSize = settings.tabSize or 4,
+			insertSpaces = settings.insertSpaces == true,
+			autoClose = settings.autoClose ~= false,
+			autoEnd = settings.autoEnd ~= false,
+		}
+	end
+
+	local function geometry(session: Session): CodeView.Geometry
+		local rows = EditorNavigation.rowsOf(session)
+		return CodeView.geometry({
+			grid = grid(),
+			lines = session.buffer.lines,
+			lineNumbers = shell.preferences().scriptLineNumbers,
+			longest = session.viewport.longest,
+			rows = rows,
+			scrollY = session.viewport.scrollY,
+		}, sizeOf(session.tab).X, sizeOf(session.tab).Y)
+	end
+
+	local function visual(session: Session, line: number, col: number): number
+		return EditorBuffer.visualColumn(session.buffer.lines[line] or "", col, tabSize())
+	end
+
+	local function longest(session: Session): number
+		if session.viewport.longestVersion == session.buffer.version then
+			return session.viewport.longest
+		end
+		local widest = 0
+		local ts = tabSize()
+		for _, text in session.buffer.lines do
+			if #text > widest then
+				local cells = EditorBuffer.visualColumn(text, #text + 1, ts)
+				if cells > widest then
+					widest = cells
+				end
+			end
+		end
+		session.viewport.longest = widest
+		session.viewport.longestVersion = session.buffer.version
+		return widest
+	end
+
+	local function revealCaret(session: Session)
+		local caret = EditorBuffer.primary(session.buffer)
+		EditorNavigation.reveal(session, caret.line)
+		local g = geometry(session)
+		local _, index = EditorNavigation.rowsOf(session)
+		local row = index[caret.line] or 1
+		local top = (row - 1) * g.pitch
+		local margin = g.pitch * MARGIN_LINES
+		if top < session.viewport.scrollY + margin then
+			session.viewport.scrollY = math.max(top - margin, 0)
+		elseif top + g.pitch > session.viewport.scrollY + g.viewHeight - margin then
+			session.viewport.scrollY = math.max(top + g.pitch - g.viewHeight + margin, 0)
+		end
+		local x = visual(session, caret.line, caret.col) * g.cell
+		local textWidth = g.textWidth - EditorTheme.TEXT_PAD * 2
+		if x < session.viewport.scrollX then
+			session.viewport.scrollX = math.max(x - g.cell * 4, 0)
+		elseif x > session.viewport.scrollX + textWidth - g.cell * 2 then
+			session.viewport.scrollX = x - textWidth + g.cell * 6
+		end
+	end
+
+	local function clampScroll(session: Session)
+		local g = geometry(session)
+		local rows = EditorNavigation.rowsOf(session)
+		local maxY = math.max(#rows * g.pitch - g.pitch * 2, 0)
+		session.viewport.scrollY = math.clamp(session.viewport.scrollY, 0, maxY)
+		local maxX = math.max(g.contentWidth - g.textWidth, 0)
+		session.viewport.scrollX = math.clamp(session.viewport.scrollX, 0, maxX)
+	end
+
+	local function hit(session: Session, x: number, y: number): (number, number, number, number)
+		local host = hostFrame()
+		local origin = if host then host.AbsolutePosition else Vector2.new(0, 0)
+		local g = geometry(session)
+		local localX = x - origin.X - g.gutter
+		local localY = y - origin.Y - g.header
+		local rows = EditorNavigation.rowsOf(session)
+		local row = math.clamp(math.floor((localY + session.viewport.scrollY) / g.pitch) + 1, 1, math.max(#rows, 1))
+		local line = rows[row] or 1
+		local cells = (localX - EditorTheme.TEXT_PAD + session.viewport.scrollX) / g.cell
+		local col = EditorBuffer.columnAt(session.buffer.lines[line] or "", math.max(cells, 0), tabSize())
+		return line, col, localX, localY
+	end
+
+	local function pixel(session: Session, line: number, col: number): (number, number)
+		local g = geometry(session)
+		local _, index = EditorNavigation.rowsOf(session)
+		local row = index[line] or 1
+		local x = g.gutter + EditorTheme.TEXT_PAD + visual(session, line, col) * g.cell - session.viewport.scrollX
+		local y = g.header + (row - 1) * g.pitch - session.viewport.scrollY
+		return x, y
+	end
+	local function centre(session: Session, line: number)
+		local g = geometry(session)
+		if g.viewHeight < g.pitch * 4 then
+			session.viewport.centreOn = line
+			return
+		end
+		local _, index = EditorNavigation.rowsOf(session)
+		local row = index[line] or line
+		local top = (row - 1) * g.pitch
+		local margin = g.pitch * 2
+		if top >= session.viewport.scrollY + margin and top + g.pitch <= session.viewport.scrollY + g.viewHeight - margin then
+			return
+		end
+		session.viewport.scrollY = math.max(top - g.viewHeight / 3, 0)
+		clampScroll(session)
+	end
+	local function trackSize(session: Session)
+		local host = hostRefOf(session.tab).current
+		if not host then
+			return
+		end
+		local absolute = host.AbsoluteSize
+		local size = sizeOf(session.tab)
+		if absolute.X ~= size.X or absolute.Y ~= size.Y then
+			sizes[session.tab] = absolute
+			if absolute.X > 0 and absolute.Y > 0 then
+				longest(session)
+				clampScroll(session)
+			end
+			dirtyTabs[session.tab] = true
+		end
+	end
+
+	local function scrollTo(session: Session, x: number, y: number)
+		session.viewport.scrollX = x
+		session.viewport.scrollY = y
+		clampScroll(session)
+		dirtyTabs[session.tab] = true
+	end
+
+	local function applyDeferredCentre(session: Session)
+		local line = session.viewport.centreOn
+		if line and geometry(session).viewHeight >= grid().pitch * 4 then
+			session.viewport.centreOn = nil
+			centre(session, line)
+			dirtyTabs[session.tab] = true
+		end
+	end
+
+	local function invalidateMetrics(session: Session)
+		session.viewport.longestVersion = -1
+	end
+
+	local function forTab(tab: string, handler: (InputObject) -> (), input: InputObject)
+		viewing = tab
+		local ok, problem = pcall(handler, input)
+		viewing = nil
+		if not ok then
+			error(problem, 0)
+		end
+	end
+
+	local function forget(tab: string)
+		hostRefs[tab] = nil
+		sizes[tab] = nil
+		dirtyTabs[tab] = nil
+	end
+
+	local function mark(tab: string)
+		dirtyTabs[tab] = true
+	end
+
+	local function draw(group: string, tab: string)
+		local island = views[group]
+		if dirtyTabs[tab] and island and island.mounted() then
+			dirtyTabs[tab] = false
+			island.draw()
+		end
+	end
+
+	local function dirty(tab: string): boolean
+		return dirtyTabs[tab] == true
+	end
+
+	return table.freeze({
+		view = view,
+		current = current,
+		hostRefOf = hostRefOf,
+		hostFrame = hostFrame,
+		sizeOf = sizeOf,
+		redraw = redraw,
+		redrawAll = redrawAll,
+		grid = grid,
+		tabSize = tabSize,
+		options = options,
+		geometry = geometry,
+		visual = visual,
+		longest = longest,
+		revealCaret = revealCaret,
+		scrollTo = scrollTo,
+		applyDeferredCentre = applyDeferredCentre,
+		invalidateMetrics = invalidateMetrics,
+		hit = hit,
+		pixel = pixel,
+		centre = centre,
+		trackSize = trackSize,
+		forTab = forTab,
+		forget = forget,
+		mark = mark,
+		draw = draw,
+		dirty = dirty,
+	})
+end
+
+return table.freeze(EditorViewport)

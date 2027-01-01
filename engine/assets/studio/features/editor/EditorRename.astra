@@ -1,0 +1,309 @@
+--!strict
+
+local EditorCommands = require("./EditorCommands")
+local Runtime = require("@asterune/runtime")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local EditorError = require("./EditorError")
+local CodeFiles = require("@studio-internal/shell/CodeFiles")
+local Transport = require("@studio-internal/host/Transport")
+local Document = require("@studio-internal/shell/Document")
+local Language = require("@studio-internal/shell/Language")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorBuffer = require("./EditorBuffer")
+local EditorTheme = require("./EditorTheme")
+local EditorPopups = require("./EditorPopups")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorNotice = require("./EditorNotice")
+local EditorRequest = require("./EditorRequest")
+local Notice = require("@studio-internal/shell/Notice")
+local tr = I18n.tr
+
+local EditorRename = {}
+local Result = Runtime.Result
+
+type Session = EditorSessions.Session
+type Version = { read session: Session, read version: number }
+type Draft = { read kind: "draft", read card: EditorPopups.Rename, read still: () -> boolean }
+type Preview = {
+	read kind: "preview",
+	read card: EditorPopups.Rename,
+	read still: () -> boolean,
+	read name: string,
+	read scripts: { LanguageHost.RenamedScript },
+	read versions: { [string]: Version },
+}
+type Rename = Draft | Preview
+
+export type Service = {
+	read start: () -> (),
+	read cancel: () -> (),
+	read card: () -> EditorPopups.Rename?,
+	read clear: () -> (),
+	read tick: () -> (),
+}
+
+function EditorRename.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	guard: EditorRequest.Service,
+	language: Language.Service,
+	analysis: EditorLanguage.Service,
+	notices: EditorNotice.Service,
+	commands: EditorCommands.Registry
+): Service
+	local current = viewport.current
+	local pixel = viewport.pixel
+	local grid = viewport.grid
+	local redraw = viewport.redraw
+	local edited = focus.edited
+	local stillAt = guard.stillAt
+	local rename: Rename? = nil
+
+	local renameBox: EditorPopups.TextRef = { current = nil }
+
+	local function sayStale(session: Session)
+		notices.say(session, EditorError.message({ kind = "StaleRename" }))
+	end
+
+	local function startRename()
+		local session = current()
+		if not session or not EditorLanguage.isScript(session) or session.readOnly then
+			return
+		end
+		analysis.sync(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local still = stillAt(session, caret.line, caret.col)
+		task.spawn(function()
+			local result = language.prepareRename(session.id, caret.line, caret.col, still)
+			local answer = if result.kind == "done" then result.value else nil
+			if not still() then
+				return
+			end
+			local x, y = pixel(session, caret.line, caret.col)
+			if not answer or answer.kind ~= "ready" then
+				notices.show({
+					text = if answer and answer.kind == "error" then answer.error else tr("editor.labels.no_renamable_selection"),
+					icon = "warning",
+					color = EditorTheme.colors.warning,
+					x = x,
+					y = y + grid().pitch,
+					until_ = os.clock() + 2.4,
+				})
+				redraw()
+				return
+			end
+			local sx, sy = pixel(session, answer.range.line, answer.range.column)
+			focus.closePopups()
+			local card: EditorPopups.Rename = {
+				text = answer.text,
+				original = answer.text,
+				line = caret.line,
+				col = caret.col,
+				x = math.max(sx - 8, 4),
+				y = sy + grid().pitch,
+				boxRef = renameBox,
+				title = tr("editor.actions.rename_name", { name = answer.text }),
+				focusPending = true,
+				onFocusLost = function(enter: boolean?)
+					if enter then
+						commands.runFor(session, "renamePreview")
+					end
+				end,
+			}
+			rename = table.freeze({ kind = "draft", card = card, still = still })
+			redraw()
+		end)
+	end
+
+	local function commitRename()
+		local session = current()
+		local draft = rename
+		if not session or not draft or draft.kind ~= "draft" then
+			return
+		end
+		if not draft.still() then
+			rename = nil
+			sayStale(session)
+			return
+		end
+		local card = draft.card
+		local box = renameBox.current
+		local name = if box then box.Text else card.text
+		if name == card.original then
+			rename = nil
+			focus.focus()
+			redraw()
+			return
+		end
+		local versions: { [string]: Version } = {}
+		for tab, open in sessions.reader.get().open do
+			versions[tab] = table.freeze({ session = open, version = open.buffer.version })
+		end
+		local function still(): boolean
+			return rename == draft and draft.still()
+		end
+		task.spawn(function()
+			local result = language.rename(session.id, card.line, card.col, name, still)
+			if not still() then
+				return
+			end
+			local answer = if result.kind == "done" then result.value else nil
+			if not answer or answer.kind ~= "done" then
+				card.error = if answer and answer.kind == "error" then answer.error
+					elseif result.kind == "failed" then EditorError.message({ kind = "QueryFailed", cause = result.error })
+					else tr("editor.errors.failed_rename")
+				card.text = name
+				card.focusPending = true
+				redraw()
+				return
+			end
+			local changes = 0
+			for _, script in answer.scripts do
+				changes += #script.edits
+			end
+			local shown = table.clone(card)
+			shown.error = nil
+			shown.text = name
+			shown.focusPending = true
+			shown.preview = tr("editor.messages.rename_preview", { changes = changes, scripts = #answer.scripts })
+			shown.onFocusLost = function(enter: boolean?)
+				if enter then
+					commands.runFor(session, "renameConfirm")
+				end
+			end
+			rename = table.freeze({
+				kind = "preview",
+				card = shown,
+				still = draft.still,
+				name = name,
+				scripts = answer.scripts,
+				versions = table.freeze(versions),
+			})
+			redraw()
+		end)
+	end
+
+	local function apply(preview: Preview): Runtime.Result<Runtime.Unit, EditorError.Error>
+		if not preview.still() then
+			return Result.err({ kind = "StaleRename" })
+		end
+		for _, script in preview.scripts do
+			local tab = `script-{script.id}`
+			local open = sessions.find(tab)
+			local base = preview.versions[tab]
+			if (open and (not base or open ~= base.session or open.buffer.version ~= base.version))
+				or (not open and base) then
+				return Result.err({ kind = "StaleRename" })
+			end
+		end
+		for _, script in preview.scripts do
+			local open = sessions.find(`script-{script.id}`)
+			if open then
+				local edits = {}
+				for _, edit in script.edits do
+					edits[#edits + 1] = {
+						fromLine = edit.line,
+						fromCol = edit.column,
+						toLine = edit.endLine,
+						toCol = edit.endColumn,
+						text = edit.text,
+					}
+				end
+				EditorBuffer.applyEdits(open.buffer, edits)
+				edited(open)
+				viewport.mark(open.tab)
+			elseif CodeFiles.isFile(script.id) then
+				local saved = CodeFiles.save(script.id, script.source)
+				if not saved.ok then
+					return Result.err({ kind = "EditRefused", message = Transport.message(saved.error) })
+				end
+			else
+				local written = Document.command({ command = "setProperty", id = script.id, name = "Source", value = script.source })
+				if not written.ok then
+					return Result.err({ kind = "EditRefused", message = Transport.message(written.error) })
+				end
+			end
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function confirmRename()
+		local session = current()
+		local preview = rename
+		if not session or not preview or preview.kind ~= "preview" then
+			return
+		end
+		rename = nil
+		local result = apply(preview)
+		if not result.ok then
+			notices.say(session, EditorError.message(result.error))
+		elseif #preview.scripts > 1 then
+			shell.say(Notice.make(tr("editor.messages.count_plural_one_renamed_name_script_other", {
+				name = preview.name, count = #preview.scripts,
+			}), "info"))
+		end
+		focus.focus()
+		redraw()
+	end
+
+	local function cancelRename()
+		if rename then
+			rename = nil
+			focus.focus()
+			redraw()
+		end
+	end
+
+	local function tick()
+		local state = rename
+		if state and not state.still() then
+			rename = nil
+			redraw()
+		elseif state and state.card.focusPending then
+			local box = renameBox.current
+			if box then
+				state.card.focusPending = false
+				box:CaptureFocus()
+				box.SelectionStart = 1
+				box.CursorPosition = #box.Text + 1
+			end
+		end
+	end
+
+	local function card(): EditorPopups.Rename?
+		return if rename and rename.still() then rename.card else nil
+	end
+
+	local function clear()
+		rename = nil
+	end
+
+	commands.register({
+		id = "renamePreview", title = I18n.mark("editor.actions.rename_symbol"), icon = "rename",
+		writable = true, language = true, run = commitRename,
+	})
+	commands.register({
+		id = "renameConfirm", title = I18n.mark("common.actions.apply"), icon = "rename",
+		writable = true, language = true, run = confirmRename,
+	})
+	commands.register({
+		id = "renameCancel", title = I18n.mark("common.actions.cancel"), icon = "close", run = cancelRename,
+	})
+
+	return table.freeze({
+		start = startRename,
+		cancel = cancelRename,
+		card = card,
+		clear = clear,
+		tick = tick,
+	})
+end
+
+return table.freeze(EditorRename)

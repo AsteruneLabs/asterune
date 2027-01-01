@@ -1,0 +1,273 @@
+--!strict
+
+local EditorBuffer = require("./EditorBuffer")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorFolding = require("./EditorFolding")
+local EditorLanguage = require("./EditorLanguage")
+local EditorNavigation = require("./EditorNavigation")
+local DocModel = require("@studio-internal/shell/DocModel")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorNotice = require("./EditorNotice")
+local EditorOccurrences = require("./EditorOccurrences")
+local EditorFind = require("./EditorFind")
+local EditorRename = require("./EditorRename")
+local EditorBreakpoints = require("./EditorBreakpoints")
+local EditorPointer = require("./EditorPointer")
+local TabsState = require("./TabsState")
+
+type Session = EditorSessions.Session
+
+local EditorFrame = {}
+
+local DIAGNOSTICS_DELAY = 0.35
+local HIGHLIGHT_DELAY = 0.15
+local OCCURRENCE_DELAY = 0.12
+local SEMANTIC_DELAY = 0.25
+local SEMANTIC_RETRY = 0.2
+local SEMANTIC_TRIES = 50
+
+export type Service = {
+	read tick: (number?) -> (),
+	read languageChanged: () -> (),
+	read offset: () -> Vector2,
+}
+
+function EditorFrame.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	analysis: EditorLanguage.Service,
+	folding: EditorFolding.Service,
+	occurrences: EditorOccurrences.Service,
+	find: EditorFind.Service,
+	pointer: EditorPointer.Service,
+	breakpoints: EditorBreakpoints.Service,
+	rename: EditorRename.Service,
+	notices: EditorNotice.Service
+): Service
+	local function tabs(): TabsState.Snapshot
+		return shell.tabs()
+	end
+	local current = viewport.current
+	local geometry = viewport.geometry
+	local sizeOf = viewport.sizeOf
+	local trackSize = viewport.trackSize
+	local redraw = viewport.redraw
+	local redrawAll = viewport.redrawAll
+	local options = viewport.options
+	local tabSize = viewport.tabSize
+	local visual = viewport.visual
+	local refreshOccurrences = occurrences.refresh
+	local glide: { x: number, y: number, lastX: number, lastY: number, tab: string? } = { x = 0, y = 0, lastX = 0, lastY = 0, tab = nil }
+	local occurrenceDue = 0
+
+	local diagnosticsDue = 0
+	local highlightDue = 0
+	local semanticDue = 0
+	local semanticTries = 0
+
+	local function languageChanged()
+		diagnosticsDue = os.clock()
+		semanticDue, semanticTries = os.clock(), 0
+	end
+	local lastVersion = -1
+	local lastSession: Session? = nil
+
+	local lastSettings: EditorPorts.EditorSettings? = nil
+
+	local GLIDE_SECONDS = 0.035
+
+	local function stepGlide(session: Session, delta: number)
+		local g = geometry(session)
+		local _, index = EditorNavigation.rowsOf(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local x = visual(session, caret.line, caret.col) * g.cell
+		local y = ((index[caret.line] or 1) - 1) * g.pitch
+		if glide.tab ~= session.tab then
+			glide.tab = session.tab
+			glide.lastX, glide.lastY, glide.x, glide.y = x, y, 0, 0
+		end
+		if x ~= glide.lastX or y ~= glide.lastY then
+			glide.x += glide.lastX - x
+			glide.y += glide.lastY - y
+			if math.abs(glide.y) > g.pitch * 6 or math.abs(glide.x) > g.cell * 40 then
+				glide.x, glide.y = 0, 0
+			end
+			glide.lastX, glide.lastY = x, y
+		end
+		if shell.preferences().editorSettings.smoothCaret == false then
+			glide.x, glide.y = 0, 0
+		end
+		if glide.x ~= 0 or glide.y ~= 0 then
+			local keep = math.exp(-math.max(delta, 1 / 240) / GLIDE_SECONDS)
+			glide.x *= keep
+			glide.y *= keep
+			if math.abs(glide.x) < 0.4 and math.abs(glide.y) < 0.4 then
+				glide.x, glide.y = 0, 0
+			end
+			redraw()
+		end
+	end
+	local function tickQuiet(session: Session)
+		trackSize(session)
+		viewport.applyDeferredCentre(session)
+		if not EditorLanguage.isScript(session) or sizeOf(session.tab).Y <= 0 then
+			return
+		end
+		local g = geometry(session)
+		local rows = EditorNavigation.rowsOf(session)
+		local firstLine = rows[g.first]
+		local lastLine = rows[math.min(g.last, #rows)]
+		if firstLine and lastLine then
+			for line = firstLine, lastLine do
+				if session.analysis.highlights[line] == nil and #session.buffer.lines[line] > 0 then
+					analysis.refreshHighlights(session, geometry)
+					viewport.mark(session.tab)
+					break
+				end
+			end
+		end
+	end
+
+	local function tick(delta: number?)
+		if shell.preferences().editorSettings ~= lastSettings then
+			local oldTabSize = if lastSettings then lastSettings.tabSize or 4 else 4
+			local metricsChanged = tabSize() ~= oldTabSize
+			lastSettings = shell.preferences().editorSettings
+			for _, open in sessions.reader.get().open do
+				open.buffer.options = options()
+				if metricsChanged then
+					open.analysis.rich = {}
+					viewport.invalidateMetrics(open)
+				end
+			end
+			redrawAll()
+		end
+		local shown = DocModel.visible(tabs().docs)
+		for group, tab in shown do
+			local other = sessions.find(tab)
+			if other and tab ~= tabs().tab then
+				tickQuiet(other)
+				viewport.draw(group, tab)
+			end
+		end
+		local session = current()
+		local now = os.clock()
+		if session ~= lastSession then
+			local previous = lastSession
+			if previous and previous.lifetime == "open" then
+				viewport.mark(previous.tab)
+			end
+			lastSession = session
+			lastVersion = -1
+			focus.closePopups()
+			if session then
+				folding.refresh(session)
+				analysis.refreshSymbols(session)
+				analysis.refreshDiagnostics(session, shell.problemsChanged)
+				redraw()
+			else
+				focus.reset()
+			end
+		end
+		if not session then
+			return
+		end
+		trackSize(session)
+		viewport.applyDeferredCentre(session)
+		local version = session.buffer.version
+		if version ~= lastVersion then
+			lastVersion = version
+			local astra = session.language == nil or session.language == "astra"
+			if astra and EditorLanguage.isScript(session) then
+				highlightDue = now + HIGHLIGHT_DELAY
+			else
+				analysis.refreshHighlights(session, geometry)
+			end
+			diagnosticsDue = now + DIAGNOSTICS_DELAY
+			semanticDue, semanticTries = now + SEMANTIC_DELAY, 0
+			occurrenceDue = now + OCCURRENCE_DELAY
+			find.refresh(session)
+			shell.scripts.caretMoved(session.tab)
+			redraw()
+		elseif EditorLanguage.highlightPending(session) then
+			analysis.refreshHighlights(session, geometry)
+			redraw()
+		end
+		if highlightDue > 0 and now >= highlightDue then
+			highlightDue = 0
+			analysis.refreshHighlights(session, geometry)
+			redraw()
+		end
+		if semanticDue > 0 and now >= semanticDue then
+			semanticDue = 0
+			if session.language == "rust" then
+				semanticTries += 1
+				if analysis.refreshSemantic(session) and semanticTries < SEMANTIC_TRIES then
+					semanticDue = now + SEMANTIC_RETRY
+				end
+				redraw()
+			end
+		end
+		if diagnosticsDue > 0 and now >= diagnosticsDue then
+			diagnosticsDue = 0
+			analysis.refreshDiagnostics(session, shell.problemsChanged)
+			folding.refresh(session)
+			analysis.refreshSymbols(session)
+			redraw()
+		end
+		local g = geometry(session)
+		local rows = EditorNavigation.rowsOf(session)
+		local firstLine = rows[g.first]
+		local lastLine = rows[math.min(g.last, #rows)]
+		if firstLine and lastLine and highlightDue == 0 and EditorLanguage.isScript(session) then
+			for line = firstLine, lastLine do
+				if session.analysis.highlights[line] == nil and #session.buffer.lines[line] > 0 then
+					analysis.refreshHighlights(session, geometry)
+					redraw()
+					break
+				end
+			end
+		end
+		if occurrenceDue > 0 and now >= occurrenceDue then
+			occurrenceDue = 0
+			refreshOccurrences(session)
+			analysis.refreshInlays(session, geometry, shell.preferences().editorSettings.inlayHints == true, redraw)
+		end
+		local caret = EditorBuffer.primary(session.buffer)
+		local key = `{version}:{caret.line}:{caret.col}`
+		if session.analysis.occurrenceKey ~= key and occurrenceDue == 0 then
+			occurrenceDue = now + OCCURRENCE_DELAY
+			shell.scripts.caretMoved(session.tab)
+		end
+		pointer.tick(session, now)
+		notices.tick(now)
+		breakpoints.tick()
+		rename.tick()
+		stepGlide(session, delta or 1 / 60)
+		focus.tickBlink(now)
+		if viewport.dirty(session.tab) then
+			for group, tab in shown do
+				if tab == session.tab then
+					viewport.draw(group, tab)
+				end
+			end
+		end
+	end
+
+	local function offset(): Vector2
+		return Vector2.new(glide.x, glide.y)
+	end
+
+	return table.freeze({
+		tick = tick,
+		languageChanged = languageChanged,
+		offset = offset,
+	})
+end
+
+return table.freeze(EditorFrame)

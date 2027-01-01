@@ -1,0 +1,254 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+
+local PluginSettingsSchema = {}
+local Result = Runtime.Result
+
+export type Scope = "user" | "project"
+export type Value = boolean | number | string | Color | Vector2 | Vector3
+export type Encoded = boolean | number | string | { number }
+export type Range = { read min: number?, read max: number?, read step: number? }
+export type Field = {
+	read key: string,
+	read scope: Scope,
+	read label: string,
+	read description: string?,
+	read stored: SettingsHost.StoredKind,
+	read default: Value,
+	read range: Range?,
+}
+export type Schema = {
+	read version: number,
+	read order: { Field },
+	read fields: { [string]: Field? },
+	read migrate: ((unknown, number, Scope) -> unknown)?,
+}
+
+export type Error =
+	{ read kind: "schema" }
+	| { read kind: "version" }
+	| { read kind: "migrate" }
+	| { read kind: "key", read index: unknown }
+	| { read kind: "duplicate", read key: string }
+	| { read kind: "scope", read key: string }
+	| { read kind: "range", read key: string }
+	| { read kind: "choices", read key: string }
+	| { read kind: "default", read key: string }
+
+type Decoded<T> = Runtime.Result<T, Error>
+export type InvalidValue =
+	{ read kind: "type", read key: string, read expected: string, read actual: string }
+	| { read kind: "finite", read key: string }
+	| { read kind: "bounds", read key: string, read min: number?, read max: number? }
+	| { read kind: "choice", read key: string, read choices: { string } }
+
+local RESERVED: { [string]: boolean } = table.freeze({ __version = true, __presets = true })
+PluginSettingsSchema.reserved = RESERVED
+
+local function number(value: unknown): number?
+	return if type(value) == "number" and value > -math.huge and value < math.huge then value else nil
+end
+
+local function axis(value: unknown, index: number): number
+	return if type(value) == "table" then number(value[index]) or 0 else 0
+end
+
+local function descriptor(key: string, raw: { [unknown]: unknown }): Decoded<SettingsHost.StoredKind>
+	local default = raw.default
+	local kind = raw.type
+	if kind == nil then
+		kind = typeof(default)
+	end
+	if kind == "boolean" and type(default) == "boolean" then
+		return Result.ok({ kind = "boolean", default = default })
+	elseif kind == "number" and type(default) == "number" then
+		local min, max, step = number(raw.min), number(raw.max), number(raw.step)
+		if (raw.min ~= nil and min == nil) or (raw.max ~= nil and max == nil) or (raw.step ~= nil and step == nil)
+			or (min and max and min > max) or (step and step <= 0)
+		then
+			return Result.err({ kind = "range", key = key })
+		end
+		if number(default) == nil or (min and default < min) or (max and default > max) then
+			return Result.err({ kind = "default", key = key })
+		end
+		return Result.ok({ kind = "number", default = default, min = min or -math.huge, max = max or math.huge, step = step or 1 })
+	elseif (kind == "string" or kind == "text") and type(default) == "string" then
+		return Result.ok({ kind = "text", default = default })
+	elseif kind == "choice" and type(default) == "string" then
+		local options = raw.options
+		if type(options) ~= "table" or #options == 0 then
+			return Result.err({ kind = "choices", key = key })
+		end
+		local choices: { string } = {}
+		for _, option in ipairs(options) do
+			if type(option) ~= "string" then
+				return Result.err({ kind = "choices", key = key })
+			end
+			choices[#choices + 1] = option
+		end
+		if not table.find(choices, default) then
+			return Result.err({ kind = "default", key = key })
+		end
+		return Result.ok({ kind = "choice", default = default, choices = table.freeze(choices) })
+	elseif (kind == "color" or kind == "Color") and typeof(default) == "Color" then
+		return Result.ok({ kind = "color", default = { default.R, default.G, default.B } })
+	elseif (kind == "vector2" or kind == "Vector2") and typeof(default) == "Vector2" then
+		return Result.ok({ kind = "vector2", default = { default.X, default.Y } })
+	elseif (kind == "vector3" or kind == "Vector3") and typeof(default) == "Vector3" then
+		return Result.ok({ kind = "vector3", default = { default.X, default.Y, default.Z } })
+	end
+	return Result.err({ kind = "default", key = key })
+end
+
+function PluginSettingsSchema.decodeValue(stored: SettingsHost.StoredKind, raw: unknown): Value?
+	if stored.kind == "boolean" then
+		return if type(raw) == "boolean" then raw else nil
+	elseif stored.kind == "number" then
+		local finite = number(raw)
+		return if finite and finite >= stored.min and finite <= stored.max then finite else nil
+	elseif stored.kind == "text" then
+		return if type(raw) == "string" then raw else nil
+	elseif stored.kind == "choice" then
+		return if type(raw) == "string" and table.find(stored.choices, raw) then raw else nil
+	elseif stored.kind == "color" then
+		return if type(raw) == "table" then Color.new(axis(raw, 1), axis(raw, 2), axis(raw, 3)) else nil
+	elseif stored.kind == "vector2" then
+		return if type(raw) == "table" then Vector2.new(axis(raw, 1), axis(raw, 2)) else nil
+	elseif stored.kind == "vector3" then
+		return if type(raw) == "table" then Vector3.new(axis(raw, 1), axis(raw, 2), axis(raw, 3)) else nil
+	elseif stored.kind == "object" then
+		return nil
+	end
+	return Runtime.absurd(stored)
+end
+
+function PluginSettingsSchema.defaultValue(stored: SettingsHost.StoredKind): Value
+	if stored.kind == "object" then
+		error("a plugin field needs a stored value kind", 2)
+	end
+	local value = PluginSettingsSchema.decodeValue(stored, stored.default)
+	assert(value ~= nil, "the decoded settings descriptor has an invalid default")
+	return value
+end
+
+function PluginSettingsSchema.encodeValue(field: Field, value: unknown): Runtime.Result<Encoded?, InvalidValue>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	local stored = field.stored
+	if stored.kind == "color" and typeof(value) == "Color" then
+		return Result.ok({ value.R, value.G, value.B })
+	elseif stored.kind == "vector2" and typeof(value) == "Vector2" then
+		return Result.ok({ value.X, value.Y })
+	elseif stored.kind == "vector3" and typeof(value) == "Vector3" then
+		return Result.ok({ value.X, value.Y, value.Z })
+	elseif stored.kind == "number" and type(value) == "number" then
+		if number(value) == nil then
+			return Result.err({ kind = "finite", key = field.key })
+		elseif value < stored.min or value > stored.max then
+			local range = field.range
+			return Result.err({ kind = "bounds", key = field.key, min = if range then range.min else nil, max = if range then range.max else nil })
+		end
+		return Result.ok(value)
+	elseif stored.kind == "choice" and type(value) == "string" then
+		if not table.find(stored.choices, value) then
+			return Result.err({ kind = "choice", key = field.key, choices = stored.choices })
+		end
+		return Result.ok(value)
+	elseif stored.kind ~= "color" and stored.kind ~= "vector2" and stored.kind ~= "vector3" then
+		local decoded = PluginSettingsSchema.decodeValue(stored, value)
+		if type(decoded) == "string" or type(decoded) == "number" or type(decoded) == "boolean" then
+			return Result.ok(decoded)
+		end
+	end
+	return Result.err({ kind = "type", key = field.key, expected = stored.kind, actual = typeof(value) })
+end
+
+function PluginSettingsSchema.valueMessage(failure: InvalidValue): string
+	if failure.kind == "type" then
+		return `{failure.key} expects {failure.expected}, got {failure.actual}`
+	elseif failure.kind == "finite" then
+		return `{failure.key} must be a finite number`
+	elseif failure.kind == "bounds" then
+		return `{failure.key} must be from {failure.min or "-∞"} to {failure.max or "∞"}`
+	elseif failure.kind == "choice" then
+		return `{failure.key} must be one of {table.concat(failure.choices, ", ")}`
+	end
+	return Runtime.absurd(failure)
+end
+
+function PluginSettingsSchema.decode(value: unknown): Decoded<Schema>
+	if type(value) ~= "table" or type(value.fields) ~= "table" then
+		return Result.err({ kind = "schema" })
+	end
+	local version = value.version
+	if version == nil then
+		version = 1
+	end
+	if type(version) ~= "number" or version < 1 or version % 1 ~= 0 then
+		return Result.err({ kind = "version" })
+	end
+	local migrate = value.migrate
+	if migrate ~= nil and type(migrate) ~= "function" then
+		return Result.err({ kind = "migrate" })
+	end
+	local fields: { [string]: Field? } = {}
+	local order: { Field } = {}
+	for index, raw in value.fields do
+		if type(raw) ~= "table" or type(raw.key) ~= "string" or raw.key == "" then
+			return Result.err({ kind = "key", index = index })
+		end
+		local key = raw.key
+		if fields[key] or RESERVED[key] then
+			return Result.err({ kind = "duplicate", key = key })
+		end
+		local scope = raw.scope
+		if scope ~= nil and scope ~= "user" and scope ~= "project" then
+			return Result.err({ kind = "scope", key = key })
+		end
+		local stored = try descriptor(key, raw)
+		local field: Field = table.freeze({
+			key = key, scope = if scope == "project" then "project" else "user",
+			label = if type(raw.label) == "string" then raw.label else key,
+			description = if type(raw.description) == "string" then raw.description else nil,
+			stored = table.freeze(stored),
+			default = PluginSettingsSchema.defaultValue(stored),
+			range = if stored.kind == "number" then table.freeze({
+				min = number(raw.min), max = number(raw.max), step = number(raw.step),
+			}) else nil,
+		})
+		fields[key] = field
+		order[#order + 1] = field
+	end
+	return Result.ok(table.freeze({
+		version = version, migrate = migrate,
+		order = table.freeze(order), fields = table.freeze(fields),
+	}))
+end
+
+function PluginSettingsSchema.message(problem: Error): string
+	if problem.kind == "schema" then
+		return "settingsSchema takes a table with a fields list"
+	elseif problem.kind == "version" then
+		return "settingsSchema version must be an integer greater than or equal to 1"
+	elseif problem.kind == "migrate" then
+		return "settingsSchema requires migrate(data, fromVersion, scope) to return the updated settings"
+	elseif problem.kind == "key" then
+		return `settingsSchema field {problem.index} needs a key`
+	elseif problem.kind == "duplicate" then
+		return `settingsSchema key "{problem.key}" is used twice or reserved`
+	elseif problem.kind == "scope" then
+		return `settingsSchema field "{problem.key}" must use scope "user" or "project"`
+	elseif problem.kind == "range" then
+		return `settingsSchema field "{problem.key}" needs a finite, ordered range and a positive step`
+	elseif problem.kind == "choices" then
+		return `settingsSchema choice "{problem.key}" needs a list of option names`
+	elseif problem.kind == "default" then
+		return `settingsSchema field "{problem.key}" needs a default value of the declared type`
+	end
+	return Runtime.absurd(problem)
+end
+
+return table.freeze(PluginSettingsSchema)

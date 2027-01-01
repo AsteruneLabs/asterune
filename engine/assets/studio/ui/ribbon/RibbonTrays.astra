@@ -1,0 +1,325 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local StudioTokens = require("../StudioTokens")
+local RibbonLayout = require("./RibbonLayout")
+local RibbonControls = require("./RibbonControls")
+
+local RibbonTrays = {}
+local t = UI.tokens
+
+type Element = UI.Element
+type Group = RibbonLayout.Group
+type Placed = RibbonLayout.Placed
+
+local captionWant = RibbonLayout.captionWant
+local TRAY_TOP = RibbonLayout.dimensions.TRAY_TOP
+local TRAY_HEIGHT = RibbonLayout.dimensions.TRAY_HEIGHT
+local TRAY_PAD = RibbonLayout.dimensions.TRAY_PAD
+local CAPTION_TOP = RibbonLayout.dimensions.CAPTION_TOP
+local CAPTION_HEIGHT = RibbonLayout.dimensions.CAPTION_HEIGHT
+local CAPTION_LEFT = RibbonLayout.dimensions.CAPTION_LEFT
+
+local ARRIVE_SLIDE = 30
+local ARRIVE_TIME = 0.34
+local ARRIVE_STAGGER = 0.024
+local ARRIVE_LEAD = 0.04
+local LEAVE_SLIDE = 18
+local LEAVE = TweenInfo.new(0.13, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local CELL_RISE = 5
+local CELL_TIME = 0.24
+local CELL_FIRST = 0.05
+local CELL_STAGGER = 0.012
+
+local SHIFT = TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local CLOSE = TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+local ITEM_FADE = 0.18
+local ITEM_FIRST = 0.05
+local ITEM_STAGGER = 0.022
+
+local function caption(group: Group): Element
+	local style = UI.labelStyle()
+	return UI.Text({
+		key = "caption",
+		Name = `GroupLabel_{group.id}`,
+		Text = UI.labelText(group.label),
+		TextSize = style.TextSize - 1,
+		FontMono = style.FontMono,
+		FontWeight = style.FontWeight,
+		LetterSpacing = style.LetterSpacing,
+		TextColor = t.color.textSubtle,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Position = UDim2.fromOffset(TRAY_PAD + CAPTION_LEFT, CAPTION_TOP),
+		Size = UDim2.new(1, -(TRAY_PAD + CAPTION_LEFT) * 2, 0, CAPTION_HEIGHT),
+		CatchesPointer = false,
+	})
+end
+
+type CellProps = {
+	key: string?,
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	delay: number?,
+	arrival: number?,
+	glide: boolean?,
+	shape: "bare" | "key" | "glyph" | "row",
+	children: { Element }?,
+}
+
+local RibbonCell = Astrux.component<<CellProps>>("RibbonCell", function(self)
+	local ref = Astrux.ref<<Frame>>()
+	local start: UDim2? = nil
+	local previous: CellProps? = nil
+
+	self.afterDraw(function()
+		local props = self.props()
+		local last = previous
+		if last and last.x == props.x and last.y == props.y and last.shape == props.shape then
+			return
+		end
+		previous = props
+		local cell = ref.current
+		local goal = UDim2.fromOffset(props.x, props.y)
+		local reshaped = last and last.shape ~= props.shape
+		if not last then
+			if cell and props.arrival then
+				UI.Motion.from(
+					cell,
+					{ Opacity = 0, Position = goal + UDim2.fromOffset(0, CELL_RISE) },
+					{ Opacity = 1, Position = goal },
+					TweenInfo.new(CELL_TIME, Enum.EasingStyle.Quint, Enum.EasingDirection.Out, 0, false, props.arrival)
+				)
+			elseif cell and props.delay then
+				UI.Motion.from(
+					cell,
+					{ Opacity = 0 },
+					{ Opacity = 1 },
+					TweenInfo.new(ITEM_FADE, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 0, false, props.delay)
+				)
+			end
+		elseif cell and props.glide and reshaped then
+			UI.Motion.stop(cell)
+			cell.Position = goal
+			UI.Motion.from(
+				cell,
+				{ Opacity = 0 },
+				{ Opacity = 1 },
+				TweenInfo.new(ITEM_FADE, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 0, false, ITEM_FIRST)
+			)
+		elseif cell and props.glide then
+			UI.Motion.to(cell, { Position = goal, Opacity = 1 }, SHIFT)
+		elseif cell then
+			UI.Motion.stop(cell)
+			cell.Opacity = 1
+			cell.Position = goal
+		end
+	end)
+
+	return function(props: CellProps)
+		if not start then
+			start = UDim2.fromOffset(props.x, props.y)
+		end
+		return UI.Frame({
+			Name = "RibbonCell",
+			Position = start,
+			Size = UDim2.fromOffset(props.width, props.height),
+			[Astrux.Ref] = ref,
+			children = props.children,
+		})
+	end
+end)
+
+export type Props = {
+	key: string?,
+	group: Group,
+	index: number,
+	placed: { Placed },
+	width: number,
+	x: number,
+	ghost: boolean?,
+	slot: string?,
+	leaving: number?,
+	tabOf: string?,
+	onGone: ((string) -> ())?,
+	glide: boolean?,
+	entering: boolean?,
+	heading: number?,
+	onHint: UI.Report?,
+	onWheelOn: (() -> ())?,
+	onWheelBack: (() -> ())?,
+}
+
+RibbonTrays.Group = Astrux.component<<Props>>("RibbonGroup", function(self)
+	local slotRef = Astrux.ref<<Frame>>()
+	local trayRef = Astrux.ref<<Frame>>()
+	local start: { position: UDim2, size: UDim2 }? = nil
+	local known: { [string]: boolean }? = nil
+
+	self.watch(function() return true end, function(_, scope)
+		local props = self.props()
+		local ghost = props.ghost == true
+		local tray = trayRef.current
+		if not tray then
+			return
+		end
+		if ghost then
+			local closing = UI.Motion.to(tray, { Size = UDim2.fromScale(0, 1), Opacity = 0 }, CLOSE)
+			local onGone, slot = props.onGone, props.slot
+			if closing and onGone and slot then
+				scope:connect(closing.Completed, function()
+					onGone(slot)
+				end)
+			end
+		elseif props.entering then
+			UI.Motion.from(tray, { Size = UDim2.fromScale(0, 1), Opacity = 0 }, { Size = UDim2.fromScale(1, 1), Opacity = 1 }, SHIFT)
+		else
+			UI.Motion.from(
+				tray,
+				{ Opacity = 0, Position = UDim2.fromOffset((props.heading or 0) * ARRIVE_SLIDE, 0) },
+				{ Opacity = 1, Position = UDim2.fromOffset(0, 0) },
+				TweenInfo.new(
+					ARRIVE_TIME,
+					Enum.EasingStyle.Quint,
+					Enum.EasingDirection.Out,
+					0,
+					false,
+					(if props.heading then ARRIVE_LEAD else 0) + (props.index - 1) * ARRIVE_STAGGER
+				)
+			)
+		end
+		scope:add(function()
+			UI.Motion.stop(tray)
+		end)
+	end)
+
+	local wasLeaving = false
+	self.watch(function(props) return props.leaving end, function(leavingBy, scope)
+		local props = self.props()
+		local tray = trayRef.current
+		if tray and leavingBy then
+			wasLeaving = true
+			local going = UI.Motion.to(tray, {
+				Opacity = 0,
+				Position = UDim2.fromOffset(-leavingBy * LEAVE_SLIDE, 0),
+			}, LEAVE)
+			local onGone, tab = props.onGone, props.tabOf
+			if going and onGone and tab then
+				scope:connect(going.Completed, function()
+					onGone(tab)
+				end)
+			end
+		elseif tray and wasLeaving then
+			wasLeaving = false
+			UI.Motion.to(tray, { Opacity = 1, Position = UDim2.fromOffset(0, 0) }, UI.Motion.preset.responsive)
+		end
+	end)
+
+	local previous: Props? = nil
+	self.afterDraw(function()
+		local props = self.props()
+		local last = previous
+		previous = props
+		if not last or (last.x == props.x and last.width == props.width) then
+			return
+		end
+		local slot = slotRef.current
+		local position = UDim2.fromOffset(props.x, TRAY_TOP)
+		local size = UDim2.fromOffset(props.width, TRAY_HEIGHT)
+		if slot and props.glide then
+			UI.Motion.to(slot, { Position = position, Size = size }, SHIFT)
+		elseif slot then
+			UI.Motion.stop(slot)
+			slot.Position = position
+			slot.Size = size
+		end
+	end)
+
+	return function(props: Props)
+		local group = props.group
+		local placed = props.placed
+		local ghost = props.ghost == true
+		local initial = start or {
+			position = UDim2.fromOffset(props.x, TRAY_TOP),
+			size = UDim2.fromOffset(props.width, TRAY_HEIGHT),
+		}
+		start = initial
+		local previousItems = known
+
+		local decor = UI.cardDecor()
+		local children: { Element } = { decor[1], decor[2] }
+		if group.label ~= "" and captionWant(group) + TRAY_PAD * 2 <= props.width then
+			children[#children + 1] = caption(group)
+		end
+		local seen: { [string]: boolean } = {}
+		local uses: { [string]: number } = {}
+		for index, entry in placed do
+			local item = entry.item
+			local used = (uses[item.id] or 0) + 1
+			uses[item.id] = used
+			local key = if used > 1 then `{item.id}#{used}` else item.id
+			seen[key] = true
+			local delay: number? = nil
+			local arrival: number? = nil
+			if props.entering then
+				delay = ITEM_FIRST + (index - 1) * ITEM_STAGGER
+			elseif previousItems and not previousItems[key] then
+				delay = 0
+			elseif previousItems == nil and props.heading and not ghost then
+				arrival = ARRIVE_LEAD + (props.index - 1) * ARRIVE_STAGGER + CELL_FIRST + (index - 1) * CELL_STAGGER
+			end
+			children[#children + 1] = RibbonCell({
+				key = `cell:{key}`,
+				x = TRAY_PAD + entry.x,
+				y = entry.y,
+				width = entry.width,
+				height = entry.height,
+				delay = delay,
+				arrival = arrival,
+				glide = props.glide,
+				shape = if entry.bare then "bare" elseif entry.large then "key" elseif entry.folded then "glyph" else "row",
+				children = { RibbonControls.draw({
+					key = "item",
+					item = item,
+					large = entry.large,
+					folded = entry.folded,
+					bare = entry.bare,
+					width = entry.width,
+					hint = RibbonControls.hint(item, entry.clipped),
+					onHint = props.onHint,
+					onWheelOn = props.onWheelOn,
+					onWheelBack = props.onWheelBack,
+					Size = UDim2.fromScale(1, 1),
+					Position = UDim2.fromOffset(0, 0),
+				}) },
+			})
+		end
+		known = seen
+		return UI.Frame({
+			Name = if ghost then "RibbonGhost" else `RibbonGroup_{group.id}`,
+			Position = initial.position,
+			Size = initial.size,
+			CatchesPointer = if ghost then false else nil,
+			[Astrux.Ref] = slotRef,
+			children = {
+				UI.Frame({
+					key = "tray",
+					Name = "RibbonTray",
+					Size = UDim2.fromScale(1, 1),
+					BackgroundColor = StudioTokens.color.tray,
+					BackgroundTransparency = 0,
+					CornerRadius = UI.cardRadius(),
+					ClipsDescendants = true,
+					[Astrux.Ref] = trayRef,
+					children = { children },
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(RibbonTrays)

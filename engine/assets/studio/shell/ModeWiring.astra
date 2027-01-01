@@ -1,0 +1,398 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("./Commands")
+local DocumentState = require("./DocumentState")
+local Subject = require("./Subject")
+local I18n = require("@studio-internal/i18n/I18n")
+local ViewModes = require("@studio-internal/catalogs/ViewModes")
+local Modes = require("@studio-internal/features/modes/Modes")
+local Modelling = require("@studio-internal/features/modelling/Modelling")
+local ModelingPanel = require("@studio-internal/features/modelling/ModelingPanel")
+local CurveEdit = require("@studio-internal/features/curves/CurveEdit")
+local Fracture = require("@studio-internal/features/fracture/Fracture")
+local ImageView = require("@studio-internal/features/imageview/ImageView")
+local Stamps = require("@studio-internal/features/terrain/TerrainStamps")
+local TerrainTools = require("@studio-internal/catalogs/TerrainTools")
+local Terrain = require("@studio-internal/features/terrain/Terrain")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+
+local mark, tr = I18n.mark, I18n.tr
+
+local ModeWiring = {}
+
+export type Parts = {
+	read modes: Modes.Service,
+	read modelling: Modelling.Service,
+	read curveEdit: CurveEdit.Service,
+	read fracture: Fracture.Service,
+	read imageView: ImageView.Service,
+	read terrain: Terrain.Service,
+	read document: DocumentState.Reader,
+	read commands: Commands.Registry,
+	read revealPanel: (panel: string) -> (),
+}
+
+type Row = { [string]: unknown }
+
+local function cardOf(parts: Parts, subject: Subject.Subject): StudioEventsHost.SelectionCard?
+	local card = parts.document.get().card
+	local id = Subject.instanceId(subject)
+	if card and id and card.id == id and Subject.kind(subject) == "instance" then
+		return card
+	end
+	return nil
+end
+
+local function has(card: StudioEventsHost.SelectionCard?, component: string): boolean
+	return card ~= nil and table.find(card.components, component) ~= nil
+end
+
+local function button(name: string, label: string, value: string, id: string, pressed: string): Row
+	return { name = name, label = label, kind = "text", value = value, readOnly = true, action = { id = id, label = pressed } }
+end
+
+local function meshSection(modelling: Modelling.Service): () -> Modes.Block?
+	local function mesh(make: (Modelling.MeshAt) -> DocumentHost.Command, keep: boolean?): () -> ()
+		return function()
+			modelling.meshCommand(make, keep)
+		end
+	end
+	local function smooth(on: boolean): () -> ()
+		return mesh(function(at: Modelling.MeshAt): DocumentHost.Command
+			return { command = "geometry.setSmooth", id = at.id, faces = at.faces, smooth = on }
+		end, true)
+	end
+	local actions = {
+		onCombine = modelling.combineSelection,
+		onSeparate = modelling.separateSelection,
+		onMakeEditable = modelling.makeEditable,
+		onMode = modelling.setMeshMode,
+		onSelectAll = modelling.selectAllElements,
+		onSelectNone = function()
+			modelling.clearMeshSelection()
+			modelling.pushMeshSelection()
+		end,
+		onSelectInvert = modelling.selectInverse,
+		onSelectSharp = modelling.selectSharpEdges,
+		onSelectOpen = modelling.selectOpenEdges,
+		onArm = modelling.armTool,
+		onApply = modelling.applyTool,
+		onTool = modelling.setParameter,
+		onMove = modelling.setOffset,
+		onFill = mesh(function(at: Modelling.MeshAt): DocumentHost.Command
+			return { command = "geometry.fillHoles", id = at.id }
+		end),
+		onWeld = mesh(function(at: Modelling.MeshAt): DocumentHost.Command
+			return { command = "geometry.mergeByDistance", id = at.id, distance = 0.003 }
+		end),
+		onSmooth = smooth(true),
+		onFlat = smooth(false),
+		onSmoothingAngle = function(angle: number)
+			modelling.meshCommand(function(at: Modelling.MeshAt): DocumentHost.Command
+				return { command = "geometry.setSmoothingAngle", id = at.id, angle = angle }
+			end, true)
+		end,
+		onProject = function()
+			local scale = modelling.state.get().tools.uvScale or 1
+			modelling.meshCommand(function(at: Modelling.MeshAt): DocumentHost.Command
+				return { command = "geometry.projectUVs", id = at.id, scale = scale }
+			end, true)
+		end,
+		onClean = mesh(function(at: Modelling.MeshAt): DocumentHost.Command
+			return { command = "geometry.compact", id = at.id }
+		end),
+	}
+	return function(): Modes.Block?
+		local current = modelling.state.get()
+		local frozen: ModelingPanel.Props = {
+			description = current.geometry,
+			mode = current.mode,
+			picked = modelling.meshPickedCount(),
+			tools = current.tools,
+			armed = current.armed,
+			onCombine = actions.onCombine,
+			onSeparate = actions.onSeparate,
+			onMakeEditable = actions.onMakeEditable,
+			onMode = actions.onMode,
+			onSelectAll = actions.onSelectAll,
+			onSelectNone = actions.onSelectNone,
+			onSelectInvert = actions.onSelectInvert,
+			onSelectSharp = actions.onSelectSharp,
+			onSelectOpen = actions.onSelectOpen,
+			onArm = actions.onArm,
+			onApply = actions.onApply,
+			onTool = actions.onTool,
+			onMove = actions.onMove,
+			onFill = actions.onFill,
+			onWeld = actions.onWeld,
+			onSmooth = actions.onSmooth,
+			onFlat = actions.onFlat,
+			onSmoothingAngle = actions.onSmoothingAngle,
+			onProject = actions.onProject,
+			onClean = actions.onClean,
+		}
+		return {
+			height = function(_width: number): number
+				return ModelingPanel.height(frozen)
+			end,
+			draw = function(_width: number)
+				return ModelingPanel.Section(frozen)
+			end,
+		}
+	end
+end
+
+local function curveCards(curves: CurveEdit.Service): unknown
+	local curve, point = curves.target()
+	if not curve then
+		return nil
+	end
+	local index = point or #curve.points - 1
+	local at = curve.points[index + 1]
+	local rows: { Row } = {
+		{
+			name = "mode.point", label = tr("modes.curve.point"), kind = "number", value = index + 1,
+			min = 1, max = #curve.points,
+		},
+		{ name = "mode.roll", label = tr("curves.labels.roll"), kind = "number", value = if at then at.roll else 0, unit = "°" },
+		{ name = "mode.scale", label = tr("curves.labels.scale"), kind = "number", value = if at then at.scale else 1, min = 0 },
+		{ name = "mode.data", label = tr("curves.labels.data"), kind = "number", value = if at then at.data else 0 },
+		{ name = "mode.closed", label = tr("curves.labels.closed"), kind = "bool", value = curve.closed },
+		{ name = "mode.type", label = tr("curves.labels.type"), kind = "select", value = curve.kind, options = { "CatmullRom", "Bezier" } },
+		button("mode.add", tr("modes.curve.points"), tr("modes.curve.count", { count = #curve.points }),
+			"curve.addPoint", tr("curves.labels.add_point")),
+		button("mode.remove", tr("modes.curve.this_point"), tr("modes.curve.numbered", { index = index + 1 }),
+			"curve.removePoint", tr("curves.labels.delete_point")),
+		button("mode.smooth", tr("modes.curve.shape"), curve.kind, "curve.smooth", tr("curves.labels.smooth")),
+	}
+	return {
+		{ name = "mode.Curve", label = tr("modes.labels.curve"), icon = "class/scribble", properties = rows },
+	}
+end
+
+function ModeWiring.connect(parts: Parts, scope: Runtime.Scope)
+	local modes = parts.modes
+	local modelling = parts.modelling
+	local commands = parts.commands
+
+	local function shape(subject: Subject.Subject): boolean
+		local card = cardOf(parts, subject)
+		return card ~= nil and card.class == "Object" and has(card, "Geometry")
+	end
+	local function runRow(_name: string, id: string)
+		commands.run(id, "view", nil)
+	end
+
+	local section = meshSection(modelling)
+	local MESH_ELEMENTS = { "Vertex", "Edge", "Face" }
+	modes.register(scope, {
+		id = "mesh",
+		label = mark("modes.labels.mesh"),
+		hint = mark("modes.hints.mesh"),
+		icon = "mesh",
+		elements = MESH_ELEMENTS,
+		element = function(): string? return modelling.state.get().mode end,
+		setElement = modelling.setMeshMode,
+		accepts = shape,
+		enter = function(): boolean return modelling.begin() end,
+		exit = modelling.finish,
+		active = modelling.entered,
+		view = ViewModes.LIT_WIREFRAME,
+		section = section,
+		shelf = { "modelling" },
+	})
+
+	modes.register(scope, {
+		id = "uv",
+		label = mark("modes.labels.uv"),
+		hint = mark("modes.hints.uv"),
+		icon = "class/checkerboard",
+		elements = MESH_ELEMENTS,
+		element = function(): string? return modelling.state.get().mode end,
+		setElement = modelling.setMeshMode,
+		accepts = shape,
+		enter = function(): boolean
+			if not modelling.begin() then
+				return false
+			end
+			parts.imageView.setUvs(true)
+			parts.revealPanel("Image")
+			return true
+		end,
+		exit = modelling.finish,
+		active = modelling.entered,
+		view = ViewModes.UV_CHECKER,
+		shelf = { "uv" },
+	})
+
+	local curves = parts.curveEdit
+	modes.register(scope, {
+		id = "curve",
+		label = mark("modes.labels.curve"),
+		hint = mark("modes.hints.curve"),
+		icon = "class/scribble",
+		elements = { "Point" },
+		element = function(): string? return "Point" end,
+		setElement = function() end,
+		accepts = function(subject: Subject.Subject): boolean
+			local card = cardOf(parts, subject)
+			return card ~= nil and (card.class == "Curve" or has(card, "Curve"))
+		end,
+		enter = function(): boolean
+			curves.setEditing(true)
+			return true
+		end,
+		exit = function()
+			curves.setEditing(false)
+		end,
+		active = function(): boolean
+			return curves.state().editing and curves.curve() ~= nil
+		end,
+		cards = function(): unknown
+			return curveCards(curves)
+		end,
+		onChange = function(name: string, value: unknown)
+			if type(value) == "number" then
+				if name == "mode.point" then
+					curves.selectPoint(math.floor(value) - 1)
+				elseif name == "mode.roll" or name == "mode.scale" or name == "mode.data" then
+					curves.setPoint(string.sub(name, 6), value)
+				end
+			elseif name == "mode.closed" and type(value) == "boolean" then
+				curves.setClosed(value)
+			elseif name == "mode.type" and type(value) == "string" then
+				curves.setType(value)
+			end
+		end,
+		onAction = runRow,
+		shelf = { "curve" },
+		auto = true,
+	})
+
+	local fracture = parts.fracture
+	modes.register(scope, {
+		id = "fracture",
+		label = mark("modes.labels.fracture"),
+		hint = mark("modes.hints.fracture"),
+		icon = "class/paint-brush-broad",
+		elements = { "Brush" },
+		element = function(): string? return "Brush" end,
+		setElement = function() end,
+		accepts = function(subject: Subject.Subject): boolean
+			return Fracture.cuttable(cardOf(parts, subject))
+		end,
+		enter = function(): boolean
+			fracture.setPainting(true)
+			return true
+		end,
+		exit = function()
+			fracture.setPainting(false)
+		end,
+		active = fracture.painting,
+		cards = function(): unknown
+			return {
+				{
+					name = "mode.Fracture", label = tr("modes.labels.fracture"), icon = "class/cracked-block",
+					properties = {
+						button("mode.apply", tr("fracture.labels.fracture"), tr("modes.fracture.spacing", {
+							spacing = I18n.decimal(Fracture.SPACING, 2),
+						}), "fracture.apply", tr("fracture.labels.fracture")),
+						button("mode.preview", tr("modes.fracture.test"), tr("modes.fracture.test_hint"),
+							"fracture.preview", tr("fracture.labels.preview")),
+						button("mode.done", tr("modes.elements.brush"), tr("modes.fracture.brush_hint"),
+							"mode.exit", tr("modes.actions.done")),
+					},
+				},
+			}
+		end,
+		onAction = runRow,
+		shelf = { "fracture" },
+		own = true,
+	})
+
+	local terrain = parts.terrain
+	modes.register(scope, {
+		id = "terrain",
+		label = mark("modes.labels.terrain"),
+		hint = mark("modes.hints.terrain"),
+		title = function(): string
+			return Terrain.Status.name(terrain.model())
+		end,
+		status = function(): string?
+			return Terrain.Status.say(terrain.model())
+		end,
+		icon = "terrain",
+		accepts = function(): boolean
+			return false
+		end,
+		enter = function(): boolean
+			return false
+		end,
+		exit = terrain.putDown,
+		active = function(): boolean
+			return terrain.model().armed == true
+		end,
+		cards = function(): unknown
+			local model = terrain.model()
+			local brush = model.brush
+			if model.mode == "Water" and model.water.tool == "Stamp" then
+				local stamp = Stamps.find(model.water.shape)
+				return {
+					{
+						name = "mode.Stamp", label = tr("terrain.labels.stamp"), icon = "class/terrain-stamp",
+						properties = {
+							{ name = "mode.tool", label = tr("terrain.labels.shape"), kind = "text", value = if stamp then tr(stamp.label) else "", readOnly = true },
+							{ name = "mode.width", label = tr("modeling.labels.width"), kind = "number", value = model.water.span, min = Stamps.LEAST, max = Stamps.MOST, unit = "m" },
+						},
+					},
+				}
+			elseif model.mode == "Water" then
+				local rows: { Row } = {
+					{ name = "mode.tool", label = tr("modes.terrain.tool"), kind = "text", value = Terrain.Status.name(model), readOnly = true },
+				}
+				if model.water.tool == "River" then
+					rows[#rows + 1] = { name = "mode.width", label = tr("modeling.labels.width"), kind = "number", value = model.water.width, min = 1, max = 60, unit = "m" }
+				end
+				return { { name = "mode.Water", label = tr("terrain.labels.water"), icon = "class/water", properties = rows } }
+			elseif model.mode == "Region" then
+				local region = model.region
+				local rows: { Row } = {}
+				if region then
+					rows = {
+						{ name = "mode.bottom", label = tr("common.labels.bottom"), kind = "number", value = region.min[2], unit = "m" },
+						{ name = "mode.top", label = tr("common.labels.top"), kind = "number", value = region.max[2], unit = "m" },
+					}
+				end
+				return { { name = "mode.Region", label = tr("terrain.labels.region"), icon = "class/selection", properties = rows } }
+			end
+			return {
+				{
+					name = "mode.Brush", label = tr("modes.terrain.brush"), icon = "terrain",
+					properties = {
+						{ name = "mode.tool", label = tr("modes.terrain.tool"), kind = "text", value = TerrainTools.tool(model.tool).label, readOnly = true },
+						{ name = "mode.size", label = tr("modes.terrain.size"), kind = "number", value = brush.size, min = 1, max = 72, unit = "m" },
+						{ name = "mode.strength", label = tr("modes.terrain.strength"), kind = "number", value = brush.strength, min = 0.01, max = 1 },
+						{ name = "mode.falloff", label = tr("modes.terrain.falloff"), kind = "number", value = brush.falloff, min = 0, max = 1 },
+					},
+				},
+			}
+		end,
+		onChange = function(name: string, value: unknown)
+			if name == "mode.width" then
+				local width = tonumber(value)
+				if width then terrain.setWaterWidth(width) end
+				return
+			elseif name == "mode.bottom" or name == "mode.top" then
+				local height = tonumber(value)
+				if height then terrain.setRegionBound(string.sub(name, 6), height) end
+				return
+			end
+			terrain.setBrush(string.sub(name, 6), value)
+		end,
+		own = true,
+	})
+end
+
+return table.freeze(ModeWiring)

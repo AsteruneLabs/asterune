@@ -1,0 +1,505 @@
+--!strict
+
+local Time = game:GetService("Time")
+
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local Model = require("./HomeState")
+local Runtime = require("@asterune/runtime")
+local HomeError = require("./HomeError")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Markdown = require("@studio-internal/ui/markdown/Markdown")
+local MarkdownDialog = require("@studio-internal/ui/markdown/MarkdownDialog")
+local HomeCards = require("./HomeCards")
+local HomeUpdates = require("./HomeUpdates")
+local tr = UI.tr
+
+local t = UI.tokens
+
+export type NameProps = {
+	key: string?,
+	dialog: Model.Dialog,
+	homeFolder: string?,
+	onName: (string) -> (),
+	onConfirm: () -> (),
+	onDismiss: () -> (),
+}
+
+export type VersionProps = {
+	data: HomeHost.State,
+	updates: HomeUpdates.Props?,
+	onDone: () -> (),
+	onCopy: () -> (),
+	onSetup: () -> (),
+}
+
+export type UpgradeProps = {
+	key: string?,
+	upgrade: Model.Upgrade,
+	homeFolder: string?,
+	onBackup: () -> (),
+	onConfirm: () -> (),
+	onDismiss: () -> (),
+}
+
+export type NewsProps = {
+	key: string?,
+	news: Model.News,
+	onClose: () -> (),
+	onNotes: (() -> ())?,
+}
+
+local HomeDialogs = {}
+
+local function caption(key: string, order: number, text: string): Astrux.Element
+	return UI.Label({
+		key = key,
+		LayoutOrder = order,
+		Text = text,
+		Size = UDim2.new(1, 0, 0, 16),
+	})
+end
+
+function HomeDialogs.watchText(scope: Runtime.Scope, boxRef: Astrux.Ref<TextBox>, onText: (string) -> ())
+	local seen: string? = nil
+	scope:connect(Time.Render, function()
+		local box = boxRef.current
+		if not box then
+			return
+		end
+		local text: string = box.Text
+		if seen == nil then
+			seen = text
+		elseif text ~= seen then
+			seen = text
+			onText(text)
+		end
+	end)
+end
+
+HomeDialogs.NameDialog = Astrux.component<<NameProps>>("HomeDialogs.NameDialog", function(self)
+	local boxRef = Astrux.ref<<TextBox>>()
+	HomeDialogs.watchText(self.scope, boxRef, function(text: string)
+		local onName = self.props().onName
+		onName(text)
+	end)
+
+	return function(props: NameProps)
+		local dialog = props.dialog
+		local duplicate = dialog.kind == "duplicate"
+		local taken = dialog.kind == "duplicate" and dialog.destination.kind == "taken"
+		local function confirm()
+			local box = boxRef.current
+			if box then
+				props.onName(box.Text)
+			end
+			props.onConfirm()
+		end
+
+		local where: string? = nil
+		local whereColor = t.color.textSubtle
+		if dialog.kind == "duplicate" then
+			local destination = dialog.destination
+			if destination.kind == "taken" then
+				where = tr("home.errors.folder_taken", { folder = HomeCards.shortPath(destination.path, props.homeFolder) })
+				whereColor = t.color.danger
+			elseif destination.kind == "free" then
+				where = tr("home.messages.creates_folder", { folder = HomeCards.shortPath(destination.path, props.homeFolder) })
+			elseif destination.kind ~= "unknown" then
+				Runtime.absurd(destination)
+			end
+		elseif dialog.kind == "rename" then
+			where = tr("home.messages.rename_keeps_folder")
+		else
+			Runtime.absurd(dialog)
+		end
+		local ready = not taken and string.find(dialog.name or "", "%S") ~= nil
+
+		return UI.Dialog({
+			Name = if duplicate then "DuplicateDialog" else "RenameDialog",
+			title = if duplicate
+				then tr("home.labels.duplicate_title", { name = dialog.project or "" })
+				else tr("home.labels.rename_title", { name = dialog.project or "" }),
+			width = 460,
+			actions = {
+				{
+					label = if duplicate then tr("home.actions.duplicate") else tr("home.actions.rename"),
+					name = "NameConfirm",
+					kind = "primary",
+					disabled = not ready,
+					onActivated = if ready then confirm else nil,
+				},
+				{ label = tr("common.actions.cancel"), name = "NameCancel", onActivated = props.onDismiss },
+			},
+			children = {
+				UI.Frame({
+					key = "body",
+					Name = "NameBody",
+					Size = UDim2.new(1, 0, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+					children = {
+						UI.stack({ flow = "column", gap = t.space.sm, align = "stretch" }),
+						UI.inset({ top = t.space.md }),
+						caption("label", 1, tr("common.labels.name")),
+						UI.Field({
+							key = "name",
+							Name = "NameField",
+							LayoutOrder = 2,
+							boxProps = { Name = "NameBox", [Astrux.Ref] = boxRef },
+							value = dialog.name or "",
+							Size = UDim2.new(1, 0, 0, t.size.md),
+							invalid = taken,
+							onSubmit = confirm,
+						}),
+						if where
+							then UI.Text({
+								key = "where",
+								Name = "NameWhere",
+								LayoutOrder = 3,
+								Text = where,
+								TextSize = t.type.caption,
+								TextColor = whereColor,
+								Size = UDim2.new(1, 0, 0, 0),
+								AutomaticSize = Enum.AutomaticSize.Y,
+								TextWrapped = true,
+							})
+							else nil,
+						if dialog.issue
+							then UI.Text({
+								key = "problem",
+								Name = "NameProblem",
+								LayoutOrder = 4,
+								Text = HomeError.text(dialog.issue),
+								TextSize = t.type.caption,
+								TextColor = t.color.danger,
+								Size = UDim2.new(1, 0, 0, 0),
+								AutomaticSize = Enum.AutomaticSize.Y,
+								TextWrapped = true,
+							})
+							else nil,
+					},
+				}),
+			},
+		})
+	end
+end)
+
+
+HomeDialogs.UpgradeDialog = Astrux.view<<UpgradeProps>>("HomeDialogs.UpgradeDialog", function(props: UpgradeProps)
+	local upgrade = props.upgrade
+	local lines: { Astrux.Element } = {
+		UI.stack({ flow = "column", gap = t.space.sm, align = "stretch" }),
+		UI.inset({ top = t.space.md }),
+	}
+	local order = 0
+	local function line(key: string, text: string, color: Color?)
+		order += 1
+		lines[#lines + 1] = UI.Text({
+			key = key,
+			Name = `Upgrade_{key}`,
+			LayoutOrder = order,
+			Text = text,
+			TextSize = t.type.caption,
+			TextColor = color or t.color.textSoft,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			TextWrapped = true,
+		})
+	end
+	line("intro", tr("home.upgrade.intro", { name = upgrade.name, from = upgrade.from, to = upgrade.to }), t.color.text)
+	for index, step in upgrade.steps do
+		line(`step{index}`, `• {step}`)
+	end
+	if upgrade.rust then
+		line("rust", `• {tr("home.upgrade.rust", { to = upgrade.to })}`)
+	end
+	line("sdk", `• {tr("home.upgrade.sdk", { to = upgrade.to })}`)
+	order += 1
+	lines[#lines + 1] = UI.SettingRow({
+		key = "backup",
+		Name = "UpgradeBackup",
+		order = order,
+		title = tr("home.upgrade.backup"),
+		hint = if upgrade.committed
+			then tr("home.upgrade.committed")
+			else tr("home.upgrade.backup_to", { folder = HomeCards.shortPath(upgrade.backupPath, props.homeFolder) }),
+		fit = true,
+		control = UI.Switch({
+			key = "switch",
+			Name = "UpgradeBackupSwitch",
+			on = upgrade.backup,
+			disabled = upgrade.busy,
+			onChange = function() props.onBackup() end,
+		}),
+		controlWidth = 0,
+	})
+	if not upgrade.backup and not upgrade.committed then
+		line("risk", tr("home.upgrade.no_backup"), t.color.warning)
+	end
+	if upgrade.problem then
+		line("problem", tr("home.upgrade.failed", { problem = upgrade.problem }), t.color.danger)
+	end
+	return UI.Dialog({
+		Name = "UpgradeDialog",
+		title = tr("home.upgrade.title", { from = upgrade.from }),
+		width = 500,
+		actions = {
+			{
+				label = if upgrade.busy then tr("home.upgrade.upgrading") else tr("home.upgrade.upgrade"),
+				name = "UpgradeConfirm",
+				kind = "primary",
+				disabled = upgrade.busy,
+				onActivated = if upgrade.busy then nil else props.onConfirm,
+			},
+			{ label = tr("common.actions.cancel"), name = "UpgradeCancel", onActivated = props.onDismiss, disabled = upgrade.busy },
+		},
+		children = {
+			UI.Frame({
+				key = "body",
+				Name = "UpgradeBody",
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = lines,
+			}),
+		},
+	})
+end)
+
+local NOTES: Markdown.Options = table.freeze({ gfm = true })
+
+HomeDialogs.NewsDialog = Astrux.view<<NewsProps>>("HomeDialogs.NewsDialog", function(props: NewsProps)
+	local news = props.news
+	local actions: { UI.DialogAction } = {
+		{ label = tr("common.actions.close"), name = "NewsClose", kind = "primary", onActivated = props.onClose },
+	}
+	if props.onNotes then
+		actions[2] = { label = tr("home.news.release_notes"), name = "NewsNotes", onActivated = props.onNotes }
+	end
+	return MarkdownDialog.MarkdownDialog({
+		name = "News",
+		title = tr("home.news.title", { version = news.version }),
+		document = Markdown.parse(news.notes or "", NOTES),
+		empty = tr("home.news.empty"),
+		actions = actions,
+	})
+end)
+
+HomeDialogs.VERSION_SIZE = Vector2.new(328, 240)
+HomeDialogs.VERSION_UPDATES_SIZE = Vector2.new(328, 318)
+
+local function updatesStrip(order: number, updates: HomeUpdates.Props, onDone: () -> ()): Astrux.Element
+	local action = updates.action
+	local detail = updates.problem or updates.detail
+	return UI.Frame({
+		key = "updates",
+		Name = "VersionUpdates",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 64),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.md, align = "center" }),
+			UI.Frame({
+				key = "words", LayoutOrder = 1, Grow = 1, Size = UDim2.new(0, 0, 1, 0),
+				children = {
+					UI.stack({ flow = "column", gap = 2, align = "stretch", justify = "center" }),
+					UI.Text({
+						key = "line",
+						Name = "VersionUpdatesLine",
+						LayoutOrder = 1,
+						Text = updates.line,
+						TextSize = t.type.caption,
+						FontWeight = t.font.medium,
+						TextColor = if updates.attention then t.color.text else t.color.textSoft,
+						Size = UDim2.new(1, 0, 0, 18),
+						TextTruncate = Enum.TextTruncate.AtEnd,
+					}),
+					if detail
+						then UI.Text({
+							key = "detail",
+							Name = "VersionUpdatesDetail",
+							LayoutOrder = 2,
+							Text = detail,
+							TextSize = t.type.caption,
+							TextColor = if updates.problem then t.color.danger else t.color.textMuted,
+							TextWrapped = true,
+							Size = UDim2.new(1, 0, 0, 32),
+							TextTruncate = Enum.TextTruncate.AtEnd,
+						})
+						else nil,
+				},
+			}),
+			if action
+				then UI.Button({
+					key = "action",
+					Name = "VersionUpdatesAction",
+					LayoutOrder = 2,
+					kind = if updates.attention then "primary" else "secondary",
+					Text = action.label,
+					TextSize = t.type.caption,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.fromOffset(0, 28),
+					disabled = action.disabled,
+					onActivated = function()
+						action.run()
+						onDone()
+					end,
+					children = { UI.inset({ x = 12 }) },
+				})
+				else nil,
+		},
+	})
+end
+
+local function fact(key: string, order: number, label: string, value: string): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = `VersionFact_{key}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 24),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.md, align = "center" }),
+			UI.Text({
+				key = "label",
+				LayoutOrder = 1,
+				Text = label,
+				TextSize = t.type.caption,
+				TextColor = t.color.textMuted,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "value",
+				Name = "VersionValue",
+				LayoutOrder = 2,
+				Grow = 1,
+				Text = value,
+				TextSize = t.type.caption,
+				FontMono = true,
+				TextColor = t.color.textSoft,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextXAlignment = Enum.TextXAlignment.Right,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+		},
+	})
+end
+
+HomeDialogs.Version = Astrux.component<<VersionProps>>("HomeDialogs.Version", function(self)
+	local copiedState = self.state(false)
+
+	return function(props: VersionProps)
+		local data = props.data
+		local build = data.build
+		local copied = copiedState.get()
+		local platform = `{build.os or "?"} · {build.arch or "?"}`
+		return UI.MenuPanel({
+			Name = "HomeVersion",
+			Size = UDim2.fromScale(1, 1),
+			children = {
+				UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+				UI.inset({ all = t.space.lg }),
+				UI.Frame({
+					key = "head", LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 44),
+					children = {
+						UI.stack({ flow = "row", gap = t.space.md, align = "center" }),
+						UI.MarkTile({ key = "mark", LayoutOrder = 1, size = 40, CornerRadius = t.radius.soft }),
+						UI.Frame({
+							key = "words", LayoutOrder = 2, Grow = 1, Size = UDim2.new(0, 0, 1, 0),
+							children = {
+								UI.stack({ flow = "column", gap = 2, align = "stretch", justify = "center" }),
+								UI.Text({
+									key = "title",
+									LayoutOrder = 1,
+									Text = tr("settings.about.asterune_studio"),
+									TextSize = t.type.subtitle + 1,
+									FontFace = t.font.display,
+									TextColor = t.color.text,
+									Size = UDim2.new(1, 0, 0, 20),
+								}),
+								UI.Frame({
+									key = "line", LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 18),
+									children = {
+										UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+										UI.Text({
+											key = "version",
+											Name = "VersionNumber",
+											LayoutOrder = 1,
+											Text = data.version or "?",
+											TextSize = t.type.caption,
+											FontMono = true,
+											TextColor = t.color.textSoft,
+											AutomaticSize = Enum.AutomaticSize.X,
+											Size = UDim2.new(0, 0, 1, 0),
+											TextYAlignment = Enum.TextYAlignment.Center,
+										}),
+										if data.channel
+											then UI.Badge({
+												key = "channel",
+												Name = "VersionChannel",
+												LayoutOrder = 2,
+												label = data.channel,
+												tone = "brand",
+												soft = true,
+											})
+											else nil,
+									},
+								}),
+							},
+						}),
+					},
+				}),
+				UI.Frame({ key = "gap-1", LayoutOrder = 2, Size = UDim2.new(1, 0, 0, t.space.md) }),
+				UI.Frame({
+					key = "facts",
+					LayoutOrder = 3,
+					Size = UDim2.new(1, 0, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+					BackgroundColor = t.color.well,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.soft,
+					children = {
+						UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+						UI.inset({ x = t.space.md, y = t.space.xs + 2 }),
+						fact("studio", 1, tr("settings.about.studio"), data.version or "?"),
+						fact("engine", 2, tr("common.labels.engine"), build.engine or "?"),
+						fact("platform", 3, tr("home.labels.platform"), platform),
+						fact("build", 4, tr("home.labels.build"), build.profile or "?"),
+					},
+				}),
+				if props.updates then updatesStrip(4, props.updates, props.onDone) else nil,
+				UI.Frame({ key = "gap-2", LayoutOrder = 4.5, Size = UDim2.new(1, 0, 0, t.space.md) }),
+				HomeCards.actions({
+					key = "actions",
+					Name = "VersionActions",
+					order = 5,
+					fill = true,
+					height = 30,
+					actions = {
+						{
+							name = "VersionCopy",
+							label = if copied then tr("home.labels.copied") else tr("home.actions.copy_version"),
+							icon = if copied then "check" else "copy",
+							kind = "secondary",
+							width = (HomeDialogs.VERSION_SIZE.X - t.space.lg * 2 - t.space.sm) / 2,
+							run = function()
+								props.onCopy()
+								copiedState.set(true)
+							end,
+						},
+						{
+							name = "VersionSetup",
+							label = tr("home.setup.again"),
+							icon = "sliders",
+							kind = "secondary",
+							width = (HomeDialogs.VERSION_SIZE.X - t.space.lg * 2 - t.space.sm) / 2,
+							run = props.onSetup,
+						},
+					},
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(HomeDialogs)

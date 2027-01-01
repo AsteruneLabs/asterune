@@ -1,0 +1,300 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Document = require("@studio-internal/shell/Document")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local I18n = require("@studio-internal/i18n/I18n")
+local NativeMenu = require("@studio-internal/features/nativeMenu/NativeMenu")
+local StudioRibbon = require("@studio-internal/catalogs/ribbon/StudioRibbon")
+local WindowHost = require("@studio-internal/host/generated/WindowHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Notice = require("@studio-internal/shell/Notice")
+local Menus = require("@studio-internal/features/menus/Menus")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local MenuState = require("@studio-internal/features/menus/MenuState")
+local SelectionMenus = require("@studio-internal/features/menus/SelectionMenus")
+local SelectionMenuCommands = require("@studio-internal/features/menus/SelectionMenuCommands")
+local ComponentMenuCommands = require("@studio-internal/features/menus/ComponentMenuCommands")
+
+local scope = Runtime.Scope.new()
+local registry = Commands.registry()
+local calls: { string } = {}
+local reset: unknown = nil
+local focused = 12
+
+ComponentMenuCommands.register(registry, scope, {
+	focused = function(owner: number, name: string): boolean
+		return owner == focused and name == "Camera"
+	end,
+	edit = function(command: Document.Command)
+		table.insert(calls, command.command)
+		reset = command
+	end,
+})
+
+local entries = ComponentMenuCommands.entries(registry, { owner = 12, name = "Camera" })
+assert(#entries == 7 and entries[2].label == nil)
+local choice = entries[1].command
+assert(choice and choice.id == "component.menu.reset")
+assert(registry.run(choice.id, "menu", choice.target))
+assert(#calls == 1 and calls[1] == "resetComponent")
+assert(type(reset) == "table" and reset.name == "Camera")
+local ids: unknown = reset.ids
+assert(type(ids) == "table" and ids[1] == 12)
+
+focused = 35
+assert(registry.available(choice.id, "menu", choice.target).kind == "blocked")
+assert(not registry.run(choice.id, "menu", choice.target))
+assert(not registry.run(choice.id, "menu", { owner = "35", name = "Camera" }))
+assert(#calls == 1)
+
+local region = Invalidate.coordinator()
+local state = MenuState.create(region.region("menu"))
+local observed = 0
+local initial = state.reader.get()
+state.reader.subscribe(scope, function() observed += 1 end)
+local point: MenuState.Anchor = { kind = "Point", at = Vector2.new(10, 20) }
+state.remember(point)
+assert(initial.last == nil and table.isfrozen(state.reader.get()))
+assert(region.flush() == 1 and observed == 1)
+
+local selected: { number } = { 12 }
+local applied: string? = nil
+local selectionSubject: Document.Subject = {
+	class = "Part", count = 1, part = true, body = 42, script = false, model = false,
+	service = false, locked = false, coreTree = false, linked = false,
+}
+local function noop() end
+SelectionMenuCommands.register(registry, scope, {
+	selected = function() return selected end,
+	canPaste = function() return true end,
+	subject = function() return selectionSubject end,
+	openInsert = function(anchor: MenuState.Anchor)
+		assert(anchor.kind == "Point" and anchor.at == point.at)
+		applied = "insert"
+	end,
+	openDialog = noop,
+	openImport = noop,
+	openSelected = noop,
+	edit = function(command: Document.Command) applied = command.command end,
+	compare = noop,
+	restore = noop,
+	openScene = noop,
+	unlink = noop,
+	storeAs = noop,
+	editInContext = noop,
+	finishInContext = noop,
+	select = function(ids: { number }) selected = ids end,
+	snapToGrid = noop,
+	resetRotation = noop,
+	dropToFloor = noop,
+	selectChildren = noop,
+	frameSelection = noop,
+	frameAll = noop,
+})
+
+local rows = SelectionMenus.context({
+	anchor = point, selection = #selected, subject = selectionSubject, canPaste = true,
+	restoreItems = {}, hasScenes = false,
+})
+local seen: { [string]: { string } } = {}
+local function walk(list: { MenuEntry.Entry }, path: { string })
+	for _, row in list do
+		if row.label == nil then
+			continue
+		end
+		seen[row.id] = path
+		if row.items then
+			local inner = table.clone(path)
+			table.insert(inner, row.id)
+			walk(row.items, inner)
+		end
+		local action = row.command
+		if action then
+			assert(registry.has(action.id), action.id)
+			if row.id == "insert" then
+				assert(registry.run(action.id, "menu", action.target))
+				assert(applied == "insert")
+			elseif row.id == "selectBody" then
+				assert(not registry.run(action.id, "menu", 11))
+				assert(registry.run(action.id, "menu", action.target))
+				assert(selected[1] == 42)
+			end
+		end
+	end
+end
+walk(rows, {})
+assert(table.concat(seen["drop-to-floor"], "/") == "transform")
+assert(table.concat(seen["colour"], "/") == "appearance")
+assert(table.concat(seen["selectBody"], "/") == "physics")
+assert(#seen["delete"] == 0 and rows[#rows].id == "delete", "Delete closes the menu")
+
+local function lockLabel(locked: boolean, count: number): string?
+	local subject: Document.Subject = {
+		class = "Part", count = 1, part = true, script = false, model = false,
+		service = false, locked = locked, coreTree = false, linked = false,
+	}
+	for _, row in SelectionMenus.context({
+		anchor = point, selection = count, subject = subject, canPaste = true,
+		restoreItems = {}, hasScenes = false,
+	}) do
+		if row.id == "lock" then
+			return row.label
+		end
+	end
+	return nil
+end
+local lock, unlock = I18n.tr("common.actions.lock"), I18n.tr("common.actions.unlock")
+assert(lock ~= unlock)
+assert(lockLabel(false, 1) == lock and lockLabel(true, 1) == unlock, "a locked Object is offered Unlock")
+assert(lockLabel(true, 2) == lock, "several may differ: the row keeps its toggle's name")
+
+local viewport = SelectionMenus.viewport({
+	anchor = point, selection = 1, subject = selectionSubject, canPaste = true, hit = true,
+	restoreItems = {}, hasScenes = false,
+})
+local top = 0
+for _, row in viewport do
+	if row.label then
+		top += 1
+	end
+end
+assert(top <= 14, `the viewport menu keeps {top} rows at its top level`)
+
+selected = {}
+applied = nil
+local delete = SelectionMenuCommands.invocation("delete", nil)
+assert(registry.available(delete.id, "menu", delete.target).kind == "blocked")
+assert(not registry.run(delete.id, "menu", delete.target) and applied == nil)
+
+scope:close()
+assert(not registry.has(choice.id) and not registry.has(delete.id))
+state.remember(point)
+assert(region.flush() == 1 and observed == 1)
+local function nativeChrome(platform: string): Runtime.Result<WindowHost.Chrome, WindowHost.Failure>
+	return Runtime.Result.ok({
+		platform = platform, nativeButtons = false, style = "circle", title = "center",
+		inset = { left = 0, right = 0 }, resize = true, menu = platform == "macos",
+		titlebar = { left = {}, right = {}, doubleClick = "none", rightClick = "none" },
+	})
+end
+
+local native = Runtime.Scope.new()
+local deliveries = 0
+local opened: string? = nil
+local function nativeMenu(platform: string): NativeMenu.Service
+	return NativeMenu.layer.build({
+		shell = {
+			screen = Instance.new("ScreenGui"),
+			selected = function() return false end,
+			fullscreen = noop,
+			openProjectSettings = noop,
+			openSettings = function(page: string?) opened = page end,
+			openInsertHere = noop,
+			ribbonContext = function(): StudioRibbon.Context return { selection = 0, running = false } end,
+			hasDocument = function() return true end,
+		},
+		host = {
+			chrome = function() return nativeChrome(platform) end,
+			setMenu = function(menus: unknown): Runtime.Result<boolean, WindowHost.Failure>
+				assert(type(menus) == "table" and #menus > 0)
+				deliveries += 1
+				if deliveries == 2 then return Runtime.Result.err({ kind = "Unavailable" }) end
+				return Runtime.Result.ok(deliveries < 4)
+			end,
+		},
+		commands = registry,
+		region = region.region("nativeMenu"),
+	}, native).service
+end
+local unsupported = nativeMenu("windows")
+unsupported.tick(nil)
+assert(deliveries == 0)
+assert(not registry.has("native.about"))
+
+local menu = nativeMenu("macos")
+menu.choose("cmd:native.about")
+assert(opened == nil)
+menu.tick(nil)
+assert(deliveries == 1)
+menu.choose("cmd:native.about")
+assert(opened == "about")
+menu.changed()
+menu.tick(0.125)
+assert(deliveries == 1)
+menu.tick(0.125)
+assert(deliveries == 2)
+opened = nil
+menu.choose("cmd:native.about")
+assert(opened == "about")
+menu.tick(0.25)
+assert(deliveries == 3)
+menu.changed()
+menu.tick(0.25)
+assert(deliveries == 4)
+opened = nil
+menu.choose("cmd:native.about")
+assert(opened == nil)
+native:close()
+assert(not registry.has("native.about"))
+
+local notices: { Notice.Notice } = {}
+local function note(message: Notice.Notice)
+	table.insert(notices, message)
+end
+local function no(): boolean return false end
+local menuScope = Runtime.Scope.new()
+local rowsAsked: string? = nil
+local pickers = Pickers.layer.build({
+	commands = registry, region = region.region("pickers"), notify = note,
+}, menuScope)
+local menus = Menus.layer.build({
+	shell = {
+		subjectRows = function(subject: string)
+			rowsAsked = subject
+			return { { id = "subject-open", label = "Open" } }
+		end,
+		layer = "menus_feature", screen = Instance.new("ScreenGui"),
+		selected = function(): { number } return { 12 } end, hasScenes = no, canPaste = no,
+		componentFocused = no, openDialog = noop, openImport = noop,
+		insertEntry = noop, codeChosen = function() return false end, dropToFloor = noop, resetRotation = noop, snapToGrid = noop,
+		edit = noop, say = noop, contextItems = function() return {} end, hitAt = function() return nil end,
+		openScene = noop, unlink = noop, openSelected = noop,
+		selectChildren = noop, selectComponent = noop, select = noop,
+		ribbonContext = function(): StudioRibbon.Context return { selection = 1, running = false } end,
+	},
+	pickers = pickers.service,
+	commands = registry,
+	region = region.region("menu"),
+	document = {
+		command = function(edit: DocumentHost.Command): Runtime.Result<unknown, DocumentHost.Failure>
+			assert(edit.command == "delete")
+			return Runtime.Result.err({ kind = "Unavailable" })
+		end,
+		coreDiff = function(): Runtime.Result<DocumentHost.CoreDiff?, DocumentHost.Failure> return Runtime.Result.ok(nil) end,
+	},
+	project = {
+		storeAs = function(how: string): Runtime.Result<Runtime.Unit, ProjectHost.Failure>
+			assert(how == "folder")
+			return Runtime.Result.err({ kind = "Unavailable" })
+		end,
+		editInContext = function(id: number): Runtime.Result<ProjectHost.InContext, ProjectHost.Failure>
+			return Runtime.Result.ok({ id = id })
+		end,
+		finishInContext = function(_apply: boolean): Runtime.Result<ProjectHost.Finished, ProjectHost.Failure>
+			return Runtime.Result.ok({ applied = false, scene = nil })
+		end,
+	},
+	notify = note,
+}, menuScope).service
+assert(registry.run("selection.menu.delete", "menu", nil))
+assert(registry.run("selection.menu.storeAsFolder", "menu", nil))
+assert(#notices == 2 and notices[1].severity == "warning" and notices[2].severity == "warning")
+menus.openSelectionMenu(12, Instance.new("Frame"))
+assert(rowsAsked == "instance:12", "one chosen Object's menu leads with its shared rows")
+menuScope:close()
+
+print("menu command cases passed")

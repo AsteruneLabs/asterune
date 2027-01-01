@@ -1,0 +1,494 @@
+--!strict
+
+
+local LayoutUI = require("@asterune/ui")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local DropTarget = require("@studio-internal/ui/setup/DropTarget")
+local MaterialCatalog = require("./MaterialCatalog")
+local MaterialPicker = require("./MaterialPicker")
+local tr = UI.tr
+
+local t = UI.tokens
+local Search = UI.search
+
+local MaterialFlyout = {}
+
+type Entry = MaterialCatalog.Entry
+
+local PAD = 12
+local COLUMNS = 5
+local TILE_GAP = 4
+local WIDTH = 384
+local CONTENT = WIDTH - PAD * 2
+local TILE = math.floor((CONTENT - (COLUMNS - 1) * TILE_GAP) / COLUMNS)
+local SPHERE = TILE - 22
+local TILE_NAME = 16
+local TILE_HEIGHT = 4 + SPHERE + TILE_NAME
+local SUBJECT = 18
+local ROW = 26
+local GRID = 3 * (TILE_HEIGHT + TILE_GAP) + 40
+local HEADING = 22
+local FOOTER = 40
+local MOUNT_MARGIN = 120
+local TILE_COLOR = Color.fromHex("#66666B")
+
+local LAYOUT = {
+	subject = PAD - 2,
+	search = PAD - 2 + SUBJECT + 6,
+	grid = PAD - 2 + SUBJECT + 6 + ROW + 8,
+}
+LAYOUT.footer = LAYOUT.grid + GRID + 8
+LAYOUT.height = LAYOUT.footer + FOOTER + PAD - 4
+
+function MaterialFlyout.size(): Vector2
+	return Vector2.new(WIDTH, LAYOUT.height)
+end
+
+export type TileProps = {
+	entry: Entry,
+	chosen: boolean,
+	order: number,
+	onChoose: (Entry) -> (),
+	onPreview: (Entry, boolean) -> (),
+}
+
+local Tile = Astrux.view<<TileProps>>("MaterialFlyout.Tile", function(props)
+	local item: Entry = props.entry
+	local chosen: boolean = props.chosen == true
+	return UI.Pressable({
+		Name = if item.asset == "" then `Material_{item.material}` else `Material_{item.asset}_{item.material}`,
+		Size = UDim2.fromOffset(TILE, TILE_HEIGHT),
+		CornerRadius = t.radius.tight,
+		LayoutOrder = props.order,
+		onActivated = function()
+			local choose = props.onChoose
+			choose(item)
+		end,
+		onHover = function()
+			local preview = props.onPreview
+			preview(item, true)
+		end,
+		onHoverEnd = function()
+			local preview = props.onPreview
+			preview(item, false)
+		end,
+		paint = function(state)
+			return UI.fill(state, if chosen then "selected" else "plain")
+		end,
+		deps = { chosen },
+		children = {
+			if chosen
+				then UI.stroke({ key = "chosen", color = t.color.accent, opacity = 0.85, thickness = 1.5, align = "inside" })
+				else nil,
+			MaterialPicker.Sphere({
+				key = "ball",
+				material = item.material,
+				asset = item.asset,
+				color = TILE_COLOR,
+				size = SPHERE,
+				Position = UDim2.new(0.5, 0, 0, 4 + SPHERE / 2),
+			}),
+			UI.Text({
+				key = "name",
+				Name = "MaterialName",
+				Text = item.label,
+				TextSize = t.type.micro,
+				TextColor = if chosen then t.color.text else t.color.textMuted,
+				TextXAlignment = Enum.TextXAlignment.Center,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Position = UDim2.fromOffset(2, 4 + SPHERE),
+				Size = UDim2.new(1, -4, 0, TILE_NAME - 2),
+				CatchesPointer = false,
+			}),
+		},
+	})
+end)
+
+export type Props = {
+	materials: { string }?,
+	current: string?,
+	currentAsset: string?,
+	color: Color?,
+	subject: string?,
+	layer: string?,
+	onChoose: ((string, string) -> ())?,
+	onTry: ((string?, string?) -> ())?,
+	onDropAsset: ((DragDrop.Payload) -> ())?,
+	onBrowse: (() -> ())?,
+	onDismiss: (() -> ())?,
+}
+
+type Line = { heading: string?, entries: { Entry }?, y: number, height: number }
+
+MaterialFlyout.MaterialFlyout = Astrux.component<<Props>>("MaterialFlyout.MaterialFlyout", function(self)
+	local pickedState = self.state<<Entry?>>(nil)
+	local queryState = self.state("")
+	local groupIdState = self.state(MaterialCatalog.ALL)
+	local previewState = self.state<<Entry?>>(nil)
+	local firstShownState = self.state(1)
+	local lastShownState = self.state(6)
+	local scrollRef = Astrux.ref<<ScrollingFrame>>()
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local geometry: { Line } = {}
+	LayoutUI.LayoutReads.watch(self.scope, function()
+		local view = scrollRef.current
+		if not view then
+			return nil
+		end
+		local top = view.CanvasPosition.Y - MOUNT_MARGIN
+		local bottom = view.CanvasPosition.Y + view.AbsoluteSize.Y + MOUNT_MARGIN
+		local first, last = 1, 0
+		for index, line in geometry do
+			if line.y + line.height >= top and line.y <= bottom then
+				if last == 0 then
+					first = index
+				end
+				last = index
+			end
+		end
+		if first == firstShownState.get() and last == lastShownState.get() then
+			return nil
+		end
+		return function()
+			firstShownState.set(first)
+			lastShownState.set(last)
+		end
+	end)
+	self.watch(function()
+		return `{groupIdState.get()}:{queryState.get()}`
+	end, function()
+		local view = scrollRef.current
+		if view then
+			view.CanvasPosition = Vector2.zero
+		end
+	end)
+
+	local readDropLook = DropTarget.track(self, rootRef, function(props, payload: DragDrop.Payload): boolean
+		return payload.kind == "content" and payload.assetKind == "material" and props.onDropAsset ~= nil
+	end, function(props, payload: DragDrop.Payload)
+		local drop = props.onDropAsset
+		if drop then
+			drop(payload)
+		end
+	end)
+
+	return function(props)
+		local available: { string } = props.materials or {}
+		local picked = pickedState.get()
+		local current: string? = if picked then picked.material else props.current
+		local currentAsset: string = if picked then picked.asset else props.currentAsset or ""
+		local groups, info = MaterialCatalog.catalog(available)
+
+		local query = queryState.get()
+		local groupId = groupIdState.get()
+		local preview = previewState.get()
+		local firstShown = firstShownState.get()
+		local lastShown = lastShownState.get()
+
+		local dropLook = readDropLook()
+
+		local parsed = Search.parse(query)
+		local lines: { Line } = {}
+		local canvas = 0
+		local shown = 0
+		local firstEntry: Entry? = nil
+		local several = #groups > 1
+		for _, group in groups do
+			if groupId ~= MaterialCatalog.ALL and group.id ~= groupId then
+				continue
+			end
+			local entries = MaterialCatalog.matching(group, parsed)
+			if #entries == 0 then
+				continue
+			end
+			shown += #entries
+			firstEntry = firstEntry or entries[1]
+			if several and groupId == MaterialCatalog.ALL then
+				lines[#lines + 1] = { heading = group.name, y = canvas, height = HEADING }
+				canvas += HEADING
+			end
+			for start = 1, #entries, COLUMNS do
+				local row = table.move(entries, start, math.min(start + COLUMNS - 1, #entries), 1, {})
+				lines[#lines + 1] = { entries = row, y = canvas, height = TILE_HEIGHT + TILE_GAP }
+				canvas += TILE_HEIGHT + TILE_GAP
+			end
+		end
+		geometry = lines
+
+		local function choose(item: Entry)
+			pickedState.set(item)
+			local onChoose = props.onChoose
+			if onChoose then
+				onChoose(item.material, item.asset)
+			end
+		end
+		local function onPreview(item: Entry, entering: boolean)
+			local was = previewState.get()
+			local hovered: Entry? = if entering then item elseif was and was.key == item.key then nil else was
+			previewState.set(hovered)
+			local onTry = self.props().onTry
+			if onTry then
+				onTry(if hovered then hovered.material else nil, if hovered then hovered.asset else nil)
+			end
+		end
+
+		local grid: { Astrux.Element } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }) }
+		for index, line in lines do
+			if line.heading then
+				grid[#grid + 1] = UI.Text({
+					key = `heading-{index}`,
+					Name = "MaterialCategoryHeading",
+					LayoutOrder = index,
+					Text = line.heading,
+					TextSize = t.type.micro,
+					FontWeight = t.font.medium,
+					TextColor = t.color.textSubtle,
+					Size = UDim2.new(1, 0, 0, HEADING),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				})
+			elseif index >= firstShown and index <= lastShown and line.entries then
+				local tiles: { Astrux.Element } = { UI.stack({ flow = "row", gap = TILE_GAP }) }
+				for position, item in line.entries do
+					tiles[#tiles + 1] = Tile({
+						key = item.key,
+						entry = item,
+						order = position,
+						chosen = item.material == current and item.asset == currentAsset,
+						onChoose = choose,
+						onPreview = onPreview,
+					})
+				end
+				grid[#grid + 1] = UI.Frame({
+					key = `line-{index}`,
+					Name = "MaterialRow",
+					LayoutOrder = index,
+					Size = UDim2.new(1, 0, 0, line.height),
+					children = { tiles },
+				})
+			else
+				grid[#grid + 1] = UI.Frame({
+					key = `line-{index}`,
+					Name = "MaterialRowHidden",
+					LayoutOrder = index,
+					Size = UDim2.new(1, 0, 0, line.height),
+				})
+			end
+		end
+		if shown == 0 then
+			grid[#grid + 1] = UI.emptyState({
+				key = "empty",
+				Name = "NoMaterials",
+				LayoutOrder = 1,
+				density = "inline",
+				icon = "search",
+				inline = tr("common.labels.no_matches"),
+				Size = UDim2.new(1, 0, 0, 60),
+			})
+			canvas = 60
+		end
+
+		local groupNames: { string } = { tr("materials.labels.all_materials") }
+		local groupIds: { string } = { MaterialCatalog.ALL }
+		for _, group in groups do
+			groupNames[#groupNames + 1] = group.name
+			groupIds[#groupIds + 1] = group.id
+		end
+		local chosenName = groupNames[1]
+		for index, id in groupIds do
+			if id == groupId then
+				chosenName = groupNames[index]
+			end
+		end
+
+		local hovered: Entry? = preview
+		local footMaterial = if hovered then hovered.material else current
+		local footAsset = if hovered then hovered.asset else currentAsset
+		local footInfo = info[`{footAsset}/{footMaterial or ""}`]
+		local footName = if hovered
+			then hovered.label
+			elseif footInfo then footInfo.label
+			elseif MaterialCatalog.isProject(footAsset) then footAsset
+			else (current or tr("materials.labels.no_material"))
+		local footWhere = if footInfo
+			then footInfo.name
+			elseif footAsset ~= "" then tr("materials.labels.asset_missing", { asset = footAsset })
+			else ""
+
+		local children: { Astrux.Element? } = {
+			UI.menuDecor()[1],
+			UI.menuDecor()[2],
+			UI.Text({
+				key = "subject",
+				Name = "MaterialSubject",
+				Text = props.subject or tr("common.labels.material"),
+				TextSize = t.type.caption,
+				TextColor = t.color.textMuted,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Position = UDim2.fromOffset(PAD, LAYOUT.subject),
+				Size = UDim2.fromOffset(CONTENT - 28, SUBJECT),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			if props.onBrowse
+				then UI.IconButton({
+					key = "browse",
+					Name = "MaterialBrowse",
+					label = tr("materials.actions.browse_materials"),
+					icon = "fullscreen",
+					kind = "ghost",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -PAD + 4, 0, LAYOUT.subject - 2),
+					Size = UDim2.fromOffset(SUBJECT + 4, SUBJECT + 4),
+					iconSize = UDim2.fromOffset(12, 12),
+					iconColor = t.color.textSubtle,
+					onActivated = props.onBrowse,
+				})
+				else nil,
+			UI.Frame({
+				key = "find",
+				Name = "MaterialFind",
+				Position = UDim2.fromOffset(PAD, LAYOUT.search),
+				Size = UDim2.fromOffset(CONTENT, ROW),
+				children = {
+					UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+					UI.SearchField({
+						key = "search",
+						Name = "MaterialSearch",
+						boxName = "MaterialSearchBox",
+						placeholder = tr("materials.actions.search_every_material"),
+						count = if query ~= "" then UI.I18n.number(shown, 0) else nil,
+						autoFocus = true,
+						LayoutOrder = 1,
+						Grow = 1,
+						Size = UDim2.new(0, 0, 0, ROW),
+						onChange = queryState.set,
+						onSubmit = function()
+							if firstEntry then
+								choose(firstEntry)
+							end
+						end,
+					}),
+					if several
+						then UI.Select({
+							key = "category",
+							Name = "MaterialCategory",
+							LayoutOrder = 2,
+							items = groupNames,
+							value = chosenName,
+							layer = props.layer,
+							Size = UDim2.fromOffset(118, ROW),
+							onChange = function(name: string)
+								for index, candidate in groupNames do
+									if candidate == name then
+										groupIdState.set(groupIds[index])
+									end
+								end
+							end,
+						})
+						else nil,
+				},
+			}),
+			UI.ScrollArea({
+				key = "grid",
+				Name = "MaterialGrid",
+				Position = UDim2.fromOffset(PAD, LAYOUT.grid),
+				Size = UDim2.fromOffset(CONTENT, GRID),
+				CanvasSize = UDim2.new(1, 0, 0, canvas),
+				ground = t.color.surfaceRaised,
+				edges = "bottom",
+				[Astrux.Ref] = scrollRef,
+				children = { grid },
+			}),
+			UI.Divider({ key = "seam", Position = UDim2.fromOffset(0, LAYOUT.footer - 4) }),
+			UI.Frame({
+				key = "footer",
+				Name = "MaterialFooter",
+				Position = UDim2.fromOffset(PAD, LAYOUT.footer),
+				Size = UDim2.fromOffset(CONTENT, FOOTER),
+				children = {
+					UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+					if footMaterial
+						then UI.Frame({
+							key = "ball",
+							Name = "MaterialCurrent",
+							LayoutOrder = 1,
+							Size = UDim2.fromOffset(32, 32),
+							children = {
+								MaterialPicker.Sphere({
+									key = "sphere",
+									material = footMaterial,
+									asset = footAsset,
+									color = props.color,
+									size = 30,
+									Position = UDim2.fromScale(0.5, 0.5),
+								}),
+							},
+						})
+						else nil,
+					UI.Frame({
+						key = "names",
+						LayoutOrder = 2,
+						Grow = 1,
+						Size = UDim2.new(0, 0, 1, 0),
+						children = {
+							UI.stack({ flow = "column", gap = 0, justify = "center", align = "stretch" }),
+							UI.Text({
+								key = "name",
+								Name = "MaterialCurrentName",
+								LayoutOrder = 1,
+								Text = footName,
+								TextSize = t.type.body,
+								FontWeight = t.font.medium,
+								TextColor = t.color.text,
+								TextTruncate = Enum.TextTruncate.AtEnd,
+								Size = UDim2.new(1, 0, 0, 18),
+							}),
+							UI.Text({
+								key = "where",
+								Name = "MaterialCurrentWhere",
+								LayoutOrder = 2,
+								Text = if dropLook ~= "idle" then tr("materials.messages.drop_to_apply") else footWhere,
+								TextSize = t.type.micro,
+								TextColor = if dropLook ~= "idle" then t.color.accent else t.color.textSubtle,
+								TextTruncate = Enum.TextTruncate.AtEnd,
+								Size = UDim2.new(1, 0, 0, 14),
+							}),
+						},
+					}),
+					UI.Button({
+						key = "done",
+						Name = "MaterialDone",
+						LayoutOrder = 3,
+						Text = tr("common.labels.done"),
+						kind = "brand",
+						Size = UDim2.fromOffset(58, ROW),
+						TextSize = t.type.caption,
+						onActivated = props.onDismiss,
+					}),
+				},
+			}),
+		}
+		if dropLook == "over" then
+			children[#children + 1] = UI.stroke({
+				key = "drop",
+				color = t.color.accent,
+				opacity = 0.9,
+				thickness = 1.5,
+				align = "inside",
+			})
+		end
+		return UI.Panel({
+			Name = "MaterialFlyout",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surfaceRaised,
+			CornerRadius = t.radius.panel,
+			elevation = "raised",
+			[Astrux.Ref] = rootRef,
+			children = { children },
+		})
+	end
+end)
+
+return MaterialFlyout

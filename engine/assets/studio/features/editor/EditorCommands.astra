@@ -1,0 +1,163 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local EditorKeys = require("@studio-internal/catalogs/EditorKeys")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorLanguage = require("./EditorLanguage")
+local EditorSessions = require("./EditorSessions")
+
+local EditorCommands = {}
+local Result = Runtime.Result
+
+type Session = EditorSessions.Session
+export type Actions = { [string]: (Session) -> () }
+export type Action = {
+	read id: string,
+	read title: string,
+	read icon: string,
+	read writable: boolean?,
+	read language: boolean?,
+	read run: (Session) -> (),
+}
+export type PositionedAction = {
+	read id: string,
+	read title: string,
+	read icon: string,
+	read language: boolean?,
+	read run: (Session, number, number?) -> (),
+}
+
+export type Registry = {
+	read run: (string, Commands.Source?) -> boolean,
+	read runFor: (Session, string, Commands.Source?) -> boolean,
+	read runAt: (Session, string, number, Commands.Source?, number?) -> boolean,
+	read registerKeys: (Actions) -> (),
+	read register: (Action) -> (),
+	read registerAt: (PositionedAction) -> (),
+}
+
+local READ_ONLY = Commands.blocked(I18n.mark("editor.states.read_only"))
+local NO_TARGET = Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+
+local WRITES: { [string]: boolean } = {
+	backspace = true, delete = true, backspaceWord = true, deleteWord = true,
+	newline = true, lineBelow = true, lineAbove = true, tab = true,
+	indentLines = true, outdent = true, toggleComment = true, deleteLines = true,
+	moveLinesUp = true, moveLinesDown = true, copyLinesUp = true, copyLinesDown = true,
+	cut = true, paste = true, undo = true, redo = true,
+	complete = true, rename = true, format = true, quickFix = true, organizeImports = true,
+}
+
+local NEEDS_LANGUAGE: { [string]: boolean } = {
+	complete = true, signature = true, definition = true, references = true,
+	rename = true, format = true, quickFix = true, organizeImports = true, toggleBreakpoint = true,
+}
+
+local ICONS: { [string]: string } = {
+	cut = "cut", copy = "copy", paste = "clipboard", find = "search", replace = "search",
+	definition = "arrow-left", references = "link", rename = "rename", quickFix = "sparkle",
+	format = "text-format", organizeImports = "class/list", toggleBreakpoint = "target",
+	fold = "chevron", unfold = "chevron-down",
+}
+
+type Position = { read session: Session, read line: number, read column: number? }
+
+function EditorCommands.create(
+	scope: Runtime.Scope,
+	registry: Commands.Registry,
+	current: () -> Session?
+): Registry
+	local function accept(target: unknown): Runtime.Result<Session, Runtime.Unit>
+		local session = current()
+		if session and (target == session or target == session.tab) then
+			return Result.ok(session)
+		end
+		return Result.err(Result.unit)
+	end
+
+	local function acceptPosition(target: unknown): Runtime.Result<Position, Runtime.Unit>
+		local session = current()
+		if session and type(target) == "table" and target.session == session then
+			local line, column = target.line, target.column
+			if type(line) == "number" and line % 1 == 0
+				and (column == nil or (type(column) == "number" and column % 1 == 0)) then
+				return Result.ok({ session = session, line = line, column = column })
+			end
+		end
+		return Result.err(Result.unit)
+	end
+
+	local function register(action: Action)
+		registry.register(scope, {
+			id = "editor." .. action.id,
+			title = action.title,
+			icon = action.icon,
+			available = function(ctx: Commands.Context<Session>): Commands.Availability
+				if action.writable and ctx.target.readOnly then
+					return READ_ONLY
+				elseif action.language and not EditorLanguage.isScript(ctx.target) then
+					return NO_TARGET
+				end
+				return Commands.ready
+			end,
+			run = function(ctx: Commands.Context<Session>)
+				action.run(ctx.target)
+			end,
+		}, accept)
+	end
+
+	local function registerAt(action: PositionedAction)
+		registry.register(scope, {
+			id = "editor." .. action.id,
+			title = action.title,
+			icon = action.icon,
+			available = function(ctx: Commands.Context<Position>): Commands.Availability
+				if action.language and not EditorLanguage.isScript(ctx.target.session) then
+					return NO_TARGET
+				end
+				return Commands.ready
+			end,
+			run = function(ctx: Commands.Context<Position>)
+				action.run(ctx.target.session, ctx.target.line, ctx.target.column)
+			end,
+		}, acceptPosition)
+	end
+
+	local function registerKeys(actions: Actions)
+		for _, binding in EditorKeys.LIST do
+			local id = binding.id
+			local action = actions[id]
+			if binding.primary and action then
+				register({
+					id = id,
+					title = binding.label,
+					icon = ICONS[id] or "code",
+					writable = WRITES[id],
+					language = NEEDS_LANGUAGE[id],
+					run = action,
+				})
+			end
+		end
+	end
+
+	local function runFor(session: Session, id: string, source: Commands.Source?): boolean
+		return registry.run("editor." .. id, source or "view", session)
+	end
+
+	return table.freeze({
+		register = register,
+		registerAt = registerAt,
+		registerKeys = registerKeys,
+		run = function(id: string, source: Commands.Source?): boolean
+			local session = current()
+			return session ~= nil and runFor(session, id, source)
+		end,
+		runFor = runFor,
+		runAt = function(session: Session, id: string, line: number, source: Commands.Source?, column: number?): boolean
+			return registry.run("editor." .. id, source or "view", { session = session, line = line, column = column })
+		end,
+	})
+end
+
+return table.freeze(EditorCommands)

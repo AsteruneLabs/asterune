@@ -1,0 +1,1543 @@
+--!strict
+
+local EditorBuffer = {}
+
+export type Caret = {
+	line: number,
+	col: number,
+	aline: number,
+	acol: number,
+	goal: number?,
+}
+
+export type Range = {
+	fromLine: number,
+	fromCol: number,
+	toLine: number,
+	toCol: number,
+}
+
+type Planned = {
+	range: Range,
+	text: string,
+	caretLine: number?,
+	caretCol: number?,
+	selectToLine: number?,
+	selectToCol: number?,
+}
+
+type Edit = {
+	fromLine: number,
+	fromCol: number,
+	toLine: number,
+	toCol: number,
+	text: string,
+	plan: Planned?,
+}
+
+type AppliedEdit = {
+	fromLine: number,
+	fromCol: number,
+	toLine: number,
+	toCol: number,
+	text: string,
+	removed: string,
+	endLine: number,
+	endCol: number,
+}
+
+type Change = {
+	edits: { AppliedEdit },
+	before: { Caret },
+	after: { Caret },
+	kind: string,
+	time: number,
+}
+
+export type Options = {
+	tabSize: number,
+	insertSpaces: boolean,
+	autoClose: boolean,
+	autoEnd: boolean,
+}
+
+export type Buffer = {
+	lines: { string },
+	carets: { Caret },
+	version: number,
+	options: Options,
+	undo: { Change },
+	redo: { Change },
+	savedVersion: number,
+	lineClip: boolean,
+	wordSearch: boolean?,
+	shifts: { { from: number, delta: number } },
+}
+
+local GROUP_SECONDS = 1.0
+local MAX_HISTORY = 500
+
+local PAIRS: { [string]: string } = {
+	["("] = ")",
+	["["] = "]",
+	["{"] = "}",
+	['"'] = '"',
+	["'"] = "'",
+	["`"] = "`",
+}
+
+local CLOSERS: { [string]: boolean } = { [")"] = true, ["]"] = true, ["}"] = true }
+
+local function now(): number
+	return os.clock()
+end
+
+function EditorBuffer.defaultOptions(): Options
+	return { tabSize = 4, insertSpaces = false, autoClose = true, autoEnd = true }
+end
+
+function EditorBuffer.new(text: string, options: Options?): Buffer
+	local lines = string.split(text, "\n")
+	for index, line in lines do
+		if string.sub(line, -1) == "\r" then
+			lines[index] = string.sub(line, 1, -2)
+		end
+	end
+	return {
+		lines = lines,
+		carets = { { line = 1, col = 1, aline = 1, acol = 1 } },
+		version = 0,
+		options = options or EditorBuffer.defaultOptions(),
+		undo = {},
+		redo = {},
+		savedVersion = 0,
+		lineClip = false,
+		shifts = {},
+	}
+end
+
+function EditorBuffer.text(buffer: Buffer): string
+	return table.concat(buffer.lines, "\n")
+end
+
+function EditorBuffer.isDirty(buffer: Buffer): boolean
+	return buffer.version ~= buffer.savedVersion
+end
+
+function EditorBuffer.markSaved(buffer: Buffer)
+	buffer.savedVersion = buffer.version
+end
+
+
+local function before(aLine: number, aCol: number, bLine: number, bCol: number): boolean
+	return aLine < bLine or (aLine == bLine and aCol < bCol)
+end
+
+EditorBuffer.before = before
+
+local function clampPos(buffer: Buffer, line: number, col: number): (number, number)
+	local lines = buffer.lines
+	line = math.clamp(line, 1, #lines)
+	col = math.clamp(col, 1, #lines[line] + 1)
+	return line, col
+end
+
+function EditorBuffer.range(caret: Caret): Range
+	if before(caret.aline, caret.acol, caret.line, caret.col) then
+		return { fromLine = caret.aline, fromCol = caret.acol, toLine = caret.line, toCol = caret.col }
+	end
+	return { fromLine = caret.line, fromCol = caret.col, toLine = caret.aline, toCol = caret.acol }
+end
+
+function EditorBuffer.hasSelection(caret: Caret): boolean
+	return caret.line ~= caret.aline or caret.col ~= caret.acol
+end
+
+local function point(line: number, col: number): Caret
+	return { line = line, col = col, aline = line, acol = col }
+end
+
+EditorBuffer.point = point
+
+local function cloneCarets(carets: { Caret }): { Caret }
+	local out: { Caret } = table.create(#carets)
+	for index, caret in carets do
+		out[index] = { line = caret.line, col = caret.col, aline = caret.aline, acol = caret.acol, goal = caret.goal }
+	end
+	return out
+end
+
+local function normalize(buffer: Buffer)
+	local carets = buffer.carets
+	table.sort(carets, function(a, b)
+		local ra, rb = EditorBuffer.range(a), EditorBuffer.range(b)
+		return before(ra.fromLine, ra.fromCol, rb.fromLine, rb.fromCol)
+	end)
+	local merged: { Caret } = {}
+	for _, caret in carets do
+		local last = merged[#merged]
+		if last then
+			local a = EditorBuffer.range(last)
+			local b = EditorBuffer.range(caret)
+			local overlaps = before(b.fromLine, b.fromCol, a.toLine, a.toCol)
+				or (b.fromLine == a.toLine and b.fromCol == a.toCol and not EditorBuffer.hasSelection(caret) and not EditorBuffer.hasSelection(last))
+			if overlaps then
+				local toLine, toCol = a.toLine, a.toCol
+				if before(toLine, toCol, b.toLine, b.toCol) then
+					toLine, toCol = b.toLine, b.toCol
+				end
+				last.aline, last.acol = a.fromLine, a.fromCol
+				last.line, last.col = toLine, toCol
+				continue
+			end
+		end
+		merged[#merged + 1] = caret
+	end
+	buffer.carets = merged
+end
+
+EditorBuffer.normalize = normalize
+
+local function isContinuation(byte: number): boolean
+	return byte >= 0x80 and byte < 0xC0
+end
+
+function EditorBuffer.visualColumn(text: string, col: number, tabSize: number): number
+	local cells = 0
+	local limit = math.min(col - 1, #text)
+	for index = 1, limit do
+		local byte = string.byte(text, index)
+		if byte == 9 then
+			cells = (cells // tabSize + 1) * tabSize
+		elseif not isContinuation(byte) then
+			cells += 1
+		end
+	end
+	return cells
+end
+
+function EditorBuffer.columnAt(text: string, cells: number, tabSize: number): number
+	local at = 0
+	local index = 1
+	while index <= #text do
+		local byte = string.byte(text, index)
+		local width
+		local next = index + 1
+		if byte == 9 then
+			width = (at // tabSize + 1) * tabSize - at
+		else
+			width = 1
+			while next <= #text and isContinuation(string.byte(text, next)) do
+				next += 1
+			end
+		end
+		if at + width / 2 > cells then
+			return index
+		end
+		at += width
+		index = next
+	end
+	return #text + 1
+end
+
+
+local function isWordByte(byte: number?): boolean
+	if not byte then
+		return false
+	end
+	return (byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95 or byte >= 0x80
+end
+
+EditorBuffer.isWordByte = isWordByte
+
+local function isSpace(byte: number?): boolean
+	return byte == 32 or byte == 9
+end
+
+function EditorBuffer.wordAt(buffer: Buffer, line: number, col: number): (number?, number?)
+	local text = buffer.lines[line]
+	if not text then
+		return nil, nil
+	end
+	local from = col
+	if not isWordByte(string.byte(text, from)) then
+		if isWordByte(string.byte(text, from - 1)) then
+			from -= 1
+		else
+			return nil, nil
+		end
+	end
+	local to = from
+	while from > 1 and isWordByte(string.byte(text, from - 1)) do
+		from -= 1
+	end
+	while to <= #text and isWordByte(string.byte(text, to)) do
+		to += 1
+	end
+	return from, to
+end
+
+local function wordLeft(text: string, col: number): number
+	local at = col
+	while at > 1 and isSpace(string.byte(text, at - 1)) do
+		at -= 1
+	end
+	if at > 1 and isWordByte(string.byte(text, at - 1)) then
+		while at > 1 and isWordByte(string.byte(text, at - 1)) do
+			at -= 1
+		end
+	else
+		while at > 1 and not isWordByte(string.byte(text, at - 1)) and not isSpace(string.byte(text, at - 1)) do
+			at -= 1
+		end
+	end
+	return at
+end
+
+local function wordRight(text: string, col: number): number
+	local at = col
+	while at <= #text and isSpace(string.byte(text, at)) do
+		at += 1
+	end
+	if at <= #text and isWordByte(string.byte(text, at)) then
+		while at <= #text and isWordByte(string.byte(text, at)) do
+			at += 1
+		end
+	else
+		while at <= #text and not isWordByte(string.byte(text, at)) and not isSpace(string.byte(text, at)) do
+			at += 1
+		end
+	end
+	return at
+end
+
+local function previousChar(text: string, col: number): number
+	local at = col - 1
+	while at > 1 and isContinuation(string.byte(text, at)) do
+		at -= 1
+	end
+	return math.max(at, 1)
+end
+
+local function nextChar(text: string, col: number): number
+	local at = col + 1
+	while at <= #text and isContinuation(string.byte(text, at)) do
+		at += 1
+	end
+	return at
+end
+
+function EditorBuffer.indentOf(text: string): string
+	return string.match(text, "^[ \t]*") or ""
+end
+
+function EditorBuffer.indentUnit(buffer: Buffer): string
+	if buffer.options.insertSpaces then
+		return string.rep(" ", buffer.options.tabSize)
+	end
+	return "\t"
+end
+
+function EditorBuffer.slice(buffer: Buffer, fromLine: number, fromCol: number, toLine: number, toCol: number): string
+	local lines = buffer.lines
+	if fromLine == toLine then
+		return string.sub(lines[fromLine], fromCol, toCol - 1)
+	end
+	local parts = { string.sub(lines[fromLine], fromCol) }
+	for index = fromLine + 1, toLine - 1 do
+		parts[#parts + 1] = lines[index]
+	end
+	parts[#parts + 1] = string.sub(lines[toLine], 1, toCol - 1)
+	return table.concat(parts, "\n")
+end
+
+
+local function replace(buffer: Buffer, fromLine: number, fromCol: number, toLine: number, toCol: number, text: string): (number, number)
+	local lines = buffer.lines
+	local head = string.sub(lines[fromLine], 1, fromCol - 1)
+	local tail = string.sub(lines[toLine], toCol)
+	local inserted = string.split(text, "\n")
+	local count = #inserted
+	local newLines = table.create(count)
+	for index, piece in inserted do
+		newLines[index] = piece
+	end
+	newLines[1] = head .. newLines[1]
+	local endCol = #newLines[count] + 1
+	newLines[count] = newLines[count] .. tail
+	local delta = count - (toLine - fromLine + 1)
+	if delta ~= 0 and buffer.shifts then
+		local moved = if fromCol == 1 and head == "" and delta > 0 and string.sub(text, -1) == "\n" then fromLine else fromLine + 1
+		table.insert(buffer.shifts, { from = moved, delta = delta })
+	end
+	if delta ~= 0 then
+		local total = #lines
+		table.move(lines, toLine + 1, total, toLine + 1 + delta)
+		if delta < 0 then
+			for index = total + delta + 1, total do
+				lines[index] = nil
+			end
+		end
+	end
+	for index = 1, count do
+		lines[fromLine + index - 1] = newLines[index]
+	end
+	return fromLine + count - 1, endCol
+end
+
+local function shift(line: number, col: number, edit: AppliedEdit): (number, number)
+	local endLine, endCol = edit.endLine, edit.endCol
+	if before(line, col, edit.toLine, edit.toCol) then
+		if before(line, col, edit.fromLine, edit.fromCol) then
+			return line, col
+		end
+		return endLine, endCol
+	end
+	if line == edit.toLine then
+		return endLine, col - edit.toCol + endCol
+	end
+	return line + (endLine - edit.toLine), col
+end
+
+local function shiftCaret(line: number, col: number, edit: AppliedEdit): (number, number)
+	if not before(edit.fromLine, edit.fromCol, line, col) then
+		return line, col
+	end
+	return shift(line, col, edit)
+end
+
+local function applyEdits(buffer: Buffer, edits: { Edit }): { AppliedEdit }
+	table.sort(edits, function(a, b)
+		return before(a.fromLine, a.fromCol, b.fromLine, b.fromCol)
+	end)
+	local applied: { AppliedEdit } = {}
+	for index, edit in edits do
+		local fromLine, fromCol, toLine, toCol = edit.fromLine, edit.fromCol, edit.toLine, edit.toCol
+		for previous = 1, index - 1 do
+			local done = applied[previous]
+			fromLine, fromCol = shift(fromLine, fromCol, done)
+			toLine, toCol = shift(toLine, toCol, done)
+		end
+		local removed = EditorBuffer.slice(buffer, fromLine, fromCol, toLine, toCol)
+		local endLine, endCol = replace(buffer, fromLine, fromCol, toLine, toCol, edit.text)
+		applied[index] = {
+			fromLine = fromLine,
+			fromCol = fromCol,
+			toLine = toLine,
+			toCol = toCol,
+			text = edit.text,
+			removed = removed,
+			endLine = endLine,
+			endCol = endCol,
+		}
+	end
+	buffer.version += 1
+	return applied
+end
+
+local function record(buffer: Buffer, edits: { AppliedEdit }, before_: { Caret }, kind: string)
+	buffer.redo = {}
+	local last = buffer.undo[#buffer.undo]
+	local time = now()
+	if
+		last
+		and kind ~= "other"
+		and last.kind == kind
+		and time - last.time < GROUP_SECONDS
+		and #last.after == #buffer.carets
+		and #edits == #buffer.carets
+	then
+		local same = true
+		for index, caret in before_ do
+			local was = last.after[index]
+			if not was or was.line ~= caret.line or was.col ~= caret.col then
+				same = false
+				break
+			end
+		end
+		if same then
+			for _, edit in edits do
+				table.insert(last.edits, edit)
+			end
+			last.after = cloneCarets(buffer.carets)
+			last.time = time
+			return
+		end
+	end
+	table.insert(buffer.undo, {
+		edits = edits,
+		before = before_,
+		after = cloneCarets(buffer.carets),
+		kind = kind,
+		time = time,
+	})
+	if #buffer.undo > MAX_HISTORY then
+		table.remove(buffer.undo, 1)
+	end
+end
+
+
+local function plan(buffer: Buffer, kind: string, planned: { Planned })
+	if #planned == 0 then
+		return false
+	end
+	local beforeCarets = cloneCarets(buffer.carets)
+	local edits: { Edit } = {}
+	for index, entry in planned do
+		edits[index] = {
+			fromLine = entry.range.fromLine,
+			fromCol = entry.range.fromCol,
+			toLine = entry.range.toLine,
+			toCol = entry.range.toCol,
+			text = entry.text,
+			plan = entry,
+		}
+	end
+	local applied = applyEdits(buffer, edits)
+	local carets: { Caret } = {}
+	for index, edit in applied do
+		local entry = assert(edits[index].plan)
+		local line, col = edit.endLine, edit.endCol
+		if entry.caretLine ~= nil then
+			line = edit.fromLine + entry.caretLine
+			col = assert(entry.caretCol)
+		end
+		local caret = point(line, col)
+		if entry.selectToLine ~= nil then
+			caret.aline = edit.fromLine + entry.selectToLine
+			caret.acol = assert(entry.selectToCol)
+		end
+		carets[#carets + 1] = caret
+	end
+	buffer.carets = carets
+	normalize(buffer)
+	record(buffer, applied, beforeCarets, kind)
+	return true
+end
+
+EditorBuffer.plan = plan
+
+
+function EditorBuffer.takeShifts(buffer: Buffer): { { from: number, delta: number } }
+	local shifts = buffer.shifts or {}
+	buffer.shifts = {}
+	return shifts
+end
+
+function EditorBuffer.undo(buffer: Buffer): boolean
+	local change = table.remove(buffer.undo)
+	if not change then
+		return false
+	end
+	for index = #change.edits, 1, -1 do
+		local edit = change.edits[index]
+		replace(buffer, edit.fromLine, edit.fromCol, edit.endLine, edit.endCol, edit.removed or "")
+	end
+	buffer.version += 1
+	buffer.carets = cloneCarets(change.before)
+	table.insert(buffer.redo, change)
+	return true
+end
+
+function EditorBuffer.redo(buffer: Buffer): boolean
+	local change = table.remove(buffer.redo)
+	if not change then
+		return false
+	end
+	for _, edit in change.edits do
+		replace(buffer, edit.fromLine, edit.fromCol, edit.toLine, edit.toCol, edit.text)
+	end
+	buffer.version += 1
+	buffer.carets = cloneCarets(change.after)
+	table.insert(buffer.undo, change)
+	return true
+end
+
+function EditorBuffer.seal(buffer: Buffer)
+	local last = buffer.undo[#buffer.undo]
+	if last then
+		last.time = -math.huge
+	end
+end
+
+
+function EditorBuffer.type(buffer: Buffer, text: string): boolean
+	normalize(buffer)
+	local options = buffer.options
+	local planned: { Planned } = {}
+	local kind = if text == " " or string.find(text, "\n") then "other" else "type"
+	local single = #text == 1
+	for _, caret in buffer.carets do
+		local range = EditorBuffer.range(caret)
+		local line = buffer.lines[caret.line]
+		local nextChar_ = string.sub(line, caret.col, caret.col)
+		local selected = EditorBuffer.hasSelection(caret)
+		if single and options.autoClose and not selected and (CLOSERS[text] or PAIRS[text] == text) and nextChar_ == text then
+			table.insert(planned, {
+				range = { fromLine = caret.line, fromCol = caret.col, toLine = caret.line, toCol = caret.col + 1 },
+				text = text,
+			})
+		elseif single and options.autoClose and PAIRS[text] and selected and range.fromLine == range.toLine then
+			local inner = EditorBuffer.slice(buffer, range.fromLine, range.fromCol, range.toLine, range.toCol)
+			table.insert(planned, {
+				range = range,
+				text = text .. inner .. PAIRS[text],
+				caretLine = 0,
+				caretCol = range.fromCol + 1 + #inner,
+				selectToLine = 0,
+				selectToCol = range.fromCol + 1,
+			})
+		elseif single and options.autoClose and PAIRS[text] and not selected then
+			local previous = string.sub(line, caret.col - 1, caret.col - 1)
+			local quote = PAIRS[text] == text
+			local closes = nextChar_ == "" or string.match(nextChar_, "[%s%)%]%},;]") ~= nil
+			local afterWord = quote and isWordByte(string.byte(previous))
+			if closes and not afterWord then
+				table.insert(planned, {
+					range = range,
+					text = text .. PAIRS[text],
+					caretLine = 0,
+					caretCol = caret.col + 1,
+				})
+			else
+				table.insert(planned, { range = range, text = text })
+			end
+		else
+			table.insert(planned, { range = range, text = text })
+		end
+	end
+	return plan(buffer, kind, planned)
+end
+
+function EditorBuffer.paste(buffer: Buffer, text: string, wholeLines: boolean?): boolean
+	normalize(buffer)
+	text = string.gsub(text, "\r\n", "\n")
+	local pieces = string.split(text, "\n")
+	if string.sub(text, -1) == "\n" then
+		table.remove(pieces)
+	end
+	local planned: { Planned } = {}
+	local distribute = #buffer.carets > 1 and #pieces == #buffer.carets
+	for index, caret in buffer.carets do
+		local range = EditorBuffer.range(caret)
+		local piece = if distribute then pieces[index] else text
+		if wholeLines and not EditorBuffer.hasSelection(caret) and not distribute then
+			local body = if string.sub(piece, -1) == "\n" then piece else piece .. "\n"
+			local lineCount = #string.split(body, "\n") - 1
+			table.insert(planned, {
+				range = { fromLine = caret.line, fromCol = 1, toLine = caret.line, toCol = 1 },
+				text = body,
+				caretLine = lineCount,
+				caretCol = caret.col,
+			})
+		else
+			table.insert(planned, { range = range, text = piece })
+		end
+	end
+	EditorBuffer.seal(buffer)
+	return plan(buffer, "other", planned)
+end
+
+function EditorBuffer.copyText(buffer: Buffer): (string, boolean)
+	normalize(buffer)
+	local parts: { string } = {}
+	local anySelection = false
+	for _, caret in buffer.carets do
+		if EditorBuffer.hasSelection(caret) then
+			anySelection = true
+		end
+	end
+	if anySelection then
+		for _, caret in buffer.carets do
+			if EditorBuffer.hasSelection(caret) then
+				local range = EditorBuffer.range(caret)
+				parts[#parts + 1] = EditorBuffer.slice(buffer, range.fromLine, range.fromCol, range.toLine, range.toCol)
+			end
+		end
+		return table.concat(parts, "\n"), false
+	end
+	local seen: { [number]: boolean } = {}
+	for _, caret in buffer.carets do
+		if not seen[caret.line] then
+			seen[caret.line] = true
+			parts[#parts + 1] = buffer.lines[caret.line] .. "\n"
+		end
+	end
+	return table.concat(parts), true
+end
+
+function EditorBuffer.cut(buffer: Buffer): (string, boolean)
+	local text, whole = EditorBuffer.copyText(buffer)
+	if whole then
+		EditorBuffer.deleteLines(buffer)
+	else
+		EditorBuffer.deleteSelections(buffer)
+	end
+	return text, whole
+end
+
+function EditorBuffer.deleteSelections(buffer: Buffer): boolean
+	local planned: { Planned } = {}
+	for _, caret in buffer.carets do
+		if EditorBuffer.hasSelection(caret) then
+			table.insert(planned, { range = EditorBuffer.range(caret), text = "" })
+		end
+	end
+	EditorBuffer.seal(buffer)
+	return plan(buffer, "other", planned)
+end
+
+function EditorBuffer.backspace(buffer: Buffer, word: boolean?): boolean
+	normalize(buffer)
+	local planned: { Planned } = {}
+	local tabSize = buffer.options.tabSize
+	for _, caret in buffer.carets do
+		if EditorBuffer.hasSelection(caret) then
+			table.insert(planned, { range = EditorBuffer.range(caret), text = "" })
+			continue
+		end
+		local line = buffer.lines[caret.line]
+		if caret.col == 1 then
+			if caret.line > 1 then
+				local previous = buffer.lines[caret.line - 1]
+				table.insert(planned, {
+					range = { fromLine = caret.line - 1, fromCol = #previous + 1, toLine = caret.line, toCol = 1 },
+					text = "",
+				})
+			end
+			continue
+		end
+		local from
+		if word then
+			from = wordLeft(line, caret.col)
+		else
+			local head = string.sub(line, 1, caret.col - 1)
+			if buffer.options.insertSpaces and string.match(head, "^ +$") then
+				local cells = #head
+				local stop = ((cells - 1) // tabSize) * tabSize
+				from = stop + 1
+			else
+				from = previousChar(line, caret.col)
+				local removed = string.sub(line, from, caret.col - 1)
+				local following = string.sub(line, caret.col, caret.col)
+				if buffer.options.autoClose and PAIRS[removed] and PAIRS[removed] == following then
+					table.insert(planned, {
+						range = { fromLine = caret.line, fromCol = from, toLine = caret.line, toCol = caret.col + 1 },
+						text = "",
+					})
+					continue
+				end
+			end
+		end
+		table.insert(planned, {
+			range = { fromLine = caret.line, fromCol = from, toLine = caret.line, toCol = caret.col },
+			text = "",
+		})
+	end
+	return plan(buffer, if word then "other" else "delete", planned)
+end
+
+function EditorBuffer.delete(buffer: Buffer, word: boolean?): boolean
+	normalize(buffer)
+	local planned: { Planned } = {}
+	for _, caret in buffer.carets do
+		if EditorBuffer.hasSelection(caret) then
+			table.insert(planned, { range = EditorBuffer.range(caret), text = "" })
+			continue
+		end
+		local line = buffer.lines[caret.line]
+		if caret.col > #line then
+			if caret.line < #buffer.lines then
+				table.insert(planned, {
+					range = { fromLine = caret.line, fromCol = caret.col, toLine = caret.line + 1, toCol = 1 },
+					text = "",
+				})
+			end
+			continue
+		end
+		local to = if word then wordRight(line, caret.col) else nextChar(line, caret.col)
+		table.insert(planned, {
+			range = { fromLine = caret.line, fromCol = caret.col, toLine = caret.line, toCol = to },
+			text = "",
+		})
+	end
+	return plan(buffer, if word then "other" else "forward", planned)
+end
+
+local OPENS_END = {
+	"then%s*$",
+	"do%s*$",
+	"^%s*else%s*$",
+	"function%s*[%w_%.:]*%s*%b()%s*$",
+	"function%s*[%w_%.:]*%s*%b()%s*:%s*[^=]-$",
+	"^%s*repeat%s*$",
+}
+
+local function opensBlock(head: string): (boolean, string?)
+	local code = string.gsub(head, "%-%-.*$", "")
+	for _, pattern in OPENS_END do
+		if string.find(code, pattern) then
+			if string.find(code, "^%s*repeat") then
+				return true, "until"
+			end
+			if string.find(code, "^%s*else%s*$") or string.find(code, "elseif.*then%s*$") then
+				return true, nil
+			end
+			return true, "end"
+		end
+	end
+	if string.find(code, "[%(%[{]%s*$") then
+		return true, nil
+	end
+	return false, nil
+end
+
+local function alreadyClosed(buffer: Buffer, line: number, indent: string, closer: string): boolean
+	for index = line + 1, #buffer.lines do
+		local text = buffer.lines[index]
+		if string.match(text, "^%s*$") == nil then
+			local own = EditorBuffer.indentOf(text)
+			if #own > #indent then
+				return true
+			end
+			if #own == #indent then
+				local trimmed = string.sub(text, #own + 1)
+				return string.sub(trimmed, 1, #closer) == closer
+					or string.find(trimmed, "^else") ~= nil
+					or string.find(trimmed, "^elseif") ~= nil
+			end
+			return false
+		end
+	end
+	return false
+end
+
+function EditorBuffer.newline(buffer: Buffer): boolean
+	normalize(buffer)
+	local unit = EditorBuffer.indentUnit(buffer)
+	local planned: { Planned } = {}
+	for _, caret in buffer.carets do
+		local range = EditorBuffer.range(caret)
+		local line = buffer.lines[range.fromLine]
+		local head = string.sub(line, 1, range.fromCol - 1)
+		local tailLine = buffer.lines[range.toLine]
+		local tail = string.sub(tailLine, range.toCol)
+		local indent = EditorBuffer.indentOf(line)
+		if #head < #indent then
+			indent = head
+		end
+		local opens, closer = opensBlock(head)
+		local inner = if opens then indent .. unit else indent
+		local tailTrimmed = string.match(tail, "^%s*(.-)$") or tail
+		local closerFirst = string.sub(tailTrimmed, 1, 1)
+		if opens and CLOSERS[closerFirst] then
+			table.insert(planned, {
+				range = { fromLine = range.fromLine, fromCol = range.fromCol, toLine = range.toLine, toCol = range.toCol + (#tail - #tailTrimmed) },
+				text = "\n" .. inner .. "\n" .. indent,
+				caretLine = 1,
+				caretCol = #inner + 1,
+			})
+		elseif
+			opens
+			and closer
+			and buffer.options.autoEnd
+			and string.match(tail, "^%s*$")
+			and not alreadyClosed(buffer, range.fromLine, indent, closer)
+		then
+			table.insert(planned, {
+				range = range,
+				text = "\n" .. inner .. "\n" .. indent .. closer,
+				caretLine = 1,
+				caretCol = #inner + 1,
+			})
+		else
+			local dropped = #tail - #tailTrimmed
+			table.insert(planned, {
+				range = { fromLine = range.fromLine, fromCol = range.fromCol, toLine = range.toLine, toCol = range.toCol + dropped },
+				text = "\n" .. inner,
+			})
+		end
+	end
+	EditorBuffer.seal(buffer)
+	return plan(buffer, "other", planned)
+end
+
+
+function EditorBuffer.coveredLines(buffer: Buffer): { number }
+	local seen: { [number]: boolean } = {}
+	local out: { number } = {}
+	for _, caret in buffer.carets do
+		local range = EditorBuffer.range(caret)
+		local last = range.toLine
+		if range.toCol == 1 and range.toLine > range.fromLine then
+			last -= 1
+		end
+		for line = range.fromLine, last do
+			if not seen[line] then
+				seen[line] = true
+				out[#out + 1] = line
+			end
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+local function rewriteLines(buffer: Buffer, rewrite: (text: string, line: number) -> string?)
+	normalize(buffer)
+	local lines = EditorBuffer.coveredLines(buffer)
+	local beforeCarets = cloneCarets(buffer.carets)
+	local deltas: { [number]: number } = {}
+	local edits: { Edit } = {}
+	for _, line in lines do
+		local text = buffer.lines[line]
+		local next = rewrite(text, line)
+		if next and next ~= text then
+			edits[#edits + 1] = { fromLine = line, fromCol = 1, toLine = line, toCol = #text + 1, text = next }
+			deltas[line] = #next - #text
+		end
+	end
+	if #edits == 0 then
+		return false
+	end
+	local applied = applyEdits(buffer, edits)
+	for _, caret in buffer.carets do
+		local delta = deltas[caret.line]
+		if delta then
+			caret.col = math.max(caret.col + delta, 1)
+		end
+		local anchorDelta = deltas[caret.aline]
+		if anchorDelta and caret.acol > 1 then
+			caret.acol = math.max(caret.acol + anchorDelta, 1)
+		end
+		caret.line, caret.col = clampPos(buffer, caret.line, caret.col)
+		caret.aline, caret.acol = clampPos(buffer, caret.aline, caret.acol)
+	end
+	EditorBuffer.seal(buffer)
+	record(buffer, applied, beforeCarets, "other")
+	return true
+end
+
+function EditorBuffer.indent(buffer: Buffer, force: boolean?): boolean
+	normalize(buffer)
+	local unit = EditorBuffer.indentUnit(buffer)
+	local spans = force == true
+	for _, caret in buffer.carets do
+		if caret.line ~= caret.aline then
+			spans = true
+		end
+	end
+	if spans then
+		return rewriteLines(buffer, function(text)
+			if text == "" then
+				return nil
+			end
+			return unit .. text
+		end)
+	end
+	if buffer.options.insertSpaces then
+		local planned: { Planned } = {}
+		for _, caret in buffer.carets do
+			local cells = EditorBuffer.visualColumn(buffer.lines[caret.line], caret.col, buffer.options.tabSize)
+			local width = buffer.options.tabSize - cells % buffer.options.tabSize
+			table.insert(planned, { range = EditorBuffer.range(caret), text = string.rep(" ", width) })
+		end
+		return plan(buffer, "other", planned)
+	end
+	return EditorBuffer.type(buffer, "\t")
+end
+
+function EditorBuffer.outdent(buffer: Buffer): boolean
+	local tabSize = buffer.options.tabSize
+	return rewriteLines(buffer, function(text)
+		if string.sub(text, 1, 1) == "\t" then
+			return string.sub(text, 2)
+		end
+		local spaces = #(string.match(text, "^ *") or "")
+		if spaces > 0 then
+			return string.sub(text, math.min(spaces, tabSize) + 1)
+		end
+		return nil
+	end)
+end
+
+function EditorBuffer.toggleComment(buffer: Buffer, prefix: string?): boolean
+	normalize(buffer)
+	local mark = prefix or "--"
+	local pattern = string.gsub(mark, "%p", "%%%0")
+	local lines = EditorBuffer.coveredLines(buffer)
+	local allCommented = true
+	local shared: string? = nil
+	for _, line in lines do
+		local text = buffer.lines[line]
+		if string.match(text, "^%s*$") then
+			continue
+		end
+		if not string.match(text, "^%s*" .. pattern) then
+			allCommented = false
+		end
+		local indent = EditorBuffer.indentOf(text)
+		if shared == nil or #indent < #shared then
+			shared = indent
+		end
+	end
+	local at = #(shared or "")
+	return rewriteLines(buffer, function(text)
+		if string.match(text, "^%s*$") then
+			return nil
+		end
+		if allCommented then
+			return (string.gsub(text, "^(%s*)" .. pattern .. " ?", "%1", 1))
+		end
+		return string.sub(text, 1, at) .. mark .. " " .. string.sub(text, at + 1)
+	end)
+end
+
+function EditorBuffer.deleteLines(buffer: Buffer): boolean
+	normalize(buffer)
+	local lines = EditorBuffer.coveredLines(buffer)
+	if #lines == 0 then
+		return false
+	end
+	local beforeCarets = cloneCarets(buffer.carets)
+	local edits: { Edit } = {}
+	local index = 1
+	while index <= #lines do
+		local first = lines[index]
+		local last = first
+		while lines[index + 1] == last + 1 do
+			index += 1
+			last = lines[index]
+		end
+		if last < #buffer.lines then
+			edits[#edits + 1] = { fromLine = first, fromCol = 1, toLine = last + 1, toCol = 1, text = "" }
+		elseif first > 1 then
+			edits[#edits + 1] = { fromLine = first - 1, fromCol = #buffer.lines[first - 1] + 1, toLine = last, toCol = #buffer.lines[last] + 1, text = "" }
+		else
+			edits[#edits + 1] = { fromLine = first, fromCol = 1, toLine = last, toCol = #buffer.lines[last] + 1, text = "" }
+		end
+		index += 1
+	end
+	local applied = applyEdits(buffer, edits)
+	local carets: { Caret } = {}
+	for _, edit in applied do
+		local line = math.min(edit.fromLine + (if edit.fromCol > 1 then 1 else 0), #buffer.lines)
+		local cells = beforeCarets[1].goal or 0
+		carets[#carets + 1] = point(line, math.min(EditorBuffer.columnAt(buffer.lines[line], cells, buffer.options.tabSize), #buffer.lines[line] + 1))
+	end
+	buffer.carets = carets
+	normalize(buffer)
+	EditorBuffer.seal(buffer)
+	record(buffer, applied, beforeCarets, "other")
+	return true
+end
+
+function EditorBuffer.moveLines(buffer: Buffer, direction: number): boolean
+	normalize(buffer)
+	local lines = EditorBuffer.coveredLines(buffer)
+	if #lines == 0 then
+		return false
+	end
+	local first, last = lines[1], lines[#lines]
+	if direction < 0 and first == 1 then
+		return false
+	end
+	if direction > 0 and last == #buffer.lines then
+		return false
+	end
+	local beforeCarets = cloneCarets(buffer.carets)
+	local block = table.concat(buffer.lines, "\n", first, last)
+	local edits: { Edit }
+	if direction < 0 then
+		local above = buffer.lines[first - 1]
+		edits = { {
+			fromLine = first - 1,
+			fromCol = 1,
+			toLine = last,
+			toCol = #buffer.lines[last] + 1,
+			text = block .. "\n" .. above,
+		} }
+	else
+		local below = buffer.lines[last + 1]
+		edits = { {
+			fromLine = first,
+			fromCol = 1,
+			toLine = last + 1,
+			toCol = #below + 1,
+			text = below .. "\n" .. block,
+		} }
+	end
+	local applied = applyEdits(buffer, edits)
+	for _, caret in buffer.carets do
+		caret.line += direction
+		caret.aline += direction
+	end
+	EditorBuffer.seal(buffer)
+	record(buffer, applied, beforeCarets, "other")
+	return true
+end
+
+function EditorBuffer.copyLines(buffer: Buffer, direction: number): boolean
+	normalize(buffer)
+	local lines = EditorBuffer.coveredLines(buffer)
+	if #lines == 0 then
+		return false
+	end
+	local first, last = lines[1], lines[#lines]
+	local count = last - first + 1
+	local beforeCarets = cloneCarets(buffer.carets)
+	local block = table.concat(buffer.lines, "\n", first, last)
+	local applied = applyEdits(buffer, { {
+		fromLine = last,
+		fromCol = #buffer.lines[last] + 1,
+		toLine = last,
+		toCol = #buffer.lines[last] + 1,
+		text = "\n" .. block,
+	} })
+	if direction > 0 then
+		for _, caret in buffer.carets do
+			caret.line += count
+			caret.aline += count
+		end
+	end
+	EditorBuffer.seal(buffer)
+	record(buffer, applied, beforeCarets, "other")
+	return true
+end
+
+function EditorBuffer.insertLine(buffer: Buffer, above: boolean): boolean
+	normalize(buffer)
+	local planned: { Planned } = {}
+	for _, caret in buffer.carets do
+		local text = buffer.lines[caret.line]
+		local indent = EditorBuffer.indentOf(text)
+		if above then
+			table.insert(planned, {
+				range = { fromLine = caret.line, fromCol = 1, toLine = caret.line, toCol = 1 },
+				text = indent .. "\n",
+				caretLine = 0,
+				caretCol = #indent + 1,
+			})
+		else
+			local opens = opensBlock(text)
+			local inner = if opens then indent .. EditorBuffer.indentUnit(buffer) else indent
+			table.insert(planned, {
+				range = { fromLine = caret.line, fromCol = #text + 1, toLine = caret.line, toCol = #text + 1 },
+				text = "\n" .. inner,
+			})
+		end
+	end
+	EditorBuffer.seal(buffer)
+	return plan(buffer, "other", planned)
+end
+
+function EditorBuffer.applyEdits(buffer: Buffer, edits: { { fromLine: number, fromCol: number, toLine: number, toCol: number, text: string } }): boolean
+	if #edits == 0 then
+		return false
+	end
+	local beforeCarets = cloneCarets(buffer.carets)
+	local list: { Edit } = {}
+	for index, edit in edits do
+		list[index] = {
+			fromLine = edit.fromLine,
+			fromCol = edit.fromCol,
+			toLine = edit.toLine,
+			toCol = edit.toCol,
+			text = edit.text,
+		}
+	end
+	local applied = applyEdits(buffer, list)
+	for _, caret in buffer.carets do
+		for _, edit in applied do
+			caret.line, caret.col = shiftCaret(caret.line, caret.col, edit)
+			caret.aline, caret.acol = shiftCaret(caret.aline, caret.acol, edit)
+		end
+		caret.line, caret.col = clampPos(buffer, caret.line, caret.col)
+		caret.aline, caret.acol = clampPos(buffer, caret.aline, caret.acol)
+	end
+	EditorBuffer.seal(buffer)
+	record(buffer, applied, beforeCarets, "other")
+	return true
+end
+
+local function positionOf(buffer: Buffer, at: number): (number, number)
+	local lines = buffer.lines
+	for line, text in lines do
+		if at <= #text then
+			return line, at + 1
+		end
+		at -= #text + 1
+	end
+	local last = #lines
+	return last, #lines[last] + 1
+end
+
+export type Patch = { read at: number, read removed: number, read inserted: string }
+
+function EditorBuffer.patch(buffer: Buffer, patches: { Patch }): boolean
+	if #patches == 0 then
+		return false
+	end
+	local saved = buffer.savedVersion == buffer.version
+	for _, patch in patches do
+		local fromLine, fromCol = positionOf(buffer, patch.at)
+		local toLine, toCol = positionOf(buffer, patch.at + patch.removed)
+		local applied = applyEdits(buffer, {
+			{ fromLine = fromLine, fromCol = fromCol, toLine = toLine, toCol = toCol, text = patch.inserted },
+		})
+		for _, caret in buffer.carets do
+			for _, edit in applied do
+				caret.line, caret.col = shiftCaret(caret.line, caret.col, edit)
+				caret.aline, caret.acol = shiftCaret(caret.aline, caret.acol, edit)
+			end
+			caret.line, caret.col = clampPos(buffer, caret.line, caret.col)
+			caret.aline, caret.acol = clampPos(buffer, caret.aline, caret.acol)
+		end
+	end
+	buffer.undo = {}
+	buffer.redo = {}
+	if saved then
+		buffer.savedVersion = buffer.version
+	end
+	return true
+end
+
+local function isContinuation(byte: number?): boolean
+	return byte ~= nil and byte >= 0x80 and byte < 0xC0
+end
+
+function EditorBuffer.diff(old: string, new: string): { Patch }
+	if old == new then
+		return {}
+	end
+	local oldLength, newLength = #old, #new
+	local limit = math.min(oldLength, newLength)
+	local prefix = 0
+	local STEP = 256
+	while prefix + STEP <= limit and string.sub(old, prefix + 1, prefix + STEP) == string.sub(new, prefix + 1, prefix + STEP) do
+		prefix += STEP
+	end
+	while prefix < limit and string.byte(old, prefix + 1) == string.byte(new, prefix + 1) do
+		prefix += 1
+	end
+	while prefix > 0 and (isContinuation(string.byte(old, prefix + 1)) or isContinuation(string.byte(new, prefix + 1))) do
+		prefix -= 1
+	end
+	local suffix = 0
+	local room = limit - prefix
+	while suffix + STEP <= room
+		and string.sub(old, oldLength - suffix - STEP + 1, oldLength - suffix) == string.sub(new, newLength - suffix - STEP + 1, newLength - suffix)
+	do
+		suffix += STEP
+	end
+	while suffix < room and string.byte(old, oldLength - suffix) == string.byte(new, newLength - suffix) do
+		suffix += 1
+	end
+	while suffix > 0 and (isContinuation(string.byte(old, oldLength - suffix + 1)) or isContinuation(string.byte(new, newLength - suffix + 1))) do
+		suffix -= 1
+	end
+	return { {
+		at = prefix,
+		removed = oldLength - prefix - suffix,
+		inserted = string.sub(new, prefix + 1, newLength - suffix),
+	} }
+end
+
+function EditorBuffer.setText(buffer: Buffer, text: string): boolean
+	if EditorBuffer.text(buffer) == text then
+		return false
+	end
+	local last = #buffer.lines
+	return EditorBuffer.applyEdits(buffer, {
+		{ fromLine = 1, fromCol = 1, toLine = last, toCol = #buffer.lines[last] + 1, text = text },
+	})
+end
+
+
+local function setCaret(buffer: Buffer, caret: Caret, line: number, col: number, extend: boolean, keepGoal: boolean?)
+	line, col = clampPos(buffer, line, col)
+	caret.line = line
+	caret.col = col
+	if not extend then
+		caret.aline = line
+		caret.acol = col
+	end
+	if not keepGoal then
+		caret.goal = nil
+	end
+end
+
+EditorBuffer.setCaret = setCaret
+
+function EditorBuffer.move(buffer: Buffer, unit: string, amount: number, extend: boolean?)
+	local tabSize = buffer.options.tabSize
+	local extending = extend == true
+	for _, caret in buffer.carets do
+		local text = buffer.lines[caret.line]
+		if unit == "char" then
+			if not extending and EditorBuffer.hasSelection(caret) then
+				local range = EditorBuffer.range(caret)
+				if amount < 0 then
+					setCaret(buffer, caret, range.fromLine, range.fromCol, false)
+				else
+					setCaret(buffer, caret, range.toLine, range.toCol, false)
+				end
+			elseif amount < 0 then
+				if caret.col > 1 then
+					setCaret(buffer, caret, caret.line, previousChar(text, caret.col), extending)
+				elseif caret.line > 1 then
+					setCaret(buffer, caret, caret.line - 1, #buffer.lines[caret.line - 1] + 1, extending)
+				end
+			else
+				if caret.col <= #text then
+					setCaret(buffer, caret, caret.line, nextChar(text, caret.col), extending)
+				elseif caret.line < #buffer.lines then
+					setCaret(buffer, caret, caret.line + 1, 1, extending)
+				end
+			end
+		elseif unit == "word" then
+			if amount < 0 then
+				if caret.col > 1 then
+					setCaret(buffer, caret, caret.line, wordLeft(text, caret.col), extending)
+				elseif caret.line > 1 then
+					setCaret(buffer, caret, caret.line - 1, #buffer.lines[caret.line - 1] + 1, extending)
+				end
+			else
+				if caret.col <= #text then
+					setCaret(buffer, caret, caret.line, wordRight(text, caret.col), extending)
+				elseif caret.line < #buffer.lines then
+					setCaret(buffer, caret, caret.line + 1, 1, extending)
+				end
+			end
+		elseif unit == "line" or unit == "page" then
+			local goal = caret.goal or EditorBuffer.visualColumn(text, caret.col, tabSize)
+			local target = caret.line + amount
+			if target < 1 then
+				setCaret(buffer, caret, 1, 1, extending)
+			elseif target > #buffer.lines then
+				setCaret(buffer, caret, #buffer.lines, #buffer.lines[#buffer.lines] + 1, extending)
+			else
+				local col = EditorBuffer.columnAt(buffer.lines[target], goal, tabSize)
+				setCaret(buffer, caret, target, col, extending, true)
+			end
+			caret.goal = goal
+		elseif unit == "home" then
+			local first = #EditorBuffer.indentOf(text) + 1
+			local target = if caret.col == first then 1 else first
+			setCaret(buffer, caret, caret.line, target, extending)
+		elseif unit == "end" then
+			setCaret(buffer, caret, caret.line, #text + 1, extending)
+		elseif unit == "document" then
+			if amount < 0 then
+				setCaret(buffer, caret, 1, 1, extending)
+			else
+				setCaret(buffer, caret, #buffer.lines, #buffer.lines[#buffer.lines] + 1, extending)
+			end
+		end
+	end
+	normalize(buffer)
+	EditorBuffer.seal(buffer)
+end
+
+function EditorBuffer.placeCaret(buffer: Buffer, line: number, col: number, extend: boolean?)
+	local primary = buffer.carets[#buffer.carets] or point(1, 1)
+	if extend then
+		setCaret(buffer, primary, line, col, true)
+		buffer.carets = { primary }
+	else
+		line, col = clampPos(buffer, line, col)
+		buffer.carets = { point(line, col) }
+	end
+	EditorBuffer.seal(buffer)
+end
+
+function EditorBuffer.addCaret(buffer: Buffer, line: number, col: number)
+	line, col = clampPos(buffer, line, col)
+	for index, caret in buffer.carets do
+		if caret.line == line and caret.col == col and #buffer.carets > 1 then
+			table.remove(buffer.carets, index)
+			return
+		end
+	end
+	table.insert(buffer.carets, point(line, col))
+	normalize(buffer)
+end
+
+function EditorBuffer.addCaretVertical(buffer: Buffer, direction: number)
+	normalize(buffer)
+	local edge = if direction < 0 then buffer.carets[1] else buffer.carets[#buffer.carets]
+	local target = edge.line + direction
+	if target < 1 or target > #buffer.lines then
+		return
+	end
+	local goal = edge.goal or EditorBuffer.visualColumn(buffer.lines[edge.line], edge.col, buffer.options.tabSize)
+	local col = EditorBuffer.columnAt(buffer.lines[target], goal, buffer.options.tabSize)
+	local caret = point(target, col)
+	caret.goal = goal
+	table.insert(buffer.carets, caret)
+	normalize(buffer)
+end
+
+function EditorBuffer.collapse(buffer: Buffer): boolean
+	if #buffer.carets > 1 then
+		buffer.carets = { buffer.carets[#buffer.carets] }
+		return true
+	end
+	local caret = buffer.carets[1]
+	if caret and EditorBuffer.hasSelection(caret) then
+		caret.aline, caret.acol = caret.line, caret.col
+		return true
+	end
+	return false
+end
+
+function EditorBuffer.selectAll(buffer: Buffer)
+	local last = #buffer.lines
+	buffer.carets = { { line = last, col = #buffer.lines[last] + 1, aline = 1, acol = 1 } }
+end
+
+function EditorBuffer.selectLine(buffer: Buffer)
+	for _, caret in buffer.carets do
+		local range = EditorBuffer.range(caret)
+		local toLine = range.toLine
+		if EditorBuffer.hasSelection(caret) and range.toCol == 1 then
+			toLine = range.toLine
+		end
+		if toLine < #buffer.lines then
+			caret.aline, caret.acol = range.fromLine, 1
+			caret.line, caret.col = toLine + 1, 1
+		else
+			caret.aline, caret.acol = range.fromLine, 1
+			caret.line, caret.col = toLine, #buffer.lines[toLine] + 1
+		end
+	end
+	normalize(buffer)
+end
+
+function EditorBuffer.selectWord(buffer: Buffer): boolean
+	local changed = false
+	for _, caret in buffer.carets do
+		if not EditorBuffer.hasSelection(caret) then
+			local from, to = EditorBuffer.wordAt(buffer, caret.line, caret.col)
+			if from and to then
+				caret.aline, caret.acol = caret.line, from
+				caret.col = to
+				changed = true
+			end
+		end
+	end
+	return changed
+end
+
+function EditorBuffer.findAll(buffer: Buffer, needle: string, caseSensitive: boolean?, whole: boolean?): { Range }
+	local out: { Range } = {}
+	if needle == "" or string.find(needle, "\n") then
+		return out
+	end
+	local target = if caseSensitive then needle else string.lower(needle)
+	for line, text in buffer.lines do
+		local haystack = if caseSensitive then text else string.lower(text)
+		local from = 1
+		while true do
+			local at = string.find(haystack, target, from, true)
+			if not at then
+				break
+			end
+			local stop = at + #target
+			local ok = true
+			if whole then
+				ok = not isWordByte(string.byte(text, at - 1)) and not isWordByte(string.byte(text, stop))
+			end
+			if ok then
+				out[#out + 1] = { fromLine = line, fromCol = at, toLine = line, toCol = stop }
+			end
+			from = at + math.max(#target, 1)
+		end
+	end
+	return out
+end
+
+function EditorBuffer.addNextOccurrence(buffer: Buffer): boolean
+	normalize(buffer)
+	local last = buffer.carets[#buffer.carets]
+	if not last then
+		return false
+	end
+	if not EditorBuffer.hasSelection(last) then
+		local wordless = EditorBuffer.selectWord(buffer)
+		;buffer.wordSearch = wordless
+		return wordless
+	end
+	local range = EditorBuffer.range(last)
+	if range.fromLine ~= range.toLine then
+		return false
+	end
+	local needle = EditorBuffer.slice(buffer, range.fromLine, range.fromCol, range.toLine, range.toCol)
+	local found = EditorBuffer.findAll(buffer, needle, true, buffer.wordSearch == true)
+	if #found == 0 then
+		return false
+	end
+	local chosen: Range? = nil
+	for _, candidate in found do
+		if before(range.toLine, range.toCol - 1, candidate.fromLine, candidate.fromCol) then
+			chosen = candidate
+			break
+		end
+	end
+	local pick = chosen or found[1]
+	for _, caret in buffer.carets do
+		local own = EditorBuffer.range(caret)
+		if own.fromLine == pick.fromLine and own.fromCol == pick.fromCol then
+			return false
+		end
+	end
+	table.insert(buffer.carets, {
+		line = pick.toLine,
+		col = pick.toCol,
+		aline = pick.fromLine,
+		acol = pick.fromCol,
+	})
+	return true
+end
+
+function EditorBuffer.selectAllOccurrences(buffer: Buffer): boolean
+	local last = buffer.carets[#buffer.carets]
+	if not last then
+		return false
+	end
+	if not EditorBuffer.hasSelection(last) then
+		EditorBuffer.selectWord(buffer)
+	end
+	local range = EditorBuffer.range(last)
+	if range.fromLine ~= range.toLine then
+		return false
+	end
+	local needle = EditorBuffer.slice(buffer, range.fromLine, range.fromCol, range.toLine, range.toCol)
+	local found = EditorBuffer.findAll(buffer, needle, true, false)
+	if #found == 0 then
+		return false
+	end
+	local carets: { Caret } = {}
+	for _, candidate in found do
+		carets[#carets + 1] = {
+			line = candidate.toLine,
+			col = candidate.toCol,
+			aline = candidate.fromLine,
+			acol = candidate.fromCol,
+		}
+	end
+	buffer.carets = carets
+	return true
+end
+
+function EditorBuffer.select(buffer: Buffer, range: Range)
+	local fromLine, fromCol = clampPos(buffer, range.fromLine, range.fromCol)
+	local toLine, toCol = clampPos(buffer, range.toLine, range.toCol)
+	buffer.carets = { { line = toLine, col = toCol, aline = fromLine, acol = fromCol } }
+end
+
+function EditorBuffer.primary(buffer: Buffer): Caret
+	return buffer.carets[#buffer.carets]
+end
+
+return table.freeze(EditorBuffer)

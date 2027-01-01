@@ -1,0 +1,434 @@
+--!strict
+
+local LayoutUI = require("@asterune/ui")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local FindCommands = require("./FindCommands")
+local FindError = require("./FindError")
+local FindState = require("./FindState")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+local Search = UI.search
+
+local FindPanel = {}
+
+local WELL_INSET = 8
+local GROUP = 26
+local HIT = 22
+local GROUP_GAP = 6
+local TWISTY = 12
+local LEAD = t.space.xs
+local ROW_GAP = t.space.xs + 2
+local TEXT_LEFT = LEAD + TWISTY + ROW_GAP + t.size.iconSmall + ROW_GAP
+local NUMBER_GAP = t.space.sm
+local SPARE = 240
+
+type GroupLine = {
+	kind: "group", top: number, height: number, id: number, script: string,
+	path: string, class: string, matches: number, folded: boolean,
+}
+type HitLine = { kind: "hit", top: number, height: number, row: DocumentHost.Hit }
+type Line = GroupLine | HitLine
+
+export type Props = {
+	read Size: UDim2?,
+	read docked: boolean?,
+	read sections: { string }?,
+	read section: string?,
+	read onSection: ((string) -> ())?,
+	read state: FindState.Reader,
+	read actions: FindCommands.Actions,
+}
+
+export type GroupProps = { read key: string, read line: GroupLine, read onFold: (number) -> () }
+export type HitProps = {
+	read key: string, read line: HitLine, read chosen: boolean, read onGo: (FindCommands.Location) -> (),
+}
+
+local function ranges(list: { { number } }?): { number }
+	local positions: { number } = {}
+	for _, range in list or {} do
+		for index = range[1], range[2] do
+			positions[#positions + 1] = index
+		end
+	end
+	return positions
+end
+
+local function place(row: DocumentHost.Hit): string
+	local path = row.path or ""
+	local tail = "." .. row.script
+	if string.sub(path, -#tail) == tail then
+		return string.sub(path, 1, -#tail - 1)
+	end
+	return if path == row.script then "" else path
+end
+
+local function layout(rows: { DocumentHost.Hit }, folded: { [number]: boolean }): ({ Line }, number)
+	local lines: { Line } = {}
+	local top = t.space.xs
+	local group: GroupLine? = nil
+	for _, row in rows do
+		if not group or group.id ~= row.id then
+			if group then
+				top += GROUP_GAP
+			end
+			group = {
+				kind = "group",
+				top = top,
+				height = GROUP,
+				id = row.id,
+				script = row.script,
+				path = place(row),
+				class = row.class or "Script",
+				matches = 0,
+				folded = folded[row.id] == true,
+			}
+			lines[#lines + 1] = group
+			top += GROUP
+		end
+		local owner = group
+		assert(owner, "each hit belongs to a script group")
+		owner.matches += row.count
+		if not owner.folded then
+			lines[#lines + 1] = { kind = "hit", top = top, height = HIT, row = row }
+			top += HIT
+		end
+	end
+	return lines, top + t.space.xs
+end
+
+local Group = Astrux.view<<GroupProps>>("FindPanel.Group", function(props)
+	local line = props.line
+	local fold = props.onFold
+	local tint = InsertCatalog.tint(line.class)
+	return UI.Pressable({
+		Name = `FindGroup_{line.id}`,
+		Position = UDim2.fromOffset(t.space.xs, line.top),
+		Size = UDim2.new(1, -t.space.xs * 2, 0, GROUP),
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			fold(line.id)
+		end,
+		paint = function(state)
+			return UI.fill(state)
+		end,
+		children = {
+			UI.stack({ flow = "row", gap = ROW_GAP, align = "center" }),
+			UI.inset({ left = LEAD, right = t.space.sm }),
+			UI.Icon({
+				key = "twisty",
+				Name = "GroupTwisty",
+				LayoutOrder = 1,
+				name = if line.folded then "chevron" else "chevron-down",
+				color = t.color.textMuted,
+				Size = UDim2.fromOffset(TWISTY, TWISTY),
+			}),
+			UI.Icon({
+				key = "glyph",
+				LayoutOrder = 2,
+				name = InsertCatalog.glyph(line.class, "code"),
+				color = tint or t.color.icon,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			}),
+			UI.Text({
+				key = "name",
+				Name = "GroupName",
+				LayoutOrder = 3,
+				Text = line.script,
+				TextSize = t.type.caption,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.text,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "path",
+				Name = "GroupPath",
+				LayoutOrder = 4,
+				Text = line.path,
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "count",
+				Name = "GroupCount",
+				LayoutOrder = 5,
+				Text = UI.I18n.number(line.matches, 0),
+				TextSize = t.type.micro,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.textMuted,
+				BackgroundColor = t.color.surfaceRaised,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.pill,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 16),
+				TextXAlignment = Enum.TextXAlignment.Center,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				children = { UI.inset({ x = t.space.sm - 2 }) },
+			}),
+		},
+	})
+end)
+
+local Hit = Astrux.view<<HitProps>>("FindPanel.Hit", function(props)
+	local line = props.line
+	local go = props.onGo
+	local row = line.row
+	return UI.Pressable({
+		Name = "FindHit",
+		Position = UDim2.fromOffset(t.space.xs, line.top),
+		Size = UDim2.new(1, -t.space.xs * 2, 0, HIT),
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			go({ id = row.id, line = row.line })
+		end,
+		paint = function(state)
+			return UI.fill(state, if props.chosen then "selected" else "plain")
+		end,
+		deps = { props.chosen },
+		children = {
+			UI.Text({
+				key = "number",
+				Name = "HitLine",
+				Size = UDim2.new(0, TEXT_LEFT - NUMBER_GAP, 1, 0),
+				Text = tostring(row.line),
+				TextSize = t.type.micro,
+				FontMono = true,
+				TextColor = t.color.textSubtle,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "text",
+				Name = "HitText",
+				Position = UDim2.fromOffset(TEXT_LEFT, 0),
+				Size = UDim2.new(1, -(TEXT_LEFT + t.space.sm), 1, 0),
+				Text = Search.markup(row.text, ranges(row.ranges), t.color.accentText),
+				RichText = true,
+				TextSize = t.type.caption,
+				FontMono = true,
+				TextColor = t.color.textSoft,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end)
+
+local function empty(query: string, answer: FindState.Answer): EmptyState.Props
+	if query == "" then
+		return {
+			icon = "search",
+			title = tr("common.actions.find_every_script"),
+			text = tr("console.messages.search_text_across_all_scripts_place"),
+			tips = {
+				{ icon = "filter", title = tr("console.labels.narrow_search"), text = tr("console.messages.match_case_whole_words_regular_expression") },
+				{ icon = "keyboard", title = UI.I18n.keys("Ctrl+F"), text = tr("console.labels.global_search_available_inside_scripts") },
+			},
+		}
+	end
+	if answer.kind == "Failed" then
+		return {
+			icon = "warning",
+			tone = "warning",
+			title = if answer.problem.kind == "Pattern" then tr("common.labels.invalid_pattern") else tr("common.labels.no_matches"),
+			text = FindError.message(answer.problem),
+		}
+	end
+	return {
+		icon = "search",
+		badge = "close",
+		title = tr("common.labels.no_matches"),
+		text = tr("console.messages.no_project_content_matches_query", { query = query }),
+	}
+end
+
+FindPanel.FindPanel = Astrux.component<<Props>>("FindPanel", function(self)
+	local scrollRef = Astrux.ref<<ScrollingFrame>>()
+	local window = self.state(Vector2.new(0, 600))
+	local opened = self.state<<FindCommands.Location?>>(nil)
+	LayoutUI.LayoutReads.watch(self.scope, function()
+		local view = scrollRef.current
+		if not view then
+			return nil
+		end
+		local now = Vector2.new(view.CanvasPosition.Y, view.AbsoluteSize.Y)
+		local last = window.get()
+		if math.abs(now.X - last.X) >= HIT * 4 or math.abs(now.Y - last.Y) >= 1 then
+			return function()
+				window.set(now)
+			end
+		end
+		return nil
+	end)
+
+	return function(props)
+		local window = window.get()
+		local snapshot = props.state.get()
+		local actions = props.actions
+		local query, options, answer = snapshot.query, snapshot.options, snapshot.answer
+		local result = if answer.kind == "Matches" then answer.matches else nil
+		local invalid = answer.kind == "Failed" and answer.problem.kind == "Pattern"
+		local rows: { DocumentHost.Hit } = if result then result.rows else {}
+		local lines, canvas = layout(rows, snapshot.folded)
+		local last = opened.get()
+		local function go(location: FindCommands.Location)
+			opened.set(location)
+			local open = actions.go
+			open(location)
+		end
+
+		local from = window.X - SPARE
+		local to = window.X + window.Y + SPARE
+		local drawn: { Astrux.Element } = {}
+		for index, line in lines do
+			if line.top + line.height < from or line.top > to then
+				continue
+			end
+			if line.kind == "group" then
+				drawn[#drawn + 1] = Group({ key = `group-{line.id}`, line = line, onFold = actions.fold })
+			else
+				local row = line.row
+				drawn[#drawn + 1] = Hit({
+					key = `hit-{index}`,
+					line = line,
+					chosen = last ~= nil and last.id == row.id and last.line == row.line,
+					onGo = go,
+				})
+			end
+		end
+
+		local anyOpen = false
+		for _, line in lines do
+			if line.kind == "group" and not line.folded then
+				anyOpen = true
+				break
+			end
+		end
+		local results: { UI.BarItem } = {
+			{
+				id = "count",
+				kind = "readout",
+				name = "FindCount",
+				priority = 90,
+				label = if result then tr("console.messages.matches_scripts", {
+					matches = Search.countText(result.total),
+					scripts = Search.countText(result.scripts, "script"),
+				}) else "",
+			},
+		}
+		if result and result.truncated then
+			results[#results + 1] = {
+				id = "shown",
+				kind = "readout",
+				name = "FindShown",
+				label = tr("console.messages.first_lines_shown", { count = #rows }),
+			}
+		end
+		results[#results + 1] = {
+			id = "fold",
+			name = "FindFoldAll",
+			zone = "end",
+			icon = if anyOpen then "collapse" else "chevron-down",
+			hint = { label = if anyOpen then tr("console.labels.fold_every_script") else tr("console.labels.unfold_every_script") },
+			onActivated = function()
+				local foldAll = actions.foldAll
+				foldAll(anyOpen)
+			end,
+		}
+		local found = #lines > 0
+		local contentTop = m.tabStrip + (if found then m.bar * 2 else m.bar)
+
+		return UI.Frame({
+			Name = "FindPanel",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = props.Size or UDim2.new(1, 0, 0, m.consolePanel),
+			children = {
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = props.sections or { "Find" },
+					value = props.section,
+					onChange = props.onSection,
+				}),
+				UI.PanelBar({
+					key = "bar",
+					Name = "FindBar",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					bare = found,
+					items = {
+						{
+							id = "field",
+							kind = "search",
+							name = "FindSearch",
+							minWidth = 200,
+							search = {
+								boxName = "FindBox",
+								placeholder = tr("common.actions.find_every_script"),
+								value = query,
+								delay = 0.15,
+								invalid = invalid,
+								options = {
+									{ id = "caseSensitive", icon = "class/text-aa", hint = tr("common.labels.match_case"), active = options.caseSensitive },
+									{ id = "wholeWord", icon = "whole-word", hint = tr("common.labels.whole_word"), active = options.wholeWord },
+									{ id = "regex", icon = "regex", hint = tr("common.labels.regular_expression"), active = options.regex },
+								},
+								onOption = actions.option,
+								onChange = actions.query,
+								onSubmit = actions.query,
+							},
+						},
+					},
+				}),
+				if found
+					then UI.PanelBar({
+						key = "results",
+						Name = "FindResults",
+						role = "context",
+						Position = UDim2.fromOffset(0, m.tabStrip + m.bar),
+						items = results,
+					})
+					else nil,
+				UI.Frame({
+					key = "content",
+					Name = "FindContent",
+					Position = UDim2.fromOffset(WELL_INSET, contentTop),
+					Size = UDim2.new(1, -WELL_INSET * 2, 1, -contentTop - WELL_INSET),
+					ClipsDescendants = true,
+					children = {
+						if #lines == 0
+							then UI.emptyState(empty(query, answer), { key = "empty", Name = "FindEmpty" })
+							else UI.ScrollArea({
+								key = "list",
+								Name = "FindList",
+								Size = UDim2.fromScale(1, 1),
+								CanvasSize = UDim2.new(1, 0, 0, canvas),
+								[Astrux.Ref] = scrollRef,
+								children = {
+									UI.Frame({
+										key = "canvas",
+										Name = "FindRows",
+										Size = UDim2.new(1, 0, 0, canvas),
+										children = { drawn },
+									}),
+								},
+							}),
+					},
+				}),
+			},
+		})
+	end
+end)
+return table.freeze(FindPanel)

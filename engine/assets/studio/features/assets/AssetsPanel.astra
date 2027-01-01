@@ -1,0 +1,845 @@
+--!strict
+
+local AssetsReads = require("./AssetsReads")
+local AssetItem = require("./AssetItem")
+local AssetDetailsStage = require("./AssetDetailsStage")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local ActiveRow = require("@studio-internal/ui/ActiveRow")
+local UIService = game:GetService("UI")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local PanelTabs = require("@studio-internal/ui/PanelTabs")
+local CoreUI = require("@asterune/ui")
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetCatalog = require("./AssetCatalog")
+local AssetDrag = require("./AssetDrag")
+local AssetGrid = require("./AssetGrid")
+local AssetHoverFlyout = require("./AssetHoverFlyout")
+local AssetList = require("./AssetList")
+local AssetLocation = require("./AssetLocation")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetPreview = require("./AssetPreview")
+local AssetRail = require("./AssetRail")
+local AssetTile = require("./AssetTile")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local DropTarget = require("@studio-internal/ui/setup/DropTarget")
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+
+local AssetsPanel = {}
+
+type Item = AssetItem.Item
+type Uses = { [string]: AssetsHost.Uses }
+
+export type Actions = {
+	read onGo: (string) -> (), read onSearch: (string) -> (), read onSearchMenu: (Instance?) -> (),
+	read onKind: (string) -> (), read onState: (string) -> (), read onFold: (string, boolean) -> (),
+	read onSeed: () -> (), read onStyle: (string) -> (), read onDrop: (AssetItem.Item, string) -> (),
+	read onBackground: (Vector2, string) -> (), read onClearChoice: () -> (),
+	read onBrowse: (Instance?, string) -> (), read onHiddenPath: (Instance?, { AssetLocation.Step }) -> (),
+	read onPick: (AssetItem.File | AssetItem.Scene) -> (), read onContext: (AssetItem.Item, Instance) -> (),
+	read onFolderContext: (string, Instance) -> (), read onImport: (string, boolean?) -> (), read onNewFolder: (string) -> (),
+	read onNewScene: (string) -> (), read onOpenScene: (AssetItem.Scene) -> (),
+	read onSceneDrop: (DragDrop.Payload, string) -> (),
+	read onView: (string) -> (), read onSort: (string) -> (), read onSortMenu: (Instance?) -> (), read onDetails: () -> (),
+	read onPlay: (AssetItem.File) -> (), read onAuditionEnded: () -> (),
+	read onUse: (AssetItem.File) -> (), read onTune: (AssetItem.File) -> (), read onInsert: (AssetItem.Scene, boolean) -> (),
+	read onTry: (AssetItem.File?) -> (),
+	read onCopy: (string) -> (), read onSelectUser: (number) -> (), read onSelectUsers: ({ AssetsHost.User }) -> (),
+}
+
+export type Props = Actions & {
+	read key: string?, read Size: UDim2?, read docked: boolean?,
+	read sections: { PanelTabs.Item }?, read section: string?, read onSection: ((string) -> ())?,
+	read query: string, read open: { [string]: boolean }, read folder: string, read chosen: string?,
+	read revision: number, read assetsRevision: number,
+	read view: "grid" | "list", read tile: number, read sort: string, read down: boolean,
+	read audition: AssetDetailsStage.Audition?, read listing: AssetsHost.Listing?, read reads: AssetsReads.Reader,
+	read previews: number,
+	read scenes: ProjectHost.Scenes?,
+}
+
+export type TileGridProps = {
+	read key: string?, read Name: string, read reads: AssetsReads.Reader, read items: { Item }, read columns: number, read tile: number,
+	read rowHeight: number, read height: number, read meta: boolean,
+	read counts: { [string]: number }, read uses: Uses, read chosen: string?, read playing: string?,
+	read assetsRevision: number, read revision: number, read previews: number, read actions: AssetTile.Actions,
+	read dragger: AssetDrag.Dragger?, read theme: number, read backdrop: Astrux.Element,
+	read onTry: (AssetItem.File?) -> (),
+}
+
+type EmptyView = {
+	read parsed: AssetCatalog.Parsed, read game: boolean,
+	read folder: string, read folderLabel: string, read folderLook: AssetLooks.Look, read clearSearch: () -> (),
+}
+
+local INSET = 8
+local GAP = 6
+local RAIL_SIDE = 6
+local TILE_GAP = AssetGrid.TILE_GAP
+local GRID_INSET = AssetGrid.GRID_INSET
+local RAIL_FROM = 480
+local META_FROM = 84
+local USAGE_EVERY = 0.4
+
+local function throttle<P>(self: Astrux.Self<P>, read: (P) -> number, every: number): () -> number
+	local shown = self.state(read(self.props()))
+	local last = 0
+	local pending = false
+	self.watch(read, function(value)
+		if value == shown.get() or pending then return end
+		pending = true
+		self.scope:delay(math.max(0, every - (os.clock() - last)), function()
+			pending = false
+			last = os.clock()
+			shown.set(read(self.props()))
+		end)
+	end)
+	return shown.get
+end
+
+local TileGrid = Astrux.component<<TileGridProps>>("AssetsPanel.TileGrid", function(self)
+	local viewRef = Astrux.ref<<ScrollingFrame>>()
+	local readWindow = AssetGrid.trackWindow(self, viewRef, function(props: TileGridProps)
+		return (props.rowHeight + TILE_GAP) * 2
+	end)
+	local active: string? = nil
+
+	local function activeIndex(items: { Item }): number?
+		for index, item in items do
+			if item.path == active then
+				return index
+			end
+		end
+		return nil
+	end
+
+	local function tileOf(item: Item?): GuiObject?
+		return if item then ActiveRow.find(viewRef.current, AssetTile.nameOf(item)) else nil
+	end
+
+	-- Activating an offscreen tile would scroll it back into view.
+	local function inView(index: number): boolean
+		local view = viewRef.current
+		if not view then
+			return false
+		end
+		local props = self.props()
+		local top = GRID_INSET + ((index - 1) // math.max(props.columns, 1)) * (props.rowHeight + TILE_GAP)
+		local at = view.CanvasPosition.Y
+		return top >= at and top + props.rowHeight <= at + view.AbsoluteSize.Y
+	end
+
+	local function showActive()
+		local props = self.props()
+		local index = activeIndex(props.items)
+		ActiveRow.name(viewRef.current, if index and inView(index) then tileOf(props.items[index]) else nil)
+	end
+
+	local function scrollTo(index: number)
+		local view = viewRef.current
+		if not view then
+			return
+		end
+		local props = self.props()
+		local stride = props.rowHeight + TILE_GAP
+		local top = GRID_INSET + ((index - 1) // math.max(props.columns, 1)) * stride
+		local at = view.CanvasPosition.Y
+		local height = view.AbsoluteSize.Y
+		if top < at then
+			view.CanvasPosition = Vector2.new(0, math.max(0, top - GRID_INSET))
+		elseif top + props.rowHeight > at + height then
+			view.CanvasPosition = Vector2.new(0, top + props.rowHeight - height + GRID_INSET)
+		end
+	end
+
+	local function moveTo(index: number)
+		local items = self.props().items
+		local item = items[index]
+		if not item then
+			return
+		end
+		active = item.path
+		scrollTo(index)
+		showActive()
+		local try = self.props().onTry
+		try(if item.kind == "File" then item else nil)
+	end
+
+	local typeahead = CoreUI.typeahead(function(): { string }
+		local names: { string } = {}
+		for index, item in self.props().items do
+			names[index] = AssetItem.label(item)
+		end
+		return names
+	end, function(): number?
+		return activeIndex(self.props().items)
+	end, moveTo)
+
+	local function key(code: Enum.KeyCode, modifiers: UI.KeyModifiers): boolean
+		local props = self.props()
+		local items = props.items
+		if #items == 0 or modifiers.Alt or modifiers.Ctrl then
+			return false
+		end
+		local at = activeIndex(items) or 1
+		local columns = math.max(props.columns, 1)
+		local view = viewRef.current
+		local rows = math.max(1, math.floor((if view then view.AbsoluteSize.Y else 300) / (props.rowHeight + TILE_GAP)))
+		local target: number? = nil
+		if code == Enum.KeyCode.Left then
+			target = at - 1
+		elseif code == Enum.KeyCode.Right then
+			target = at + 1
+		elseif code == Enum.KeyCode.Up then
+			target = at - columns
+		elseif code == Enum.KeyCode.Down then
+			target = at + columns
+		elseif code == Enum.KeyCode.Home then
+			target = 1
+		elseif code == Enum.KeyCode.End then
+			target = #items
+		elseif code == Enum.KeyCode.PageUp then
+			target = at - columns * rows
+		elseif code == Enum.KeyCode.PageDown then
+			target = at + columns * rows
+		elseif code == Enum.KeyCode.Return or code == Enum.KeyCode.KeypadEnter or code == Enum.KeyCode.Space then
+			local activate = props.actions.activate
+			activate(items[at])
+			return true
+		elseif code == Enum.KeyCode.Escape then
+			local try = props.onTry
+			try(nil)
+			return false
+		elseif ActiveRow.asksForMenu(code, modifiers) then
+			local anchor = tileOf(items[at]) or viewRef.current
+			if anchor then
+				local context = props.actions.context
+				context(items[at], anchor)
+			end
+			return true
+		else
+			return typeahead.key(code, modifiers)
+		end
+		moveTo(math.clamp(target or at, 1, #items))
+		return true
+	end
+
+	self.afterDraw(function()
+		if ActiveRow.focused(viewRef.current) then
+			showActive()
+		end
+	end)
+
+	local pressedActions: AssetTile.Actions? = nil
+	local pressedFrom: AssetTile.Actions? = nil
+	local function actionsOf(from: AssetTile.Actions): AssetTile.Actions
+		if pressedActions and pressedFrom == from then
+			return pressedActions
+		end
+		local made: AssetTile.Actions = table.freeze({
+			activate = function(item: Item)
+				active = item.path
+				local activate = from.activate
+				activate(item)
+			end,
+			context = function(item: Item, host: Instance)
+				active = item.path
+				local context = from.context
+				context(item, host)
+			end,
+			hover = from.hover,
+			hoverEnd = from.hoverEnd,
+			play = from.play,
+		})
+		pressedActions, pressedFrom = made, from
+		return made
+	end
+
+	return function(props)
+		local items: { Item } = props.items
+		local columns: number = props.columns
+		local tile: number = props.tile
+		local stride = props.rowHeight + TILE_GAP
+		local window = readWindow()
+		local canvas = AssetGrid.canvas(#items, columns, props.rowHeight)
+		local firstRow = math.max(0, math.floor((window.X - GRID_INSET) / stride) - 2)
+		local lastRow = math.ceil((window.X + math.max(window.Y, props.height)) / stride) + 2
+		local first = firstRow * columns + 1
+		local last = math.min(#items, (lastRow + 1) * columns)
+		local pool = AssetGrid.pool(last - first + 1)
+		local counts = props.counts
+		local uses = props.uses
+		local tiles: { Astrux.Element? } = {}
+		for index = first, last do
+			local item = items[index]
+			local column = (index - 1) % columns
+			local row = (index - 1) // columns
+			tiles[#tiles + 1] = AssetTile.Tile({
+				key = index % pool,
+				x = GRID_INSET + column * (tile + TILE_GAP),
+				y = GRID_INSET + row * stride,
+				item = item,
+				tile = tile,
+				meta = props.meta,
+				chosen = props.chosen == item.path,
+				playing = props.playing == item.path,
+				count = if item.kind == "Folder" then AssetCatalog.itemsText(counts[item.path] or 0) else nil,
+				uses = AssetCatalog.usesOfItem(uses, item),
+				stale = item.kind == "File" and props.reads.stale(item.path),
+				assetsRevision = props.assetsRevision,
+				sample = props.reads.waveform,
+				shot = if item.kind == "Scene" and AssetPreview.drawn(item.scene)
+					then props.reads.preview(item.scene, props.revision)
+					else nil,
+				actions = actionsOf(props.actions),
+				dragger = props.dragger,
+				theme = props.theme,
+			})
+		end
+		return UI.ScrollArea({
+			Name = props.Name,
+			Size = UDim2.fromScale(1, 1),
+			CanvasSize = UDim2.new(1, 0, 0, math.max(canvas, props.height)),
+			[Astrux.Ref] = viewRef,
+			Focusable = true,
+			AccessibleRole = Enum.AccessibleRole.Grid,
+			AccessibleName = tr("common.labels.assets"),
+			[Astrux.Event.KeyDown] = key,
+			[Astrux.Event.Focused] = function()
+				if not UIService.FocusVisible then
+					active = nil
+					return
+				end
+				local current = self.props()
+				local at = activeIndex(current.items)
+				if not at or not inView(at) then
+					active = nil
+					for index, item in current.items do
+						if item.path == current.chosen and inView(index) then
+							active = item.path
+						end
+					end
+					if not active then
+						for index, item in current.items do
+							if inView(index) then
+								active = item.path
+								break
+							end
+						end
+					end
+				end
+				showActive()
+			end,
+			children = {
+				props.backdrop,
+				UI.Frame({ key = "tiles", Name = "AssetTiles", Size = UDim2.fromScale(1, 1), children = { tiles } }),
+			},
+		})
+	end
+end)
+
+local function emptySpec(props: Props, view: EmptyView): EmptyState.Props
+	local parsed: AssetCatalog.Parsed = view.parsed
+	local folderLabel: string = view.folderLabel
+	local kind = AssetCatalog.onlyKind(parsed)
+	if parsed.words or #parsed.states > 0 or #parsed.notStates > 0 then
+		return {
+			icon = if parsed.words then "search" else "filter",
+			badge = "close",
+			title = tr("common.labels.no_matches"),
+			text = tr("assets.messages.no_assets_match_query_folder_label", { folderLabel = folderLabel, query = parsed.text }),
+			actions = { { name = "AssetsClearSearch", label = tr("common.actions.clear_search"), icon = "close", run = view.clearSearch } },
+		}
+	elseif kind == "scene" or kind == "prefab" then
+		local look = AssetLooks.kind(kind)
+		local actions: { EmptyState.Action } = {}
+		if view.game and kind == "scene" then
+			table.insert(actions, {
+				name = "AssetsEmptyNewScene",
+				label = tr("project.actions.new_place_label"),
+				icon = "plus",
+				run = function()
+					props.onNewScene(view.folder)
+				end,
+			})
+		end
+		table.insert(actions, { name = "AssetsShowAll", label = tr("assets.actions.show_all_types"), run = view.clearSearch })
+		return {
+			icon = look.icon,
+			tint = look.color,
+			title = if kind == "scene" then tr("assets.scenes.none_title") else tr("assets.scenes.no_prefabs_title"),
+			text = if kind == "scene" then tr("assets.scenes.none_text") else tr("assets.scenes.no_prefabs_text"),
+			actions = actions,
+		}
+	elseif kind and AssetLooks.KINDS[kind] then
+		local look = AssetLooks.kind(kind)
+		return {
+			icon = look.icon,
+			tint = look.color,
+			title = tr("assets.messages.kind", { kind = kind }),
+			text = if kind == "material"
+				then tr("assets.messages.no_materials_folder_label_import_colour_map", { folderLabel = folderLabel })
+				elseif kind == "audio" then tr("assets.messages.no_audio_folder_label_import_ogg_mp3", { folderLabel = folderLabel })
+				else tr("assets.messages.no_images_folder_label_import_png_jpeg", { folderLabel = folderLabel }),
+			actions = {
+				{
+					name = "AssetsEmptyImport",
+					label = if kind == "material" then tr("assets.actions.import_material_panel") else tr("assets.actions.import_files_label"),
+					icon = "import",
+					run = function()
+						props.onImport(view.folder, kind == "material")
+					end,
+				},
+				{ name = "AssetsShowAll", label = tr("assets.actions.show_all_types"), run = view.clearSearch },
+			},
+		}
+	end
+	local look = view.folderLook
+	return {
+		icon = look.icon,
+		tint = look.color,
+		title = if view.folder == "" then tr("common.labels.library_empty") else tr("assets.messages.folder_label_empty", { folderLabel = folderLabel }),
+		text = tr("assets.messages.import_images_audio_create_asset_folder"),
+		actions = {
+			{
+				name = "AssetsEmptyImport",
+				label = tr("assets.actions.import_files_label"),
+				icon = "import",
+				run = function()
+					props.onImport(view.folder)
+				end,
+			},
+			{
+				name = "AssetsEmptyNewFolder",
+				label = tr("assets.actions.new_folder_label"),
+				icon = "folder",
+				run = function()
+					props.onNewFolder(view.folder)
+				end,
+			},
+		},
+	}
+end
+
+local ROOTS = { World = true, Server = true, Client = true, Shared = true, Players = true, Packages = true }
+local function makesScene(payload: DragDrop.Payload): boolean
+	return payload.kind == "instance" and payload.id ~= nil and not ROOTS[payload.class or ""]
+end
+
+local Panel = Astrux.component<<Props>>("AssetsPanel.Panel", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local scenesRef = Astrux.ref<<GuiObject>>()
+	local function makesScenes(props: Props): boolean
+		return AssetCatalog.scenes(props.listing) ~= nil and not AssetCatalog.readOnly(props.folder or "")
+	end
+	local readDropLook = DropTarget.track(self, scenesRef, function(props: Props, payload: DragDrop.Payload): boolean
+		return makesScenes(props) and makesScene(payload)
+	end, function(props: Props, payload: DragDrop.Payload)
+		props.onSceneDrop(payload, props.folder or "")
+	end, function(_props: Props, payload: DragDrop.Payload): string?
+		return tr("assets.scenes.drop_make", { name = payload.name })
+	end)
+	local readHint, report = CoreUI.tooltipTracking(self, rootRef)
+	local readSize = Measure.size(self, rootRef)
+	local themeGeneration = self.state(0)
+	self.scope:add(UI.onThemeChange(function()
+		themeGeneration.set(themeGeneration.get() + 1)
+	end))
+	local readUsageRevision = throttle(self, function(props) return props.revision end, USAGE_EVERY)
+	local dragger = AssetDrag.create(self.scope, function(item, folder)
+		local onDrop = self.props().onDrop
+		onDrop(item, folder)
+	end)
+	local initial = self.props()
+	local hoverContext: AssetHoverFlyout.Context = { revision = initial.revision, searching = false, preview = initial.reads.preview }
+	local hover = AssetHoverFlyout.track(self.scope, function() return hoverContext end)
+	local contextAt = -1
+
+	self.watch(function(props)
+		local held = props.listing
+		return held ~= nil and #held.assets == 0 and #held.folders == 0 and not held.truncated
+	end, function(empty)
+		if empty then
+			local seed = self.props().onSeed
+			seed()
+		end
+	end)
+	local function clearSearch()
+		local search = self.props().onSearch
+		search("")
+	end
+
+	local actions: AssetTile.Actions = table.freeze({
+		activate = function(item: Item)
+			local props = self.props()
+			if item.kind == "Folder" then
+				if hoverContext.searching then
+					clearSearch()
+				end
+				local go = props.onGo
+				go(item.path)
+				return
+			end
+			if item.kind == "Scene" then
+				hover.onPressed(item.scene)
+			end
+			local pick = props.onPick
+			pick(item)
+		end,
+		context = function(item: Item, host: Instance)
+			contextAt = os.clock()
+			local props = self.props()
+			if item.kind == "Scene" then
+				hover.onPressed(item.scene)
+			end
+			local context = props.onContext
+			context(item, host)
+		end,
+		hover = function(item: Item, host: Instance?)
+			if item.kind == "Scene" then hover.onHover(item.scene, host) end
+			if item.kind == "File" then
+				local try = self.props().onTry
+				try(item)
+			end
+		end,
+		hoverEnd = function(item: Item)
+			if item.kind == "Scene" then hover.onHoverEnd(item.scene) end
+			if item.kind == "File" then
+				local try = self.props().onTry
+				try(nil)
+			end
+		end,
+		play = function(item: Item)
+			if item.kind == "File" then
+				local play = self.props().onPlay
+				play(item)
+			end
+		end,
+	})
+
+	return function(props)
+		local revision: number = props.revision or 0
+		local assetsRevision: number = props.assetsRevision or 0
+		local view: string = props.view or "grid"
+		local sort: string = props.sort or "name"
+		local down: boolean = props.down == true
+		local theme = themeGeneration.get()
+
+		local hint = readHint()
+		local measured = readSize()
+		local panelWidth = if measured.X > 0 then measured.X else 1000
+		local panelHeight = if measured.Y > 0 then measured.Y else m.consolePanel
+
+		local text: string = props.query or ""
+		local parsed = AssetCatalog.parse(text)
+		local searching = parsed.words or parsed.filtered
+		local usageRevision = readUsageRevision()
+		hoverContext = { revision = usageRevision, searching = searching, preview = props.reads.preview }
+
+		local bodyTop = m.tabStrip + m.bar
+		local inner = panelWidth - INSET * 2
+		local tall = panelHeight - bodyTop - INSET
+		local railShown = inner >= RAIL_FROM
+		local railWidth = if railShown then AssetRail.WIDTH - RAIL_SIDE else 0
+		local paneLeft = INSET + railWidth + (if railShown then GAP else 0)
+		local paneWidth = inner - railWidth - (if railShown then GAP else 0)
+		local contentWidth = paneWidth
+
+		local held = props.listing
+		local game = AssetCatalog.scenes(held) ~= nil
+		local folder: string = props.folder or ""
+		if not AssetCatalog.holds(held, folder) then
+			folder = ""
+		end
+		local uses = props.reads.usage(held, usageRevision, assetsRevision)
+		local counts = AssetCatalog.tally(held)
+
+		local items = AssetCatalog.query(held, folder, parsed, uses)
+		if not parsed.words then
+			items = AssetCatalog.sort(items, sort, down, uses)
+		end
+
+		local chosenPath: string? = props.chosen
+		local playing: string? = if props.audition then props.audition.path else nil
+		local folderLabel = AssetCatalog.label(folder)
+		local folderLook = AssetCatalog.look(held, folder)
+		local onlyKind = if not parsed.words and #parsed.states == 0 and #parsed.notStates == 0 and folder == ""
+			then AssetCatalog.onlyKind(parsed)
+			else nil
+		local onlyState = if folder == "" then AssetCatalog.onlyState(parsed) else nil
+
+		local function backdrop(key: string): Astrux.Element
+			return UI.Pressable({
+				key = key,
+				Name = "AssetsBackdrop",
+				Focusable = false,
+				AccessibleHidden = true,
+				Size = UDim2.fromScale(1, 1),
+				onActivated = props.onClearChoice,
+				[Astrux.Event.InputBegan] = function(input: InputObject)
+					if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+						return
+					end
+					local at = Vector2.new(input.Position.X, input.Position.Y)
+					local pressed = os.clock()
+					task.defer(function()
+						if math.abs(contextAt - pressed) < 0.1 then
+							return
+						end
+						props.onBackground(at, folder)
+					end)
+				end,
+				paint = function()
+					return { BackgroundTransparency = 1 }
+				end,
+			})
+		end
+
+		local contentHeight = tall
+		local contentChildren: { Astrux.Element? } = {}
+		local listKey = `{folder}\0{text}`
+		if #items == 0 then
+			contentChildren[#contentChildren + 1] = backdrop("backdrop")
+			contentChildren[#contentChildren + 1] = UI.emptyState(
+				emptySpec(props, {
+					parsed = parsed,
+					game = game,
+					folder = folder,
+					folderLabel = folderLabel,
+					folderLook = folderLook,
+					clearSearch = clearSearch,
+				}),
+				{
+					key = "empty",
+					Name = "LibraryEmpty",
+					textName = "LibraryEmptyText",
+				}
+			)
+		elseif view == "list" then
+			contentChildren[#contentChildren + 1] = AssetList.List({
+				key = `list:{listKey}`,
+				gridName = "LibraryGrid",
+				items = items,
+				deep = searching,
+				width = contentWidth,
+				uses = uses,
+				chosen = chosenPath,
+				playing = playing,
+				sort = sort,
+				down = down,
+				onSort = props.onSort,
+				actions = actions,
+				dragger = dragger,
+				theme = theme,
+				backdrop = backdrop("backdrop"),
+				height = contentHeight,
+				Size = UDim2.fromScale(1, 1),
+			})
+		else
+			local wanted = math.clamp(props.tile or AssetGrid.TILE_MIN, AssetGrid.TILE_SMALLEST, AssetGrid.TILE_LARGEST)
+			local open = contentHeight - GRID_INSET * 2
+			local roomWithMeta = open - (AssetGrid.rowHeight(100, true) - 100)
+			local meta = roomWithMeta >= math.min(wanted, META_FROM)
+			local room = if meta then roomWithMeta else open - (AssetGrid.rowHeight(100, false) - 100)
+			local least = math.max(AssetGrid.TILE_TIGHTEST, math.min(wanted, room))
+			local columns, tile = AssetGrid.fit(math.max(contentWidth - GRID_INSET * 2, least), least)
+			tile = math.min(tile, math.max(least, room))
+			meta = meta and tile >= META_FROM
+			local rowHeight = AssetGrid.rowHeight(tile, meta)
+			contentChildren[#contentChildren + 1] = TileGrid({
+				key = `grid:{listKey}`,
+				reads = props.reads,
+				Name = "LibraryGrid",
+				onTry = props.onTry,
+				backdrop = backdrop("backdrop"),
+				items = items,
+				columns = columns,
+				tile = tile,
+				meta = meta,
+				rowHeight = rowHeight,
+				height = contentHeight,
+				chosen = chosenPath,
+				playing = playing,
+				counts = counts,
+				uses = uses,
+				assetsRevision = assetsRevision,
+				revision = usageRevision,
+				previews = props.previews,
+				actions = actions,
+				dragger = dragger,
+				theme = theme,
+			})
+		end
+
+		local sortLabel = tr("common.labels.name")
+		for _, entry in AssetCatalog.SORTS do
+			if entry.id == sort then
+				sortLabel = entry.label
+			end
+		end
+
+		local search: UI.BarSearch = {
+			boxName = "AssetsSearchBox",
+			value = text,
+			placeholder = if folder == "" then tr("assets.actions.search_assets")
+				else tr("assets.actions.search_folder_label", { folderLabel = folderLabel }),
+			count = if searching then UI.search.countText(#items, "result") else nil,
+			onChange = props.onSearch,
+			onSubmit = props.onSearch,
+			onMenu = props.onSearchMenu,
+			menuActive = parsed.filtered,
+			menuHint = tr("assets.labels.kinds_states"),
+		}
+
+		return UI.Frame({
+			Name = "AssetsPanel",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = props.Size or UDim2.new(1, 0, 0, m.consolePanel),
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = props.sections,
+					value = props.section,
+					onChange = props.onSection,
+				}),
+				AssetLocation.Location({
+					key = "location",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					canImport = not AssetCatalog.readOnly(folder),
+					path = folder,
+					rootLabel = AssetCatalog.rootLabel(),
+					rootLook = AssetLooks.root(t.color.accentText),
+					dragger = dragger,
+					childrenOf = function(path: string): { string }
+						return AssetCatalog.children(held, path)
+					end,
+					onBrowse = function(path: string, anchor: Instance?)
+						props.onBrowse(anchor, path)
+					end,
+					onHidden = function(steps: { AssetLocation.Step }, anchor: Instance?)
+						props.onHiddenPath(anchor, steps)
+					end,
+					onCrumbContext = props.onFolderContext,
+					lookOf = function(path: string)
+						return AssetCatalog.look(held, path)
+					end,
+					search = search,
+					onGo = function(path: string)
+						if searching then
+							clearSearch()
+						end
+						props.onGo(path)
+					end,
+					view = view,
+					onView = props.onView,
+					sortLabel = sortLabel,
+					onSortMenu = props.onSortMenu,
+					onDetails = props.onDetails,
+					folderLabel = folderLabel,
+					onImport = function()
+						props.onImport(folder)
+					end,
+					report = report,
+				}),
+				if railShown
+					then UI.Frame({
+						key = "rule",
+						Name = "AssetsRule",
+						Position = UDim2.fromOffset(paneLeft - math.ceil(GAP / 2), bodyTop + t.space.xs),
+						Size = UDim2.fromOffset(t.size.hairline, tall - t.space.xs * 2),
+						BackgroundColor = t.color.border,
+						BackgroundTransparency = 0,
+					})
+					else nil,
+				UI.Frame({
+					key = "pane",
+					Name = "AssetsPane",
+					Position = UDim2.fromOffset(paneLeft, bodyTop),
+					Size = UDim2.fromOffset(paneWidth, tall),
+					ClipsDescendants = true,
+					children = {
+						UI.Frame({
+							key = "content",
+							Name = "LibraryContent",
+							Size = UDim2.fromScale(1, 1),
+							children = {
+								UI.Frame({
+									key = "body",
+									Name = "AssetsBody",
+									Size = UDim2.fromScale(1, 1),
+									children = { contentChildren },
+								}),
+								if game and not AssetCatalog.readOnly(folder)
+									then UI.Frame({
+										key = "drop",
+										Name = "ScenesDropZone",
+										Size = UDim2.fromScale(1, 1),
+										BackgroundColor = t.color.accent,
+										BackgroundTransparency = if readDropLook() == "over"
+											then 0.88
+											elseif readDropLook() == "eligible" then 0.95
+											else 1,
+										CornerRadius = t.radius.soft,
+										CatchesPointer = false,
+										ZIndex = 5,
+										[Astrux.Ref] = scenesRef,
+										children = {
+											if readDropLook() ~= "idle"
+												then UI.stroke({ key = "edge", color = t.color.accent, opacity = 0.7, thickness = 1, align = "inside" })
+												else nil,
+										},
+									})
+									else nil,
+							},
+						}),
+					},
+				}),
+					if railShown
+						then AssetRail.Rail({
+							key = "rail",
+							Position = UDim2.fromOffset(INSET - RAIL_SIDE, bodyTop),
+							Size = UDim2.fromOffset(AssetRail.WIDTH, tall),
+							folder = folder,
+							kind = onlyKind,
+							state = onlyState,
+							uses = uses,
+							searching = searching,
+							held = held,
+							dragger = dragger,
+							open = props.open,
+							revision = revision,
+							report = report,
+							onGo = function(path: string)
+								if searching then
+									clearSearch()
+								end
+								props.onGo(path)
+							end,
+							onKind = props.onKind,
+							onState = props.onState,
+							onFold = props.onFold,
+							onNewFolder = function()
+								props.onNewFolder(folder)
+							end,
+							onFolderContext = props.onFolderContext,
+						})
+						else nil,
+				AssetDrag.Layer({ key = "drag", dragger = dragger, rootRef = rootRef }),
+				UI.Tooltip({ key = "tooltip", Name = "AssetsHint", state = hint, ZIndex = 80 }),
+			},
+		})
+	end
+end, { equal = Runtime.Equal.deep })
+
+AssetsPanel.AssetsPanel = Panel
+
+return table.freeze(AssetsPanel)

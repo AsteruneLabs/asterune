@@ -1,0 +1,469 @@
+--!nocheck
+
+local Input = game:GetService("Input")
+local Players = game:GetService("Players")
+local Time = game:GetService("Time")
+local VR = game:GetService("VR")
+
+local RIG_NAME = "CharacterCamera"
+local LOOK = "@asterune/character:Look"
+local ZOOM = "@asterune/character:Zoom"
+local ORBIT = "@asterune/character:Orbit"
+local LOOK_CONTEXT = "@asterune/character:CameraLook"
+local FIRST_PERSON_BELOW = 1.26
+local PRIORITY = 10
+local FURTHEST_BACK = 0.5
+local FOLLOW = 18
+
+local primary = Players.LocalPlayer
+while not primary do
+	task.wait()
+	primary = Players.LocalPlayer
+end
+
+type Look = { layers: number, casts: boolean, without: string }
+type Hidden = { part: Object, was: Look, now: Look, skinned: boolean, copy: Object?, shade: Object? }
+type Back = { body: Object, joint: Motor6D, rest: Vector3, shift: Vector3 }
+type Seat = { rig: Object, looking: boolean, facing: Object?, hidden: { Hidden }, back: Back? }
+type OwnBody = { visible: boolean, arms: boolean, shadow: boolean, setBack: number }
+local seats: { [Player]: Seat } = {}
+local split = false
+
+local function facingYaw(frame: Transform): number
+	local forward = frame.LookVector
+	return math.deg(math.atan2(-forward.X, -forward.Z))
+end
+
+local function makeRig(target: Object?, name: string): Object
+	local made = Instance.new("Object")
+	made.Name = name
+	made.Archivable = false
+	made:AddComponent(CameraRig, { Priority = PRIORITY, Enabled = target ~= nil })
+	made:AddComponent(Orbit, {
+		Target = target,
+		Distance = 12.5,
+		MinDistance = 0.15,
+		MaxDistance = 100,
+		Pitch = -17,
+		Height = 0.56,
+		ZoomAction = ZOOM,
+		FirstPersonBelow = FIRST_PERSON_BELOW,
+		ZoomDamping = 0.04,
+	})
+	made:AddComponent(PanTilt, {
+		Yaw = if target then facingYaw(target.Transform) else 0,
+		Pitch = -17,
+		MinPitch = -83,
+		MaxPitch = 83,
+		Action = LOOK,
+		Sensitivity = 0.4,
+	})
+	made:AddComponent(CameraCollision, { Radius = 0.15, Damping = 0.2 })
+	made:AddComponent(ImpulseListener)
+	made.Parent = world
+	return made
+end
+
+local function adoptRig(target: Object?, name: string): Object?
+	local found = world:FindFirstChild(name, true)
+	if not found or not found:IsA("Object") then
+		return nil
+	end
+	local rig = found :: Object
+	if not rig:GetComponent(CameraRig) or not rig:GetComponent(Orbit) then
+		return nil
+	end
+	local yaw = if target then facingYaw(target.Transform) else 0
+	local panTilt = rig:GetComponent(PanTilt)
+	if not panTilt then
+		rig:AddComponent(PanTilt, {
+			Yaw = yaw,
+			Pitch = -17,
+			MinPitch = -83,
+			MaxPitch = 83,
+			Action = LOOK,
+			Sensitivity = 0.4,
+		})
+	elseif target then
+		panTilt.Yaw = yaw
+	end
+	return rig
+end
+local function firstPersonLayer(index: number): number
+	return bit32.lshift(1, 31 - math.min(index, 8))
+end
+
+local function ownBody(rig: Object): OwnBody
+	local own = rig:GetComponent("FirstPersonBody")
+	return {
+		visible = if own then own.Visible else false,
+		arms = if own then own.Arms else true,
+		shadow = if own then own.Shadow else true,
+		setBack = if own then own.SetBack else 0.16,
+	}
+end
+
+local function bone(body: Object, names: { string }): Object?
+	for _, name in names do
+		local found = body:FindHumanBone(name)
+		if found then
+			return found
+		end
+	end
+	return nil
+end
+
+local NECK = { "Neck", "Head" }
+local ARMS = { { "LeftUpperArm", "LeftHand" }, { "RightUpperArm", "RightHand" } }
+
+local function jointsOf(body: Object): { Motor6D }
+	local joints: { Motor6D } = {}
+	for _, joint in body:GetDescendants() do
+		if joint:IsA("Motor6D") and joint.Object0 and joint.Object1 then
+			table.insert(joints, joint)
+		end
+	end
+	return joints
+end
+
+local function limb(joints: { Motor6D }, tops: { Object }): { Object }
+	local parts = table.clone(tops)
+	local at = 1
+	while at <= #parts do
+		for _, joint in joints do
+			if joint.Object0 == parts[at] and not table.find(parts, joint.Object1) then
+				table.insert(parts, joint.Object1)
+			end
+		end
+		at += 1
+	end
+	return parts
+end
+
+local function listed(first: string, more: { Object }): string
+	local names: { string } = {}
+	if first ~= "" then
+		table.insert(names, first)
+	end
+	for _, part in more do
+		table.insert(names, part.Name)
+	end
+	return table.concat(names, ", ")
+end
+
+local function wear(part: Object, from: Look, to: Look)
+	local look = part:GetComponent(Renderable)
+	if not look then
+		return
+	end
+	if from.layers ~= to.layers then
+		look.VisibilityMask = to.layers
+	end
+	if from.casts ~= to.casts then
+		look.CastShadow = to.casts
+	end
+	if from.without ~= to.without then
+		look.HiddenBones = to.without
+	end
+end
+
+local function isSkinned(part: Object): boolean
+	local shape = part:GetComponent(Geometry)
+	local held, mesh = pcall(function()
+		return if shape then shape:GetMesh() else nil
+	end)
+	return held and mesh ~= nil and #mesh:GetSkinBones() > 0
+end
+
+local DRAWN = {
+	"Color",
+	"Material",
+	"MaterialAsset",
+	"MaterialVariant",
+	"Transparency",
+	"Reflectance",
+	"TextureId",
+	"VertexColor",
+	"RenderLayer",
+	"Visible",
+	"Surface",
+}
+
+local function keepCopy(part: Object, name: string, copy: Object?, as: Look?): Object?
+	if not as then
+		if copy and copy.Parent then
+			copy:Destroy()
+		end
+		return nil
+	end
+	local look = part:GetComponent(Renderable)
+	if not copy or not copy.Parent then
+		local archivable = part.Archivable
+		part.Archivable = true
+		copy = part:Clone() :: Object
+		part.Archivable = archivable
+		copy.Name = name
+		copy.Archivable = false
+		copy:ClearAllChildren()
+		copy:RemoveComponent(RigidBody)
+		copy:RemoveComponent(Collider)
+		copy.Parent = part
+		copy.LocalTransform = Transform.new()
+	end
+	local drawn = copy:GetComponent(Renderable)
+	for _, field in DRAWN do
+		if drawn[field] ~= look[field] then
+			drawn[field] = look[field]
+		end
+	end
+	if drawn.VisibilityMask ~= as.layers then
+		drawn.VisibilityMask = as.layers
+	end
+	if drawn.CastShadow ~= as.casts then
+		drawn.CastShadow = as.casts
+	end
+	if drawn.HiddenBones ~= as.without then
+		drawn.HiddenBones = as.without
+	end
+	return copy
+end
+
+local function hideBody(seat: Seat, body: Object?, layer: number, camera: Camera?, own: OwnBody)
+	local parts: { Object } = {}
+	local function collect(parent: Object)
+		for _, child in parent:GetChildren() do
+			if child:IsA("Object") and child:GetComponent(Renderable) then
+				table.insert(parts, child :: Object)
+			end
+		end
+	end
+	if body then
+		collect(body)
+		local movement = body:GetComponent(Movement)
+		local root = movement and movement.Root
+		if root and root ~= body then
+			collect(root)
+		end
+	end
+	local kept: { Hidden } = {}
+	for _, held in seat.hidden do
+		if table.find(parts, held.part) then
+			table.insert(kept, held)
+		else
+			wear(held.part, held.now, held.was)
+			keepCopy(held.part, "", held.copy, nil)
+			keepCopy(held.part, "", held.shade, nil)
+		end
+	end
+	seat.hidden = kept
+	if #parts == 0 then
+		return
+	end
+	if camera and bit32.band(camera.CullingMask, layer) ~= 0 then
+		camera.CullingMask = bit32.band(camera.CullingMask, bit32.bnot(layer))
+	end
+	local neck: { Object }, shoulders: { Object } = {}, {}
+	local head: { Object }, arms: { Object } = {}, {}
+	if body and (own.visible or not own.arms) then
+		local joints = jointsOf(body)
+		neck = { bone(body, NECK) }
+		head = limb(joints, neck)
+		if not own.arms then
+			for _, names in ARMS do
+				table.insert(shoulders, bone(body, names))
+			end
+			arms = limb(joints, shoulders)
+		end
+	end
+	for _, part in parts do
+		local found: Hidden? = nil
+		for _, held in kept do
+			if held.part == part then
+				found = held
+			end
+		end
+		if not found then
+			local look = part:GetComponent(Renderable)
+			local was = { layers = look.VisibilityMask, casts = look.CastShadow, without = look.HiddenBones }
+			found = { part = part, was = was, now = was, skinned = isSkinned(part), copy = nil, shade = nil }
+			table.insert(kept, found)
+		end
+		local held = found :: Hidden
+		local wanted = { layers = layer, casts = held.was.casts and own.shadow, without = held.was.without }
+		local armless = listed(held.was.without, shoulders)
+		local shade: Look? = nil
+		if held.skinned then
+			if wanted.casts and not own.arms then
+				wanted.casts = false
+				shade = { layers = 0, casts = true, without = armless }
+			end
+		else
+			local armed = table.find(arms, part) ~= nil
+			wanted.casts = wanted.casts and not armed
+			if own.visible and not armed and not table.find(head, part) then
+				wanted.layers = held.was.layers
+			end
+		end
+		wear(part, held.now, wanted)
+		held.now = wanted
+		local seen: Look? = nil
+		if own.visible and held.skinned then
+			seen = { layers = held.was.layers, casts = false, without = listed(armless, neck) }
+		end
+		held.copy = keepCopy(part, "FirstPerson", held.copy, seen)
+		held.shade = keepCopy(part, "FirstPersonShadow", held.shade, shade)
+	end
+end
+
+local function setBack(seat: Seat, body: Object?, metres: number, dt: number)
+	local back = seat.back
+	if back and back.body ~= body then
+		if back.joint.Parent then
+			back.joint.C0 = Transform.new(back.rest) * back.joint.C0.Rotation
+		end
+		seat.back = nil
+		back = nil
+	end
+	local movement = if body then body:GetComponent(Movement) else nil
+	local root = if movement then movement.Root else nil
+	local neck = if body then bone(body, NECK) else nil
+	if not body or not root or not neck then
+		return
+	end
+	if not back then
+		for _, joint in jointsOf(body) do
+			if joint.Object0 == root and joint.Object1 ~= root then
+				back = { body = body, joint = joint, rest = joint.C0.Position, shift = Vector3.zero }
+				break
+			end
+		end
+		seat.back = back
+	end
+	if not back then
+		return
+	end
+	local at = root.Transform:PointToObjectSpace(neck.Position) - back.shift
+	local wanted = Vector3.new(-at.X, 0, metres - at.Z)
+	if wanted.Magnitude > FURTHEST_BACK then
+		wanted = wanted.Unit * FURTHEST_BACK
+	end
+	back.shift = back.shift:Lerp(wanted, 1 - math.exp(-FOLLOW * dt))
+	back.joint.C0 = Transform.new(back.rest + back.shift) * back.joint.C0.Rotation
+end
+
+local function release(seat: Seat)
+	local was = seat.facing
+	if was and was.Parent then
+		local movement = was:GetComponent(Movement)
+		if movement then
+			movement.FaceCamera = false
+		end
+	end
+	seat.facing = nil
+	hideBody(seat, nil, 0, nil, ownBody(seat.rig))
+	setBack(seat, nil, 0, 0)
+end
+
+local function orbitHeld(player: Player?): boolean
+	local found, action = pcall(Input.GetAction, Input, ORBIT, player)
+	return found and action ~= nil and action.Value == true
+end
+
+local function stepSeat(player: Player, index: number, dt: number)
+	local isPrimary = index == 1
+	local whose = if isPrimary then nil else player
+	local target = player.Viewed or player.Controlled
+	local seat = seats[player]
+	if not seat or not seat.rig.Parent then
+		local name = if isPrimary then RIG_NAME else RIG_NAME .. tostring(index)
+		local old = seat
+		seat = {
+			rig = adoptRig(target, name) or makeRig(target, name),
+			looking = false,
+			facing = if old then old.facing else nil,
+			hidden = if old then old.hidden else {},
+			back = if old then old.back else nil,
+		}
+		seats[player] = seat
+	end
+	local shot = (seat :: Seat).rig
+	local on = target ~= nil
+	local cameraRig = shot:GetComponent(CameraRig)
+	if cameraRig.Enabled ~= on then
+		cameraRig.Enabled = on
+	end
+	local channels = if split then bit32.lshift(1, math.min(index - 1, 30)) else 1
+	if cameraRig.Channels ~= channels then
+		cameraRig.Channels = channels
+	end
+	local orbit = shot:GetComponent(Orbit)
+	if orbit.Target ~= target then
+		orbit.Target = target
+	end
+	local vr = isPrimary and VR.VREnabled
+	if vr and orbit.Distance >= orbit.FirstPersonBelow then
+		orbit.Distance = 0
+	end
+	local low, high = math.min(orbit.MinDistance, orbit.MaxDistance), math.max(orbit.MinDistance, orbit.MaxDistance)
+	local firstPerson = vr or math.clamp(orbit.Distance, low, high) < orbit.FirstPersonBelow
+	local wanted = on and not vr and (firstPerson or orbitHeld(whose))
+	if wanted ~= (seat :: Seat).looking then
+		if wanted then
+			Input:AddContext(LOOK_CONTEXT, whose)
+		else
+			Input:RemoveContext(LOOK_CONTEXT, whose)
+		end
+		(seat :: Seat).looking = wanted
+	end
+	local controlled = player.Controlled
+	local facing = if on and firstPerson then controlled else nil
+	local was = (seat :: Seat).facing
+	if was and was ~= facing and was.Parent then
+		local movement = was:GetComponent(Movement)
+		if movement then
+			movement.FaceCamera = false
+		end
+	end
+	(seat :: Seat).facing = nil
+	local movement = if facing then facing:GetComponent(Movement) else nil
+	if movement then
+		if not movement.FaceCamera then
+			movement.FaceCamera = true
+		end
+		(seat :: Seat).facing = facing
+	end
+	local camera = player.Camera
+	local shown = camera ~= nil and camera.LiveRig == shot
+	local body = if vr or not shown then nil else facing
+	local own = ownBody(shot)
+	own.arms = own.arms or split
+	hideBody(seat :: Seat, body, firstPersonLayer(index), camera, own)
+	setBack(seat :: Seat, if own.visible then body else nil, own.setBack, dt)
+end
+
+Time.Update:Connect(function(dt: number)
+	local players = Players:GetLocalPlayers()
+	for player, seat in seats do
+		if not table.find(players, player) then
+			release(seat)
+			if seat.rig.Parent then
+				seat.rig:Destroy()
+			end
+			seats[player] = nil
+		end
+	end
+	local wasSplit = split
+	split = #players > 1
+	for index, player in players do
+		stepSeat(player, index, dt)
+	end
+	if split or wasSplit then
+		for index, player in players do
+			local camera = player.Camera
+			local mask = if split then bit32.lshift(1, math.min(index - 1, 31)) else 4294967295
+			if camera and camera.ChannelMask ~= mask then
+				camera.ChannelMask = mask
+			end
+		end
+	end
+end)

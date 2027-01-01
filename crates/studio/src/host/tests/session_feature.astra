@@ -1,0 +1,102 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local SessionHost = require("@studio-internal/host/generated/SessionHost")
+local ProjectMenuHost = require("@studio-internal/host/generated/ProjectMenuHost")
+local Session = require("@studio-internal/features/session/Session")
+
+local Result = Runtime.Result
+local unit = Result.ok(Runtime.unit)
+local nextIdle: (() -> ())? = nil
+local pulled: { [string]: SessionHost.PullChoice } = {}
+local finished = 0
+local failure: SessionHost.Failure = { kind = "Rejected", code = "failed", message = "could not write" }
+local notices: { string } = {}
+local safety: SessionHost.Client = {
+	state = function()
+		return Result.ok({ dirty = true, dirtyScenes = { "Place" }, name = "Place", recovery = true, locked = true, changedOnDisk = {} })
+	end,
+	snapshot = function() return Result.err(failure) end,
+	recovery = function() return Result.ok(nil) end,
+	restoreRecovery = function() return Result.ok({ scripts = 0 }) end,
+	discardRecovery = function() return unit end,
+	finish = function() finished += 1 return unit end,
+	versions = function() return Result.ok({ versions = {}, dirty = true }) end,
+	restoreVersion = function() return Result.err(failure) end,
+	reloadFromDisk = function() return unit end,
+	unsavedScripts = function() return unit end,
+	pull = function(choices: { [string]: SessionHost.PullChoice })
+		pulled = table.clone(choices)
+		return Result.ok({ applied = {}, conflicts = {} })
+	end,
+	refuseTakeover = function() return unit end,
+}
+local menu: ProjectMenuHost.Client = {
+	recent = function() return Result.ok({ recent = {}, now = 0 }) end,
+	leave = function() return unit end,
+	chooseProject = function() return unit end,
+	reveal = function() return unit end,
+}
+local scope = Runtime.Scope.new("session spec")
+local invalidate = Invalidate.coordinator()
+local open: string? = nil
+local session = Session.layer.build({
+	region = invalidate.region("session"),
+	save = { save = function() return Result.err("no space") end },
+	shell = {
+		safety = safety,
+		menu = menu,
+		documentDirty = function() return true end,
+		otherPlaceDirty = function() return false end,
+		openScripts = function() return {} end,
+		dialogs = {
+			open = function(name: string) open = name end,
+			close = function() open = nil end,
+		},
+		output = {
+			say = function(event: { text: string, severity: string?, source: string })
+				notices[#notices + 1] = event.text
+			end,
+		},
+		scripts = {
+			apply = function() end, close = function() end, closeQueued = function() end,
+			isDirty = function() return false end, unsavedBuffers = function() return {} end,
+		},
+		tasks = {
+			cancelAll = function() return Result.ok(0) end,
+			stopWaiting = function() nextIdle = nil end,
+			unfinished = function() return Result.ok({}) end,
+			whenIdle = function(_: boolean, f: () -> ()) nextIdle = f end,
+		},
+	},
+}, scope).service
+
+session.requestClose("switch")
+assert(open == "unsavedChanges" and session.closing() == "switch")
+session.saveAndClose()
+local waiting = session.state.get()
+assert(waiting and waiting.kind == "unsavedChanges" and waiting.waiting.kind == "work")
+assert(nextIdle)()
+local retriable = session.state.get()
+assert(retriable and retriable.kind == "unsavedChanges" and retriable.problem == "no space")
+assert(retriable.waiting.kind == "answer" and finished == 0)
+
+session.finishThenClose()
+local stale = assert(nextIdle)
+session.cancelClose()
+session.dismissed()
+stale()
+assert(finished == 0 and session.closing() == nil)
+
+session.onDiskChanged({ files = { "Place" } })
+session.toggleDiskFile("Place")
+session.onDiskChanged({ files = { "Place", "Another" } })
+session.applyDiskChoices()
+assert(pulled.Place == "theirs" and pulled.Another == "mine")
+assert(session.state.get() == nil and open == nil)
+
+session.snapshotInBackground("autosave")
+assert(notices[#notices] == "could not write")
+scope:close()
+print("session cases passed")

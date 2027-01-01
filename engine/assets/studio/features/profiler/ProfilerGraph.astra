@@ -1,0 +1,774 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Canvas = require("@studio-internal/ui/Canvas")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local tr = UI.tr
+
+type Element = Astrux.Element
+type Timeline = ProfilerHost.Timeline
+type Bucket = ProfilerHost.Bucket
+type Settings = ProfilerModel.Settings
+type Model = ProfilerModel.Model
+type Service = ProfilerModel.Service
+
+export type Props = {
+	key: string,
+	Position: UDim2,
+	width: number,
+	height: number,
+	timeline: Timeline,
+	summary: ProfilerHost.Summary?,
+	profiler: Service,
+	model: Model,
+	settings: Settings,
+}
+
+type Press = { read kind: "overview" } | { read kind: "bars", index: number, last: number, x: number, moved: boolean }
+
+export type LegendChipProps = {
+	key: string,
+	LayoutOrder: number,
+	category: Looks.Category,
+	hidden: boolean,
+	color: Color,
+	value: string?,
+	onToggle: () -> (),
+	onContext: (at: Vector2) -> (),
+}
+
+export type LegendProps = { key: string, settings: Settings, profiler: Service, summary: ProfilerHost.Summary? }
+
+type Share = { category: Looks.Category, ms: number }
+
+local t = UI.tokens
+
+local ProfilerGraph = {}
+
+local LEGEND = 24
+local AXIS = 42
+local RIGHT = 8
+local TOP_PAD = 8
+local BOTTOM_PAD = 4
+local OVERVIEW = 18
+local CARD_WIDTH = 236
+local CARD_ROW = 16
+local DOUBLE_CLICK = 0.35
+
+ProfilerGraph.AXIS = AXIS
+ProfilerGraph.RIGHT = RIGHT
+
+local STEPS = { 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000 }
+
+local function scaleFor(timeline: Timeline, budget: number): number
+	local peak = timeline.peak
+	local p95 = timeline.p95
+	local top = math.max(budget * 1.35, p95 * 1.5)
+	top = math.max(top, math.min(peak * 1.08, budget * 4, math.max(p95 * 3, budget * 1.35)))
+	return math.max(top, 0.1)
+end
+
+local function stepFor(scale: number, height: number): number
+	for _, step in STEPS do
+		if scale / step <= 4.5 and step / scale * height >= 16 then
+			return step
+		end
+	end
+	return STEPS[#STEPS]
+end
+
+type Geometry = {
+	plotX: number,
+	plotY: number,
+	plotW: number,
+	plotH: number,
+	pitch: number,
+	x0: number,
+	count: number,
+	scale: number,
+	overviewY: number,
+}
+
+local function geometry(props: Props, timeline: Timeline): Geometry
+	local settings = props.settings
+	local width = props.width
+	local height = props.height
+	local legend = if settings.legend then LEGEND else 0
+	local overview = if settings.overview then OVERVIEW else 0
+	local plotX = AXIS
+	local plotY = legend + TOP_PAD
+	local plotW = math.max(width - AXIS - RIGHT, 20)
+	local plotH = math.max(height - plotY - BOTTOM_PAD - overview, 16)
+	local count = #timeline.buckets
+	local requested = math.max(math.floor(plotW / 4), 16)
+	local follow = props.model.follow
+	local pitch = if follow then plotW / math.max(requested, count, 1) else plotW / math.max(count, 1)
+	local x0 = if follow then plotW - count * pitch else 0
+	local budget = 1000 / settings.budgetFps
+	return {
+		plotX = plotX,
+		plotY = plotY,
+		plotW = plotW,
+		plotH = plotH,
+		pitch = pitch,
+		x0 = x0,
+		count = count,
+		scale = scaleFor(timeline, budget),
+		overviewY = plotY + plotH + BOTTOM_PAD,
+	}
+end
+
+local function bucketAt(geo: Geometry, localX: number): number?
+	local index = math.floor((localX - geo.plotX - geo.x0) / geo.pitch) + 1
+	if index < 1 or index > geo.count then
+		return nil
+	end
+	return index
+end
+
+local function tickLabel(value: number, budget: number, units: string): string
+	if units == "budget" then
+		return `{math.round(value / budget * 100)}%`
+	end
+	if value < 1 then
+		return string.format("%.2g", value)
+	end
+	return string.format("%g", math.round(value * 10) / 10)
+end
+
+local function paintBars(brush: Canvas.Brush, props: Props, timeline: Timeline, geo: Geometry)
+	local settings = props.settings
+	local model = props.model
+	local palette = Looks.palette(settings.palette)
+	local budget = 1000 / settings.budgetFps
+	local hitch = timeline.hitch
+	local plotX, plotY, plotW, plotH = geo.plotX, geo.plotY, geo.plotW, geo.plotH
+	local scale = geo.scale
+	local function y(ms: number): number
+		return plotY + plotH - math.min(ms / scale, 1) * plotH
+	end
+
+	brush:rect(plotX, plotY, plotW, plotH, t.color.surface, 0.55, 4)
+	local step = stepFor(scale, plotH)
+	local tick = step
+	while tick < scale do
+		local at = y(tick)
+		brush:rect(plotX, at, plotW, 1, t.color.border, 0.55)
+		brush:text(0, at - 7, AXIS - 6, 14, tickLabel(tick, budget, settings.units), t.color.textSubtle, 10, "right", true)
+		tick += step
+	end
+	if plotH >= 40 then
+		brush:text(0, plotY + plotH - 7, AXIS - 6, 14, "0", t.color.textSubtle, 10, "right", true)
+	end
+
+	local buckets = timeline.buckets
+	local pitch = geo.pitch
+	local gap = if pitch >= 7 then 2 elseif pitch >= 3 then 1 else 0
+	local barW = math.max(pitch - gap, 1)
+	local selection = model.selection
+	if selection then
+		local first: number?, last: number? = nil, nil
+		for index, bucket in buckets do
+			if bucket.to >= selection.from and bucket.from <= selection.to then
+				first = first or index
+				last = index
+			end
+		end
+		if first and last then
+			local left = plotX + geo.x0 + (first - 1) * pitch - 1
+			local right = plotX + geo.x0 + last * pitch - gap + 1
+			brush:rect(left, plotY, right - left, plotH, t.color.accent, 0.82, 3)
+			brush:rect(left, plotY, 1, plotH, t.color.accent, 0.3)
+			brush:rect(right - 1, plotY, 1, plotH, t.color.accent, 0.3)
+		end
+	end
+
+	local heat = settings.graph == "heat"
+	local hidden = settings.hidden
+	local categories = Looks.CATEGORIES
+	for index, bucket in buckets do
+		local value = bucket.value
+		local left = plotX + geo.x0 + (index - 1) * pitch
+		local clipped = value > scale
+		if heat then
+			local top = y(value)
+			brush:rect(left, top, barW, plotY + plotH - top, Looks.heat(value, budget), 0)
+		else
+			local base = 0
+			for slot, category in categories do
+				if hidden[category.id] then
+					continue
+				end
+				local share = bucket.cats[slot] or 0
+				if share <= 0 then
+					continue
+				end
+				local bottom = y(base)
+				base += share
+				local top = y(base)
+				local tall = bottom - top
+				if tall >= 0.5 then
+					brush:rect(left, top, barW, math.max(tall, 1), Looks.color(palette, category.id), 0)
+				end
+				if base >= scale then
+					break
+				end
+			end
+		end
+		if clipped then
+			brush:rect(left, plotY, barW, 2, Looks.BAD, 0)
+		end
+		local frame = model.frame
+		if frame and bucket.from <= frame and bucket.to >= frame then
+			local top = y(value)
+			brush:rect(left - 1, top - 3, barW + 2, 2, t.color.white, 0)
+			brush:rect(left + barW / 2 - 0.5, plotY, 1, math.max(top - plotY - 3, 0), t.color.white, 0.6)
+		end
+	end
+
+	local budgetY = y(budget)
+	brush:rect(plotX, budgetY, plotW, 1, Looks.FAIR, 0.15)
+	brush:text(plotX + 6, budgetY - 14, 160, 12, `{settings.budgetFps} fps · {Looks.ms(budget)}`, Looks.FAIR, 10, "left", false, t.font.semibold)
+	if hitch < scale then
+		local hitchY = y(hitch)
+		local dash = 0
+		while dash < plotW do
+			brush:rect(plotX + dash, hitchY, math.min(5, plotW - dash), 1, Looks.BAD, 0.35)
+			dash += 9
+		end
+		brush:text(plotX + 6, hitchY - 13, 120, 12, `hitch · {Looks.ms(hitch)}`, Looks.BAD, 10, "left", false)
+	end
+	if settings.legend then
+		local unit = if settings.units == "budget" then "% budget" else "ms"
+		brush:text(0, math.max(plotY - 20, 2), AXIS - 6, 14, unit, t.color.textSubtle, 9, "right")
+	end
+end
+
+local function paintOverview(brush: Canvas.Brush, props: Props, timeline: Timeline, geo: Geometry)
+	local overview = timeline.overview
+	if #overview == 0 then
+		return
+	end
+	local settings = props.settings
+	local budget = 1000 / settings.budgetFps
+	local y0 = geo.overviewY
+	local height = OVERVIEW - 4
+	local plotX, plotW = geo.plotX, geo.plotW
+	brush:rect(plotX, y0, plotW, height, t.color.surface, 0.5, 3)
+	local pitch = plotW / #overview
+	local peak = 0
+	for _, entry in overview do
+		peak = math.max(peak, entry.value)
+	end
+	local top = math.max(peak, budget * 1.5)
+	local from, to = timeline.from, timeline.to
+	local left: number?, right: number? = nil, nil
+	local hitch = timeline.hitch
+	for index, entry in overview do
+		local x = plotX + (index - 1) * pitch
+		local tall = math.max(entry.value / top * (height - 2), 1)
+		local over = entry.value > budget * 1.08
+		local color = if entry.value > hitch then Looks.BAD elseif over then t.color.warning else t.color.textSubtle
+		brush:rect(x, y0 + height - 1 - tall, math.max(pitch - 0.3, 1), tall, color, if over then 0.3 else 0.55)
+		if entry.to >= from and entry.from <= to then
+			left = left or x
+			right = x + pitch
+		end
+	end
+	if left and right then
+		brush:rect(left, y0, right - left, height, t.color.accent, 0.72, 2)
+		brush:rect(left, y0, 2, height, t.color.accentText, 0.1, 1)
+		brush:rect(right - 2, y0, 2, height, t.color.accentText, 0.1, 1)
+	end
+	brush:text(0, y0, AXIS - 6, height, "all", t.color.textSubtle, 9, "right")
+end
+
+local function paintHover(
+	pool: Canvas.Pool,
+	props: Props,
+	timeline: Timeline,
+	geo: Geometry,
+	index: number?,
+	pointerX: number,
+	drag: { from: number, to: number }?
+)
+	UI.paintCanvas(pool, function(brush: Canvas.Brush)
+		local settings = props.settings
+		local palette = Looks.palette(settings.palette)
+		local budget = 1000 / settings.budgetFps
+		if drag then
+			local a, b = math.min(drag.from, drag.to), math.max(drag.from, drag.to)
+			local left = geo.plotX + geo.x0 + (a - 1) * geo.pitch
+			local right = geo.plotX + geo.x0 + b * geo.pitch
+			brush:rect(left, geo.plotY, right - left, geo.plotH, t.color.accent, 0.7, 3)
+		end
+		if not index then
+			return
+		end
+		local bucket = timeline.buckets[index]
+		if not bucket then
+			return
+		end
+		local left = geo.plotX + geo.x0 + (index - 1) * geo.pitch
+		brush:rect(left, geo.plotY, math.max(geo.pitch - 1, 1), geo.plotH, t.color.white, 0.9)
+
+		local rows: { Share } = {}
+		for slot, category in Looks.CATEGORIES do
+			local share = bucket.cats[slot] or 0
+			if share >= 0.005 then
+				table.insert(rows, { category = category, ms = share })
+			end
+		end
+		local function rank(entry: Share): number
+			local id = entry.category.id
+			return if id == "idle" then 2 elseif id == "wait" then 1 else 0
+		end
+		table.sort(rows, function(a: Share, b: Share): boolean
+			if rank(a) ~= rank(b) then
+				return rank(a) < rank(b)
+			end
+			return a.ms > b.ms
+		end)
+		local work: { Share }, waits: { Share } = {}, {}
+		for _, entry in rows do
+			table.insert(if rank(entry) > 0 then waits else work, entry)
+		end
+		rows = {}
+		for index = 1, math.min(#work, 8 - #waits) do
+			rows[#rows + 1] = work[index]
+		end
+		for _, entry in waits do
+			rows[#rows + 1] = entry
+		end
+		local cardH = 44 + #rows * CARD_ROW + 6
+		local x = pointerX + 14
+		if x + CARD_WIDTH > geo.plotX + geo.plotW then
+			x = pointerX - 14 - CARD_WIDTH
+		end
+		x = math.max(x, 2)
+		local y = math.max(geo.plotY - 4, 2)
+		brush:rect(x + 2, y + 3, CARD_WIDTH, cardH, t.color.black, 0.6, 8)
+		brush:rect(x, y, CARD_WIDTH, cardH, t.color.surfaceRaised, 0.02, 8)
+		brush:rect(x, y, CARD_WIDTH, 1, t.color.wellLip, 0.6)
+		local title = if bucket.from == bucket.to
+			then tr("profiler.messages.frame_frame", { frame = bucket.from })
+			else tr("profiler.messages.frames_first_last_worst_worst", { first = bucket.from, last = bucket.to, worst = bucket.worst })
+		brush:text(x + 10, y + 5, CARD_WIDTH - 20, 16, title, t.color.textMuted, 11)
+		local value = bucket.value
+		local tone = Looks.toneColor(Looks.tone(value, budget))
+		brush:text(x + 10, y + 21, 90, 18, Looks.ms(value), tone, 15, "left", false, t.font.semibold)
+		brush:text(x + 90, y + 21, CARD_WIDTH - 100, 18, tr("profiler.messages.fps_fps_share_budget", { fps = Looks.fps(value), share = Looks.percent(value / budget) }), t.color.textMuted, 11, "right")
+		for row, entry in rows do
+			local rowY = y + 42 + (row - 1) * CARD_ROW
+			if row > 1 and rank(entry) > 0 and rank(rows[row - 1]) == 0 then
+				brush:rect(x + 10, rowY, CARD_WIDTH - 20, 1, t.color.border, 0.3)
+			end
+			brush:rect(x + 10, rowY + 4, 8, 8, Looks.color(palette, entry.category.id), 0, 2)
+			brush:text(x + 24, rowY, 110, CARD_ROW, entry.category.label, t.color.textSoft, 11)
+			brush:text(x + 110, rowY, CARD_WIDTH - 120, CARD_ROW, Looks.ms(entry.ms), t.color.text, 11, "right", true)
+		end
+	end)
+end
+
+local LegendChip = Astrux.view<<LegendChipProps>>("ProfilerGraph.LegendChip", function(props: LegendChipProps)
+	local category = props.category
+	local hidden = props.hidden
+	local color = props.color
+	return UI.Pressable({
+		Name = `ProfilerLegend_{category.id}`,
+		LayoutOrder = props.LayoutOrder,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 20),
+		CornerRadius = t.radius.tight,
+		onActivated = props.onToggle,
+		[Astrux.Event.InputBegan] = function(input: InputObject)
+			if input.UserInputType == Enum.UserInputType.MouseButton2 then
+				props.onContext(Vector2.new(input.Position.X, input.Position.Y))
+			end
+		end,
+		paint = function(state)
+			return UI.fill(state)
+		end,
+		children = {
+			UI.stack({ gap = t.space.xs + 1, align = "center" }),
+			UI.inset({ x = t.space.xs + 2 }),
+			UI.Frame({
+				key = "dot",
+				LayoutOrder = 1,
+				Size = UDim2.fromOffset(8, 8),
+				BackgroundColor = color,
+				BackgroundTransparency = if hidden then 1 else 0,
+				CornerRadius = 2,
+				children = {
+					if hidden
+						then UI.stroke({ key = "ring", color = color, opacity = 0.2, thickness = t.size.hairline, align = "inside" })
+						else nil,
+				},
+			}),
+			UI.Text({
+				key = "label",
+				Name = "LegendLabel",
+				LayoutOrder = 2,
+				Text = category.label,
+				TextSize = t.type.micro,
+				TextColor = if hidden then t.color.textSubtle else t.color.textSoft,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			if props.value
+				then UI.Text({
+					key = "value",
+					Name = "LegendValue",
+					LayoutOrder = 3,
+					Text = props.value,
+					TextSize = t.type.micro,
+					FontMono = true,
+					TextColor = if hidden then t.color.textSubtle else t.color.textMuted,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				})
+				else nil,
+		},
+	})
+end)
+
+local Legend = Astrux.view<<LegendProps>>("ProfilerGraph.Legend", function(props: LegendProps)
+	local settings = props.settings
+	local profiler = props.profiler
+	local summary = props.summary
+	local palette = Looks.palette(settings.palette)
+	local means: { [string]: number } = {}
+	if summary then
+		for _, entry in summary.categories do
+			means[entry.id] = entry.mean
+		end
+	end
+	local children: { Element } = { UI.stack({ gap = 2, align = "center" }) }
+	if settings.graph == "heat" then
+		local budget = 1000 / settings.budgetFps
+		local keys = {
+			{ id = "ontime", label = tr("profiler.states.on_time"), color = Looks.heat(budget, budget) },
+			{ id = "over", label = tr("profiler.labels.over_budget"), color = Looks.heat(budget * 1.4, budget) },
+			{ id = "hitch", label = tr("profiler.labels.twice_budget"), color = Looks.heat(budget * 2.5, budget) },
+		}
+		for index, key in keys do
+			children[#children + 1] = UI.Frame({
+				key = key.id,
+				Name = `ProfilerHeatKey_{key.id}`,
+				LayoutOrder = index,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 20),
+				children = {
+					UI.stack({ gap = t.space.xs + 1, align = "center" }),
+					UI.inset({ x = t.space.xs + 2 }),
+					UI.Frame({
+						key = "dot",
+						LayoutOrder = 1,
+						Size = UDim2.fromOffset(8, 8),
+						BackgroundColor = key.color,
+						BackgroundTransparency = 0,
+						CornerRadius = 2,
+					}),
+					UI.Text({
+						key = "label",
+						LayoutOrder = 2,
+						Text = key.label,
+						TextSize = t.type.micro,
+						TextColor = t.color.textSoft,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+				},
+			})
+		end
+		return UI.Frame({
+			Name = "ProfilerLegend",
+			Position = UDim2.fromOffset(AXIS - 4, 2),
+			Size = UDim2.new(1, -AXIS - RIGHT + 4, 0, LEGEND - 2),
+			ClipsDescendants = true,
+			children = { children },
+		})
+	end
+	for index, category in Looks.CATEGORIES do
+		local mean = means[category.id] or 0
+		local hidden = settings.hidden[category.id] == true
+		if mean < 0.001 and not hidden then
+			continue
+		end
+		if category.id == "idle" and settings.metric ~= "interval" then
+			continue
+		end
+		children[#children + 1] = LegendChip({
+			key = category.id,
+			LayoutOrder = index,
+			category = category,
+			hidden = hidden,
+			color = Looks.color(palette, category.id),
+			value = Looks.ms(mean),
+			onToggle = function()
+				profiler.toggleCategory(category.id)
+			end,
+			onContext = function(at: Vector2)
+				profiler.openMenu({ kind = "category", id = category.id }, nil, at)
+			end,
+		})
+	end
+	return UI.Frame({
+		Name = "ProfilerLegend",
+		Position = UDim2.fromOffset(AXIS - 4, 2),
+		Size = UDim2.new(1, -AXIS - RIGHT + 4, 0, LEGEND - 2),
+		ClipsDescendants = true,
+		children = { children },
+	})
+end)
+
+ProfilerGraph.Graph = Astrux.component<<Props>>("ProfilerGraph.Graph", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local overlayRef = Astrux.ref<<GuiObject>>()
+	local poolRef = Astrux.ref<<Canvas.Pool>>()
+	local press = Astrux.ref<<Press>>()
+	local lastClick = { current = { at = 0, index = 0 } }
+	local nowhere: number? = nil
+	local hover = { current = { index = nowhere, x = 0 } }
+	local repaintHover: (() -> ())? = nil
+	self.afterDraw(function()
+		local repaint = repaintHover
+		if repaint then
+			repaint()
+		end
+	end)
+
+	return function(props: Props)
+		local profiler = props.profiler
+		local settings = props.settings
+		local timeline = props.timeline
+		local width = props.width
+		local height = props.height
+
+
+		local geo = geometry(props, timeline)
+		profiler.measureGraph(geo.plotW)
+		local latest = { geo = geo, timeline = timeline, props = props }
+
+		local function overlay(): Canvas.Pool?
+			local layer = overlayRef.current
+			if not layer then
+				return nil
+			end
+			local kept = poolRef.current
+			if kept and kept.layer == layer then
+				return kept
+			end
+			local made = UI.canvasPool(layer)
+			poolRef.current = made
+			return made
+		end
+
+		local function localPoint(x: number, y: number): (number, number)
+			local host = hostRef.current
+			if not host then
+				return x, y
+			end
+			local origin = host.AbsolutePosition
+			return x - origin.X, y - origin.Y
+		end
+
+		repaintHover = function()
+			local pool = overlay()
+			if not pool then
+				return
+			end
+			local current = latest
+			local drag = press.current
+			paintHover(
+				pool,
+				current.props,
+				current.timeline,
+				current.geo,
+				hover.current.index,
+				hover.current.x,
+				if drag and drag.kind == "bars" and drag.moved then { from = drag.index, to = drag.last } else nil
+			)
+		end
+
+
+		local function inOverview(localY: number): boolean
+			return settings.overview and localY >= geo.overviewY - 2
+		end
+
+		local function overviewSeq(localX: number): number?
+			local overview = latest.timeline.overview
+			if #overview == 0 then
+				return nil
+			end
+			local g = latest.geo
+			local slot = math.clamp(math.floor((localX - g.plotX) / (g.plotW / #overview)) + 1, 1, #overview)
+			local entry = overview[slot]
+			return math.floor((entry.from + entry.to) / 2)
+		end
+
+		local handlers: { [unknown]: unknown } = {
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				local g = latest.geo
+				if inOverview(ly) then
+					local seq = overviewSeq(lx)
+					press.current = { kind = "overview" }
+					if seq then
+						profiler.panTo(seq)
+					end
+					return
+				end
+				local index = bucketAt(g, lx)
+				if not index then
+					press.current = nil
+					return
+				end
+				press.current = { kind = "bars", index = index, last = index, x = lx, moved = false }
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				profiler.setHover(true)
+				local lx, ly = localPoint(x, y)
+				local g = latest.geo
+				local drag = press.current
+				if drag and drag.kind == "overview" then
+					local seq = overviewSeq(lx)
+					if seq then
+						profiler.panTo(seq)
+					end
+					return
+				end
+				local index = bucketAt(g, lx)
+				if drag then
+					if math.abs(lx - drag.x) > 3 then
+						drag.moved = true
+					end
+					drag.last = index or (if lx < g.plotX + g.x0 then 1 else g.count)
+				end
+				if inOverview(ly) and not drag then
+					index = nil
+				end
+				if index ~= hover.current.index or drag then
+					hover.current = { index = index, x = lx }
+					repaintHover()
+				elseif index then
+					hover.current.x = lx
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				local drag = press.current
+				press.current = nil
+				if not drag or drag.kind == "overview" then
+					return
+				end
+				local buckets = latest.timeline.buckets
+				if drag.moved then
+					local a, b = math.min(drag.index, drag.last), math.max(drag.index, drag.last)
+					local first, last = buckets[a], buckets[b]
+					if first and last then
+						local worst, value = first.worst, first.value
+						for index = a, b do
+							local bucket = buckets[index]
+							if bucket.value > value then
+								worst, value = bucket.worst, bucket.value
+							end
+						end
+						profiler.selectRange(first.from, last.to, worst)
+					end
+					repaintHover()
+					return
+				end
+				local bucket = buckets[drag.index]
+				if not bucket then
+					return
+				end
+				local now = os.clock()
+				local double = now - lastClick.current.at < DOUBLE_CLICK and lastClick.current.index == drag.index
+				lastClick.current = { at = now, index = drag.index }
+				if double then
+					profiler.inspectFrame(bucket.worst)
+				elseif bucket.from == bucket.to then
+					profiler.selectFrame(bucket.from)
+				else
+					profiler.selectRange(bucket.from, bucket.to, bucket.worst)
+				end
+			end,
+			[Astrux.Event.PointerExited] = function()
+				profiler.setHover(false)
+				if press.current then
+					return
+				end
+				hover.current = { index = nil, x = 0 }
+				repaintHover()
+			end,
+			[Astrux.Event.MouseWheelForward] = function(x: number, _y: number)
+				local lx = localPoint(x, 0)
+				local g = latest.geo
+				profiler.zoom((lx - g.plotX) / g.plotW, 0.8)
+			end,
+			[Astrux.Event.MouseWheelBackward] = function(x: number, _y: number)
+				local lx = localPoint(x, 0)
+				local g = latest.geo
+				profiler.zoom((lx - g.plotX) / g.plotW, 1.25)
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+					return
+				end
+				local lx = localPoint(input.Position.X, input.Position.Y)
+				local index = bucketAt(latest.geo, lx)
+				local bucket = if index then latest.timeline.buckets[index] else nil
+				profiler.openMenu({ kind = "graph", bucket = bucket }, nil, Vector2.new(input.Position.X, input.Position.Y))
+			end,
+		}
+
+		local canvasProps: Canvas.Props = {
+			hostProps = handlers,
+			key = "bars",
+			Name = "ProfilerGraphCanvas",
+			Size = UDim2.fromScale(1, 1),
+			width = width,
+			height = height,
+			CatchesPointer = true,
+			[Astrux.Ref] = hostRef,
+			paint = function(brush: Canvas.Brush)
+				paintBars(brush, props, timeline, geo)
+				if settings.overview then
+					paintOverview(brush, props, timeline, geo)
+				end
+			end,
+		}
+
+		return UI.Frame({
+			Name = "ProfilerGraph",
+			Position = props.Position,
+			Size = UDim2.new(1, 0, 0, height),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.soft,
+			ZIndex = 5,
+			children = {
+				UI.stroke({ key = "edge", color = t.color.border, opacity = 0.5, thickness = t.size.hairline, align = "inside" }),
+				UI.Canvas(canvasProps),
+				if settings.legend
+					then Legend({ key = "legend", settings = settings, profiler = profiler, summary = props.summary })
+					else nil,
+				UI.Frame({
+					key = "overlay",
+					Name = "ProfilerGraphOverlay",
+					Size = UDim2.fromScale(1, 1),
+					ZIndex = 4,
+					[Astrux.Ref] = overlayRef,
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(ProfilerGraph)

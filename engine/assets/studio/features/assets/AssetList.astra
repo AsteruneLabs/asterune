@@ -1,0 +1,480 @@
+--!strict
+
+local AssetLibrary = require("@studio-internal/shell/AssetLibrary")
+local CoreUI = require("@asterune/ui")
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local Memo = require("@studio-internal/ui/setup/Memo")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetCatalog = require("./AssetCatalog")
+local AssetItem = require("./AssetItem")
+local AssetPreview = require("./AssetPreview")
+local AssetTile = require("./AssetTile")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetDrag = require("./AssetDrag")
+local AssetGrid = require("./AssetGrid")
+local tr = UI.tr
+
+local Assets = AssetLibrary
+
+local t = UI.tokens
+
+type Item = AssetCatalog.Item
+type Uses = { [string]: AssetLibrary.Uses }
+
+export type Column = {
+	read id: string, read label: string, read width: number?, read sort: boolean?,
+	read numeric: boolean?, read wide: boolean?, read roomy: boolean?, read deep: boolean?,
+}
+
+export type Props = {
+	read items: { Item }, read width: number?, read deep: boolean?,
+	read height: number?, read uses: Uses?, read chosen: string?, read playing: string?,
+	read actions: AssetTile.Actions, read dragger: AssetDrag.Dragger?, read theme: unknown,
+	read Position: UDim2?, read Size: UDim2?, read sort: string?, read down: boolean?,
+	read onSort: (string) -> (), read gridName: string, read backdrop: Astrux.Element?,
+}
+
+export type ThumbProps = {
+	read item: Item, read playing: boolean?, read actions: AssetTile.Actions,
+}
+
+export type RowProps = ThumbProps & {
+	read key: number, read chosen: boolean?, read y: number, read columns: { Column },
+	read uses: number?, read usesTable: Uses?, read dragger: AssetDrag.Dragger?, read theme: unknown,
+}
+
+export type HeaderProps = {
+	read key: string, read columns: { Column }, read sort: string?, read down: boolean?,
+	read onSort: (string) -> (),
+}
+
+local AssetList = {}
+
+AssetList.ROW = 28
+AssetList.HEAD = 26
+
+local ROW = AssetList.ROW
+local HEAD = AssetList.HEAD
+local THUMB = 20
+local CELL_PAD = 8
+
+local COLUMNS: { Column } = {
+	{ id = "name", label = UI.mark("common.labels.name") },
+	{ id = "type", label = UI.mark("assets.labels.type"), width = 88 },
+	{ id = "detail", label = UI.mark("assets.labels.details"), width = 92, sort = false, wide = true },
+	{ id = "folder", label = UI.mark("common.labels.folder"), width = 120, sort = false, roomy = true, deep = true },
+	{ id = "size", label = UI.mark("common.labels.size"), width = 70, numeric = true },
+	{ id = "modified", label = UI.mark("assets.labels.modified"), width = 132, wide = true, roomy = true },
+	{ id = "uses", label = UI.mark("assets.labels.uses"), width = 52, numeric = true },
+}
+UI.I18n.lazy(COLUMNS, { "label" })
+
+function AssetList.columns(width: number, deep: boolean?): { Column }
+	local picked: { Column } = {}
+	for _, column in COLUMNS do
+		if column.deep and not deep then
+			continue
+		elseif column.roomy and width < 760 then
+			continue
+		elseif column.wide and width < 520 then
+			continue
+		end
+		picked[#picked + 1] = column
+	end
+	return picked
+end
+
+local function cellText(item: Item, column: string, uses: Uses?): string
+	if item.kind == "Scene" then
+		local scene = item.scene
+		if column == "type" then
+			return AssetPreview.sceneKind(scene)
+		elseif column == "detail" then
+			return if scene.start then tr("assets.scenes.start") elseif scene.beside then tr("assets.scenes.beside") else ""
+		elseif column == "folder" then
+			return AssetCatalog.label(AssetCatalog.parent(item.path))
+		elseif column == "uses" then
+			return if #scene.usedBy > 0 then tostring(#scene.usedBy) else "—"
+		end
+		return "—"
+	elseif item.kind == "Folder" then
+		return if column == "type" then tr("common.labels.folder") else "—"
+	else
+		local asset = item.asset
+		if column == "type" then
+			return AssetCatalog.typeText(asset)
+		elseif column == "detail" then
+			return AssetCatalog.meta(asset) or ""
+		elseif column == "folder" then
+			return AssetCatalog.label(asset.folder)
+		elseif column == "size" then
+			return Assets.sizeText(asset.bytes)
+		elseif column == "modified" then
+			return AssetCatalog.dateText(asset.modified) or "—"
+		elseif column == "uses" then
+			local count = AssetCatalog.usesOf(uses or {}, item.path)
+			return if count > 0 then tostring(count) else "—"
+		end
+	end
+	return ""
+end
+
+local Thumb = Astrux.view<<ThumbProps>>("AssetList.Thumb", function(props)
+	local item: Item = props.item
+	if item.kind == "Scene" then
+		return UI.Icon({
+			key = "thumb",
+			Name = "RowGlyph",
+			name = AssetPreview.sceneGlyph(item),
+			color = AssetPreview.sceneTint(item),
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+		})
+	elseif item.kind == "Folder" then
+		local look = AssetCatalog.look(nil, item.path, item.style)
+		return UI.Icon({
+			key = "thumb",
+			Name = "RowGlyph",
+			name = look.icon,
+			color = look.color,
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+		})
+	end
+	local asset = item.asset
+	if asset.kind == "image" and not asset.problem then
+		return UI.Frame({
+			key = "thumb",
+			Name = "RowPicture",
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(THUMB, THUMB),
+			children = {
+				AssetPreview.Picture({
+					item = asset,
+					box = THUMB,
+					enlarge = true,
+					Position = UDim2.fromScale(0.5, 0.5),
+				}),
+			},
+		})
+	elseif asset.kind == "video" and not asset.problem then
+		return UI.Frame({
+			key = "thumb",
+			Name = "RowStill",
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(THUMB, THUMB),
+			children = {
+				AssetPreview.Still({
+					item = asset,
+					box = THUMB,
+					Position = UDim2.fromScale(0.5, 0.5),
+				}),
+			},
+		})
+	elseif asset.kind == "audio" and not asset.problem then
+		return UI.IconButton({
+			key = "thumb",
+			Name = `AssetPlay_{asset.stem}`,
+			label = if props.playing then tr("common.actions.stop") else tr("common.actions.play"),
+			icon = if props.playing then "stop" else "play",
+			kind = "ghost",
+			LayoutOrder = 1,
+			Size = UDim2.fromOffset(THUMB + 2, THUMB + 2),
+			iconSize = UDim2.fromOffset(12, 12),
+			onActivated = function()
+				local play = props.actions.play
+				play(item)
+			end,
+		})
+	end
+	return UI.Icon({
+		key = "thumb",
+		Name = "RowGlyph",
+		name = if asset.problem then "warning" else AssetLooks.kind(asset.kind).icon,
+		color = if asset.problem then t.color.warning else AssetLooks.kind(asset.kind).color,
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+	})
+end)
+
+local Row = Astrux.component<<RowProps>>("AssetList.Row", function(self)
+	local hostRef = Astrux.ref<<Frame>>()
+	local dragOrigin: AssetDrag.Source = { start = nil }
+	AssetDrag.trackTarget(self, hostRef, function(props)
+		return if props.item.kind == "Folder" and not props.item.readOnly then props.dragger else nil,
+			`row:{props.item.path}`, props.item.path
+	end)
+
+	return function(props)
+		local item: Item = props.item
+		local chosen: boolean = props.chosen == true
+		local actions = props.actions
+		local cells: { Astrux.Element? } = { UI.stack({ gap = 0, align = "center" }) }
+		for index, column in props.columns do
+			if column.id == "name" then
+				cells[#cells + 1] = UI.Frame({
+					key = "name",
+					Name = "Cell_name",
+					LayoutOrder = index,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					children = {
+						UI.stack({ gap = 8, align = "center" }),
+						UI.inset({ left = CELL_PAD, right = 4 }),
+						Thumb({
+							item = item,
+							playing = props.playing,
+							actions = actions,
+						}),
+						UI.Text({
+							key = "label",
+							Name = "AssetName",
+							Text = AssetItem.label(item),
+							TextSize = t.type.caption,
+							FontWeight = if chosen then t.font.medium else t.font.regular,
+							TextColor = if chosen then t.color.text else t.color.textSoft,
+							LayoutOrder = 2,
+							Grow = 1,
+							Size = UDim2.new(0, 0, 1, 0),
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							TextYAlignment = Enum.TextYAlignment.Center,
+							CatchesPointer = false,
+						}),
+						if item.kind ~= "Folder" and (props.uses or 0) > 0 and not (item.kind == "Scene" and item.scene.start)
+							then UI.Frame({
+								key = "uses",
+								Name = "AssetInUse",
+								LayoutOrder = 3,
+								Size = UDim2.fromOffset(6, 6),
+								BackgroundColor = t.color.success,
+								BackgroundTransparency = 0,
+								CornerRadius = t.radius.pill,
+								CatchesPointer = false,
+							})
+							else nil,
+						if item.kind == "Scene" and item.scene.start
+							then UI.Icon({
+								key = "start",
+								Name = "SceneStart",
+								name = "flag",
+								color = t.color.success,
+								LayoutOrder = 3,
+								Size = UDim2.fromOffset(12, 12),
+							})
+							else nil,
+					},
+				})
+			else
+				local text = cellText(item, column.id, props.usesTable)
+				cells[#cells + 1] = UI.Frame({
+					key = column.id,
+					Name = `Cell_{column.id}`,
+					LayoutOrder = index,
+					Size = UDim2.new(0, column.width or 0, 1, 0),
+					children = {
+						UI.Text({
+							key = "text",
+							Name = "CellText",
+							Text = text,
+							TextSize = t.type.caption,
+							FontMono = column.numeric == true,
+							TextColor = if item.kind == "File" and item.asset.problem and column.id == "detail"
+								then t.color.warning
+								elseif column.id == "uses" and text ~= "—" and item.kind ~= "Folder" then t.color.success
+								else t.color.textMuted,
+							Position = UDim2.fromOffset(CELL_PAD, 0),
+							Size = UDim2.new(1, -CELL_PAD * 2, 1, 0),
+							TextXAlignment = if column.numeric then Enum.TextXAlignment.Right else Enum.TextXAlignment.Left,
+							TextYAlignment = Enum.TextYAlignment.Center,
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							CatchesPointer = false,
+						}),
+					},
+				})
+			end
+		end
+		local dragging = AssetDrag.source(dragOrigin, props.dragger, item)
+		return UI.Pressable({
+			key = props.key,
+			hostProps = dragging,
+			Name = AssetTile.nameOf(item),
+			Position = UDim2.fromOffset(t.space.xs, props.y),
+			Size = UDim2.new(1, -t.space.xs * 2, 0, ROW),
+			CornerRadius = t.radius.tight,
+			[Astrux.Ref] = hostRef,
+			onActivated = function()
+				local activate = actions.activate
+				activate(item)
+			end,
+			onHover = function()
+				local hover = actions.hover
+				hover(item, hostRef.current)
+			end,
+			onHoverEnd = function()
+				local hoverEnd = actions.hoverEnd
+				hoverEnd(item)
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType == Enum.UserInputType.MouseButton2 and hostRef.current then
+					local context = actions.context
+					context(item, hostRef.current)
+				end
+			end,
+			paint = function(state: CoreUI.State): CoreUI.Paint
+				if chosen then
+					return { BackgroundColor = UI.litColor(), BackgroundTransparency = 0 }
+				end
+				return UI.fill(state, "plain")
+			end,
+			deps = { chosen },
+			children = { if chosen then UI.lit({ blur = 3 }) else nil, cells },
+		})
+	end
+end, { equal = Runtime.Equal.shallow })
+
+local Header = Astrux.view<<HeaderProps>>("AssetList.Header", function(props)
+	local cells: { Astrux.Element? } = { UI.stack({ gap = 0, align = "center" }) }
+	for index, column in props.columns do
+		local active = props.sort == column.id
+		local sortable = column.sort ~= false
+		local label = UI.Label({
+			key = "label",
+			Name = "ColumnLabel",
+			Text = column.label,
+			tone = if active then "strong" else nil,
+			LayoutOrder = if column.numeric then 2 else 1,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+			CatchesPointer = false,
+		})
+		local arrow = if active
+			then UI.Icon({
+				key = "arrow",
+				Name = "ColumnArrow",
+				name = if props.down then "chevron-down" else "chevron-up",
+				color = t.color.textMuted,
+				LayoutOrder = if column.numeric then 1 else 2,
+				Size = UDim2.fromOffset(10, 10),
+			})
+			else nil
+		cells[#cells + 1] = UI.Pressable({
+			key = column.id,
+			Name = `AssetColumn_{column.id}`,
+			LayoutOrder = index,
+			Grow = if column.width then nil else 1,
+			Size = if column.width then UDim2.new(0, column.width or 0, 1, 0) else UDim2.new(0, 0, 1, 0),
+			CornerRadius = t.radius.tight,
+			disabled = not sortable,
+			onActivated = if sortable
+				then function()
+					local onSort = props.onSort
+						onSort(column.id)
+				end
+				else nil,
+			paint = function(state)
+				return UI.fill(state, "plain")
+			end,
+			deps = { active, sortable },
+			children = {
+				UI.stack({ gap = 4, align = "center", justify = if column.numeric then "end" else "start" }),
+				UI.inset({ left = if column.id == "name" then CELL_PAD + THUMB + 8 else CELL_PAD, right = CELL_PAD }),
+				label,
+				arrow,
+			},
+		})
+	end
+	return UI.Frame({
+		key = "header",
+		Name = "AssetsListHeader",
+		Size = UDim2.new(1, 0, 0, HEAD),
+		children = {
+			UI.Frame({
+				key = "cells",
+				Name = "HeaderCells",
+				Position = UDim2.fromOffset(t.space.xs, 0),
+				Size = UDim2.new(1, -t.space.xs * 2, 1, 0),
+				children = { cells },
+			}),
+			UI.Frame({
+				key = "seam",
+				Name = "HeaderSeam",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.fromScale(0, 1),
+				Size = UDim2.new(1, 0, 0, t.size.hairline),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0.5,
+				CatchesPointer = false,
+			}),
+		},
+	})
+end)
+
+AssetList.List = Astrux.component<<Props>>("AssetList.List", function(self)
+	local viewRef = Astrux.ref<<ScrollingFrame>>()
+	local readWindow = AssetGrid.trackWindow(self, viewRef, function() return (ROW + 1) * 4 end)
+	local memoColumns = Memo.create<<{ Column }>>()
+
+	return function(props)
+		local items: { Item } = props.items
+		local deep = props.deep == true
+		local width = props.width or 600
+		local columns = memoColumns(table.pack(width, deep), function()
+			return AssetList.columns(width, deep)
+		end)
+		local stride = ROW + 1
+		local window = readWindow()
+		local height = math.max(window.Y, (props.height or 0) - HEAD)
+		local first = math.max(1, math.floor((window.X - t.space.xs) / stride) - 4)
+		local last = math.min(#items, math.ceil((window.X + height) / stride) + 6)
+		local pool = AssetGrid.pool(last - first + 1)
+		local rows: { Astrux.Element? } = {}
+		for index = first, last do
+			local item = items[index]
+			rows[#rows + 1] = Row({
+				key = index % pool,
+				item = item,
+				y = t.space.xs + (index - 1) * stride,
+				columns = columns,
+				uses = AssetCatalog.usesOfItem(props.uses or {}, item),
+				usesTable = props.uses,
+				chosen = props.chosen == item.path,
+				playing = props.playing == item.path,
+				actions = props.actions,
+				dragger = props.dragger,
+				theme = props.theme,
+			})
+		end
+		return UI.Frame({
+			key = "list",
+			Name = "AssetsList",
+			Position = props.Position,
+			Size = props.Size,
+			children = {
+				Header({
+					key = "header",
+					columns = columns,
+					sort = props.sort,
+					down = props.down,
+					onSort = props.onSort,
+				}),
+				UI.ScrollArea({
+					key = "rows",
+					Name = props.gridName,
+					Position = UDim2.fromOffset(0, HEAD),
+					Size = UDim2.new(1, 0, 1, -HEAD),
+					CanvasSize = UDim2.new(1, 0, 0, math.max(#items * stride + t.space.xs * 2, (props.height or 0) - HEAD)),
+					[Astrux.Ref] = viewRef,
+					children = {
+						props.backdrop,
+						UI.Frame({ key = "rows", Name = "AssetRows", Size = UDim2.fromScale(1, 1), children = { rows } }),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+
+return table.freeze(AssetList)

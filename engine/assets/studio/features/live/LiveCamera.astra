@@ -1,0 +1,271 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local LiveHost = require("@studio-internal/host/generated/LiveHost")
+local LiveLine = require("./LiveLine")
+local PropertyMetrics = require("@studio-internal/features/properties/PropertyMetrics")
+local PropertyRows = require("@studio-internal/features/properties/PropertyRows")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local LiveCamera = {}
+
+export type Actions = {
+	read solo: (rig: number?) -> (),
+	read scrub: (time: number?) -> (),
+	read paused: boolean,
+}
+
+local LINE = LiveLine.HEIGHT
+local RIG = 26
+local STRIP = 40
+local SCRUB = 28
+
+function LiveCamera.shows(camera: LiveHost.CameraDebug, selected: number?): boolean
+	if selected == nil then
+		return false
+	end
+	if camera.camera == selected then
+		return true
+	end
+	for _, rig in camera.rigs do
+		if rig.id == selected then
+			return true
+		end
+	end
+	return false
+end
+
+local function caption(key: string, text: string, colour: Color?): Astrux.Element
+	return LiveLine.caption(key, "CameraLine", text, colour)
+end
+
+local function tint(rig: number?): Color
+	if rig == nil then
+		return t.color.well
+	end
+	local colours = { t.color.accent, t.color.success, t.color.info, t.color.warning, t.color.danger }
+	return colours[(rig % #colours) + 1]
+end
+
+local function nameOf(camera: LiveHost.CameraDebug, rig: number?): string
+	if rig == nil then
+		return "–"
+	end
+	for _, row in camera.rigs do
+		if row.id == rig then
+			return row.name or `#{rig}`
+		end
+	end
+	return `#{rig}`
+end
+
+local function rigRow(camera: LiveHost.CameraDebug, rig: LiveHost.CameraRigDebug, actions: Actions): Astrux.Element
+	local soloed = camera.solo == rig.id
+	local notes: { string } = { tr("playtest.live.camera.priority", { priority = rig.priority }) }
+	if not rig.enabled then
+		notes[#notes + 1] = tr("playtest.live.camera.off")
+	end
+	if not rig.onChannel then
+		notes[#notes + 1] = tr("playtest.live.camera.other_channel")
+	end
+	return UI.Frame({
+		key = `rig-{rig.id}`,
+		Name = "CameraRigRow",
+		Size = UDim2.new(1, 0, 0, RIG),
+		children = {
+			UI.inset({ left = t.space.md, right = t.space.md }),
+			UI.Frame({
+				key = "dot",
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 0, 0.5, 0),
+				Size = UDim2.fromOffset(8, 8),
+				BackgroundColor = if rig.live then tint(rig.id) else t.color.well,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.pill,
+			}),
+			UI.Text({
+				key = "name",
+				Name = "CameraRigName",
+				Position = UDim2.fromOffset(14, 0),
+				Size = UDim2.new(1, -84, 1, 0),
+				Text = `{rig.name or ("#" .. rig.id)}  ·  {table.concat(notes, " · ")}`,
+				TextSize = t.type.caption,
+				TextColor = if rig.live then t.color.text else t.color.textSubtle,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Button({
+				key = "solo",
+				Name = "CameraRigSolo",
+				Text = if soloed then tr("playtest.live.camera.unsolo") else tr("playtest.live.camera.solo"),
+				kind = if soloed then "primary" else "secondary",
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, 0, 0.5, 0),
+				Size = UDim2.fromOffset(64, 20),
+				TextSize = t.type.caption,
+				onActivated = function()
+					actions.solo(if soloed then nil else rig.id)
+				end,
+			}),
+		},
+	})
+end
+
+local function strip(camera: LiveHost.CameraDebug): Astrux.Element
+	local history = camera.history
+	local count = math.max(#history, 1)
+	local largest = 0.001
+	for _, sample in history do
+		largest = math.max(largest, sample.shake)
+	end
+	local bars: { Astrux.Element } = {}
+	for index, sample in history do
+		local share = 0.25 + 0.75 * math.clamp(sample.shake / largest, 0, 1)
+		local blending = sample.weight ~= nil
+		local scrubbed = camera.scrubbed ~= nil and math.abs(sample.time - camera.scrubbed) < 1e-6
+		bars[#bars + 1] = UI.Frame({
+			key = `sample-{index}`,
+			Name = if scrubbed then "CameraSampleScrubbed" else "CameraSample",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.new((index - 1) / count, 0, 1, 0),
+			Size = UDim2.new(1 / count, if scrubbed then 1 else 0, if scrubbed then 1 else share, 0),
+			BackgroundColor = if scrubbed then t.color.text else tint(sample.live),
+			BackgroundTransparency = if blending and not scrubbed then 0.5 else 0,
+		})
+	end
+	return LiveLine.strip("strip", "CameraHistory", STRIP, bars)
+end
+
+local function scrubber(camera: LiveHost.CameraDebug, actions: Actions): Astrux.Element
+	local history = camera.history
+	local first, last = history[1].time, history[#history].time
+	return UI.Frame({
+		key = "scrub",
+		Name = "CameraScrub",
+		Size = UDim2.new(1, 0, 0, SCRUB),
+		children = {
+			UI.inset({ left = t.space.md, right = t.space.md }),
+			UI.Slider({
+				key = "slider",
+				Name = "CameraScrubSlider",
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 0, 0.5, 0),
+				Size = UDim2.new(1, -72, 0, 20),
+				min = first,
+				max = math.max(last, first + 0.001),
+				value = camera.scrubbed or last,
+				onChange = function(time: number)
+					actions.scrub(time)
+				end,
+			}),
+			UI.Button({
+				key = "now",
+				Name = "CameraScrubNow",
+				Text = tr("playtest.live.camera.now"),
+				kind = "secondary",
+				disabled = camera.scrubbed == nil,
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, 0, 0.5, 0),
+				Size = UDim2.fromOffset(64, 20),
+				TextSize = t.type.caption,
+				onActivated = function()
+					actions.scrub(nil)
+				end,
+			}),
+		},
+	})
+end
+
+function LiveCamera.rows(
+	camera: LiveHost.CameraDebug,
+	open: boolean,
+	toggle: () -> (),
+	actions: Actions
+): ({ Astrux.Element }, number)
+	local rows: { Astrux.Element } = {
+		PropertyRows.header("camera", tr("playtest.live.camera.title"), open, nil, toggle),
+	}
+	local height = PropertyMetrics.HEADER
+	if not open then
+		return rows, height
+	end
+	local function fact(key: string, label: string, text: string)
+		rows[#rows + 1] = PropertyRows.fact(`camera-{key}`, label, text)
+		height += PropertyRows.FACT
+	end
+	local at: LiveHost.CameraSampleDebug? = nil
+	if camera.scrubbed ~= nil then
+		for _, sample in camera.history do
+			if math.abs(sample.time - camera.scrubbed) < 1e-6 then
+				at = sample
+			end
+		end
+	end
+	if at then
+		fact("at", tr("playtest.live.camera.at"), string.format("%.2f s", at.time))
+		fact("live", tr("playtest.live.camera.live"), nameOf(camera, at.live))
+		fact(
+			"blend",
+			tr("playtest.live.camera.blend"),
+			if at.weight
+				then tr("playtest.live.camera.blending", { from = nameOf(camera, at.from), percent = math.floor(at.weight * 100 + 0.5) })
+				else "–"
+		)
+		fact("shake", tr("playtest.live.camera.shake"), string.format("%.2f", at.shake))
+	else
+		local live = camera.liveName or nameOf(camera, camera.live)
+		if camera.solo ~= nil and camera.solo == camera.live then
+			live = tr("playtest.live.camera.soloed", { name = live })
+		end
+		fact("live", tr("playtest.live.camera.live"), live)
+		local blend = camera.blend
+		fact(
+			"blend",
+			tr("playtest.live.camera.blend"),
+			if blend
+				then tr("playtest.live.camera.blending", {
+					from = blend.fromName or nameOf(camera, blend.from),
+					percent = math.floor(math.clamp(blend.elapsed / math.max(blend.duration, 1e-3), 0, 1) * 100 + 0.5),
+				})
+				else "–"
+		)
+		fact(
+			"shake",
+			tr("playtest.live.camera.shake"),
+			tr("playtest.live.camera.impulses", { shake = string.format("%.2f", camera.shake), count = #camera.impulses })
+		)
+		for index, impulse in camera.impulses do
+			rows[#rows + 1] = caption(
+				`impulse-{index}`,
+				string.format("%s  ·  %.2f  ·  %.2f / %.2f s", impulse.name or `#{impulse.source}`, impulse.strength, impulse.age, impulse.duration)
+			)
+			height += LINE
+		end
+	end
+	rows[#rows + 1] = caption("rigs-title", tr("playtest.live.camera.rigs"), t.color.text)
+	height += LINE
+	for _, rig in camera.rigs do
+		rows[#rows + 1] = rigRow(camera, rig, actions)
+		height += RIG
+	end
+	rows[#rows + 1] = caption(
+		"history-title",
+		if actions.paused then tr("playtest.live.camera.history_paused") else tr("playtest.live.camera.history"),
+		t.color.text
+	)
+	height += LINE
+	if #camera.history > 0 then
+		rows[#rows + 1] = strip(camera)
+		height += STRIP
+		if actions.paused then
+			rows[#rows + 1] = scrubber(camera, actions)
+			height += SCRUB
+		end
+	end
+	return rows, height
+end
+
+return table.freeze(LiveCamera)

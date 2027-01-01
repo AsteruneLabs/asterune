@@ -1,0 +1,916 @@
+--!strict
+
+local AssetItem = require("./AssetItem")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local AssetLibrary = require("@studio-internal/shell/AssetLibrary")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local SceneIndex = require("./SceneIndex")
+local Search = require("@studio-internal/ui/Search")
+local I18n = require("@studio-internal/i18n/I18n")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = I18n.tr
+
+local AssetCatalog = {}
+
+export type Item = AssetItem.Item
+export type File = AssetsHost.Asset
+
+function AssetCatalog.rootLabel(): string
+	return tr("common.labels.assets")
+end
+
+export type Sort = { read id: string, read label: string }
+local SORTS: { Sort } = {
+	{ id = "name", label = I18n.mark("common.labels.name") },
+	{ id = "type", label = I18n.mark("assets.labels.type") },
+	{ id = "size", label = I18n.mark("common.labels.size") },
+	{ id = "modified", label = I18n.mark("assets.labels.date_modified") },
+	{ id = "uses", label = I18n.mark("assets.labels.uses") },
+}
+I18n.lazy(SORTS, { "label" })
+AssetCatalog.SORTS = SORTS
+
+AssetCatalog.KEYS = { kind = "kind", k = "kind", type = "kind", is = "is" }
+
+AssetCatalog.STATES = {
+	{ id = "used", label = I18n.mark("assets.labels.used_place"), icon = "success" },
+	{ id = "unused", label = I18n.mark("assets.labels.not_used_place"), icon = "class/circle-dashed" },
+	{ id = "broken", label = I18n.mark("assets.labels.needs_attention"), icon = "warning" },
+}
+I18n.lazy(AssetCatalog.STATES, { "label" })
+
+local KIND_WORDS: { [string]: string } = {
+	image = "image",
+	images = "image",
+	picture = "image",
+	pictures = "image",
+	texture = "image",
+	textures = "image",
+	audio = "audio",
+	sound = "audio",
+	sounds = "audio",
+	video = "video",
+	videos = "video",
+	material = "material",
+	materials = "material",
+	light = "lightProfile",
+	lights = "lightProfile",
+	lightprofile = "lightProfile",
+	ies = "lightProfile",
+	grade = "colorGrade",
+	grades = "colorGrade",
+	colorgrade = "colorGrade",
+	colourgrade = "colorGrade",
+	lut = "colorGrade",
+	font = "font",
+	fonts = "font",
+	volume = "volumeTexture",
+	volumes = "volumeTexture",
+	ktx2 = "volumeTexture",
+	["3d"] = "volumeTexture",
+	scene = "scene",
+	scenes = "scene",
+	place = "scene",
+	places = "scene",
+	prefab = "prefab",
+	prefabs = "prefab",
+}
+
+local STATE_WORDS: { [string]: string } = {
+	used = "used",
+	unused = "unused",
+	broken = "broken",
+	problem = "broken",
+	problems = "broken",
+	unreadable = "broken",
+}
+
+export type Parsed = {
+	text: string,
+	query: Search.Query,
+	words: boolean,
+	filtered: boolean,
+	kinds: { [string]: boolean }?,
+	notKinds: { [string]: boolean },
+	states: { string },
+	notStates: { string },
+}
+
+function AssetCatalog.parse(text: string?): Parsed
+	local query = Search.parse(text, AssetCatalog.KEYS)
+	local parsed: Parsed = {
+		text = query.raw,
+		query = query,
+		words = #query.terms > 0 or #query.excluded > 0,
+		filtered = #query.filters > 0,
+		kinds = nil,
+		notKinds = {},
+		states = {},
+		notStates = {},
+	}
+	for _, filter in query.filters do
+		if filter.key == "kind" then
+			local kind = KIND_WORDS[(string.gsub(filter.value, "[%s_%-]", ""))] or filter.value
+			if filter.negate then
+				parsed.notKinds[kind] = true
+			else
+				local kinds = parsed.kinds or {}
+				kinds[kind] = true
+				parsed.kinds = kinds
+			end
+		elseif filter.key == "is" then
+			local state = STATE_WORDS[filter.value] or filter.value
+			table.insert(if filter.negate then parsed.notStates else parsed.states, state)
+		end
+	end
+	return parsed
+end
+
+function AssetCatalog.onlyKind(parsed: Parsed): string?
+	local only: string? = nil
+	for kind in parsed.kinds or {} do
+		if only then
+			return nil
+		end
+		only = kind
+	end
+	return only
+end
+
+local function holdsState(item: File, state: string, uses: { [string]: AssetsHost.Uses }): boolean
+	if state == "broken" then
+		return item.problem ~= nil
+	end
+	local counted = uses[item.path]
+	local used = counted ~= nil and counted.properties + counted.scripts > 0
+	return if state == "used" then used elseif state == "unused" then not used else false
+end
+
+local NO_LISTING: AssetsHost.Listing = table.freeze({
+	root = "", assets = {}, folders = {}, styles = {}, skipped = {}, truncated = false, partial = {},
+	conflicts = {}, materials = 0, maxMaterials = 0, bases = {}, entryProblems = {},
+})
+
+local scenesIn: { [AssetsHost.Listing]: SceneIndex.Index } = setmetatable({}, { __mode = "k" })
+local libraryOf: { [AssetsHost.Listing]: AssetsHost.Listing } = setmetatable({}, { __mode = "k" })
+local mergedFrom: { held: AssetsHost.Listing?, scenes: ProjectHost.Scenes?, merged: AssetsHost.Listing? }? = nil
+
+function AssetCatalog.merge(held: AssetsHost.Listing?, scenes: ProjectHost.Scenes?): AssetsHost.Listing?
+	if not scenes then
+		return held
+	end
+	local last = mergedFrom
+	if last and last.held == held and last.scenes == scenes then
+		return last.merged
+	end
+	local index = SceneIndex.of(scenes)
+	local base = held or NO_LISTING
+	local folders = table.clone(base.folders)
+	local known: { [string]: boolean } = {}
+	for _, path in folders do
+		known[path] = true
+	end
+	for _, path in index.folders do
+		if not known[path] then
+			known[path] = true
+			table.insert(folders, path)
+		end
+	end
+	local merged: AssetsHost.Listing = table.freeze({
+		root = base.root, assets = base.assets, folders = folders, styles = base.styles, skipped = base.skipped,
+		truncated = base.truncated, partial = base.partial, conflicts = base.conflicts, materials = base.materials,
+		maxMaterials = base.maxMaterials, bases = base.bases, indexProblem = base.indexProblem,
+		entryProblems = base.entryProblems,
+	})
+	scenesIn[merged] = index
+	libraryOf[merged] = base
+	mergedFrom = { held = held, scenes = scenes, merged = merged }
+	return merged
+end
+
+function AssetCatalog.scenes(held: AssetsHost.Listing?): SceneIndex.Index?
+	return if held then scenesIn[held] else nil
+end
+
+function AssetCatalog.inLibrary(held: AssetsHost.Listing?, path: string): boolean
+	local own = if held then libraryOf[held] or held else nil
+	if not own then
+		return false
+	end
+	for _, folder in own.folders do
+		if folder == path then
+			return true
+		end
+	end
+	for _, asset in own.assets do
+		if asset.path == path then
+			return true
+		end
+	end
+	return false
+end
+
+local function scenesOf(held: AssetsHost.Listing?): { AssetItem.Scene }
+	local index = AssetCatalog.scenes(held)
+	return if index then index.scenes else {}
+end
+
+local function holdsSceneState(scene: ProjectHost.Scene, state: string): boolean
+	return SceneIndex.has(scene, state)
+end
+
+local stateCounts: { [string]: number } = {}
+local countsListing: AssetsHost.Listing? = nil
+local countsUsage: { [string]: AssetsHost.Uses }? = nil
+
+function AssetCatalog.stateCounts(held: AssetsHost.Listing?, uses: { [string]: AssetsHost.Uses }): { [string]: number }
+	if countsListing == held and countsUsage == uses then
+		return stateCounts
+	end
+	local counts: { [string]: number } = { used = 0, unused = 0, broken = 0 }
+	for _, asset in (if held then held.assets else {}) do
+		if asset.problem then
+			counts.broken += 1
+		end
+		if holdsState(asset, "used", uses) then
+			counts.used += 1
+		else
+			counts.unused += 1
+		end
+	end
+	for _, item in scenesOf(held) do
+		for state in counts do
+			if holdsSceneState(item.scene, state) then
+				counts[state] += 1
+			end
+		end
+	end
+	stateCounts = counts
+	countsListing = held
+	countsUsage = uses
+	return counts
+end
+
+function AssetCatalog.onlyState(parsed: Parsed): string?
+	if parsed.words or parsed.kinds or next(parsed.notKinds) or #parsed.notStates > 0 or #parsed.states ~= 1 then
+		return nil
+	end
+	return parsed.states[1]
+end
+
+function AssetCatalog.passes(item: File, parsed: Parsed, uses: { [string]: AssetsHost.Uses }): boolean
+	if parsed.kinds and not parsed.kinds[item.kind] then
+		return false
+	elseif parsed.notKinds[item.kind] then
+		return false
+	end
+	for _, state in parsed.states do
+		if not holdsState(item, state, uses) then
+			return false
+		end
+	end
+	for _, state in parsed.notStates do
+		if holdsState(item, state, uses) then
+			return false
+		end
+	end
+	return true
+end
+
+local function passesScene(scene: ProjectHost.Scene, parsed: Parsed): boolean
+	if (parsed.kinds and not parsed.kinds[scene.kind]) or parsed.notKinds[scene.kind] then
+		return false
+	end
+	for _, state in parsed.states do
+		if not holdsSceneState(scene, state) then
+			return false
+		end
+	end
+	for _, state in parsed.notStates do
+		if holdsSceneState(scene, state) then
+			return false
+		end
+	end
+	return true
+end
+
+local function lower(text: string): string
+	return string.lower(text)
+end
+
+local function leaf(path: string): string
+	return if path == SceneIndex.PACKAGES then tr("packages.labels.packages") else SceneIndex.leaf(path)
+end
+
+function AssetCatalog.leaf(path: string): string
+	return leaf(path)
+end
+
+function AssetCatalog.parent(path: string): string
+	return SceneIndex.parent(path)
+end
+
+function AssetCatalog.scenePath(key: string): string
+	return SceneIndex.at(key)
+end
+
+function AssetCatalog.readOnly(path: string): boolean
+	return SceneIndex.readOnly(path)
+end
+
+function AssetCatalog.label(path: string): string
+	return if path == "" then AssetCatalog.rootLabel() else leaf(path)
+end
+
+local function treeOrder(a: string, b: string): boolean
+	local aPackage, bPackage = SceneIndex.readOnly(a), SceneIndex.readOnly(b)
+	if aPackage ~= bPackage then
+		return bPackage
+	end
+	local left = string.split(string.lower(a), "/")
+	local right = string.split(string.lower(b), "/")
+	for index = 1, math.min(#left, #right) do
+		if left[index] ~= right[index] then
+			return left[index] < right[index]
+		end
+	end
+	return #left < #right
+end
+
+local function within(path: string, folder: string): boolean
+	if folder == SceneIndex.PACKAGES then
+		return SceneIndex.readOnly(path)
+	end
+	return folder == "" or path == folder or string.sub(path, 1, #folder + 1) == folder .. "/"
+end
+
+AssetCatalog.within = within
+
+export type Index = {
+	folders: { string },
+	known: { [string]: boolean },
+	children: { [string]: { string } },
+	contents: { [string]: { Item } },
+	items: { [string]: AssetItem.Folder },
+	files: { [string]: File },
+	kinds: { [string]: number },
+}
+
+local index: Index? = nil
+local indexFor: AssetsHost.Listing? = nil
+
+local function indexOf(held: AssetsHost.Listing?): Index
+	local previous = index
+	if previous and indexFor == held then
+		return previous
+	end
+	local folders: { string } = {}
+	local known: { [string]: boolean } = {}
+	local children: { [string]: { string } } = {}
+	local kinds: { [string]: number } = {}
+	local files: { [string]: File } = {}
+	for _, path in (if held then held.folders else {}) do
+		folders[#folders + 1] = path
+		known[path] = true
+	end
+	table.sort(folders, treeOrder)
+	for _, path in folders do
+		local parent = AssetCatalog.parent(path)
+		local list = children[parent]
+		if not list then
+			list = {}
+			children[parent] = list
+		end
+		list[#list + 1] = path
+	end
+	for _, asset in (if held then held.assets else {}) do
+		kinds[asset.kind] = (kinds[asset.kind] or 0) + 1
+		files[asset.path] = asset
+	end
+	for _, item in scenesOf(held) do
+		kinds[item.scene.kind] = (kinds[item.scene.kind] or 0) + 1
+	end
+	local built: Index = {
+		folders = folders, known = known, children = children, contents = {}, items = {}, files = files, kinds = kinds,
+	}
+	index = built
+	indexFor = held
+	return built
+end
+
+function AssetCatalog.folders(held: AssetsHost.Listing?): { string }
+	return indexOf(held).folders
+end
+
+function AssetCatalog.kinds(held: AssetsHost.Listing?): { [string]: number }
+	return indexOf(held).kinds
+end
+
+function AssetCatalog.depth(path: string): number
+	local depth = 0
+	local at = path
+	while at ~= "" do
+		depth += 1
+		at = AssetCatalog.parent(at)
+	end
+	return depth
+end
+
+function AssetCatalog.style(held: AssetsHost.Listing?, path: string): AssetsHost.FolderStyle?
+	local styles = if held then held.styles else nil
+	return if styles then styles[path] else nil
+end
+
+function AssetCatalog.look(held: AssetsHost.Listing?, path: string, style: AssetsHost.FolderStyle?): AssetLooks.Look
+	if path == "" then
+		return AssetLooks.root(UI.tokens.color.accentText)
+	elseif path == SceneIndex.PACKAGES or SceneIndex.isPackageRoot(path) then
+		local tint = UI.classTint.storage
+		local class = if path == SceneIndex.PACKAGES then "Packages" else "Package"
+		return { icon = InsertCatalog.glyph(class), color = tint, soft = AssetLooks.soft(tint) }
+	end
+	return AssetLooks.folder(leaf(path), style or AssetCatalog.style(held, path))
+end
+
+function AssetCatalog.folderItem(held: AssetsHost.Listing?, path: string): AssetItem.Folder
+	local items = indexOf(held).items
+	local item = items[path]
+	if not item then
+		item = AssetItem.folder(path, leaf(path), AssetCatalog.style(held, path), SceneIndex.readOnly(path))
+		items[path] = item
+	end
+	return item
+end
+
+function AssetCatalog.holds(held: AssetsHost.Listing?, folder: string): boolean
+	return folder == "" or indexOf(held).known[folder] == true
+end
+
+function AssetCatalog.find(held: AssetsHost.Listing?, path: string?): Item?
+	if not path or path == "" then
+		return nil
+	end
+	local asset = indexOf(held).files[path]
+	if asset then
+		return AssetItem.file(asset)
+	end
+	local scenes = AssetCatalog.scenes(held)
+	local scene = if scenes then scenes.find(path) else nil
+	if scene then
+		return scene
+	end
+	return if AssetCatalog.holds(held, path) then AssetCatalog.folderItem(held, path) else nil
+end
+
+local NO_FOLDERS: { string } = {}
+
+function AssetCatalog.children(held: AssetsHost.Listing?, folder: string): { string }
+	return indexOf(held).children[folder] or NO_FOLDERS
+end
+
+function AssetCatalog.contents(held: AssetsHost.Listing?, folder: string): { Item }
+	if not held then
+		return {}
+	end
+	local built = indexOf(held)
+	local cached = built.contents[folder]
+	if cached then
+		return cached
+	end
+	local items: { Item } = {}
+	for _, path in AssetCatalog.children(held, folder) do
+		items[#items + 1] = AssetCatalog.folderItem(held, path)
+	end
+	for _, asset in held.assets do
+		if asset.folder == folder then
+			items[#items + 1] = AssetItem.file(asset)
+		end
+	end
+	local scenes = AssetCatalog.scenes(held)
+	for _, scene in (if scenes then scenes.inside(folder) else {}) do
+		items[#items + 1] = scene
+	end
+	built.contents[folder] = items
+	return items
+end
+
+function AssetCatalog.everything(held: AssetsHost.Listing?, folder: string, kind: string?): { File }
+	local items: { File } = {}
+	for _, asset in (if held then held.assets else {}) do
+		if within(asset.folder, folder) and (kind == nil or kind == "all" or asset.kind == kind) then
+			items[#items + 1] = asset
+		end
+	end
+	return items
+end
+
+function AssetCatalog.query(held: AssetsHost.Listing?, folder: string, parsed: Parsed, uses: { [string]: AssetsHost.Uses }): { Item }
+	if not held then
+		return {}
+	end
+	if not parsed.words then
+		if not parsed.filtered then
+			return AssetCatalog.contents(held, folder)
+		end
+		local items: { Item } = {}
+		for _, asset in held.assets do
+			if within(asset.folder, folder) and AssetCatalog.passes(asset, parsed, uses) then
+				items[#items + 1] = AssetItem.file(asset)
+			end
+		end
+		for _, item in scenesOf(held) do
+			if within(item.path, folder) and passesScene(item.scene, parsed) then
+				items[#items + 1] = item
+			end
+		end
+		return items
+	end
+	local scored: { { item: Item, score: number } } = {}
+	if not parsed.filtered then
+		for _, path in held.folders do
+			if path ~= folder and within(path, folder) then
+				local score = Search.match(parsed.query, { leaf(path), path })
+				if score then
+					scored[#scored + 1] = { item = AssetCatalog.folderItem(held, path), score = score + 5 }
+				end
+			end
+		end
+	end
+	for _, asset in held.assets do
+		if within(asset.folder, folder) and AssetCatalog.passes(asset, parsed, uses) then
+			local score = Search.match(parsed.query, { asset.name, asset.folder or "" })
+			if score then
+				scored[#scored + 1] = { item = AssetItem.file(asset), score = score }
+			end
+		end
+	end
+	for _, item in scenesOf(held) do
+		local scene = item.scene
+		if within(item.path, folder) and passesScene(scene, parsed) then
+			local score = Search.match(parsed.query, { scene.name, scene.key, table.concat(scene.tags, " ") })
+			if score then
+				scored[#scored + 1] = { item = item, score = score }
+			end
+		end
+	end
+	table.sort(scored, function(a, b)
+		return a.score > b.score
+	end)
+	local items: { Item } = table.create(#scored)
+	for at, entry in scored do
+		items[at] = entry.item
+	end
+	return items
+end
+
+function AssetCatalog.weigh(
+	held: AssetsHost.Listing?,
+	folder: string
+): (number, number, number, { [string]: number }, { [string]: number })
+	local count, bytes, folders = 0, 0, 0
+	local kinds: { [string]: number } = {}
+	local kindBytes: { [string]: number } = {}
+	if not held then
+		return count, bytes, folders, kinds, kindBytes
+	end
+	for _, asset in held.assets do
+		if within(asset.folder, folder) then
+			count += 1
+			bytes += asset.bytes or 0
+			kinds[asset.kind] = (kinds[asset.kind] or 0) + 1
+			kindBytes[asset.kind] = (kindBytes[asset.kind] or 0) + (asset.bytes or 0)
+		end
+	end
+	for _, item in scenesOf(held) do
+		if within(item.path, folder) then
+			count += 1
+			kinds[item.scene.kind] = (kinds[item.scene.kind] or 0) + 1
+			kindBytes[item.scene.kind] = 0
+		end
+	end
+	for _, path in held.folders do
+		if path ~= folder and within(path, folder) then
+			folders += 1
+		end
+	end
+	return count, bytes, folders, kinds, kindBytes
+end
+
+local tallied: { [string]: number } = {}
+local talliedFor: AssetsHost.Listing? = nil
+
+function AssetCatalog.tally(held: AssetsHost.Listing?): { [string]: number }
+	if held == talliedFor and held ~= nil then
+		return tallied
+	end
+	local counts: { [string]: number } = { [""] = 0 }
+	for _, path in (if held then held.folders else {}) do
+		counts[path] = 0
+	end
+	local function count(folder: string)
+		local at = folder
+		while true do
+			counts[at] = (counts[at] or 0) + 1
+			if at == "" then
+				break
+			end
+			at = AssetCatalog.parent(at)
+		end
+	end
+	for _, asset in (if held then held.assets else {}) do
+		count(asset.folder)
+	end
+	for _, item in scenesOf(held) do
+		count(AssetCatalog.parent(item.path))
+	end
+	tallied = counts
+	talliedFor = held
+	return counts
+end
+
+function AssetCatalog.itemsText(count: number): string
+	return tr("assets.counts.items", { count = count })
+end
+
+function AssetCatalog.usesOf(uses: { [string]: AssetsHost.Uses }, path: string): number
+	local counted = uses[path]
+	return if counted then counted.properties + counted.scripts else 0
+end
+
+function AssetCatalog.usesOfItem(uses: { [string]: AssetsHost.Uses }, item: Item): number
+	if item.kind == "Scene" then
+		return #item.scene.usedBy
+	end
+	return if item.kind == "File" then AssetCatalog.usesOf(uses, item.path) else 0
+end
+
+function AssetCatalog.sceneKind(scene: ProjectHost.Scene): string
+	return AssetLooks.kind(scene.kind).noun
+end
+
+function AssetCatalog.isLutStrip(item: File): boolean
+	local width, height = item.width, item.height
+	return item.kind == "image" and width ~= nil and height ~= nil and height >= 2 and height <= 128 and width == height * height
+end
+
+function AssetCatalog.extension(item: File): string
+	if item.kind == "material" then
+		return "MAT"
+	end
+	return string.upper(string.match(item.name or "", "%.([^%.]+)$") or "")
+end
+
+function AssetCatalog.typeText(item: File): string
+	if item.kind == "material" then
+		return tr("common.labels.material")
+	elseif item.kind == "audio" then
+		-- i18n: {format} is a file type such as OGG or MP3
+		return tr("assets.messages.format_audio", { format = AssetCatalog.extension(item) })
+	elseif item.kind == "lightProfile" then
+		return tr("assets.labels.light_profile")
+	elseif item.kind == "colorGrade" then
+		return tr("assets.labels.color_grade")
+	elseif item.kind == "volumeTexture" then
+		return tr("assets.labels.volume_texture")
+	elseif item.kind == "font" then
+		-- i18n: {format} is a font file type such as TTF or OTF
+		return tr("assets.messages.format_font", { format = AssetCatalog.extension(item) })
+	elseif item.kind == "video" then
+		-- i18n: {format} is a video file type such as MP4 or WEBM
+		return tr("assets.messages.format_video", { format = AssetCatalog.extension(item) })
+	end
+	return tr("assets.messages.format_image", { format = AssetCatalog.extension(item) })
+end
+
+function AssetCatalog.durationText(seconds: number?): string
+	local value = seconds or 0
+	if value > 0 and value < 10 then
+		return tr("animation.messages.seconds_s", { seconds = I18n.plain(value, 1) })
+	end
+	return AssetLibrary.durationText(value)
+end
+
+function AssetCatalog.meta(item: File): string?
+	if item.problem then
+		return tr("assets.labels.unreadable")
+	elseif item.kind == "image" and item.width and item.height then
+		return `{item.width} × {item.height}`
+	elseif item.kind == "audio" then
+		return if item.seconds then AssetCatalog.durationText(item.seconds) else AssetCatalog.extension(item)
+	elseif item.kind == "material" then
+		return item.base
+	elseif item.kind == "colorGrade" and item.width then
+		return tr("assets.messages.grade_size", { size = item.width })
+	elseif item.kind == "lightProfile" then
+		return "IES"
+	elseif item.kind == "volumeTexture" then
+		return if item.width and item.height and item.depth
+			then `{item.width} × {item.height} × {item.depth}`
+			else "KTX2"
+	elseif item.kind == "font" then
+		return if item.width then tr("assets.messages.font_weight", { weight = item.width }) else AssetCatalog.extension(item)
+	elseif item.kind == "video" then
+		return if item.seconds then AssetCatalog.durationText(item.seconds) else AssetCatalog.extension(item)
+	end
+	return nil
+end
+
+local function divisor(a: number, b: number): number
+	while b ~= 0 do
+		a, b = b, a % b
+	end
+	return a
+end
+
+function AssetCatalog.aspectText(width: number, height: number): string
+	local shared = divisor(width, height)
+	local across, down = width // shared, height // shared
+	if across <= 32 and down <= 32 then
+		return `{across} : {down}`
+	end
+	return I18n.plain(width / height, 2) .. " : 1"
+end
+
+function AssetCatalog.dateText(seconds: number?): string?
+	if not seconds then
+		return nil
+	end
+	local okNow, now = pcall(os.time)
+	if okNow and type(now) == "number" then
+		local ago = now - seconds
+		if ago >= 0 and ago < 60 then
+			return tr("assets.labels.just_now")
+		elseif ago >= 0 and ago < 3600 then
+			return tr("format.relative_time.minutes_ago", { minutes = ago // 60 })
+		end
+	end
+	return I18n.dateTime(seconds)
+end
+
+local MAP_LABELS: { [string]: string } = {
+	color = I18n.mark("common.labels.colour"),
+	normal = I18n.mark("assets.labels.normal"),
+	roughness = I18n.mark("assets.labels.roughness"),
+	metalness = I18n.mark("assets.labels.metalness"),
+	occlusion = I18n.mark("assets.labels.occlusion"),
+	height = I18n.mark("assets.labels.height_map"),
+}
+
+function AssetCatalog.mapLabel(role: string): string
+	return if MAP_LABELS[role] then tr(MAP_LABELS[role]) else role
+end
+
+local TUNING_FACTS = {
+	{ id = "tiling", label = I18n.mark("assets.labels.tiling"), unit = I18n.mark("assets.messages.value_metres") },
+	{ id = "normalStrength", label = I18n.mark("assets.labels.normal_strength") },
+	{ id = "roughness", label = I18n.mark("assets.labels.roughness") },
+	{ id = "metallic", label = I18n.mark("assets.labels.metallic") },
+	{ id = "colorInfluence", label = I18n.mark("assets.labels.colour_influence") },
+	{ id = "brightness", label = I18n.mark("assets.labels.brightness") },
+}
+I18n.lazy(TUNING_FACTS, { "label" })
+
+local function numberText(value: number): string
+	return I18n.decimal(value, 2)
+end
+
+function AssetCatalog.facts(item: File): { { string } }
+	local facts: { { string } } = {}
+	local function add(label: string, value: string?)
+		if value and value ~= "" then
+			facts[#facts + 1] = { label, value }
+		end
+	end
+	if item.kind == "image" then
+		local width, height = item.width, item.height
+		if width and height then
+			add(tr("assets.labels.dimensions"), tr("assets.messages.width_height_px", { width = width, height = height }))
+			add(tr("assets.labels.aspect"), AssetCatalog.aspectText(width, height))
+			local extension = string.lower(string.match(item.path, "%.(%w+)$") or "")
+			local hdr = extension == "hdr" or extension == "exr"
+			local mips = math.floor(math.log(math.max(width, height, 1), 2)) + 1
+			add(tr("assets.labels.texture_format"), if hdr then tr("image_view.inspect.hdr") else tr("image_view.inspect.ldr"))
+			add(tr("image_view.inspect.mips"), tostring(mips))
+			add(tr("image_view.inspect.memory"), I18n.bytes(math.floor(width * height * (if hdr then 16 else 4) * 4 / 3)))
+		end
+	elseif item.kind == "colorGrade" then
+		add(tr("assets.labels.table_size"), if item.width then tr("assets.messages.grade_size", { size = item.width }) else nil)
+		add(tr("assets.labels.applies_to"), "Environment › ColorGrading.LookupTable")
+	elseif item.kind == "lightProfile" then
+		add(tr("assets.labels.applies_to"), "Light.IesProfile")
+	elseif item.kind == "volumeTexture" then
+		if item.width and item.height and item.depth then
+			add(tr("assets.labels.dimensions"), `{item.width} × {item.height} × {item.depth}`)
+		end
+		add(tr("assets.labels.applies_to"), "FogVolume.DensityTexture")
+	elseif item.kind == "font" then
+		add(tr("assets.labels.weight"), if item.width then tostring(item.width) else nil)
+		add(tr("assets.labels.applies_to"), "TextLabel.FontFace")
+	elseif item.kind == "video" then
+		add(tr("assets.labels.duration"), if item.seconds then AssetCatalog.durationText(item.seconds) else nil)
+		if item.width and item.height then
+			add(tr("assets.labels.dimensions"), tr("assets.messages.width_height_px", { width = item.width, height = item.height }))
+			add(tr("assets.labels.aspect"), AssetCatalog.aspectText(item.width, item.height))
+		end
+		add(tr("common.labels.audio"), if item.channels then tr("assets.labels.has_sound") else tr("assets.labels.silent"))
+		add(tr("assets.labels.applies_to"), "VideoFrame.Asset")
+	elseif item.kind == "audio" then
+		add(tr("assets.labels.duration"), if item.seconds then AssetCatalog.durationText(item.seconds) else nil)
+		add(
+			tr("assets.labels.channels"),
+			if item.channels == 1
+				then tr("assets.labels.mono")
+				elseif item.channels == 2 then tr("assets.labels.stereo")
+				elseif item.channels then tostring(item.channels)
+				else nil
+		)
+		add(tr("assets.labels.sample_rate"), if item.sampleRate then tr("assets.messages.rate_k_hz", { rate = numberText(item.sampleRate / 1000) }) else nil)
+	elseif item.kind == "material" then
+		add(tr("assets.labels.based"), item.base)
+		local maps: { string } = {}
+		for _, role in item.maps or {} do
+			maps[#maps + 1] = AssetCatalog.mapLabel(role)
+		end
+		add(tr("assets.labels.maps"), I18n.list(maps))
+		local tuning = item.tuning
+		for _, fact in TUNING_FACTS do
+			local value: unknown = if type(tuning) == "table" then tuning[fact.id] else nil
+			if type(value) == "number" then
+				add(fact.label, if fact.unit then I18n.tr(fact.unit, { value = numberText(value) }) else numberText(value))
+			end
+		end
+	end
+	add(tr("assets.labels.format"), AssetCatalog.typeText(item))
+	add(tr("common.labels.size"), AssetLibrary.sizeText(item.bytes))
+	add(tr("common.labels.folder"), if item.folder == "" then AssetCatalog.rootLabel() else item.folder)
+	add(tr("assets.labels.modified"), AssetCatalog.dateText(item.modified))
+	return facts
+end
+
+type SortKey = string | number
+
+local function compare(a: SortKey, b: SortKey): number
+	if a == b then return 0 end
+	if type(a) == "number" and type(b) == "number" then return if a < b then -1 else 1 end
+	if type(a) == "string" and type(b) == "string" then return if a < b then -1 else 1 end
+	error("asset sort keys have different types for the same column")
+end
+
+local function key(item: Item, sort: string, uses: { [string]: AssetsHost.Uses }?): SortKey
+	if sort == "size" then
+		return if item.kind == "File" then item.asset.bytes else 0
+	elseif sort == "modified" then
+		return if item.kind == "File" then item.asset.modified or 0 else 0
+	elseif sort == "uses" then
+		return AssetCatalog.usesOfItem(uses or {}, item)
+	elseif sort == "type" then
+		if item.kind == "Scene" then
+			return AssetCatalog.sceneKind(item.scene)
+		end
+		return if item.kind == "File" then AssetCatalog.typeText(item.asset) else tr("common.labels.folder")
+	end
+	return lower(item.name or "")
+end
+
+local sorted: { Item } = {}
+type SortStamp = {
+	read items: { Item }, read sort: string, read down: boolean, read uses: { [string]: AssetsHost.Uses }?,
+}
+local sortedStamp: SortStamp? = nil
+
+function AssetCatalog.sort(items: { Item }, sort: string, down: boolean, uses: { [string]: AssetsHost.Uses }?): { Item }
+	local stamp = sortedStamp
+	if stamp and stamp.items == items and stamp.sort == sort and stamp.down == down and stamp.uses == uses then
+		return sorted
+	end
+	local keys: { [Item]: SortKey } = {}
+	local names: { [Item]: string } = {}
+	for _, item in items do
+		keys[item] = key(item, sort, uses)
+		names[item] = lower(item.name or "")
+	end
+	local out = table.clone(items)
+	table.sort(out, function(a: Item, b: Item): boolean
+		local folderA = AssetItem.isFolder(a)
+		local folderB = AssetItem.isFolder(b)
+		if folderA ~= folderB then
+			return folderA
+		end
+		local order = compare(keys[a], keys[b])
+		if order ~= 0 then
+			return if down then order > 0 else order < 0
+		end
+		local named = compare(names[a], names[b])
+		if named ~= 0 then
+			return named < 0
+		end
+		return (a.path or "") < (b.path or "")
+	end)
+	sorted = out
+	sortedStamp = table.freeze({ items = items, sort = sort, down = down, uses = uses })
+	return out
+end
+
+return table.freeze(AssetCatalog)

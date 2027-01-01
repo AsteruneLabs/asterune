@@ -1,0 +1,339 @@
+--!strict
+
+local EditorSessions = require("./EditorSessions")
+local EditorNavigation = require("./EditorNavigation")
+local EditorTheme = require("./EditorTheme")
+local EditorBuffer = require("./EditorBuffer")
+local AstraSyntax = require("./AstraSyntax")
+local CodeView = require("./CodeView")
+local LocalHighlighter = require("./LocalHighlighter")
+local Language = require("@studio-internal/shell/Language")
+
+local EditorLanguage = {}
+
+type Session = EditorSessions.Session
+
+local ESCAPES = { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;" }
+
+local function escape(text: string): string
+	return (string.gsub(text, "[&<>]", ESCAPES))
+end
+
+local function expandTabs(text: string, cells: number, tabSize: number): (string, number)
+	if not string.find(text, "\t", 1, true) then
+		local count = utf8.len(text) or #text
+		return text, cells + count
+	end
+	local out: { string } = {}
+	for _, code in utf8.codes(text) do
+		if code == 9 then
+			local width = tabSize - cells % tabSize
+			out[#out + 1] = string.rep(" ", width)
+			cells += width
+		else
+			out[#out + 1] = utf8.char(code)
+			cells += 1
+		end
+	end
+	return table.concat(out), cells
+end
+
+local SCAN_KINDS: { [string]: string } = {
+	keyword = "keyword",
+	global = "library",
+	string = "string",
+	number = "number",
+	comment = "comment",
+	member = "property",
+	plain = "plain",
+}
+
+
+local function highlightShader(session: Session)
+	local syntax = LocalHighlighter.syntax(session.language)
+	if not syntax then
+		session.analysis.highlights = {}
+		session.analysis.highlightVersion = session.buffer.version
+		return
+	end
+	local highlighter = session.analysis.highlighter
+	if highlighter == nil then
+		highlighter = LocalHighlighter.new(syntax)
+		session.analysis.highlighter = highlighter
+	end
+	assert(highlighter, "made above")
+	if session.analysis.highlightVersion ~= session.buffer.version then
+		LocalHighlighter.invalidate(highlighter)
+		session.analysis.highlightVersion = session.buffer.version
+	end
+	LocalHighlighter.update(highlighter, session.buffer.lines, session.analysis.highlights, session.analysis.highlightText)
+end
+
+local function highlightPending(session: Session): boolean
+	local highlighter = session.analysis.highlighter
+	return highlighter ~= nil and not highlighter.done
+end
+
+local function richLine(session: Session, line: number, tabSize: number, showInlays: boolean): string
+	local text = session.buffer.lines[line] or ""
+	local tokens = session.analysis.highlights[line]
+	local fresh = tokens ~= nil and session.analysis.highlightText[line] == text
+	local stamp = if fresh then `h{session.analysis.highlightVersion}` else "s"
+	local inlays = session.analysis.inlays
+	local hint: string? = if inlays and showInlays
+			and session.analysis.inlayText and session.analysis.inlayText[line] == text
+		then inlays[tostring(line)]
+		else nil
+	local cached = session.analysis.rich[line]
+	if cached and cached.text == text and cached.stamp == stamp and cached.tokens == tokens and cached.hint == hint then
+		return cached.rich
+	end
+	local ts = tabSize
+	local parts: { string } = {}
+	local cells = 0
+	local function emit(piece: string, kind: string, modifiers: number)
+		if piece == "" then
+			return
+		end
+		local expanded
+		expanded, cells = expandTabs(piece, cells, ts)
+		local body = escape(expanded)
+		if kind == "plain" and modifiers == 0 then
+			parts[#parts + 1] = body
+			return
+		end
+		local open = `<font color="{EditorTheme.kindHex(kind)}"`
+		if bit32.band(modifiers, 8) ~= 0 then
+			open ..= ` transparency="0.5"`
+		end
+		open ..= ">"
+		if bit32.band(modifiers, 2) ~= 0 then
+			body = `<s>{body}</s>`
+		end
+		parts[#parts + 1] = `{open}{body}</font>`
+	end
+	if fresh and tokens then
+		local at = 1
+		for _, token in tokens do
+			local column, length, kind, modifiers = token.column, token.length, token.kind, token.modifiers or 0
+			if column > at then
+				emit(string.sub(text, at, column - 1), "plain", 0)
+			end
+			emit(string.sub(text, column, column + length - 1), kind, modifiers)
+			at = column + length
+		end
+		if at <= #text then
+			emit(string.sub(text, at), "plain", 0)
+		end
+	else
+		local runs = AstraSyntax.scan(text, nil)
+		local at = 1
+		for _, run in runs do
+			local column = run.column + 1
+			if column > at then
+				emit(string.sub(text, at, column - 1), "plain", 0)
+			end
+			emit(run.text, SCAN_KINDS[run.kind] or "plain", 0)
+			at = column + #run.text
+		end
+		if at <= #text then
+			emit(string.sub(text, at), "plain", 0)
+		end
+	end
+	if hint then
+		parts[#parts + 1] = `<font color="{EditorTheme.hex(EditorTheme.colors.gutterText)}">   {escape(hint)}</font>`
+	end
+	local rich = table.concat(parts)
+	session.analysis.rich[line] = { text = text, stamp = stamp, tokens = tokens, rich = rich, hint = hint }
+	return rich
+end
+
+export type Service = {
+	read sync: (Session) -> (),
+	read refreshHighlights: (Session, (Session) -> CodeView.Geometry) -> (),
+	read refreshSemantic: (Session) -> boolean,
+	read refreshDiagnostics: (Session, () -> ()) -> (),
+	read refreshSymbols: (Session) -> (),
+	read refreshInlays: (Session, (Session) -> CodeView.Geometry, boolean, () -> ()) -> (),
+}
+
+function EditorLanguage.create(host: Language.Analysis): Service
+	local function sync(session: Session)
+		if session.analysis.syncedVersion ~= session.buffer.version and EditorSessions.hasLanguage(session) then
+			local synced = host.sync(session.id, EditorBuffer.text(session.buffer))
+			if synced.ok then
+				session.analysis.syncedVersion = session.buffer.version
+			end
+		end
+	end
+
+	local function refreshHighlights(session: Session, geometry: (Session) -> CodeView.Geometry)
+		if session.language ~= nil and session.language ~= "astra" then
+			highlightShader(session)
+			return
+		end
+		if not EditorSessions.hasLanguage(session) then
+			return
+		end
+		local g = geometry(session)
+		local rows = EditorNavigation.rowsOf(session)
+		local first = rows[g.first] or 1
+		local last = rows[math.min(g.last + 20, #rows)] or #session.buffer.lines
+		first = math.max(first - 20, 1)
+		sync(session)
+		local answer = host.highlights(session.id, first, last)
+		if answer.kind ~= "done" then
+			return
+		end
+		local lines = answer.value
+		for key, tokens in lines do
+			local line = tonumber(key)
+			if line ~= nil then
+				session.analysis.highlights[line] = tokens
+				session.analysis.highlightText[line] = session.buffer.lines[line]
+			end
+		end
+		session.analysis.highlightVersion = session.buffer.version
+	end
+
+	local function refreshSemantic(session: Session): boolean
+		if session.language ~= "rust" or not EditorSessions.hasLanguage(session) then
+			return false
+		end
+		sync(session)
+		local answer = host.highlights(session.id)
+		if answer.kind ~= "done" then
+			return answer.kind == "pending"
+		end
+		local lines = answer.value
+		local highlighter = session.analysis.highlighter
+		for key, tokens in lines do
+			local line = tonumber(key)
+			if line ~= nil and session.analysis.highlightText[line] == session.buffer.lines[line] then
+				local merged = table.clone(tokens)
+				local scanned = if highlighter
+					then LocalHighlighter.tokens(highlighter, line, session.buffer.lines[line])
+					else nil
+				for _, mine in scanned or {} do
+					local from, to = mine.column, mine.column + mine.length
+					local covered = false
+					for _, theirs in tokens do
+						if from < theirs.column + theirs.length and theirs.column < to then
+							covered = true
+							break
+						end
+					end
+					if not covered then
+						table.insert(merged, mine)
+					end
+				end
+				table.sort(merged, function(a, b)
+					return a.column < b.column
+				end)
+				session.analysis.highlights[line] = merged
+			end
+		end
+		return false
+	end
+
+	local function refreshDiagnostics(session: Session, problemsChanged: () -> ())
+		if not EditorSessions.hasLanguage(session) then
+			return
+		end
+		sync(session)
+		local answer = host.diagnostics(session.id)
+		local list = if answer.ok then answer.value.diagnostics else {}
+		local mode = if answer.ok then answer.value.mode else nil
+		session.analysis.diagnostics = list
+		session.analysis.mode = mode
+		local errors, warnings = 0, 0
+		for _, diagnostic in list do
+			if diagnostic.severity == "error" then
+				errors += 1
+			elseif diagnostic.severity == "warning" then
+				warnings += 1
+			end
+		end
+		session.analysis.counts = { errors = errors, warnings = warnings }
+		session.analysis.diagnosticsVersion = session.buffer.version
+		problemsChanged()
+	end
+
+
+	local function refreshSymbols(session: Session)
+		if not EditorSessions.hasLanguage(session) or session.analysis.symbolsVersion == session.buffer.version then
+			return
+		end
+		local version = session.buffer.version
+		if session.analysis.symbolsAsking == version then
+			return
+		end
+		session.analysis.symbolsAsking = version
+		sync(session)
+		task.spawn(function()
+			local answer = host.symbols(session.id, function()
+				return session.lifetime == "open" and session.buffer.version == version
+			end)
+			if session.lifetime == "open" and session.buffer.version == version then
+				session.analysis.symbols = if answer.kind == "done" then answer.value else {}
+				session.analysis.symbolsVersion = version
+			end
+		end)
+	end
+
+	local function refreshInlays(session: Session, geometry: (Session) -> CodeView.Geometry, showInlays: boolean, redraw: () -> ())
+		if not showInlays or not EditorSessions.hasLanguage(session) then
+			if session.analysis.inlays then
+				session.analysis.inlays = nil
+				redraw()
+			end
+			return
+		end
+		local g = geometry(session)
+		local rows = EditorNavigation.rowsOf(session)
+		local first = rows[g.first] or 1
+		local last = rows[math.min(g.last + 20, #rows)] or #session.buffer.lines
+		local version = session.buffer.version
+		local key = `{version}:{first}:{last}`
+		if session.analysis.inlayKey == key then
+			return
+		end
+		session.analysis.inlayKey = key
+		sync(session)
+		task.spawn(function()
+			local answer = host.inlays(session.id, first, last, function()
+				return session.lifetime == "open" and session.buffer.version == version
+			end)
+			if session.lifetime == "closed" or session.buffer.version ~= version then
+				return
+			end
+			local lines = if answer.kind == "done" then answer.value else {}
+			local texts = {}
+			for key in lines do
+				local number = tonumber(key)
+				if number then
+					texts[number] = session.buffer.lines[number]
+				end
+			end
+			session.analysis.inlays = lines
+			session.analysis.inlayText = texts
+			redraw()
+		end)
+	end
+
+
+	return table.freeze({
+		sync = sync,
+		refreshHighlights = refreshHighlights,
+		refreshSemantic = refreshSemantic,
+		refreshDiagnostics = refreshDiagnostics,
+		refreshSymbols = refreshSymbols,
+		refreshInlays = refreshInlays,
+	})
+end
+
+EditorLanguage.isScript = EditorSessions.hasLanguage
+EditorLanguage.highlightPending = highlightPending
+EditorLanguage.richLine = richLine
+
+return table.freeze(EditorLanguage)

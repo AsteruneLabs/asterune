@@ -1,0 +1,780 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local AssetsReads = require("./AssetsReads")
+local AssetItem = require("./AssetItem")
+local CoreUI = require("@asterune/ui")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local AssetLibrary = require("@studio-internal/shell/AssetLibrary")
+local UI = require("@studio-internal/ui/StudioUI")
+local Parts = require("@studio-internal/ui/InspectorParts")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local SceneIndex = require("./SceneIndex")
+local AssetCatalog = require("./AssetCatalog")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetDetailsRows = require("./AssetDetailsRows")
+local AssetDetailsStage = require("./AssetDetailsStage")
+local AssetTile = require("./AssetTile")
+local tr = UI.tr
+
+local Assets = AssetLibrary
+
+local ToolButton = UI.ToolButton
+local t = UI.tokens
+
+type Item = AssetItem.Item
+
+export type Props = {
+	read key: string?, read reads: AssetsReads.Reader,
+	read item: Item?, read held: AssetsHost.Listing?, read uses: { [string]: AssetsHost.Uses },
+	read folder: string, read width: number, read height: number, read revision: number, read assetsRevision: number,
+	read audition: AssetDetailsStage.Audition?, read report: CoreUI.Report?,
+	read headless: boolean?,
+	read AnchorPoint: Vector2?, read Position: UDim2, read Size: UDim2,
+	read onPlay: (AssetItem.File) -> (), read onAuditionEnded: () -> (),
+	read onUse: (AssetItem.File) -> (), read onTune: (AssetItem.File) -> (), read onInsert: (AssetItem.Scene, boolean) -> (),
+	read onOpen: (Item) -> (), read onCopy: (string) -> (),
+	read onSelectUser: (number) -> (), read onSelectUsers: ({ AssetsHost.User }) -> (),
+	read onStyle: (string) -> (), read onImport: () -> (), read onNewFolder: () -> (),
+	read onMore: (Item, Instance) -> (),
+}
+
+type Action = {
+	read Name: string, read label: string, read icon: string,
+	read primary: boolean?, read disabled: boolean?, read hint: CoreUI.TooltipHint?, read run: () -> (),
+}
+
+type Description = {
+	read title: string, read detail: string, read medallion: { read icon: string, read color: Color }?,
+	read badge: Astrux.Element?, read badgeWidth: number?, read stage: boolean?, read hint: string?,
+	read problem: string?, read actions: { Action? }, read more: ((Instance) -> ())?,
+	read facts: { { string } }?, read assetFacts: boolean?, read uses: number?,
+	read kinds: { [string]: number }?, read kindBytes: { [string]: number }?, read count: number?,
+}
+
+local AssetDetails = {}
+
+AssetDetails.WIDTH = 312
+
+local PAD = 12
+local ACTIONS = 44
+local MEDALLION = 34
+local STAGE_LEAST = 84
+local USERS_SHOWN = 6
+
+local plural = Parts.plural
+local group = AssetDetailsRows.group
+local cardGroup = AssetDetailsRows.cardGroup
+local factRow = AssetDetailsRows.factRow
+local note = AssetDetailsRows.note
+local UserRow = AssetDetailsRows.UserRow
+
+local function useLabel(item: AssetsHost.Asset): string
+	if item.kind == "material" then
+		return tr("assets.actions.apply_selection_label")
+	elseif item.kind == "audio" then
+		return tr("assets.actions.add_sound_label")
+	elseif item.kind == "colorGrade" then
+		return tr("assets.actions.grade_place")
+	elseif item.kind == "video" then
+		return tr("assets.actions.add_video_label")
+	end
+	return tr("assets.labels.use_selection_label")
+end
+
+local function useDetail(item: AssetsHost.Asset): string
+	if item.kind == "audio" then
+		return tr("assets.labels.sound_within_selection")
+	elseif item.kind == "lightProfile" then
+		return tr("assets.labels.selected_lights_in_objects")
+	elseif item.kind == "colorGrade" then
+		return tr("assets.labels.selected_grading_effect")
+	elseif item.kind == "font" then
+		return tr("assets.labels.selected_text")
+	elseif item.kind == "volumeTexture" then
+		return tr("assets.labels.selected_fog_volumes")
+	elseif item.kind == "video" then
+		return tr("assets.labels.selected_screens_objects")
+	end
+	return tr("assets.labels.selected_objects")
+end
+
+local function stateBadge(picked: AssetsHost.Asset, uses: number, report: CoreUI.Report?): Astrux.Element
+	if picked.problem then
+		return Parts.Badge({
+			key = "state",
+			Name = "DetailsProblem",
+			label = tr("assets.labels.unreadable"),
+			look = "warning",
+			report = report,
+			hint = { label = tr("assets.labels.unreadable"), detail = tr("assets.labels.see_note_below") },
+		})
+	elseif uses > 0 then
+		return Parts.Badge({
+			key = "state",
+			Name = "DetailsInUse",
+			label = tr("assets.messages.use_uses", { uses = uses }),
+			look = "success",
+			report = report,
+			hint = { label = tr("assets.labels.use"), detail = tr("assets.messages.uses_place", { uses = plural(uses, "use") }) },
+		})
+	end
+	return Parts.Badge({
+		key = "state",
+		Name = "DetailsUnused",
+		label = tr("assets.labels.unused"),
+		look = "plain",
+		report = report,
+		hint = { label = tr("assets.labels.unused"), detail = tr("assets.labels.no_references_place") },
+	})
+end
+
+local function head(order: number, said: Description): Astrux.Element
+	local inset = if said.medallion then MEDALLION + 10 else 0
+	return UI.Frame({
+		key = "head",
+		Name = "DetailsHead",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, MEDALLION),
+		children = {
+			if said.medallion
+				then UI.Frame({
+					key = "medallion",
+					Name = "DetailsMedallion",
+					Size = UDim2.fromOffset(MEDALLION, MEDALLION),
+					BackgroundColor = said.medallion.color,
+					BackgroundTransparency = 0.84,
+					CornerRadius = t.radius.soft,
+					children = {
+						UI.stroke({ key = "ring", color = said.medallion.color, opacity = 0.35, thickness = t.size.hairline, align = "inside" }),
+						UI.Icon({
+							key = "icon",
+							Name = "DetailsFolder",
+							name = said.medallion.icon,
+							color = said.medallion.color,
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.fromScale(0.5, 0.5),
+							Size = UDim2.fromOffset(16, 16),
+						}),
+					},
+				})
+				else nil,
+			UI.Text({
+				key = "title",
+				Name = "DetailsTitle",
+				Text = said.title,
+				TextSize = t.type.body,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.text,
+				Position = UDim2.fromOffset(inset, 0),
+				Size = UDim2.new(1, -inset - (said.badgeWidth or 0), 0, 18),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "detail",
+				Name = "DetailsSubtitle",
+				Text = said.detail,
+				TextSize = t.type.micro,
+				TextColor = t.color.textMuted,
+				Position = UDim2.fromOffset(inset, 19),
+				Size = UDim2.new(1, -inset, 0, 15),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			if said.badge
+				then UI.Frame({
+					key = "badge",
+					Name = "DetailsBadge",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.fromScale(1, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.fromOffset(0, 18),
+					children = { UI.stack({ gap = 4, justify = "end" }), said.badge },
+				})
+				else nil,
+		},
+	})
+end
+
+local function kindSummary(order: number, kinds: { [string]: number }, bytes: { [string]: number }, total: number): Astrux.Element
+	local segments: { Astrux.Element? } = { UI.stack({ gap = 2, align = "stretch" }) }
+	local rows: { Astrux.Element? } = {}
+	local shown = 0
+	for _, id in AssetLooks.KIND_ORDER do
+		local count = kinds[id] or 0
+		if count == 0 then
+			continue
+		end
+		shown += 1
+		local kind = AssetLooks.kind(id)
+		local size = bytes[id] or 0
+		segments[#segments + 1] = UI.Frame({
+			key = id,
+			Name = `KindShare_{id}`,
+			LayoutOrder = shown,
+			Size = UDim2.new(count / math.max(total, 1), -2, 1, 0),
+			BackgroundColor = kind.color,
+			BackgroundTransparency = 0.1,
+			CornerRadius = 2,
+		})
+		rows[#rows + 1] = UI.Frame({
+			key = `row-{id}`,
+			Name = `Kind_{id}`,
+			LayoutOrder = shown + 1,
+			Size = UDim2.new(1, 0, 0, AssetDetailsRows.USER),
+			children = {
+				UI.stack({ gap = t.space.xs + 2, align = "center" }),
+				UI.Icon({
+					key = "glyph",
+					LayoutOrder = 1,
+					name = kind.icon,
+					color = kind.color,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				UI.Text({
+					key = "label",
+					LayoutOrder = 2,
+					Grow = 1,
+					Text = kind.label,
+					TextSize = t.type.body - 1,
+					TextColor = t.color.textSoft,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.Text({
+					key = "size",
+					LayoutOrder = 3,
+					Text = if size > 0 then Assets.sizeText(size) else "",
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.Text({
+					key = "count",
+					LayoutOrder = 4,
+					Text = UI.I18n.number(count, 0),
+					TextSize = t.type.micro,
+					FontMono = true,
+					TextColor = t.color.textSubtle,
+					Size = UDim2.new(0, 34, 1, 0),
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+	local children: { Astrux.Element? } = {
+		UI.Frame({
+			key = "bar",
+			Name = "KindsBar",
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 6),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = if shown > 0 then 1 else 0,
+			CornerRadius = 3,
+			ClipsDescendants = true,
+			children = { segments },
+		}),
+	}
+	for _, row in rows do
+		children[#children + 1] = row
+	end
+	return group("kinds", order, "DetailsKinds", 4, children)
+end
+
+local function describe(props: Props): Description
+	local item: Item? = props.item
+	local report = props.report
+	if item and item.kind == "Scene" then
+		local picked = item.scene
+		local kind = AssetCatalog.sceneKind(picked)
+		local where = AssetCatalog.parent(item.path)
+		local function list(keys: { string }): string
+			return if #keys == 0 then "—" else table.concat(keys, ", ")
+		end
+		local facts: { { string } } = {
+			{ tr("assets.scenes.key"), picked.key },
+			{ tr("assets.labels.type"), `{kind} ({picked.class})` },
+			{ tr("assets.scenes.places_column"), list(picked.uses) },
+			{ tr("assets.scenes.placed_in_column"), list(picked.usedBy) },
+		}
+		if picked.summary ~= "" then
+			table.insert(facts, 1, { tr("assets.scenes.summary"), picked.summary })
+		end
+		if #picked.tags > 0 then
+			table.insert(facts, { tr("assets.scenes.tags"), table.concat(picked.tags, ", ") })
+		end
+		if picked.package then
+			table.insert(facts, { tr("packages.labels.package"), picked.package })
+		end
+		return {
+			title = picked.name,
+			detail = if picked.cycle then tr("assets.scenes.in_a_cycle")
+				elseif where ~= "" then tr("assets.messages.kind_where", { kind = kind, where = where })
+				else kind,
+			problem = if picked.cycle then tr("assets.scenes.in_a_cycle") else nil,
+			stage = true,
+			badgeWidth = if picked.start then 56 elseif picked.current then 56 else 0,
+			badge = if picked.start
+				then Parts.Badge({
+					key = "start",
+					Name = "DetailsStartBadge",
+					label = tr("assets.scenes.start"),
+					look = "success",
+					report = report,
+					hint = { label = tr("assets.scenes.start"), detail = tr("assets.scenes.start_detail") },
+				})
+				elseif picked.current then Parts.Badge({
+					key = "open",
+					Name = "DetailsOpenBadge",
+					label = tr("assets.scenes.open_badge"),
+					look = "accent",
+					report = report,
+				})
+				else nil,
+			actions = {
+				{
+					Name = "SceneOpen",
+					label = tr("common.labels.open"),
+					icon = "class/folder",
+					primary = true,
+					disabled = picked.current,
+					run = function()
+						props.onOpen(item)
+					end,
+				},
+				{
+					Name = "ScenePlace",
+					label = tr("assets.scenes.place"),
+					icon = "link",
+					disabled = picked.current,
+					run = function()
+						props.onInsert(item, false)
+					end,
+					hint = { label = tr("assets.scenes.place"), detail = tr("assets.scenes.place_detail") },
+				},
+			},
+			more = function(anchor: Instance)
+				props.onMore(item, anchor)
+			end,
+			facts = facts,
+		}
+	end
+	if not item or item.kind == "Folder" then
+		local path: string = if item then item.path else (props.folder or "")
+		local count, bytes, folders, kinds, kindBytes = AssetCatalog.weigh(props.held, path)
+		local parts: { string } = { plural(count, "asset") }
+		if folders > 0 then
+			parts[#parts + 1] = plural(folders, "folder")
+		end
+		if bytes > 0 then
+			parts[#parts + 1] = Assets.sizeText(bytes)
+		end
+		local folderItem = item or AssetCatalog.folderItem(props.held, path)
+		local look = AssetCatalog.look(props.held, path)
+		local readOnly = AssetCatalog.readOnly(path)
+		return {
+			title = AssetCatalog.label(path),
+			detail = table.concat(parts, " · "),
+			medallion = look,
+			kinds = if count > 0 then kinds else nil,
+			kindBytes = kindBytes,
+			count = count,
+			hint = if not item and count == 0 then tr("assets.messages.no_assets_import_images_audio_create_asset") else nil,
+			actions = if item and readOnly
+				then {
+					{
+						Name = "AssetOpen",
+						label = tr("common.labels.open"),
+						icon = "class/folder",
+						primary = true,
+						run = function()
+							props.onOpen(item)
+						end,
+					},
+				}
+				elseif item then {
+					{
+						Name = "AssetOpen",
+						label = tr("common.labels.open"),
+						icon = "class/folder",
+						primary = true,
+						run = function()
+							props.onOpen(item)
+						end,
+					},
+					{
+						Name = "FolderStyle",
+						label = tr("common.labels.style"),
+						icon = "palette",
+						run = function()
+							props.onStyle(path)
+						end,
+						hint = { label = tr("assets.labels.icon_colour_label"), detail = tr("assets.labels.folder_appearance") },
+					},
+				}
+				elseif readOnly then {}
+				else {
+					{
+						Name = "DetailsImport",
+						label = tr("common.actions.import"),
+						icon = "import",
+						run = props.onImport,
+						hint = { label = tr("assets.actions.import_files_label"), detail = tr("assets.messages.folder", { folder = AssetCatalog.label(path) }) },
+					},
+					{
+						Name = "DetailsNewFolder",
+						label = tr("common.labels.folder"),
+						icon = "plus",
+						run = props.onNewFolder,
+						hint = { label = tr("assets.actions.new_folder_label"), detail = tr("assets.messages.inside_folder", { folder = AssetCatalog.label(path) }) },
+					},
+				},
+			more = function(anchor: Instance)
+				props.onMore(folderItem, anchor)
+			end,
+			facts = if not item or path == SceneIndex.PACKAGES
+				then nil
+				elseif bytes > 0 then {
+					{ tr("common.labels.size"), Assets.sizeText(bytes) },
+					{ tr("assets.labels.path"), path },
+				}
+				else { { tr("assets.labels.path"), path } },
+		}
+	end
+	local picked = item.asset
+	local uses: number = AssetCatalog.usesOf(props.uses or {}, picked.path)
+	local meta = AssetCatalog.meta(picked)
+	return {
+		title = picked.stem,
+		detail = if meta and not picked.problem
+			then tr("assets.messages.format_meta_size", {
+				format = AssetCatalog.typeText(picked),
+				meta = meta,
+				size = Assets.sizeText(picked.bytes),
+			})
+			else tr("assets.messages.format_size", { format = AssetCatalog.typeText(picked), size = Assets.sizeText(picked.bytes) }),
+		stage = true,
+		badgeWidth = 92,
+		badge = stateBadge(picked, uses, report),
+		uses = uses,
+		actions = {
+			{
+				Name = "AssetUse",
+				label = useLabel(picked),
+				icon = AssetLooks.kind(picked.kind).icon,
+				primary = true,
+				disabled = picked.problem ~= nil,
+				run = function()
+					props.onUse(item)
+				end,
+				hint = { label = useLabel(picked), detail = useDetail(picked) },
+			},
+			if picked.kind == "material"
+				then {
+					Name = "AssetTune",
+					label = tr("assets.labels.tune"),
+					icon = "class/sliders-horizontal",
+					run = function()
+						props.onTune(item)
+					end,
+					hint = { label = tr("assets.actions.tune_material_details"), detail = tr("assets.labels.tiling_roughness_metalness") },
+				}
+				else nil,
+		},
+		more = function(anchor: Instance)
+			props.onMore(item, anchor)
+		end,
+		problem = picked.problem or picked.warning,
+		assetFacts = true,
+	}
+end
+
+local function actionBar(said: Description, report: CoreUI.Report?): Astrux.Element
+	local cells: { Astrux.Element? } = {
+		UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+		UI.inset({ x = PAD - 2 }),
+	}
+	local order = 0
+	for _, entry in said.actions do
+		if not entry then continue end
+		order += 1
+		if entry.primary then
+			cells[#cells + 1] = Parts.ActionButton({
+				key = entry.Name,
+				Name = entry.Name,
+				order = order,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 0, 28),
+				height = 28,
+				label = entry.label,
+				icon = entry.icon,
+				tone = "primary",
+				disabled = entry.disabled,
+				run = entry.run,
+				report = report,
+				hint = entry.hint,
+			})
+		else
+			cells[#cells + 1] = ToolButton({
+				key = entry.Name,
+				Name = entry.Name,
+				LayoutOrder = order,
+				icon = entry.icon,
+				label = entry.label,
+				kind = if entry.label then "secondary" else nil,
+				size = 28,
+				disabled = entry.disabled,
+				onActivated = entry.run,
+				onHint = report,
+				hint = entry.hint,
+			})
+		end
+	end
+	local more = said.more
+	if more then
+		cells[#cells + 1] = ToolButton({
+			key = "more",
+			Name = "AssetMore",
+			LayoutOrder = order + 1,
+			icon = "more",
+			size = 28,
+			onActivated = function(anchor: Instance?)
+				if anchor then
+					more(anchor)
+				end
+			end,
+			onHint = report,
+			hint = { label = tr("common.labels.more") },
+		})
+	end
+	return UI.Frame({
+		key = "actions",
+		Name = "DetailsPrimary",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, ACTIONS),
+		children = { cells },
+	})
+end
+
+AssetDetails.Details = Astrux.component<<Props>>("AssetDetails.Details", function(self)
+	local shapeState = self.state("sphere")
+	local expandedState = self.state(false)
+	local readClock = AssetDetailsStage.clock(self, function(props: Props)
+		return props.audition ~= nil and props.item ~= nil and props.audition.path == props.item.path
+	end)
+	self.watch(function(props)
+		return props.audition
+	end, function(audition, scope)
+		if audition and audition.seconds then
+			scope:delay(math.max(0, audition.started + audition.seconds + 0.1 - os.clock()), function()
+				local ended = self.props().onAuditionEnded
+				ended()
+			end)
+		end
+	end)
+
+	return function(props)
+		local item: Item? = props.item
+		local width: number = props.width or AssetDetails.WIDTH
+		local height: number = props.height or 400
+		local report = props.report
+		local shape = shapeState.get()
+		local expanded = expandedState.get()
+		local audition = props.audition
+		readClock()
+
+		local said = describe(props)
+		local inner = width - PAD * 2
+		local order = 0
+		local function nextOrder(): number
+			order += 1
+			return order
+		end
+		local content: { Astrux.Element? } = {
+			UI.stack({ flow = "column", gap = t.space.md }),
+			UI.inset({ x = PAD, top = PAD, bottom = PAD }),
+		}
+		local room = height - ACTIONS - PAD * 2
+		local stageHeight = math.floor(math.clamp(math.min(inner * 0.72, room * 0.5), 0, 216))
+		if said.stage and stageHeight >= STAGE_LEAST then
+			content[#content + 1] = UI.Frame({
+				key = "stage",
+				Name = "DetailsStageRow",
+				LayoutOrder = nextOrder(),
+				Size = UDim2.new(1, 0, 0, stageHeight),
+				children = {
+					AssetDetailsStage.Stage({
+						key = "stage",
+						item = item,
+						reads = props.reads,
+						held = props.held,
+						folder = props.folder,
+						width = inner,
+						height = stageHeight,
+						shape = shape,
+						onShape = shapeState.set,
+						audition = audition,
+						revision = props.revision,
+						assetsRevision = props.assetsRevision,
+						onPlay = props.onPlay,
+						report = report,
+					}),
+				},
+			})
+		end
+		if not props.headless then
+			content[#content + 1] = head(nextOrder(), said)
+		end
+		if said.hint then
+			content[#content + 1] = note("DetailsHint", nextOrder(), said.hint)
+		end
+		if said.problem then
+			content[#content + 1] = note("DetailsProblemNote", nextOrder(), said.problem, t.color.warning)
+		end
+		if said.kinds then
+			content[#content + 1] = cardGroup("kindsGroup", nextOrder(), "DetailsKindsGroup", tr("assets.labels.kinds"), nil, 6, {
+				kindSummary(2, said.kinds, said.kindBytes or {}, said.count or 0),
+			})
+		end
+		if said.facts then
+			local rows: { Astrux.Element? } = {}
+			for index, fact in said.facts do
+				rows[#rows + 1] = factRow(`fact-{index}`, index, fact[1], fact[2])
+			end
+			content[#content + 1] = cardGroup("facts", nextOrder(), "DetailsFacts", tr("assets.labels.details"), nil, 0, rows)
+		end
+		if said.assetFacts and item and item.kind == "File" then
+			local picked = item.asset
+			local rows: { Astrux.Element? } = {}
+			local facts = AssetCatalog.facts(picked)
+			for index, fact in facts do
+				rows[#rows + 1] = factRow(`fact-{index}`, index, fact[1], fact[2])
+			end
+			rows[#rows + 1] = factRow(
+				"fact-reference",
+				#facts + 1,
+				tr("assets.labels.reference"),
+				picked.contentId,
+				ToolButton({
+					key = "copy",
+					Name = "AssetCopyReference",
+					icon = "copy",
+					size = 20,
+					LayoutOrder = 3,
+					onActivated = function()
+						props.onCopy(picked.contentId)
+					end,
+					onHint = report,
+					hint = { label = tr("assets.actions.copy_reference_label"), detail = tr("assets.messages.paste_reference_property_script") },
+				})
+			)
+			content[#content + 1] = cardGroup("facts", nextOrder(), "DetailsFacts", tr("assets.labels.details"), nil, 0, rows)
+
+			local uses: number = said.uses or 0
+			local stamp = `{props.revision or 0}:{props.assetsRevision or 0}`
+			local listing = if uses > 0 then props.reads.users(picked.path, stamp) else { users = {}, total = 0 }
+			local userRows: { Astrux.Element? } = {}
+			if uses > 0 then
+				local shown = if expanded then #listing.users else math.min(#listing.users, USERS_SHOWN)
+				for index = 1, shown do
+					userRows[#userRows + 1] = UserRow({
+						key = `user-{index}`,
+						user = listing.users[index],
+						order = index,
+						onSelect = props.onSelectUser,
+					})
+				end
+				userRows[#userRows + 1] = UI.Frame({
+					key = "userActions",
+					Name = "DetailsUserActions",
+					LayoutOrder = shown + 1,
+					Size = UDim2.new(1, 0, 0, 26),
+					children = {
+						UI.stack({ gap = t.space.xs, align = "center" }),
+						ToolButton({
+							key = "all",
+							Name = "AssetSelectUsers",
+							LayoutOrder = 1,
+							icon = "select-all",
+							label = tr("common.actions.select_all"),
+							size = 24,
+							onActivated = function()
+								props.onSelectUsers(listing.users)
+							end,
+							onHint = report,
+							hint = { label = tr("assets.actions.select_all_references"), detail = tr("assets.labels.viewport_explorer") },
+						}),
+						if #listing.users > USERS_SHOWN
+							then ToolButton({
+								key = "more",
+								Name = "AssetUsersMore",
+								LayoutOrder = 2,
+								icon = if expanded then "chevron-up" else "chevron-down",
+								label = if expanded then tr("assets.labels.fewer") else tr("assets.messages.all_count", { count = #listing.users }),
+								size = 24,
+								onActivated = function()
+									expandedState.set(not expanded)
+								end,
+							})
+							else nil,
+					},
+				})
+			end
+			content[#content + 1] = cardGroup(
+				"users",
+				nextOrder(),
+				"DetailsUsers",
+				tr("common.labels.used"),
+				if uses > 0 then plural(listing.total, "use") else tr("common.labels.no_data"),
+				1,
+				userRows
+			)
+		end
+
+		return UI.Frame({
+			key = "details",
+			Name = "AssetDetails",
+			AnchorPoint = props.AnchorPoint,
+			Position = props.Position,
+			Size = props.Size,
+			ClipsDescendants = true,
+			children = {
+				UI.ScrollArea({
+					key = "scroll",
+					Name = "DetailsScroll",
+					Size = UDim2.new(1, 0, 1, if #said.actions > 0 or said.more then -ACTIONS else 0),
+					children = { content },
+				}),
+				if #said.actions > 0 or said.more
+					then UI.Divider({
+						key = "rule",
+						AnchorPoint = Vector2.new(0, 1),
+						Position = UDim2.new(0, 0, 1, -ACTIONS),
+						BackgroundTransparency = 0.5,
+					})
+					else nil,
+				if #said.actions > 0 or said.more then actionBar(said, report) else nil,
+			},
+		})
+	end
+end)
+
+export type Said = {
+	read title: string,
+	read detail: string,
+	read medallion: { read icon: string, read color: Color }?,
+	read badge: Astrux.Element?,
+}
+
+AssetDetails.describe = function(props: Props): Said
+	local said = describe(props)
+	return { title = said.title, detail = said.detail, medallion = said.medallion, badge = said.badge }
+end
+
+return table.freeze(AssetDetails)

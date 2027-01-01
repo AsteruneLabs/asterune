@@ -1,0 +1,118 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Devices = require("@studio-internal/features/devices/Devices")
+local DevicesHost = require("@studio-internal/host/generated/DevicesHost")
+
+local Result = Runtime.Result
+local function refused<T>(): Runtime.Result<T, DevicesHost.Failure>
+	return Result.err({ kind = "Rejected", code = "failed", message = "the bridge said no", details = nil })
+end
+
+local function device(id: string, connected: boolean): DevicesHost.DeviceView
+	return {
+		id = id,
+		info = {
+			id = id, name = `Phone {id}`, manufacturer = "Acme", model = "A1", platform = "android", os = "Android 15",
+			apiLevel = 35, abi = "arm64", appVersion = "1", engineVersion = "1", screenWidth = 1080, screenHeight = 2400,
+			density = 3, memoryMb = 8000, emulator = false,
+		},
+		paired = true, connected = connected, stats = {}, lastSeen = 0,
+	}
+end
+
+local listed: { DevicesHost.DeviceView } = {}
+local function state(): DevicesHost.State
+	return {
+		revision = 1, devices = table.clone(listed), adb = { available = false, devices = {} },
+		screenshots = {}, running = false, processes = {},
+	}
+end
+
+local ran: { string } = {}
+local host: DevicesHost.Client = table.freeze({
+	state = function(_: boolean?): Runtime.Result<DevicesHost.State, DevicesHost.Failure> return Result.ok(state()) end,
+	pair = function(): Runtime.Result<DevicesHost.Paired, DevicesHost.Failure> return Result.ok({ code = "1234", state = state() }) end,
+	cancelPairing = function(): Runtime.Result<DevicesHost.State, DevicesHost.Failure> return Result.ok(state()) end,
+	setNetwork = function(_: boolean): Runtime.Result<DevicesHost.State, DevicesHost.Failure> return Result.ok(state()) end,
+	forget = function(_: string): Runtime.Result<DevicesHost.State, DevicesHost.Failure> return refused() end,
+	setUpUsb = function(_: string): Runtime.Result<DevicesHost.State, DevicesHost.Failure> return Result.ok(state()) end,
+	screenshot = function(_: string): Runtime.Result<Runtime.Unit, DevicesHost.Failure> return Result.ok(Result.unit) end,
+	run = function(id: string, orientation: string?, _: boolean?, _: DevicesHost.DevToolsPatch?): Runtime.Result<DevicesHost.Started, DevicesHost.Failure>
+		table.insert(ran, `{id}:{orientation or "-"}`)
+		return Result.ok({ run = "r1", state = state() })
+	end,
+	stop = function(): Runtime.Result<DevicesHost.State, DevicesHost.Failure> return Result.ok(state()) end,
+})
+
+local did: { string } = {}
+local emulation = "none"
+local playing = false
+local clock = 0
+local commands = Commands.registry()
+local scope = Runtime.Scope.new("devices spec")
+local devices = Devices.layer.build({
+	host = host,
+	commands = commands,
+	now = function() return clock end,
+	shell = {
+		managing = function() return false end,
+		redrawSettings = function() end,
+		emulation = function() return emulation end,
+		running = function() return playing end,
+		building = function() return false end,
+		setRunning = function(on: boolean) table.insert(did, `running {on}`) end,
+		panel = {
+			showing = function() return true end,
+			reveal = function() table.insert(did, "show devices") end,
+		},
+		dialogs = {
+			openSettings = function(page: string) table.insert(did, `settings {page}`) end,
+			close = function() end,
+		},
+		playtest = {
+			emulate = function(shape: string) emulation = shape; table.insert(did, `emulate {shape}`) end,
+			start = function() playing = true; table.insert(did, "start") end,
+			stop = function() playing = false; table.insert(did, "stop") end,
+			launchTools = function(): DevicesHost.DevToolsPatch return {} end,
+		},
+	},
+}, scope).service
+
+local function said(): string?
+	local notice = devices.model().notice
+	return if notice then notice.text else nil
+end
+
+devices.run(nil)
+assert(#ran == 0 and said() ~= nil and did[#did] == "show devices", "no device: said, and the panel shown")
+devices.tick()
+assert(devices.model().selected == "emulate:none", `the shape Play uses ({devices.model().selected})`)
+
+devices.select("emulate:phone")
+assert(did[#did] == "emulate phone", "picking a shape is what Play plays as")
+devices.run(nil)
+assert(did[#did] == "start" and #ran == 0, "a local playtest, not a device run")
+devices.stop()
+assert(did[#did] == "stop", "stopping a shape stops the local playtest")
+
+listed = { device("p1", true) }
+devices.select("p9")
+clock += 3
+devices.tick()
+assert(devices.model().selected == "p1", `a picked device no longer paired gives way to a connected one ({devices.model().selected})`)
+devices.setOrientation("portrait")
+devices.run(nil)
+assert(ran[1] == "p1:portrait" and table.find(did, "running true") ~= nil, "the device runs, with its orientation")
+
+devices.setNetwork(true)
+assert(said() ~= nil, "the network change is said")
+devices.forget("p1", "Phone p1")
+assert(said() == "the bridge said no", `a refusal is said ({said()})`)
+devices.pairFromAnywhere()
+assert(did[#did] == "settings devices", "pairing from anywhere opens Settings → Devices")
+assert(commands.run("devices.show", "ribbon", nil) and did[#did] == "show devices", "showing the panel is a command")
+
+scope:close()
+print("devices feature: cases passed")

@@ -1,0 +1,129 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local ConsoleState = require("./ConsoleState")
+local ConsoleError = require("./ConsoleError")
+
+local ConsoleCommands = {}
+local Result = Runtime.Result
+type Effect = Runtime.Result<Runtime.Unit, ConsoleError.Error>
+
+export type TestRun = { read filter: string?, read roles: { string }? }
+export type TestLocation = { read file: string, read line: number, read column: number? }
+
+export type Requires = {
+	read state: ConsoleState.Slice,
+	read inspect: (number) -> Effect,
+	read clear: () -> Effect,
+	read navigate: (string) -> Effect,
+	read selectSection: (string) -> (),
+	read runTests: (string?, { string }?) -> (),
+	read openFailure: (string, number, number?) -> (),
+	read notify: (Notice.Notice) -> (),
+}
+export type Actions = {
+	read setSection: (string) -> (),
+	read setScheduleSource: (string) -> (),
+	read selectScheduled: (string) -> (),
+	read selectNetworkCall: (number) -> (),
+	read closeNetworkCall: () -> (),
+	read clearNetwork: () -> (),
+	read setNetworkQuery: (string) -> (),
+	read runTests: (string?, { string }?) -> (),
+	read openFailure: (string, number, number?) -> (),
+}
+
+local function text(value: unknown): Runtime.Result<string, Runtime.Unit>
+	return if type(value) == "string" then Result.ok(value) else Result.err(Result.unit)
+end
+
+local function key(value: unknown): Runtime.Result<number, Runtime.Unit>
+	return if type(value) == "number" then Result.ok(value) else Result.err(Result.unit)
+end
+
+local function testRun(value: unknown): Runtime.Result<TestRun, Runtime.Unit>
+	if type(value) ~= "table" then
+		return Result.err(Result.unit)
+	end
+	local filter, roles = value.filter, value.roles
+	if filter ~= nil and type(filter) ~= "string" then
+		return Result.err(Result.unit)
+	end
+	if roles == nil then
+		return Result.ok(table.freeze({ filter = filter }))
+	end
+	if type(roles) ~= "table" then
+		return Result.err(Result.unit)
+	end
+	local selected: { string } = {}
+	for _, role in roles do
+		if role ~= "offline" and role ~= "client" and role ~= "server" then
+			return Result.err(Result.unit)
+		end
+		table.insert(selected, role)
+	end
+	return Result.ok(table.freeze({ filter = filter, roles = table.freeze(selected) }))
+end
+
+local function testLocation(value: unknown): Runtime.Result<TestLocation, Runtime.Unit>
+	if type(value) == "table" then
+		local file, line, column = value.file, value.line, value.column
+		if type(file) == "string" and type(line) == "number" and (column == nil or type(column) == "number") then
+			return Result.ok(table.freeze({ file = file, line = line, column = column }))
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+function ConsoleCommands.report(notify: (Notice.Notice) -> (), outcome: Effect)
+	if not outcome.ok then
+		local issue = outcome.error
+		local severity: Notice.Severity = if issue.kind == "PathMissing" then "warning" else "error"
+		notify(Notice.make(ConsoleError.message(issue), severity))
+	end
+end
+
+function ConsoleCommands.register(registry: Commands.Registry, scope: Runtime.Scope, deps: Requires): Actions
+	local function register<T>(
+		id: string, title: string, icon: string, accepts: Commands.Accepts<T>, run: (T) -> ()
+	): (T) -> ()
+		return Commands.bind(registry, scope, { id = id, title = I18n.mark(title), icon = icon }, accepts, run)
+	end
+
+	local clear = register("console.clearNetwork", "common.actions.clear", "broom", Commands.nothing, function()
+		ConsoleCommands.report(deps.notify, deps.clear())
+	end)
+	local close = register("console.closeNetworkCall", "common.actions.close", "close", Commands.nothing, function()
+		deps.state.selectRequest(nil, nil)
+	end)
+	local runTests = register("console.runTests", "diagnostics.actions.run_tests", "play", testRun, function(target: TestRun)
+		deps.runTests(target.filter, target.roles)
+	end)
+	local openFailure = register("console.testFailure", "common.actions.open", "code", testLocation, function(target: TestLocation)
+		deps.openFailure(target.file, target.line, target.column)
+	end)
+	return table.freeze({
+		setSection = register("console.section", "common.actions.open", "layout", text, deps.selectSection),
+		setScheduleSource = register("console.scheduleSource", "common.actions.select_label", "clock", text, deps.state.setSource),
+		selectScheduled = register("console.goToSystem", "common.actions.open", "code", text, function(path: string)
+			ConsoleCommands.report(deps.notify, deps.navigate(path))
+		end),
+		selectNetworkCall = register("console.networkCall", "common.actions.open", "info", key, function(id: number)
+			ConsoleCommands.report(deps.notify, deps.inspect(id))
+		end),
+		closeNetworkCall = function() close(nil) end,
+		clearNetwork = function() clear(nil) end,
+		setNetworkQuery = register("console.networkQuery", "common.actions.search", "search", text, deps.state.setQuery),
+		runTests = function(filter: string?, roles: { string }?)
+			runTests({ filter = filter, roles = roles })
+		end,
+		openFailure = function(file: string, line: number, column: number?)
+			openFailure({ file = file, line = line, column = column })
+		end,
+	})
+end
+
+return table.freeze(ConsoleCommands)

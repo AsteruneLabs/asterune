@@ -1,0 +1,287 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local PluginError = require("./PluginError")
+
+local PluginGenerations = {}
+local Result = Runtime.Result
+
+export type Retirement = "stop" | "reload"
+
+export type Phase =
+	{ read kind: "running" }
+	| { read kind: "stopped" }
+	| { read kind: "off" }
+	| { read kind: "waiting" }
+	| { read kind: "problem", read message: string }
+	| { read kind: "failed", read error: PluginError.Error }
+
+export type Program<T> = {
+	read runtime: T,
+	read code: Sandbox.Loaded,
+	read start: (unknown) -> PluginError.Outcome<Runtime.Unit>,
+	read keep: () -> unknown,
+	read close: () -> (),
+}
+
+export type Requires<T> = {
+	read host: {
+		read load: (string) -> Runtime.Result<PluginsHost.Loaded, PluginsHost.Failure>,
+		read unload: (string) -> Runtime.Result<Runtime.Unit, PluginsHost.Failure>,
+	},
+	read catalog: () -> PluginsHost.Catalog,
+	read available: () -> boolean,
+	read prepare: (string, PluginsHost.Loaded, Runtime.Scope) -> Program<T>,
+	read changed: () -> (),
+	read stopped: (T, Retirement) -> (),
+	read started: (T) -> (),
+	read stale: (T, PluginError.Error) -> (),
+	read didNotStart: (T, PluginsHost.Entry?) -> (),
+	read report: (PluginError.Error) -> (),
+}
+
+export type Service<T> = {
+	read values: () -> { [string]: T? },
+	read phase: (id: string) -> Phase,
+	read known: (id: string) -> boolean,
+	read stop: (id: string, reason: Retirement?) -> (),
+	read retry: (id: string) -> (),
+	read restart: () -> (),
+	read reconcile: () -> (),
+	read reload: (id: string) -> (),
+}
+
+type Loaded<T> = {
+	read entry: PluginsHost.Loaded,
+	read program: Program<T>,
+	read scope: Runtime.Scope,
+	read key: string?,
+}
+
+local function chosen(entry: PluginsHost.Entry): boolean
+	return entry.shadowedBy == nil and entry.activation.kind == "enabled"
+end
+
+function PluginGenerations.create<T>(deps: Requires<T>, scope: Runtime.Scope): Service<T>
+	local loaded: { [string]: Loaded<T>? } = {}
+	local values: { [string]: T? } = table.freeze({})
+	local phases: { [string]: Phase? } = {}
+
+	local function lookup(id: string): PluginsHost.Entry?
+		local broken: PluginsHost.Entry? = nil
+		for _, entry in deps.catalog().plugins do
+			if entry.id == id and entry.shadowedBy == nil then
+				if entry.activation.kind ~= "invalid" then
+					return entry
+				end
+				broken = entry
+			end
+		end
+		return broken
+	end
+
+	local function phase(id: string): Phase
+		if loaded[id] then
+			return { kind = "running" }
+		end
+		local known = phases[id]
+		if known then
+			return known
+		end
+		local entry = lookup(id)
+		if entry then
+			if entry.activation.kind == "invalid" then
+				return { kind = "problem", message = entry.activation.message }
+			elseif entry.activation.kind == "disabled" or entry.activation.kind == "disabledAwaitingApproval" then
+				return { kind = "off" }
+			elseif entry.activation.kind == "waiting" then
+				return { kind = "waiting" }
+			end
+		end
+		return { kind = "stopped" }
+	end
+
+	local function publish(id: string, runtime: T?)
+		local updated = table.clone(values)
+		updated[id] = runtime
+		values = table.freeze(updated)
+	end
+
+	local function close(generation: Loaded<T>)
+		generation.program.close()
+		generation.scope:close()
+	end
+
+	local function stop(id: string, reason: Retirement?)
+		local generation = loaded[id]
+		if not generation then
+			return
+		end
+		loaded[id] = nil
+		publish(id, nil)
+		deps.stopped(generation.program.runtime, reason or "stop")
+		close(generation)
+		local released = deps.host.unload(id)
+		if not released.ok then
+			deps.report(PluginError.host(released.error))
+		end
+		phases[id] = { kind = "stopped" }
+		deps.changed()
+	end
+
+	local function prepare(id: string, source: PluginsHost.Loaded): Loaded<T>
+		local entry = lookup(id)
+		local own = scope:child(`plugin {id}`)
+		return {
+			entry = source, scope = own, key = if entry then entry.key else nil,
+			program = deps.prepare(id, source, own),
+		}
+	end
+
+	local function activate(id: string, generation: Loaded<T>, handover: unknown): PluginError.Outcome<Runtime.Unit>
+		loaded[id] = generation
+		phases[id] = nil
+		publish(id, generation.program.runtime)
+		try generation.program.start(handover)
+		deps.started(generation.program.runtime)
+		deps.changed()
+		return Result.ok(Result.unit)
+	end
+
+	local function failed(id: string, problem: PluginError.Error)
+		stop(id)
+		phases[id] = { kind = "failed", error = problem }
+		deps.changed()
+	end
+
+	local function start(id: string)
+		if loaded[id] or not deps.available() then
+			return
+		end
+		local answer = deps.host.load(id)
+		if not answer.ok then
+			failed(id, PluginError.host(answer.error))
+			return
+		end
+		local generation = prepare(id, answer.value)
+		local started = activate(id, generation, nil)
+		if not started.ok then
+			failed(id, started.error)
+			deps.didNotStart(generation.program.runtime, lookup(id))
+		end
+	end
+
+	local function reconcile()
+		local catalog = deps.catalog()
+		local wanted: { [string]: PluginsHost.Entry? } = {}
+		for _, entry in catalog.plugins do
+			if chosen(entry) then
+				wanted[entry.id] = entry
+			end
+		end
+		for id, generation in loaded do
+			if generation then
+				local next = wanted[id]
+				if not next then
+					stop(id)
+					phases[id] = nil
+				elseif next.key ~= generation.key or next.path ~= generation.entry.path then
+					stop(id, "reload")
+					phases[id] = nil
+				end
+			end
+		end
+		for _, entry in catalog.plugins do
+			local known = phases[entry.id]
+			if wanted[entry.id] == entry and not loaded[entry.id] and (not known or known.kind ~= "failed") then
+				start(entry.id)
+			end
+		end
+	end
+
+	local function reload(id: string)
+		local old = loaded[id]
+		if not old then
+			phases[id] = nil
+			start(id)
+			return
+		end
+		local answer = deps.host.load(id)
+		if not answer.ok then
+			deps.stale(old.program.runtime, PluginError.host(answer.error))
+			return
+		end
+
+		local fresh = prepare(id, answer.value)
+		local _, compileFailure = next(fresh.program.code.problems)
+		if compileFailure then
+			close(fresh)
+			local text = Sandbox.describe(id, compileFailure)
+			deps.stale(old.program.runtime, { kind = "compile", text = text })
+			return
+		end
+
+		local handover = old.program.keep()
+		stop(id, "reload")
+		local granted = deps.host.load(id)
+		if not granted.ok then
+			close(fresh)
+			failed(id, PluginError.host(granted.error))
+			return
+		end
+
+		local started = activate(id, fresh, handover)
+		if started.ok then
+			return
+		end
+		failed(id, started.error)
+		local restored = deps.host.load(id)
+		if not restored.ok then
+			failed(id, PluginError.host(restored.error))
+			return
+		end
+
+		local previous = prepare(id, old.entry)
+		local back = activate(id, previous, handover)
+		if back.ok then
+			deps.stale(previous.program.runtime, started.error)
+		else
+			failed(id, back.error)
+		end
+	end
+
+	local function stopAll(reason: Retirement)
+		for id in values do
+			stop(id, reason)
+		end
+	end
+
+	scope:add(function()
+		stopAll("stop")
+	end)
+
+	return table.freeze({
+		values = function(): { [string]: T? }
+			return values
+		end,
+		phase = phase,
+		known = function(id: string): boolean
+			return loaded[id] ~= nil or phases[id] ~= nil or lookup(id) ~= nil
+		end,
+		stop = stop,
+		retry = function(id: string)
+			phases[id] = nil
+		end,
+		restart = function()
+			stopAll("reload")
+			table.clear(phases)
+			reconcile()
+		end,
+		reconcile = reconcile,
+		reload = reload,
+	})
+end
+
+return table.freeze(PluginGenerations)

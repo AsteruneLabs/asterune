@@ -1,0 +1,97 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraphState = require("./AnimGraphState")
+local AnimGraphError = require("./AnimGraphError")
+local Commands = require("@studio-internal/shell/Commands")
+local AnimGraphEdits = require("./AnimGraphEdits")
+local AnimGraphNavigation = require("./AnimGraphNavigation")
+local AnimGraphPreview = require("./AnimGraphPreview")
+local AnimGraphSession = require("./AnimGraphSession")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+
+local AnimGraphCommands = require("./AnimGraphCommands")
+
+local AnimGraph = {}
+
+export type View = AnimGraphState.View
+export type Selection = AnimGraphState.Selection
+export type Drill = AnimGraphState.Drill
+export type Rename = AnimGraphState.Rename
+export type Held = { read ctrl: boolean, read shift: boolean, read alt: boolean }
+export type Error = AnimGraphError.Error
+export type Outcome<T> = AnimGraphError.Outcome<T>
+export type Panel = AnimGraphCommands.Panel
+
+export type Requires = {
+	read shell: AnimGraphSession.Shell,
+	read host: AnimGraphHost.Client,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read shellRegion: Invalidate.Region,
+	read rail: Invalidate.Region,
+}
+
+export type Service = {
+	read state: AnimGraphState.Reader,
+	read panel: Panel,
+	read drives: (rig: number?) -> boolean,
+	read stopPreview: () -> Outcome<Runtime.Unit>,
+	read reveal: (number, string?, string?) -> Outcome<Runtime.Unit>,
+	read showing: () -> boolean,
+	read refresh: (boolean?) -> (),
+	read tick: (number) -> (),
+	read onKey: (AnimGraphCommands.KeyEvent) -> boolean,
+	read openFrom: (number?) -> (),
+	read followSelection: (number?) -> (),
+	read newGraphMenu: (anchor: Instance?) -> (),
+}
+
+AnimGraph.message = AnimGraphError.message
+
+AnimGraph.layer = Runtime.Layer.make("animgraph", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local slice = AnimGraphState.create(deps.region, deps.shellRegion)
+	local navigation = AnimGraphNavigation.create(slice, deps.region)
+	local preview: AnimGraphPreview.Preview
+	local host, shell = deps.host, deps.shell
+	local session = AnimGraphSession.create(slice, host, shell, navigation, function()
+		return preview.stop()
+	end)
+	preview = AnimGraphPreview.create(slice.reader, host, {
+		stopClip = shell.stopClipPlayback,
+		refresh = session.refresh,
+		isOpen = function(): boolean return shell.layout.isOpen("Animation") end,
+		rail = deps.rail,
+		notify = slice.setNotice,
+	})
+	local edits = AnimGraphEdits.create(slice, host, shell, session, navigation, preview)
+	local bindings = AnimGraphCommands.register(scope, deps.commands, slice, shell, session, navigation, preview, edits, deps.rail)
+	shell.revision(scope, session.invalidate)
+
+	local function report<T>(answer: Outcome<T>)
+		if not answer.ok then slice.setNotice(answer.error) end
+	end
+	report(session.refresh(true))
+
+	return { service = table.freeze({
+		state = slice.reader,
+		panel = bindings.panel,
+		drives = preview.drives,
+		stopPreview = preview.stop,
+		reveal = session.reveal,
+		showing = session.showing,
+		refresh = function(force: boolean?) report(session.refresh(force)) end,
+		tick = preview.tick,
+		onKey = bindings.onKey,
+		openFrom = function(id: number?) report(session.openFrom(id)) end,
+		followSelection = function(id: number?) report(session.followSelection(id)) end,
+		newGraphMenu = function(anchor: Instance?)
+			if deps.commands.run("animgraph.show", "ribbon", nil) then
+				bindings.panel.openMenu({ kind = "newGraph" }, anchor)
+			end
+		end,
+	}) }
+end)
+
+return table.freeze(AnimGraph)

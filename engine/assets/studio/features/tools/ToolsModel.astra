@@ -1,0 +1,300 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local ToolCatalog = require("@studio-internal/catalogs/ToolCatalog")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+
+local ToolsModel = {}
+
+export type Kind = ToolCatalog.Kind
+export type Card = StudioEventsHost.SelectionCard
+
+export type Row = {
+	read key: string,
+	read command: string,
+	read target: unknown,
+	read label: string,
+	read icon: string?,
+	read shortcut: string?,
+	read ready: boolean,
+	read reason: string?,
+	read pinned: boolean,
+}
+
+export type Section = { read key: string, read label: string, read rows: { Row } }
+
+export type Input = {
+	read kind: Kind?,
+	read query: string,
+	read pinned: { string },
+	read recent: { string },
+}
+
+local RECENT_SHOWN = 5
+local RESULTS_SHOWN = 40
+
+local LIGHTS = { PointLight = true, SpotLight = true, SurfaceLight = true, AreaLight = true, DirectionalLight = true }
+
+function ToolsModel.kind(card: Card?): Kind?
+	if not card then
+		return nil
+	end
+	if LIGHTS[card.class] then
+		return "light"
+	elseif card.class == "Curve" or table.find(card.components, "Curve") then
+		return "curve"
+	elseif card.class == "Bone" or card.class == "Skeleton" or table.find(card.components, "Animator") then
+		return "skeleton"
+	elseif card.mesh then
+		return "mesh"
+	end
+	return "object"
+end
+
+local function toolRow(registry: Commands.Registry, tool: ToolCatalog.Tool, pinned: { [string]: boolean }): Row?
+	local description = registry.describe(tool.command)
+	if not description then
+		return nil
+	end
+	local availability = registry.available(tool.command, "palette", tool.target)
+	return table.freeze({
+		key = tool.key,
+		command = tool.command,
+		target = tool.target,
+		label = tool.label or I18n.tr(description.title),
+		icon = description.icon,
+		shortcut = description.shortcut,
+		ready = availability.kind == "ready",
+		reason = if availability.kind == "blocked" then I18n.tr(availability.reason) else nil,
+		pinned = pinned[tool.key] == true,
+	})
+end
+
+local function commandRow(registry: Commands.Registry, id: string, pinned: { [string]: boolean }): Row?
+	local description = registry.describe(id)
+	if not description then
+		return nil
+	end
+	local availability = registry.available(id, "palette", nil)
+	local key = `command:{id}`
+	return table.freeze({
+		key = key,
+		command = id,
+		target = nil,
+		label = I18n.tr(description.title),
+		icon = description.icon,
+		shortcut = description.shortcut,
+		ready = availability.kind == "ready",
+		reason = if availability.kind == "blocked" then I18n.tr(availability.reason) else nil,
+		pinned = pinned[key] == true,
+	})
+end
+
+function ToolsModel.row(registry: Commands.Registry, key: string, pinned: { [string]: boolean }): Row?
+	local id = string.match(key, "^command:(.+)$")
+	if id then
+		return commandRow(registry, id, pinned)
+	end
+	for _, tool in ToolCatalog.TOOLS do
+		if tool.key == key then
+			return toolRow(registry, tool, pinned)
+		end
+	end
+	return nil
+end
+
+function ToolsModel.score(text: string, query: string): number
+	local haystack, needle = string.lower(text), string.lower(query)
+	if needle == "" then
+		return 1
+	end
+	if string.sub(haystack, 1, #needle) == needle then
+		return 3
+	end
+	if string.find(haystack, "[%s%.%-]" .. needle:gsub("%p", "%%%0")) then
+		return 2
+	end
+	return if string.find(haystack, needle, 1, true) then 1 else 0
+end
+
+function ToolsModel.top(registry: Commands.Registry, kind: Kind, pinned: { string }, recent: { string }, count: number): { Row }
+	local pins: { [string]: boolean } = {}
+	for _, key in pinned do
+		pins[key] = true
+	end
+	local fits: { [string]: ToolCatalog.Tool } = {}
+	local order: { string } = {}
+	for _, tool in ToolCatalog.TOOLS do
+		if table.find(tool.kinds, kind) then
+			fits[tool.key] = tool
+			table.insert(order, tool.key)
+		end
+	end
+	local rows: { Row } = {}
+	local seen: { [string]: boolean } = {}
+	local function take(keys: { string })
+		for _, key in keys do
+			local tool = fits[key]
+			if #rows >= count then
+				return
+			end
+			if tool and not seen[key] then
+				seen[key] = true
+				local row = toolRow(registry, tool, pins)
+				if row and row.ready then
+					table.insert(rows, row)
+				end
+			end
+		end
+	end
+	take(pinned)
+	take(recent)
+	local leads: { string } = {}
+	local grouped: { [string]: boolean } = {}
+	for _, key in order do
+		local tool = fits[key]
+		if not grouped[tool.group] and ToolsModel.row(registry, key, pins) ~= nil
+			and registry.available(tool.command, "palette", tool.target).kind == "ready"
+		then
+			grouped[tool.group] = true
+			table.insert(leads, key)
+		end
+	end
+	take(leads)
+	take(order)
+	return rows
+end
+
+function ToolsModel.groups(registry: Commands.Registry, groups: { ToolCatalog.Group }, pinned: { string }): { Row }
+	local pins: { [string]: boolean } = {}
+	for _, key in pinned do
+		pins[key] = true
+	end
+	local rows: { Row } = {}
+	for _, tool in ToolCatalog.TOOLS do
+		if table.find(groups, tool.group) then
+			local row = toolRow(registry, tool, pins)
+			if row then
+				table.insert(rows, row)
+			end
+		end
+	end
+	return rows
+end
+
+function ToolsModel.build(registry: Commands.Registry, input: Input): { Section }
+	local pinned: { [string]: boolean } = {}
+	for _, key in input.pinned do
+		pinned[key] = true
+	end
+	local sections: { Section } = {}
+	local query = string.match(input.query, "^%s*(.-)%s*$") or ""
+	if query ~= "" then
+		local found: { { row: Row, score: number } } = {}
+		local covered: { [string]: boolean } = {}
+		for _, tool in ToolCatalog.TOOLS do
+			local row = toolRow(registry, tool, pinned)
+			if row then
+				covered[tool.command] = covered[tool.command] or tool.target == nil
+				local score = math.max(ToolsModel.score(row.label, query), ToolsModel.score(tool.keywords or "", query))
+				if score > 0 then
+					table.insert(found, { row = row, score = score + 0.5 })
+				end
+			end
+		end
+		for _, id in registry.ids() do
+			if not covered[id] then
+				local row = commandRow(registry, id, pinned)
+				local score = if row then math.max(ToolsModel.score(row.label, query), ToolsModel.score(id, query)) else 0
+				if row and score > 0 then
+					table.insert(found, { row = row, score = score })
+				end
+			end
+		end
+		table.sort(found, function(a, b)
+			if a.score ~= b.score then
+				return a.score > b.score
+			end
+			return a.row.label < b.row.label
+		end)
+		local rows: { Row } = {}
+		for index, entry in found do
+			if index > RESULTS_SHOWN then
+				break
+			end
+			table.insert(rows, entry.row)
+		end
+		table.insert(sections, { key = "results", label = I18n.tr("tools.labels.results"), rows = rows })
+		return sections
+	end
+	local function section(key: string, label: string, keys: { string }, limit: number?)
+		local rows: { Row } = {}
+		for _, item in keys do
+			local row = ToolsModel.row(registry, item, pinned)
+			if row then
+				table.insert(rows, row)
+				if limit and #rows >= limit then
+					break
+				end
+			end
+		end
+		if #rows > 0 then
+			table.insert(sections, { key = key, label = label, rows = rows })
+		end
+	end
+	section("pinned", I18n.tr("tools.labels.pinned"), input.pinned)
+	local recent: { string } = {}
+	for _, key in input.recent do
+		if not pinned[key] then
+			table.insert(recent, key)
+		end
+	end
+	section("recent", I18n.tr("tools.labels.recent"), recent, RECENT_SHOWN)
+	local kind = input.kind
+	if kind then
+		for _, group in ToolCatalog.GROUPS do
+			local rows: { Row } = {}
+			for _, tool in ToolCatalog.TOOLS do
+				if tool.group == group.id and table.find(tool.kinds, kind) then
+					local row = toolRow(registry, tool, pinned)
+					if row then
+						table.insert(rows, row)
+					end
+				end
+			end
+			if #rows > 0 then
+				table.insert(sections, { key = `group:{group.id}`, label = group.label, rows = rows })
+			end
+		end
+	end
+	return sections
+end
+
+function ToolsModel.remember(recent: { string }, key: string, limit: number): { string }
+	local out = { key }
+	for _, item in recent do
+		if item ~= key and #out < limit then
+			table.insert(out, item)
+		end
+	end
+	return out
+end
+
+function ToolsModel.togglePin(pinned: { string }, key: string): { string }
+	local out: { string } = {}
+	local had = false
+	for _, item in pinned do
+		if item == key then
+			had = true
+		else
+			table.insert(out, item)
+		end
+	end
+	if not had then
+		table.insert(out, key)
+	end
+	return out
+end
+
+return table.freeze(ToolsModel)

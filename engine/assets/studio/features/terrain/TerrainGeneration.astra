@@ -1,0 +1,291 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local Types = require("./TerrainTypes")
+local State = require("./TerrainState")
+local Pointer = require("./TerrainPointer")
+local Preferences = require("./TerrainPreferences")
+local Operations = require("./TerrainOperations")
+local Notice = require("./TerrainNotice")
+local Landscape = require("./TerrainLandscape")
+local tr = StudioUI.tr
+
+local TerrainGeneration = {}
+
+local CELL = 1.0
+
+export type Box = TerrainHost.Box
+
+export type Generation = {
+	read box: (options: Types.Dimensions, sea: number) -> Box,
+	read pending: () -> Box?,
+	read setGenerate: (field: string, value: unknown) -> (),
+	read setGenerateSide: (side: number) -> (),
+	read toggleBiome: (id: string) -> (),
+	read reseed: () -> (),
+	read setImport: (field: string, value: unknown) -> (),
+	read setImportSide: (side: number) -> (),
+	read generate: () -> (),
+	read chooseImage: (slot: string) -> (),
+	read clearImage: (slot: string) -> (),
+	read importHeightmap: () -> (),
+	read open: (anchor: Instance?, which: string) -> (),
+	read poll: () -> (),
+}
+
+function TerrainGeneration.create(
+	state: State.Slice, context: Types.Context, service: () -> Types.Service, layWater: (box: Box) -> ()
+): Generation
+	local model = state.draft
+	local shell, host = context.shell, context.host
+	local landscapeConfig: Types.Popover? = nil
+	local before: DocumentView.State? = nil
+
+	local function box(options: Types.Dimensions, sea: number): Box
+		local cx, cz = 0, 0
+		if options.centre ~= "origin" then
+			local view = DocumentView.state()
+			local focus = view and view.focus
+			if focus then
+				cx = Pointer.snap(focus.x, CELL)
+				cz = Pointer.snap(focus.z, CELL)
+			end
+		end
+		local halfX = Pointer.snap(options.width / 2, CELL)
+		local halfZ = Pointer.snap(options.length / 2, CELL)
+		return {
+			min = { cx - halfX, -options.height * sea, cz - halfZ },
+			max = { cx + halfX, options.height * (1 - sea), cz + halfZ },
+		}
+	end
+
+	local function generateBox(): Box
+		return box(model.generate, model.generate.seaLevel)
+	end
+
+	local function importBox(): Box
+		return box(model.import, 0.15)
+	end
+
+	local function pending(): Box?
+		if model.landscape == "generate" then
+			return generateBox()
+		elseif model.landscape == "import" then
+			return importBox()
+		end
+		return nil
+	end
+
+	local function refresh()
+		local config = landscapeConfig
+		local which = model.landscape
+		if not config or not which then
+			return
+		end
+		config.size = Landscape.size(which, State.snapshot(model))
+		StudioUI.openPopover(shell.layer, config)
+	end
+
+	local function close()
+		if model.landscape then
+			StudioUI.closePopover(shell.layer)
+		end
+	end
+
+	local function look(filled: Box)
+		context.frame(filled, StudioUI.popoverPanel(shell.layer))
+	end
+
+	local function lookBack()
+		local at = before
+		before = nil
+		if at then
+			DocumentView.lookAt({ at.camera.x, at.camera.y, at.camera.z }, { at.focus.x, at.focus.y, at.focus.z }, false)
+		end
+	end
+
+	local function setGenerate(field: string, value: unknown)
+		local changed = Preferences.writeGenerate(model.generate, field, value)
+		context.persist()
+		context.overlays()
+		if changed and (field == "width" or field == "length" or field == "centre") then
+			look(generateBox())
+		end
+		context.redraw()
+		refresh()
+	end
+
+	local function setImport(field: string, value: unknown)
+		local changed = Preferences.writeImport(model.import, field, value)
+		context.persist()
+		context.overlays()
+		if changed and (field == "width" or field == "length" or field == "centre") then
+			look(importBox())
+		end
+		context.redraw()
+		refresh()
+	end
+
+	local function queued(reply: Runtime.Result<Operations.Outcome, TerrainHost.Failure>, done: () -> string, running: () -> string, filled: Box, after: (() -> ())?)
+		if not reply.ok then
+			context.notice(Notice.failure(reply.error))
+		elseif reply.value.kind == "Queued" then
+			model.jobs[reply.value.task] = { box = filled, message = done, after = after }
+			context.notice(Notice.text(running))
+		else
+			context.notice(nil)
+			if after then
+				after()
+			end
+		end
+		context.refreshInfo()
+		context.redraw()
+	end
+
+	return table.freeze({
+		box = box,
+		pending = pending,
+		setGenerate = setGenerate,
+		setGenerateSide = function(side: number)
+			model.generate.width = side
+			setGenerate("length", side)
+		end,
+		toggleBiome = function(id: string)
+			local biomes = model.generate.biomes
+			local chosen = 0
+			for _, on in biomes do
+				if on then
+					chosen += 1
+				end
+			end
+			if biomes[id] and chosen <= 1 then
+				return
+			end
+			biomes[id] = not biomes[id] or nil
+			context.persist()
+			context.redraw()
+			refresh()
+		end,
+		reseed = function()
+			model.generate.seed = math.random(1, 999999)
+			context.persist()
+			context.redraw()
+			refresh()
+		end,
+		setImport = setImport,
+		setImportSide = function(side: number)
+			model.import.width = side
+			setImport("length", side)
+		end,
+		generate = function()
+			local options = model.generate
+			local filled = generateBox()
+			before = nil
+			close()
+			local width, length = options.width, options.length
+			queued(Operations.generate(host, filled, options), function()
+				return tr("terrain.messages.generated_width_length_metres", {
+					width = StudioUI.I18n.decimal(width),
+					length = StudioUI.I18n.decimal(length),
+				})
+			end, function() return tr("terrain.labels.generating_terrain") end, filled, if options.water then function() layWater(filled) end else nil)
+		end,
+		chooseImage = function(slot: string)
+			local asked = host.chooseImage(slot)
+			if not asked.ok then
+				context.notice(Notice.failure(asked.error))
+				return
+			end
+			model.choosing = slot
+			context.redraw()
+			refresh()
+		end,
+		clearImage = function(slot: string)
+			local cleared = host.chosenImage(slot)
+			if not cleared.ok then
+				context.notice(Notice.failure(cleared.error))
+			end
+			context.refreshInfo()
+			context.redraw()
+			refresh()
+		end,
+		importHeightmap = function()
+			local options = model.import
+			local filled = importBox()
+			before = nil
+			close()
+			queued(
+				Operations.importHeightmap(host, filled, options),
+				function() return tr("terrain.labels.heightmap_imported") end,
+				function() return tr("terrain.labels.importing_heightmap") end,
+				filled
+			)
+		end,
+		open = function(anchor: Instance?, which: string)
+			if not anchor then
+				return
+			end
+			if model.landscape == which then
+				close()
+				return
+			end
+			context.refreshInfo()
+			if not model.landscape then
+				before = DocumentView.state()
+			end
+			local config: Types.Popover
+			config = {
+				anchor = anchor,
+				size = Landscape.size(which, State.snapshot(model)),
+				placement = "below",
+				gap = 2,
+				instant = true,
+				render = function()
+					return Landscape.View({ which = which, terrain = service(), model = state.reader.get() })
+				end,
+				onDismiss = function()
+					if landscapeConfig == config then
+						landscapeConfig = nil
+						model.landscape = nil
+						lookBack()
+						context.overlays()
+						context.redraw()
+					end
+				end,
+			}
+			landscapeConfig = config
+			model.landscape = which
+			state.publish()
+			StudioUI.openPopover(shell.layer, config)
+			look(if which == "generate" then generateBox() else importBox())
+			context.overlays()
+			context.redraw()
+		end,
+		poll = function()
+			if not model.choosing then
+				return
+			end
+			local reply = host.chosenImage(nil)
+			if not reply.ok then
+				model.choosing = nil
+				context.notice(Notice.failure(reply.error))
+				refresh()
+			elseif reply.value.state ~= "choosing" then
+				local answer = reply.value
+				model.choosing = nil
+				if answer.state == "failed" then
+					local text = answer.error
+					context.notice(if text then Notice.text(function() return text end) else nil)
+				end
+				context.refreshInfo()
+				refresh()
+				context.redraw()
+			end
+		end,
+	})
+end
+
+return table.freeze(TerrainGeneration)

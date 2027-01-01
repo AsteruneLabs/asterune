@@ -1,0 +1,170 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local I18n = require("@studio-internal/i18n/I18n")
+local Window = require("@studio-internal/shell/Window")
+local StudioShellView = require("./StudioShellView")
+local StudioRibbon = require("@studio-internal/catalogs/ribbon/StudioRibbon")
+
+local Runtime = require("@asterune/runtime")
+local RootPorts = require("@studio-internal/shell/RootPorts")
+local StudioRoot = require("@studio-internal/shell/StudioRoot")
+local Services = require("@studio-internal/shell/Services")
+local ShellState = require("@studio-internal/shell/ShellState")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local InboxPopover = require("@studio-internal/features/inbox/InboxPopover")
+local InboxChip = require("@studio-internal/features/inbox/InboxChip")
+local CollaborateChip = require("@studio-internal/features/collaborate/CollaborateChip")
+local CollaborateFlyouts = require("@studio-internal/features/collaborate/CollaborateFlyouts")
+local FrameLoop = require("./FrameLoop")
+local Startup = require("./Startup")
+local Splash = require("./Splash")
+local HostEvents = require("./HostEvents")
+local ShellProps = require("./ShellProps")
+local ShellViews = require("./ShellViews")
+local Transport = require("@studio-internal/host/Transport")
+local Counters = require("@studio-internal/shell/Counters")
+
+local StudioApp = {}
+
+export type Mount = {
+	read scope: Runtime.Scope,
+	read close: () -> (),
+}
+
+type Studio = {
+	read root: StudioRoot.Root,
+	read state: ShellState.Slice,
+	read view: ShellProps.Presentation,
+}
+
+local function create(screen: ScreenGui, scope: Runtime.Scope): Studio
+	local invalidate = Invalidate.coordinator()
+	local state = ShellState.create(invalidate.region("shell"))
+	local inboxView: Inbox.View? = nil
+	local views: ShellViews.Views? = nil
+	local popover = InboxPopover.create(screen, StudioShellView.LAYER, function() return inboxView end, scope)
+	local services, built = Services.late()
+	local collaborateFlyouts = CollaborateFlyouts.create(screen, StudioUI.flyoutLayer, {
+		collaborate = services.collaborate,
+		presence = services.collaboratePresence,
+		social = services.collaborateSocial,
+		branch = services.collaborateBranch,
+		history = services.collaborateHistory,
+	}, scope)
+	local held = { ctrl = false, shift = false, alt = false }
+	local ports = RootPorts.make({
+		screen = screen,
+		layer = StudioShellView.LAYER,
+		held = held,
+		state = state,
+		collaborateFlyouts = collaborateFlyouts,
+		ribbonContext = function(): StudioRibbon.Context
+			local made = views
+			assert(made, "the ribbon is read before the shell's views are made")
+			return made.chrome.ribbonContext()
+		end,
+	}, services, invalidate, popover)
+	local root = StudioRoot.launch(ports, scope, invalidate, built)
+	local view = root.inbox.view
+	inboxView = view
+	view.listen(scope, function()
+		if view.isOpen() then
+			popover.resize()
+		end
+	end)
+	local made = ShellViews.create(root, state.reader, held, function(onHint: InboxChip.Hint): Astrux.Element
+		local collaborating = StudioUI.Experiments.on("collaborate")
+		return StudioUI.Frame({
+			key = "inbox",
+			Name = "TitleChips",
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = {
+				StudioUI.stack({ flow = "row", gap = StudioUI.tokens.space.sm, align = "center" }),
+				if collaborating
+					then CollaborateChip.CollaborateChip({ key = "collaborate", collaborate = root.collaborate, presence = root.collaboratePresence, social = root.collaborateSocial, branch = root.collaborateBranch })
+					else nil,
+				InboxChip.InboxChip({ key = "chip", order = 2, view = view, onHint = onHint }),
+			},
+		})
+	end, InboxPopover.finder(screen))
+	views = made
+	return table.freeze({ root = root, state = state, view = made.shell })
+end
+
+local function start(screen: ScreenGui, mounted: Astrux.Root): StudioRoot.Root
+	Transport.expect(I18n.load())
+	I18n.setKeyStyle(if Window.chrome().platform == "macos" then "mac" else "plain")
+	StudioUI.setKeyNames(I18n.keys)
+	StudioUI.applyTheme()
+	Window.setBackground(StudioUI.tokens.color.canvas)
+	Window.setEdge(StudioUI.tokens.color.border)
+
+	local studio = create(screen, mounted.scope:child("studio"))
+	local root, state = studio.root, studio.state
+
+	local function render()
+		Counters.redraw("shell")
+		mounted:render(StudioShellView.StudioShellView(studio.view.build()))
+	end
+
+	local initial = Startup.read()
+	HostEvents.connect(root, {
+		initialLoad = initial.loading,
+		loading = state.setLoading,
+		fileHover = state.setFileHover,
+		document = root.documentState.apply,
+	})
+	local manifest = initial.manifest
+	root.documentState.open({
+		name = manifest.name,
+		place = manifest.scene,
+		sceneName = manifest.sceneName,
+		game = manifest.game,
+	})
+	state.setTitle(I18n.tr("shell.messages.project_asterune_studio", { project = manifest.name }))
+	state.setSources(manifest.sources)
+	state.setPlaceholder(initial.placeholder)
+	root.scenes.refreshScenes()
+	root.console.refreshProblems()
+	state.setLoading(initial.loading)
+	local preferences = root.preferences.seed()
+	if not preferences.ok then
+		root.preferences.refuse(Transport.message(preferences.error))
+	end
+	local applied = root.preferences.state.get()
+	root.assets.preferences(applied.assetView, applied.assetTile)
+
+	render()
+	root.invalidate.flush()
+
+	local frame: FrameLoop.View = {
+		render = render,
+		properties = function() return { rows = root.documentState.reader.get().properties } end,
+	}
+	FrameLoop.start(root, screen, frame)
+	Splash.follow(root.scope, {
+		load = function() return state.reader.get().loading end,
+		document = function() return root.documentState.reader.get().name end,
+	})
+	return root
+end
+
+function StudioApp.start(screen: Instance): Mount
+	assert(screen:IsA("ScreenGui"), "Studio starts in a ScreenGui")
+	local mounted = Astrux.createRoot(screen, "StudioShell", { localState = true })
+	local ok, started = pcall(start, screen, mounted)
+	if not ok then
+		mounted:unmount()
+		error(tostring(started), 0)
+	end
+	return table.freeze({
+		scope = started.scope,
+		close = function() mounted:unmount() end,
+	})
+end
+
+return table.freeze(StudioApp)

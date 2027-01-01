@@ -1,0 +1,777 @@
+--!strict
+
+local MessageFormat = require("./MessageFormat")
+local I18nHost = require("@studio-internal/host/generated/I18nHost")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local I18n = {}
+
+export type Args = MessageFormat.Args
+export type State = I18nHost.State
+
+type Layer = {
+	read language: string,
+	read grammar: MessageFormat.Grammar,
+	read messages: { [string]: string },
+	read contexts: { [string]: { [string]: string } },
+}
+
+local ENGLISH_PLURAL = { one = "i = 1 and v = 0" }
+local ENGLISH_ORDINAL = {
+	one = "n % 10 = 1 and n % 100 != 11",
+	two = "n % 10 = 2 and n % 100 != 12",
+	few = "n % 10 = 3 and n % 100 != 13",
+}
+
+local englishSymbols: MessageFormat.Symbols = { decimal = ".", group = ",", minus = "-", percent = "#%" }
+
+local function englishGrammar(): MessageFormat.Grammar
+	return {
+		cardinal = MessageFormat.compileRules(ENGLISH_PLURAL),
+		ordinal = MessageFormat.compileRules(ENGLISH_ORDINAL),
+		number = englishSymbols,
+	}
+end
+
+local ENGLISH: State = table.freeze({
+	generation = 0,
+	preference = "system",
+	locale = "en",
+	name = "English",
+	native = "English",
+	rtl = false,
+	pseudo = false,
+	system = nil,
+	systemTag = nil,
+	number = table.freeze({
+		decimal = ".",
+		group = ",",
+		minus = "-",
+		percent = "#%",
+		grouping = { 3 },
+		minimumGrouping = 1,
+		digits = nil,
+	}),
+	date = "MMM d, y, h:mm a",
+	undrawable = 0,
+	layers = {},
+	languages = {},
+	folder = nil,
+	problems = {},
+	readouts = nil,
+})
+
+local state: State = ENGLISH
+local symbols: MessageFormat.Symbols = englishSymbols
+local layers: { Layer } = {}
+local fallbackGrammar = englishGrammar()
+local revision = 0
+
+type Prepared = {
+	read symbols: MessageFormat.Symbols,
+	read layers: { Layer },
+	read fallbackGrammar: MessageFormat.Grammar,
+	read parsed: { [string]: { MessageFormat.Node } | false },
+	read finished: { [string]: string },
+}
+
+local parsed: { [string]: { MessageFormat.Node } | false } = {}
+local finished: { [string]: string } = {}
+
+local generation: number? = nil
+local prepared: { [string]: Prepared } = {}
+
+local function grammarFor(layer: I18nHost.Layer): MessageFormat.Grammar
+	return {
+		cardinal = MessageFormat.compileRules(layer.plural),
+		ordinal = MessageFormat.compileRules(layer.ordinal),
+		number = symbols,
+	}
+end
+
+function I18n.apply(next: State): boolean
+	if state.generation == next.generation and state.preference == next.preference and state.locale == next.locale then
+		return false
+	end
+	if generation ~= next.generation then
+		table.clear(prepared)
+		generation = next.generation
+	end
+	state = next
+	symbols = next.number
+	local cached = prepared[next.locale]
+	if not cached then
+		local built: { Layer } = {}
+		for _, layer in next.layers do
+			table.insert(built, {
+				language = layer.language,
+				grammar = grammarFor(layer),
+				messages = layer.messages,
+				contexts = layer.contexts,
+			})
+		end
+		local english = englishGrammar()
+		cached = {
+			symbols = symbols,
+			layers = built,
+			fallbackGrammar = { cardinal = english.cardinal, ordinal = english.ordinal, number = symbols },
+			parsed = {},
+			finished = {},
+		}
+		prepared[next.locale] = cached
+	end
+	symbols, layers, fallbackGrammar = cached.symbols, cached.layers, cached.fallbackGrammar
+	parsed, finished = cached.parsed, cached.finished
+	revision += 1
+	return true
+end
+
+function I18n.load(): Runtime.Result<boolean, I18nHost.Failure>
+	local answer = I18nHost.client(Transport.studio()).state()
+	if not answer.ok then
+		return answer
+	end
+	return { ok = true, value = I18n.apply(answer.value) }
+end
+
+function I18n.revision(): number
+	return revision
+end
+
+function I18n.state(): State
+	return state
+end
+
+function I18n.locale(): string
+	return state.locale
+end
+
+function I18n.rtl(): boolean
+	return state.rtl == true
+end
+
+local function lookup(context: string?, id: string): (string, MessageFormat.Grammar)
+	for _, layer in layers do
+		local text
+		if context then
+			local messages = layer.contexts[context]
+			text = if messages then messages[id] else nil
+		else
+			text = layer.messages[id]
+		end
+		if type(text) == "string" and text ~= "" then
+			return text, layer.grammar
+		end
+	end
+	return id, fallbackGrammar
+end
+
+local function nodesOf(text: string): { MessageFormat.Node }?
+	local known = parsed[text]
+	if known ~= nil then
+		return if known then known else nil
+	end
+	local found = MessageFormat.parse(text)
+	if found.ok then
+		parsed[text] = found.value
+		return found.value
+	end
+	parsed[text] = false
+	return nil
+end
+
+local function render(text: string, args: Args?, grammar: MessageFormat.Grammar): string
+	if args == nil then
+		local done = finished[text]
+		if done then
+			return done
+		end
+		if not string.find(text, "[{}']") then
+			finished[text] = text
+			return text
+		end
+	end
+	local nodes = nodesOf(text)
+	if not nodes then
+		return text
+	end
+	local out = MessageFormat.format(nodes, args, grammar)
+	if args == nil then
+		finished[text] = out
+	end
+	return out
+end
+
+function I18n.tr(id: string, args: Args?): string
+	local text, grammar = lookup(nil, id)
+	return render(text, args, grammar)
+end
+
+function I18n.trx(context: string, id: string, args: Args?): string
+	local text, grammar = lookup(context, id)
+	return render(text, args, grammar)
+end
+
+function I18n.escape(text: string): string
+	return (string.gsub(text, "[&<>\"]", {
+		["&"] = "&amp;",
+		["<"] = "&lt;",
+		[">"] = "&gt;",
+		['"'] = "&quot;",
+	}))
+end
+
+function I18n.keywords(id: string): string
+	local translated = I18n.tr(id)
+	local english = id
+	for _, layer in layers do
+		if layer.language == "en" then
+			english = layer.messages[id] or id
+			break
+		end
+	end
+	return if translated == english then english else `{translated} {english}`
+end
+
+function I18n.mark(id: string): string
+	return id
+end
+
+function I18n.markx(_context: string, id: string): string
+	return id
+end
+
+local sources: { [unknown]: { [string]: string } } = setmetatable({}, { __mode = "k" })
+
+local function markFields(entry: unknown, fields: { string })
+	if type(entry) ~= "table" then
+		return
+	end
+	local marked: { [string]: string } = {}
+	sources[entry] = marked
+	for _, field in fields do
+		local value = entry[field]
+		if type(value) == "string" then
+			marked[field] = value
+			entry[field] = nil
+		end
+	end
+	setmetatable(entry, {
+		__index = function(_: unknown, key: string): string?
+			local id = marked[key]
+			return if id then I18n.tr(id) else nil
+		end,
+	})
+end
+
+function I18n.lazyEntry<T>(entry: T, fields: { string }): T
+	markFields(entry, fields)
+	return entry
+end
+
+function I18n.source(entry: unknown, field: string): string?
+	local marked = sources[entry]
+	local id = if marked then marked[field] else nil
+	if id ~= nil then
+		return id
+	end
+	local value = if type(entry) == "table" then entry[field] else nil
+	return if type(value) == "string" then value else nil
+end
+
+function I18n.lazy<T>(entries: T, fields: { string }): T
+	local all: unknown = entries
+	if type(all) == "table" then
+		for _, entry in all do
+			markFields(entry, fields)
+		end
+	end
+	return entries
+end
+
+local styles: { [string]: MessageFormat.Style } = {}
+
+local function fixed(decimals: number?, grouping: boolean?): MessageFormat.Style
+	local key = `{decimals or "auto"}:{grouping ~= false}`
+	local style = styles[key]
+	if not style then
+		local made: MessageFormat.Style = table.freeze({
+			minFraction = decimals or 0,
+			maxFraction = decimals or 3,
+			grouping = grouping ~= false,
+			percent = false,
+		})
+		styles[key] = made
+		return made
+	end
+	return style
+end
+
+function I18n.number(value: number, decimals: number?): string
+	return MessageFormat.number(value, fixed(decimals, true), symbols)
+end
+
+function I18n.plain(value: number, decimals: number?): string
+	return MessageFormat.number(value, fixed(decimals, false), symbols)
+end
+
+function I18n.digits(text: string): string
+	return MessageFormat.localize(text, false, { digits = symbols.digits })
+end
+
+function I18n.decimal(value: number, decimals: number?): string
+	return MessageFormat.number(value, {
+		minFraction = 0,
+		maxFraction = decimals or 3,
+		grouping = false,
+		percent = false,
+	}, symbols)
+end
+
+function I18n.bytes(count: number): string
+	local abs = math.abs(count)
+	local function sized(scaled: number): string
+		return I18n.plain(scaled, if math.abs(scaled) < 10 then 1 else 0)
+	end
+	if abs >= 1024 * 1024 * 1024 then
+		return I18n.tr("format.bytes.gigabytes", { size = sized(count / (1024 * 1024 * 1024)) })
+	elseif abs >= 1024 * 1024 then
+		return I18n.tr("format.bytes.megabytes", { size = sized(count / (1024 * 1024)) })
+	elseif abs >= 1024 then
+		return I18n.tr("format.bytes.kilobytes", { size = sized(count / 1024) })
+	end
+	return I18n.tr("format.bytes.bytes", { size = math.floor(count) })
+end
+
+function I18n.percent(fraction: number, decimals: number?): string
+	return MessageFormat.number(fraction, {
+		minFraction = decimals or 0,
+		maxFraction = decimals or 0,
+		grouping = true,
+		percent = true,
+	}, symbols)
+end
+
+function I18n.list(items: { string }, kind: ("and" | "or")?): string
+	local count = #items
+	if count == 0 then
+		return ""
+	elseif count == 1 then
+		return items[1]
+	end
+	local either = kind == "or"
+	if count == 2 then
+		return if either
+			then I18n.tr("format.list.or_pair", { first = items[1], last = items[2] })
+			else I18n.tr("format.list.and_pair", { first = items[1], last = items[2] })
+	end
+	local joined = items[1]
+	for index = 2, count - 1 do
+		joined = I18n.tr("format.list.separator", { start = joined, next = items[index] })
+	end
+	return if either
+		then I18n.tr("format.list.or_end", { start = joined, last = items[count] })
+		else I18n.tr("format.list.and_end", { start = joined, last = items[count] })
+end
+
+function I18n.sentences(parts: { string? }): string
+	local joined: string? = nil
+	for index = 1, table.maxn(parts) do
+		local part = parts[index]
+		if part == nil or part == "" then
+			continue
+		end
+		joined = if joined
+			-- i18n: one sentence after another; drop the space if the language puts none between sentences
+			then I18n.tr("format.sentences.join", { first = joined, next = part })
+			else part
+	end
+	return joined or ""
+end
+
+local MONTHS = {
+	I18n.mark("format.month.jan"),
+	I18n.mark("format.month.feb"),
+	I18n.mark("format.month.mar"),
+	I18n.mark("format.month.apr"),
+	I18n.mark("format.month.may"),
+	I18n.mark("format.month.jun"),
+	I18n.mark("format.month.jul"),
+	I18n.mark("format.month.aug"),
+	I18n.mark("format.month.sep"),
+	I18n.mark("format.month.oct"),
+	I18n.mark("format.month.nov"),
+	I18n.mark("format.month.dec"),
+}
+
+local function pad(value: number, width: number): string
+	return MessageFormat.localize(string.format(`%0{width}d`, value), false, symbols)
+end
+
+function I18n.dateTime(seconds: number): string?
+	local ok, fields = pcall(function()
+		return os.date("*t", seconds)
+	end)
+	if not ok then
+		return nil
+	end
+	local year, month, day = fields.year, fields.month, fields.day
+	local hour, minute, second = fields.hour, fields.min, fields.sec
+	local pattern = state.date
+	local out = {}
+	local at = 1
+	while at <= #pattern do
+		local c = string.sub(pattern, at, at)
+		if c == "'" then
+			local close = string.find(pattern, "'", at + 1, true) or (#pattern + 1)
+			table.insert(out, string.sub(pattern, at + 1, close - 1))
+			at = close + 1
+			continue
+		end
+		if not string.match(c, "%a") then
+			table.insert(out, c)
+			at += 1
+			continue
+		end
+		local run = string.match(pattern, "^" .. c .. "+", at) or c
+		local width = #run
+		at += width
+		if c == "y" then
+			table.insert(out, MessageFormat.localize(tostring(year), false, symbols))
+		elseif c == "M" then
+			if width >= 3 then
+				table.insert(out, I18n.tr(MONTHS[month] or MONTHS[1]))
+			else
+				table.insert(out, pad(month, width))
+			end
+		elseif c == "d" then
+			table.insert(out, pad(day, width))
+		elseif c == "H" then
+			table.insert(out, pad(hour, width))
+		elseif c == "h" then
+			local twelve = hour % 12
+			table.insert(out, pad(if twelve == 0 then 12 else twelve, width))
+		elseif c == "m" then
+			table.insert(out, pad(minute, width))
+		elseif c == "s" then
+			table.insert(out, pad(second, width))
+		elseif c == "a" then
+			table.insert(out, if hour < 12 then I18n.tr("format.time.am") else I18n.tr("format.time.pm"))
+		else
+			table.insert(out, string.rep(c, width))
+		end
+	end
+	return table.concat(out)
+end
+
+function I18n.ago(seconds: number?): string
+	if seconds == nil then
+		return I18n.tr("format.relative_time.never")
+	elseif seconds < 45 then
+		return I18n.tr("format.relative_time.just_now")
+	elseif seconds < 3600 then
+		local minutes = math.max(1, math.floor(seconds / 60 + 0.5))
+		return I18n.tr("format.relative_time.minutes_ago", { minutes = minutes })
+	elseif seconds < 86400 then
+		local hours = math.floor(seconds / 3600 + 0.5)
+		return I18n.tr("format.relative_time.hours_ago", { hours = hours })
+	end
+	local days = math.floor(seconds / 86400 + 0.5)
+	return I18n.tr("format.relative_time.days_ago", { days = days })
+end
+
+function I18n.agoShort(seconds: number?): string
+	if seconds == nil then
+		return I18n.tr("format.relative_time.never")
+	elseif seconds < 45 then
+		return I18n.tr("format.relative_time.just_now")
+	elseif seconds < 3600 then
+		return I18n.tr("format.relative_time.minutes_ago_short", { minutes = math.max(1, math.floor(seconds / 60 + 0.5)) })
+	elseif seconds < 86400 then
+		return I18n.tr("format.relative_time.hours_ago_short", { hours = math.floor(seconds / 3600 + 0.5) })
+	end
+	return I18n.tr("format.relative_time.days_ago_short", { days = math.floor(seconds / 86400 + 0.5) })
+end
+
+local UPPER: { [number]: number }? = nil
+local LOWER: { [number]: number }? = nil
+
+local function pairs_(map: { [number]: number }, from: number, to: number, upperFirst: boolean)
+	for code = from, to - 1, 2 do
+		local upper, lower = if upperFirst then code else code + 1, if upperFirst then code + 1 else code
+		map[lower] = upper
+	end
+end
+
+local function caseTables(): ({ [number]: number }, { [number]: number })
+	if UPPER and LOWER then
+		return UPPER, LOWER
+	end
+	local upper: { [number]: number } = {}
+	for code = 0x61, 0x7A do
+		upper[code] = code - 32
+	end
+	for code = 0xE0, 0xFE do
+		if code ~= 0xF7 then
+			upper[code] = code - 32
+		end
+	end
+	upper[0xFF] = 0x178
+	upper[0x131] = 0x49
+	upper[0x17F] = 0x53
+	pairs_(upper, 0x100, 0x12F, true)
+	pairs_(upper, 0x132, 0x137, true)
+	pairs_(upper, 0x139, 0x148, true)
+	pairs_(upper, 0x14A, 0x177, true)
+	pairs_(upper, 0x179, 0x17E, true)
+	pairs_(upper, 0x218, 0x21F, true)
+	pairs_(upper, 0x1EA0, 0x1EF9, true)
+	for code = 0x3B1, 0x3C9 do
+		if code ~= 0x3C2 then
+			upper[code] = code - 32
+		end
+	end
+	upper[0x3C2] = 0x3A3
+	upper[0x3AC], upper[0x3AD], upper[0x3AE], upper[0x3AF] = 0x386, 0x388, 0x389, 0x38A
+	upper[0x3CC], upper[0x3CD], upper[0x3CE] = 0x38C, 0x38E, 0x38F
+	upper[0x3CA], upper[0x3CB] = 0x3AA, 0x3AB
+	for code = 0x430, 0x44F do
+		upper[code] = code - 32
+	end
+	for code = 0x450, 0x45F do
+		upper[code] = code - 80
+	end
+	pairs_(upper, 0x460, 0x481, true)
+	pairs_(upper, 0x48A, 0x4BF, true)
+	pairs_(upper, 0x4C1, 0x4CE, true)
+	pairs_(upper, 0x4D0, 0x4FF, true)
+	local lower: { [number]: number } = {}
+	for small, capital in upper do
+		if lower[capital] == nil and small ~= 0x3C2 and small ~= 0x131 and small ~= 0x17F then
+			lower[capital] = small
+		end
+	end
+	UPPER, LOWER = upper, lower
+	return upper, lower
+end
+
+local GREEK_PLAIN: { [number]: number } = {
+	[0x386] = 0x391,
+	[0x388] = 0x395,
+	[0x389] = 0x397,
+	[0x38A] = 0x399,
+	[0x38C] = 0x39F,
+	[0x38E] = 0x3A5,
+	[0x38F] = 0x3A9,
+}
+
+local function language(): string
+	return string.match(state.locale, "^%a+") or "en"
+end
+
+function I18n.upper(text: string): string
+	local upper = caseTables()
+	local lang = language()
+	local turkic = lang == "tr" or lang == "az"
+	local greek = lang == "el"
+	local out = table.create(#text)
+	for _, code in utf8.codes(text) do
+		if code == 0x69 and turkic then
+			table.insert(out, utf8.char(0x130))
+		elseif code == 0xDF then
+			table.insert(out, "SS")
+		else
+			local capital = upper[code] or code
+			if greek then
+				capital = GREEK_PLAIN[capital] or capital
+			end
+			table.insert(out, utf8.char(capital))
+		end
+	end
+	return table.concat(out)
+end
+
+function I18n.lower(text: string): string
+	local _, lower = caseTables()
+	local lang = language()
+	local turkic = lang == "tr" or lang == "az"
+	local out = table.create(#text)
+	for _, code in utf8.codes(text) do
+		if turkic and code == 0x49 then
+			table.insert(out, utf8.char(0x131))
+		elseif code == 0x130 then
+			table.insert(out, "i")
+		else
+			table.insert(out, utf8.char(lower[code] or code))
+		end
+	end
+	return table.concat(out)
+end
+
+function I18n.capitalize(text: string): string
+	for at, code in utf8.codes(text) do
+		local first = utf8.char(code)
+		return I18n.upper(first) .. string.sub(text, at + #first)
+	end
+	return text
+end
+
+local KEY_NAMES: { [string]: string } = {
+	Ctrl = I18n.mark("format.keys.ctrl"),
+	Shift = I18n.mark("format.keys.shift"),
+	Alt = I18n.mark("format.keys.alt"),
+	Cmd = I18n.mark("format.keys.cmd"),
+	Option = I18n.mark("format.keys.option"),
+	Meta = I18n.mark("format.keys.meta"),
+	Super = I18n.mark("format.keys.super"),
+	Space = I18n.mark("format.keys.space"),
+	Enter = I18n.mark("format.keys.enter"),
+	Return = I18n.mark("format.keys.return"),
+	Esc = I18n.mark("format.keys.esc"),
+	Escape = I18n.mark("format.keys.escape"),
+	Tab = I18n.mark("format.keys.tab"),
+	Backspace = I18n.mark("format.keys.backspace"),
+	Delete = I18n.mark("format.keys.delete"),
+	Del = I18n.mark("format.keys.del"),
+	Insert = I18n.mark("format.keys.insert"),
+	Ins = I18n.mark("format.keys.ins"),
+	Home = I18n.mark("format.keys.home"),
+	End = I18n.mark("format.keys.end"),
+	PageUp = I18n.mark("format.keys.page_up"),
+	PageDown = I18n.mark("format.keys.page_down"),
+	PgUp = I18n.mark("format.keys.pg_up"),
+	PgDn = I18n.mark("format.keys.pg_dn"),
+	Up = I18n.mark("format.keys.up"),
+	Down = I18n.mark("format.keys.down"),
+	Left = I18n.mark("format.keys.left"),
+	Right = I18n.mark("format.keys.right"),
+	Wheel = I18n.mark("format.keys.wheel"),
+	Click = I18n.mark("format.keys.click"),
+	Drag = I18n.mark("format.keys.drag"),
+	["Right-click"] = I18n.mark("format.keys.right_click"),
+	["Double-click"] = I18n.mark("format.keys.double_click"),
+	["Middle-drag"] = I18n.mark("format.keys.middle_drag"),
+}
+
+function I18n.key(name: string): string
+	local known = KEY_NAMES[name]
+	return if known then I18n.tr(known) else name
+end
+
+local keyStyle = "plain"
+
+function I18n.setKeyStyle(style: string)
+	keyStyle = if style == "mac" then "mac" else "plain"
+end
+
+function I18n.keyStyle(): string
+	return keyStyle
+end
+
+local MAC_MODIFIERS: { [string]: string } = {
+	Meta = "⌃",
+	Alt = "⌥",
+	Option = "⌥",
+	Shift = "⇧",
+	Ctrl = "⌘",
+	Cmd = "⌘",
+}
+local MAC_ORDER: { [string]: number } = { ["⌃"] = 1, ["⌥"] = 2, ["⇧"] = 3, ["⌘"] = 4 }
+local MAC_KEYS: { [string]: string } = {
+	Enter = "↩",
+	Return = "↩",
+	Backspace = "⌫",
+	Delete = "⌦",
+	Del = "⌦",
+	Escape = "⎋",
+	Esc = "⎋",
+	Tab = "⇥",
+	Up = "↑",
+	Down = "↓",
+	Left = "←",
+	Right = "→",
+	PageUp = "⇞",
+	PageDown = "⇟",
+	PgUp = "⇞",
+	PgDn = "⇟",
+	Home = "↖",
+	End = "↘",
+}
+
+local function split(combo: string): { string }
+	local parts = {}
+	local rest = combo
+	while rest ~= "" do
+		local part, after = string.match(rest, "^([^+]+)%+(.*)$")
+		if part and after then
+			table.insert(parts, part)
+			rest = after
+			if rest == "" then
+				table.insert(parts, "+")
+			end
+		elseif string.sub(rest, 1, 1) == "+" then
+			table.insert(parts, "+")
+			rest = string.sub(rest, 3)
+		else
+			table.insert(parts, rest)
+			rest = ""
+		end
+	end
+	return parts
+end
+
+function I18n.keyParts(combo: string): { string }
+	local parts = split(combo)
+	if keyStyle ~= "mac" then
+		return parts
+	end
+	local modifiers, keys = {}, {}
+	for _, part in parts do
+		if MAC_MODIFIERS[part] then
+			table.insert(modifiers, part)
+		else
+			table.insert(keys, part)
+		end
+	end
+	table.sort(modifiers, function(a, b)
+		return MAC_ORDER[MAC_MODIFIERS[a]] < MAC_ORDER[MAC_MODIFIERS[b]]
+	end)
+	for _, key in keys do
+		table.insert(modifiers, key)
+	end
+	return modifiers
+end
+
+
+function I18n.keys(combo: string?): string
+	if combo == nil or combo == "" then
+		return combo or ""
+	end
+	if keyStyle == "mac" then
+		local out = ""
+		for _, part in I18n.keyParts(combo) do
+			local modifier = MAC_MODIFIERS[part]
+			if modifier then
+				out ..= modifier
+			else
+				local name = MAC_KEYS[part] or I18n.key(part)
+				local wordy = out ~= "" and (utf8.len(name) or 0) > 3
+				out ..= (if wordy then " " else "") .. name
+			end
+		end
+		return out
+	end
+	if not string.find(combo, "%a%a") then
+		return combo
+	end
+	local parts = {}
+	for _, part in split(combo) do
+		table.insert(parts, if part == "+" then "+" else I18n.key(part))
+	end
+	return table.concat(parts, "+")
+end
+
+I18n.MessageFormat = MessageFormat
+
+return table.freeze(I18n)

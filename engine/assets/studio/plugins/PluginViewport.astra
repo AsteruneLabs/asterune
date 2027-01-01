@@ -1,0 +1,238 @@
+--!strict
+
+local Document = require("./PluginDocument")
+
+export type Hit = {
+	read position: Vector3,
+	read normal: Vector3,
+	read distance: number,
+	read instance: Document.InstanceHandle?,
+	read terrain: boolean,
+}
+
+export type Ray = { read origin: Vector3, read direction: Vector3 }
+export type Camera = {
+	read Transform: Transform,
+	read Position: Vector3,
+	read Focus: Vector3,
+	read LookVector: Vector3,
+	read RightVector: Vector3,
+	read UpVector: Vector3,
+	read FieldOfView: number,
+	read Orthographic: boolean,
+	read Distance: number,
+	read ViewportSize: Vector2,
+}
+
+export type Requires = {
+	read invoke: (string, unknown?) -> unknown,
+	read refs: {
+		read make: (unknown) -> Document.InstanceHandle?,
+		read current: (unknown) -> number,
+		read isRef: (unknown) -> boolean,
+	},
+	read canRead: boolean,
+	read rect: () -> { read x: number, read y: number },
+	read snapStep: () -> number,
+	read cursor: (string?) -> (),
+}
+
+local Viewport = {}
+
+local CURSORS: { [string]: string? } = table.freeze({
+	default = "Default",
+	crosshair = "Crosshair",
+	pointer = "Pointer",
+	move = "Move",
+	grab = "Grab",
+	grabbing = "Grabbing",
+	text = "Text",
+	["not-allowed"] = "NotAllowed",
+	help = "Help",
+})
+
+local function vector(value: unknown, what: string, level: number): { number }
+	if typeof(value) ~= "Vector3" then
+		error(`{what} must be a Vector3, got {typeof(value)}`, level + 1)
+	end
+	return { value.X, value.Y, value.Z }
+end
+
+local function toVector(list: unknown): Vector3?
+	if type(list) ~= "table" then
+		return nil
+	end
+	local x, y, z = list[1], list[2], list[3]
+	return Vector3.new(if type(x) == "number" then x else 0, if type(y) == "number" then y else 0, if type(z) == "number" then z else 0)
+end
+
+Viewport.toVector = toVector
+Viewport.CURSORS = CURSORS
+
+function Viewport.create(deps: Requires)
+	local refs, invoke = deps.refs, deps.invoke
+	local viewport = {}
+
+	local function hitFrom(answer: unknown, origin: Vector3?): Hit?
+		if type(answer) ~= "table" then
+			return nil
+		end
+		local position = toVector(answer.point)
+		local normal = toVector(answer.normal)
+		if not position or not normal then
+			return nil
+		end
+		local instance: Document.InstanceHandle? = nil
+		if deps.canRead and type(answer.id) == "number" then
+			local found = invoke("document.nodes", { ids = { answer.id } })
+			instance = refs.make(if type(found) == "table" then found[1] else nil)
+		end
+		return table.freeze({
+			position = position,
+			normal = normal,
+			distance = if type(answer.distance) == "number" then answer.distance elseif origin then (position - origin).Magnitude else 0,
+			instance = instance,
+			terrain = answer.terrain == true,
+		})
+	end
+	function viewport.raycast(_: unknown, origin: Vector3, direction: Vector3, options: unknown): Hit?
+		local given = if type(options) == "table" then options else {}
+		local ignore: { number } = {}
+		local instances = given.ignore
+		if type(instances) == "table" then
+			for _, instance in instances do
+				table.insert(ignore, refs.current(instance))
+			end
+		end
+		local answer = invoke("viewport.raycast", {
+			origin = vector(origin, "raycast's origin", 2),
+			direction = vector(direction, "raycast's direction", 2),
+			ignore = ignore,
+			terrain = if given.terrain == false then false else nil,
+		})
+		return hitFrom(answer, origin)
+	end
+
+	function viewport.screenToRay(_: unknown, x: number, y: number): Ray?
+		local rect = deps.rect()
+		local answer = invoke("viewport.ray", { x = x + rect.x, y = y + rect.y })
+		if type(answer) ~= "table" then
+			return nil
+		end
+		local origin, direction = toVector(answer.origin), toVector(answer.direction)
+		return if origin and direction then table.freeze({ origin = origin, direction = direction }) else nil
+	end
+
+	function viewport.worldToScreen(_: unknown, points: { Vector3 }): { Vector2? }
+		local raw = {}
+		for index, point in points do
+			raw[index] = vector(point, "a point", 2)
+		end
+		local answer = invoke("viewport.project", { points = raw })
+		local out = {}
+		for index = 1, #points do
+			local at = if type(answer) == "table" then answer[index] else nil
+			if type(at) == "table" then
+				local x, y = at[1], at[2]
+				if type(x) == "number" and type(y) == "number" then
+					out[index] = Vector2.new(x, y)
+				end
+			end
+		end
+		return out
+	end
+
+	function viewport.camera(_: unknown): Camera?
+		local answer = invoke("viewport.camera")
+		if type(answer) ~= "table" then
+			return nil
+		end
+		local eye, focus = toVector(answer.eye), toVector(answer.focus)
+		local forward, right, up = toVector(answer.forward), toVector(answer.right), toVector(answer.up)
+		local fov, distance = answer.fieldOfView, answer.distance
+		if not eye or not focus or not forward or not right or not up or type(fov) ~= "number" or type(distance) ~= "number" then
+			return nil
+		end
+		local size = answer.size
+		local w, h = if type(size) == "table" then size[1] else nil, if type(size) == "table" then size[2] else nil
+		return table.freeze({
+			Transform = Transform.lookAt(eye, focus),
+			Position = eye,
+			Focus = focus,
+			LookVector = forward,
+			RightVector = right,
+			UpVector = up,
+			FieldOfView = fov,
+			Orthographic = answer.orthographic == true,
+			Distance = distance,
+			ViewportSize = Vector2.new(if type(w) == "number" then w else 0, if type(h) == "number" then h else 0),
+		})
+	end
+
+	function viewport.lookAt(_: unknown, eye: Vector3, focus: Vector3, options: unknown)
+		invoke("viewport.lookAt", {
+			eye = vector(eye, "lookAt's eye", 2),
+			focus = vector(focus, "lookAt's focus", 2),
+			now = type(options) == "table" and options.instant == true or nil,
+		})
+	end
+
+	function viewport.focus(_: unknown, target: unknown)
+		local camera = viewport:camera()
+		if not camera then
+			return
+		end
+		local point: Vector3
+		local radius = 8
+		if typeof(target) == "Vector3" then
+			point = target
+		elseif type(target) == "table" and refs.isRef(target) then
+			local position = target.Position
+			if typeof(position) ~= "Vector3" then
+				error("focus takes a Vector3 or an Object", 2)
+			end
+			point = position
+			local ok, geometry = pcall(function()
+				return target.Geometry
+			end)
+			local size = if ok and type(geometry) == "table" then geometry.Size else nil
+			if typeof(size) == "Vector3" then
+				radius = math.max(size.Magnitude, 4)
+			end
+		else
+			error("focus takes a Vector3 or an Object", 2)
+		end
+		local back = (camera.Position - camera.Focus)
+		local distance = math.max(radius * 2.2, 6)
+		local eye = point + (if back.Magnitude > 1e-4 then back.Unit else Vector3.new(0, 0.5, 1).Unit) * distance
+		viewport:lookAt(eye, point)
+	end
+
+	function viewport.snapStep(_: unknown): number
+		return deps.snapStep()
+	end
+
+	function viewport.snap(_: unknown, position: Vector3, step: number?): Vector3
+		vector(position, "snap's position", 2)
+		local increment = step or deps.snapStep()
+		if increment <= 0 then
+			return position
+		end
+		local function round(value: number): number
+			return math.floor(value / increment + 0.5) * increment
+		end
+		return Vector3.new(round(position.X), round(position.Y), round(position.Z))
+	end
+
+	function viewport.setCursor(_: unknown, name: string?)
+		local cursor = if name == nil then nil else CURSORS[name]
+		if name ~= nil and cursor == nil then
+			error(`setCursor: "{tostring(name)}" is not a cursor; use one of default, crosshair, pointer, move, grab, grabbing, text, not-allowed, help`)
+		end
+		deps.cursor(cursor)
+	end
+	return table.freeze(viewport), hitFrom
+
+end
+
+return table.freeze(Viewport)

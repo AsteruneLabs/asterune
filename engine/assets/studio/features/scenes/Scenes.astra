@@ -1,0 +1,198 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+local ScenesCommands = require("./ScenesCommands")
+local ScenesError = require("./ScenesError")
+local ScenesState = require("./ScenesState")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local SceneMenus = require("@studio-internal/shell/SceneMenus")
+
+local Scenes = {}
+
+export type Parked = ScenesState.Parked
+
+export type Shell = {
+	read showMenu: ({ MenuEntry.Entry }, Instance) -> (),
+	read sceneState: () -> Parked,
+	read restore: (Parked, ProjectHost.Arrival) -> (),
+}
+
+export type Requires = ScenesCommands.Requires & {
+	read shell: Shell,
+	read region: Invalidate.Region,
+}
+
+export type Service = {
+	read openMenu: (string, Instance) -> (),
+	read state: ScenesState.Reader,
+	read refreshScenes: () -> (),
+	read list: () -> ProjectHost.Scenes?,
+	read sceneState: () -> Parked,
+	read freshSceneState: () -> Parked,
+	read arrivedAtScene: (string?, string?, string?, string?) -> (),
+	read openScene: (string) -> (),
+	read cancelLoad: () -> (),
+	read newScene: () -> (),
+	read isStart: () -> boolean,
+	read setStartScene: (string) -> (),
+	read flows: ScenesCommands.Flows,
+	read openTabs: () -> { ProjectHost.Scene },
+	read closeScene: (string) -> (),
+	read openTabMenu: (string, Instance?) -> (),
+	read closeBeside: (number) -> (),
+}
+
+Scenes.layer = Runtime.Layer.make("places", function(deps: Requires, parent: Runtime.Scope): Runtime.Built<Service>
+	local scope = parent:child("places")
+	local shell = deps.shell
+	local state = ScenesState.create(deps.region)
+
+	local digest: string? = nil
+	local function readScenes(): Runtime.Result<Runtime.Unit, ScenesError.Error>
+		local now = try deps.host.scenesDigest() |> Runtime.Result.mapError(ScenesError.host)
+		if now == digest then
+			return Runtime.Result.ok(Runtime.Result.unit)
+		end
+		local places = try deps.host.scenes() |> Runtime.Result.mapError(ScenesError.host)
+		state.replace(places)
+		digest = now
+		return Runtime.Result.ok(Runtime.Result.unit)
+	end
+
+	local function refresh()
+		local answer = readScenes()
+		if not answer.ok then
+			deps.notify(Notice.make(ScenesError.message(answer.error), "error"))
+		end
+	end
+
+	local leaving: { [string]: string } = {}
+
+	local function forgotten(key: string)
+		local answer = deps.host.closeScene(key)
+		if not answer.ok then
+			deps.notify(Notice.make(ScenesError.message(ScenesError.host(answer.error)), "error"))
+		end
+		state.forget(key)
+		refresh()
+	end
+
+	local function arrived(from: string?, key: string?, name: string?, title: string?)
+		local closing = if from then leaving[from] else nil
+		if from then
+			leaving[from] = nil
+		end
+		if from and closing ~= nil and closing == key then
+			forgotten(from)
+		elseif from then
+			state.park(from, shell.sceneState())
+		end
+		local restored = if key then state.takeParked(key) else ScenesState.freshScene()
+		shell.restore(restored, { from = from, key = key, name = name, title = title })
+		state.settled(key)
+	end
+
+	deps.host.onScenesChanged(scope, function(event)
+		if event.from and event.key then
+			state.renamed(event.from, event.key)
+		end
+		refresh()
+	end)
+
+	deps.host.onLoading(scope, function(load)
+		if load.state == "done" or load.state == "failed" or load.state == "cancelled" then
+			if load.state ~= "done" then
+				for closing, target in leaving do
+					if target == load.key then
+						leaving[closing] = nil
+					end
+				end
+			end
+			state.settled(load.key)
+		else
+			state.opening(load.key)
+		end
+	end)
+
+	local function closeNow(key: string)
+		local order = state.reader.get().order
+		local at = table.find(order, key)
+		if not at or #order < 2 then
+			return
+		end
+		local places = ScenesState.list(state.reader)
+		if places and places.current == key then
+			local target = order[at + 1] or order[at - 1]
+			leaving[key] = target
+			deps.writeBuffers()
+			local opening = deps.host.openScene(target)
+			if not opening.ok then
+				leaving[key] = nil
+				deps.notify(Notice.make(ScenesError.message(ScenesError.host(opening.error)), "error"))
+			elseif opening.value.loading then
+				state.opening(target)
+			elseif not opening.value.switched then
+				leaving[key] = nil
+			end
+		else
+			forgotten(key)
+		end
+	end
+
+	local flows = ScenesCommands.register(deps, scope, state, refresh, closeNow)
+	local function openScene(key: string) deps.commands.run("scenes.open", "view", key) end
+	local function newScene() deps.commands.run("scenes.new", "view", nil) end
+
+	return { service = table.freeze({
+		state = state.reader,
+		refreshScenes = refresh,
+		list = function(): ProjectHost.Scenes? return ScenesState.list(state.reader) end,
+		sceneState = shell.sceneState,
+		freshSceneState = ScenesState.freshScene,
+		arrivedAtScene = arrived,
+		openScene = openScene,
+		newScene = newScene,
+		setStartScene = function(key: string) deps.commands.run("scenes.setStart", "menu", key) end,
+		flows = flows,
+		cancelLoad = function() deps.commands.run("scenes.cancelLoad", "view", nil) end,
+		isStart = function()
+			local places = ScenesState.list(state.reader)
+			return places ~= nil and places.game.start == places.current
+		end,
+		openMenu = function(key: string, at: Instance)
+			local scene = ScenesState.find(state.reader, key)
+			if scene then shell.showMenu(SceneMenus.scene(deps.commands, scene, { place = true }), at) end
+		end,
+		openTabs = function(): { ProjectHost.Scene }
+			local tabs: { ProjectHost.Scene } = {}
+			for _, key in state.reader.get().order do
+				local scene = ScenesState.find(state.reader, key)
+				if scene then tabs[#tabs + 1] = scene end
+			end
+			return tabs
+		end,
+		closeScene = function(key: string) deps.commands.run("scenes.close", "view", key) end,
+		closeBeside = function(id: number)
+			local places = ScenesState.list(state.reader)
+			for _, scene in if places then places.scenes else {} do
+				if scene.beside and scene.beside.id == id then
+					deps.commands.run("scenes.closeBeside", "view", scene.key)
+				end
+			end
+		end,
+		openTabMenu = function(key: string, at: Instance?)
+			local scene = ScenesState.find(state.reader, key)
+			local places = ScenesState.list(state.reader)
+			local editing = scene ~= nil and scene.current and places ~= nil and places.editing ~= nil
+			if scene and at then
+				shell.showMenu(SceneMenus.scene(deps.commands, scene, { place = true, close = true, editing = editing }), at)
+			end
+		end,
+	}) }
+end)
+
+return table.freeze(Scenes)

@@ -1,0 +1,795 @@
+--!strict
+
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local DockAnimator = require("./DockAnimator")
+local DockTabs = require("./DockTabs")
+local DockTree = require("./DockTree")
+local LayoutState = require("./LayoutState")
+local DockOverlay = require("./DockOverlay")
+
+local t = UI.tokens
+local m = UI.metrics
+local studio = UI.studio
+local dock = UI.dock
+
+local DockView = {}
+
+type Rect = DockAnimator.Rect
+
+type Element = Astrux.Element
+type Child = Astrux.Child
+type ResizeEdges = { [string]: boolean }
+
+export type Stack = {
+	read id: string,
+	read name: string,
+	read rect: Rect,
+	read content: Rect,
+	read header: Rect,
+	read floating: boolean,
+	read stowed: boolean,
+	read z: number,
+	read tabs: { DockTabs.Tab },
+	read active: string,
+	read reserve: number?,
+	read lifted: string?,
+}
+
+export type Group = {
+	read id: string,
+	read name: string,
+	read rect: Rect,
+	read header: Rect,
+	read content: Rect,
+	read floating: boolean,
+	read z: number,
+	read tabs: { DockTabs.Tab },
+	read active: string,
+	read focused: boolean,
+	read hole: boolean,
+	read lead: boolean,
+	read lifted: string?,
+}
+
+export type Splitter = { read id: string, read name: string, read axis: DockTree.Axis, read rect: Rect }
+
+type Pointer = {
+	read onPointer: (number, number) -> (),
+	read onRelease: () -> boolean,
+}
+
+type Resize = Pointer & { read onPressResize: (string, ResizeEdges, number, number) -> () }
+
+export type Actions = Resize & {
+	read onArea: (Instance?) -> (),
+	read bindTab: (string) -> (Instance?) -> (),
+	read onActivate: (string) -> (),
+	read onClose: (string) -> (),
+	read onPin: (string) -> (),
+	read onPressTab: (string, string, number, number) -> (),
+	read onPressGrip: (string, number, number) -> (),
+	read onPressWindow: (string, number, number) -> (),
+	read onContext: (string, Instance?) -> (),
+	read onOverflow: ({ DockTabs.Tab }, Instance?) -> (),
+	read onResize: (string, number) -> (),
+	read onSettle: () -> (),
+	read onDockWindow: (string) -> (),
+	read onCloseStack: (string) -> (),
+	read onActivateDoc: (string) -> (),
+	read onCloseDoc: (string) -> (),
+	read onPressDocTab: (string, string, number, number, string?, string?) -> (),
+	read onFocusGroup: (string) -> (),
+	read onDocContext: (string, Instance?) -> (),
+	read onDocOverflow: ({ DockTabs.Tab }, Instance?) -> (),
+	read onPressDocWindow: (string, number, number) -> (),
+	read onPressDocGrip: (string, ResizeEdges, number, number) -> (),
+	read onDockDocWindow: (string) -> (),
+	read onCloseDocWindow: (string) -> (),
+	read onResizeDocs: (string, number) -> (),
+}
+
+export type Props = {
+	read key: string?,
+	read Position: UDim2?,
+	read Size: UDim2?,
+	read actions: Actions,
+	read area: LayoutState.Size,
+	read stacks: { Stack },
+	read panels: { [string]: Child }?,
+	read documents: { Group },
+	read groupContent: { [string]: Child }?,
+	read holeGroup: string?,
+	read floatBar: number,
+	read documentRect: Rect,
+	read motion: LayoutState.Motion,
+	read origins: LayoutState.Origins?,
+	read originSerial: number,
+	read focus: boolean,
+	read overlay: DockOverlay.Overlay?,
+	read docLeading: Child,
+	read docLeadWidth: number?,
+	read docTrailing: Child,
+	read docTrailingWidth: number?,
+	read docSplitters: { Splitter },
+	read splitters: { Splitter },
+}
+
+local PANEL_SLIDE = 14
+
+local function edge(floating: boolean): Element
+	return UI.stroke({
+		key = "edge",
+		color = if floating then t.color.floatEdge else studio.cardEdge,
+		opacity = if floating then 1 else 0.55,
+		thickness = t.size.hairline,
+		align = "outside",
+	})
+end
+
+local function islandDecor(floating: boolean): { Child }
+	if dock.radius == 0 then
+		return {}
+	end
+	if floating then
+		return {
+			UI.stroke({
+				key = "edge",
+				color = t.color.floatEdge,
+				thickness = t.size.hairline,
+				align = "inside",
+			}),
+			UI.lip({ key = "lip", strength = 0.6 }),
+		}
+	end
+	return UI.cardDecor()
+end
+
+type FloatBarProps = Pointer & {
+	read key: string?,
+	read stack: string,
+	read height: number,
+	read onPress: (string, number, number) -> (),
+	read onDock: (string) -> (),
+	read onClose: (string) -> (),
+}
+
+local FloatBar = Astrux.component<<FloatBarProps>>("DockFloatBar", function()
+	local held = false
+	return function(props: FloatBarProps)
+		local stack: string = props.stack
+		return UI.Frame({
+			key = props.key,
+			Name = `FloatBar_{stack}`,
+			Size = UDim2.new(1, 0, 0, props.height),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			Corners = { Top = dock.radius },
+			children = {
+				Astrux.h("TextButton", {
+					key = "drag",
+					Name = `FloatDrag_{stack}`,
+					Text = "",
+					AutoButtonColor = false,
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					Size = UDim2.fromScale(1, 1),
+					[Astrux.Event.Pressed] = function(x: number, y: number)
+						held = true
+						props.onPress(stack, x, y)
+					end,
+					[Astrux.Event.PointerMoved] = function(x: number, y: number)
+						if held then
+							props.onPointer(x, y)
+						end
+					end,
+					[Astrux.Event.Released] = function()
+						held = false
+						props.onRelease()
+					end,
+				}),
+				UI.Frame({
+					key = "handle",
+					Name = "FloatHandle",
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(32, 4),
+					BackgroundColor = t.color.textSubtle,
+					BackgroundTransparency = 0.25,
+					CornerRadius = 2,
+					CatchesPointer = false,
+				}),
+				UI.Frame({
+					key = "buttons",
+					Name = "FloatButtons",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -4, 0, 0),
+					Size = UDim2.new(0, 0, 1, 0),
+					AutomaticSize = Enum.AutomaticSize.X,
+					ZIndex = 2,
+					children = {
+						UI.stack({ gap = 2, align = "center" }),
+						UI.IconButton({
+							key = "dock",
+							Name = `FloatDock_{stack}`,
+							label = UI.tr("shell.labels.dock"),
+							LayoutOrder = 1,
+							icon = "pin",
+							kind = "ghost",
+							Size = UDim2.fromOffset(20, 20),
+							iconSize = UDim2.fromOffset(12, 12),
+							onActivated = function()
+								props.onDock(stack)
+							end,
+						}),
+						UI.IconButton({
+							key = "close",
+							Name = `FloatClose_{stack}`,
+							label = UI.tr("common.actions.close"),
+							LayoutOrder = 2,
+							icon = "close",
+							kind = "ghost",
+							Size = UDim2.fromOffset(20, 20),
+							iconSize = UDim2.fromOffset(12, 12),
+							onActivated = function()
+								props.onClose(stack)
+							end,
+						}),
+					},
+				}),
+				UI.Divider({
+					key = "seam",
+					AnchorPoint = Vector2.new(0, 1),
+					Position = UDim2.fromScale(0, 1),
+					BackgroundTransparency = 0.4,
+				}),
+			},
+		})
+	end
+end)
+
+type GripProps = Pointer & {
+	read key: string?,
+	read Name: string,
+	read stack: string,
+	read edges: ResizeEdges,
+	read Position: UDim2,
+	read Size: UDim2,
+	read onPress: (string, ResizeEdges, number, number) -> (),
+}
+
+local Grip = Astrux.component<<GripProps>>("DockWindowGrip", function()
+	local held = false
+	return function(props: GripProps)
+		return Astrux.h("TextButton", {
+			key = props.key,
+			Name = props.Name,
+			Text = "",
+			AutoButtonColor = false,
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			Position = props.Position,
+			Size = props.Size,
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				held = true
+				props.onPress(props.stack, props.edges, x, y)
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				if held then
+					props.onPointer(x, y)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				held = false
+				props.onRelease()
+			end,
+		})
+	end
+end)
+
+local GRIPS: { { name: string, edges: ResizeEdges, position: UDim2, size: UDim2 } } = {
+	{ name = "right", edges = { right = true }, position = UDim2.new(1, -3, 0, 14), size = UDim2.new(0, 8, 1, -28) },
+	{ name = "left", edges = { left = true }, position = UDim2.new(0, -5, 0, 14), size = UDim2.new(0, 8, 1, -28) },
+	{ name = "bottom", edges = { bottom = true }, position = UDim2.new(0, 14, 1, -3), size = UDim2.new(1, -28, 0, 8) },
+	{ name = "top", edges = { top = true }, position = UDim2.new(0, 14, 0, -5), size = UDim2.new(1, -28, 0, 6) },
+	{ name = "corner", edges = { right = true, bottom = true }, position = UDim2.new(1, -9, 1, -9), size = UDim2.fromOffset(15, 15) },
+	{ name = "cornerLeft", edges = { left = true, bottom = true }, position = UDim2.new(0, -6, 1, -9), size = UDim2.fromOffset(15, 15) },
+}
+
+local function grips(stack: string, actions: Resize): { Child }
+	local list: { Child } = {}
+	for _, grip in GRIPS do
+		list[#list + 1] = Grip({
+			key = grip.name,
+			Name = `FloatResize_{grip.name}_{stack}`,
+			stack = stack,
+			edges = grip.edges,
+			Position = grip.position,
+			Size = grip.size,
+			onPress = actions.onPressResize,
+			onPointer = actions.onPointer,
+			onRelease = actions.onRelease,
+		})
+	end
+	return list
+end
+
+local function ground(key: string, name: string, bind: (Instance?) -> (), z: number): Element
+	return UI.Frame({
+		key = key,
+		Name = name,
+		BackgroundColor = studio.seam,
+		BackgroundTransparency = 0,
+		ZIndex = z,
+		[Astrux.Ref] = bind,
+	})
+end
+
+local function holeCorners(bind: (Instance?) -> ()): Element
+	local radius: number = dock.radius
+	local covers: { Child } = {}
+	for _, corner in { { key = "bl", anchor = Vector2.new(0, 1) }, { key = "br", anchor = Vector2.new(1, 1) } } do
+		covers[#covers + 1] = UI.Frame({
+			key = corner.key,
+			Name = "HoleCorner",
+			AnchorPoint = corner.anchor,
+			Position = UDim2.fromScale(corner.anchor.X, corner.anchor.Y),
+			Size = UDim2.fromOffset(radius, radius),
+			ClipsDescendants = true,
+			CatchesPointer = false,
+			children = {
+				UI.Frame({
+					key = "curve",
+					AnchorPoint = corner.anchor,
+					Position = UDim2.fromScale(corner.anchor.X, corner.anchor.Y),
+					Size = UDim2.fromOffset(radius * 2, radius * 2),
+					CornerRadius = radius,
+					CatchesPointer = false,
+					children = {
+						UI.stroke({
+							key = "cover",
+							color = studio.seam,
+							opacity = 1,
+							thickness = radius,
+							align = "outside",
+						}),
+					},
+				}),
+			},
+		})
+	end
+	return UI.Frame({
+		key = "hole-corners",
+		Name = "HoleCorners",
+		CatchesPointer = false,
+		ZIndex = 4,
+		[Astrux.Ref] = bind,
+		children = { covers },
+	})
+end
+
+local function shownLabel(tabs: { { id: string, label: string } }, active: string?): string
+	for _, tab in tabs do
+		if tab.id == active then
+			return tab.label
+		end
+	end
+	return ""
+end
+
+local function direction(stack: Stack, previous: string?): number?
+	if previous == nil or previous == stack.active then
+		return nil
+	end
+	local from: number?, to: number? = nil, nil
+	for index, tab in stack.tabs do
+		local id = tab.id
+		if id == previous then
+			from = index
+		elseif id == stack.active then
+			to = index
+		end
+	end
+	return if from and to and to < from then -1 else 1
+end
+
+type ArrivalProps = { read key: string?, read from: number?, read children: { Child } }
+
+local PanelArrival = Astrux.component<<ArrivalProps>>("DockPanelArrival", function(self)
+	local ref = Astrux.ref<<Frame>>()
+	self.watch(function() return true end, function(_, scope)
+		local frame = ref.current
+		local from = self.props().from
+		if frame and from then
+			UI.Motion.from(
+				frame,
+				{ Opacity = 0, Position = UDim2.fromOffset(from * PANEL_SLIDE, 0) },
+				{ Opacity = 1, Position = UDim2.fromOffset(0, 0) },
+				UI.Motion.preset.responsive
+			)
+			scope:add(function()
+				UI.Motion.stop(frame)
+			end)
+		end
+	end)
+
+	return function(props: ArrivalProps)
+		return UI.Frame({
+			Name = "PanelArrival",
+			Size = UDim2.fromScale(1, 1),
+			[Astrux.Ref] = ref,
+			children = props.children,
+		})
+	end
+end)
+
+local function documentGroup(group: Group, props: Props, animator: DockAnimator.Animator, out: { Child })
+	local actions = props.actions
+	local id: string = group.id
+	local floating: boolean = group.floating
+	local z: number = group.z
+	local cardChildren: { Child } = {}
+	if floating then
+		cardChildren[#cardChildren + 1] = UI.shadow({ key = "shadow", elevation = "floating", opacity = 0.55 })
+		cardChildren[#cardChildren + 1] = FloatBar({
+			key = "bar",
+			stack = id,
+			height = props.floatBar,
+			onPress = actions.onPressDocWindow,
+			onPointer = actions.onPointer,
+			onRelease = actions.onRelease,
+			onDock = actions.onDockDocWindow,
+			onClose = actions.onCloseDocWindow,
+		})
+	end
+	if dock.radius == 0 then
+		cardChildren[#cardChildren + 1] = edge(floating)
+	end
+	out[#out + 1] = UI.Frame({
+		key = `dcard:{id}`,
+		Name = group.name,
+		BackgroundColor = t.color.surface,
+		BackgroundTransparency = if group.hole then 1 else 0,
+		CornerRadius = dock.radius,
+		Active = floating,
+		ZIndex = z,
+		[Astrux.Ref] = animator:bind(`dcard:{id}`),
+		children = { cardChildren },
+	})
+
+	local content = props.groupContent and props.groupContent[id]
+	out[#out + 1] = UI.Frame({
+		key = `dhost:{id}`,
+		Name = `DocumentHost_{id}`,
+		FocusScope = Enum.FocusScope.Region,
+		AccessibleName = shownLabel(group.tabs, group.active),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Corners = { Bottom = dock.radius },
+		ZIndex = z + 1,
+		[Astrux.Ref] = animator:bind(`dhost:{id}`),
+		children = { content },
+	})
+
+	local labels: { [string]: DockTabs.Tab } = {}
+	for _, tab in group.tabs do
+		labels[tab.id] = tab
+	end
+	local trailing = if group.focused then props.docTrailing else nil
+	out[#out + 1] = UI.Frame({
+		key = `dhead:{id}`,
+		Name = `DocumentHeader_{id}`,
+		BackgroundColor = t.color.surface,
+		BackgroundTransparency = 0,
+		Corners = if floating then nil else { Top = dock.radius },
+		ZIndex = z + 2,
+		[Astrux.Ref] = animator:bind(`dhead:{id}`),
+		children = {
+			DockTabs.DockTabs({
+				key = "tabs",
+				stack = id,
+				tabs = group.tabs,
+				active = group.active,
+				width = group.header.w,
+				everyClose = true,
+				activateOpen = true,
+				dim = not group.focused,
+				lead = if group.lead and props.docLeading then props.docLeadWidth else 0,
+				leading = if group.lead then props.docLeading else nil,
+				reserve = if trailing then props.docTrailingWidth else 0,
+				trailing = trailing,
+				rowName = `DocumentTabs_{id}`,
+				lifted = group.lifted,
+				bindTab = actions.bindTab,
+				onActivate = actions.onActivateDoc,
+				onClose = actions.onCloseDoc,
+				onMiddle = actions.onCloseDoc,
+				onPressTab = function(tab: string, x: number, y: number)
+					local shown = labels[tab]
+					actions.onPressDocTab(tab, id, x, y, if shown then shown.label else tab, if shown then shown.icon else "code")
+				end,
+				onPressGrip = function()
+					actions.onFocusGroup(id)
+				end,
+				onPointer = actions.onPointer,
+				onRelease = actions.onRelease,
+				onContext = actions.onDocContext,
+				onOverflow = actions.onDocOverflow,
+			}),
+		},
+	})
+
+	if floating or dock.radius > 0 then
+		local over = islandDecor(floating)
+		if floating then
+			for _, grip in grips(id, {
+				onPressResize = actions.onPressDocGrip,
+				onPointer = actions.onPointer,
+				onRelease = actions.onRelease,
+			}) do
+				over[#over + 1] = grip
+			end
+		end
+		out[#out + 1] = UI.Frame({
+			key = `dedge:{id}`,
+			Name = if floating then `DocumentEdges_{id}` else "DocumentEdge",
+			BackgroundTransparency = 1,
+			CornerRadius = dock.radius,
+			CatchesPointer = false,
+			ZIndex = z + 3,
+			[Astrux.Ref] = animator:bind(`dedge:{id}`),
+			children = { over },
+		})
+	end
+end
+
+DockView.DockView = Astrux.component<<Props>>("DockView", function(self)
+	local animator = DockAnimator.create(self.scope)
+	local shown: { [string]: string } = {}
+
+	return function(props: Props)
+		local actions = props.actions
+		local area = props.area
+		local stacks = props.stacks
+		local panels: { [string]: Child } = props.panels or {}
+		local groups = props.documents
+		local holeGroup: string? = props.holeGroup
+		local bar: number = props.floatBar
+
+		local goals: { [string]: DockAnimator.Goal } = {
+			doc = { rect = props.documentRect },
+		}
+		for _, group in groups do
+			goals[`dcard:{group.id}`] = { rect = group.rect }
+			goals[`dhead:{group.id}`] = { rect = group.header }
+			goals[`dhost:{group.id}`] = { rect = group.content }
+			if group.floating or dock.radius > 0 then
+				goals[`dedge:{group.id}`] = { rect = group.rect }
+			end
+		end
+		for _, stack in stacks do
+			local alpha = if stack.stowed then 0 else 1
+			goals[`card:{stack.id}`] = { rect = stack.rect, alpha = alpha }
+			goals[`head:{stack.id}`] = { rect = stack.header, alpha = alpha }
+			if stack.floating or dock.radius > 0 then
+				goals[`edge:{stack.id}`] = { rect = stack.rect, alpha = alpha }
+			end
+			if panels[stack.active] then
+				local previous = shown[stack.id]
+				goals[`host:{stack.active}`] = {
+					rect = stack.content,
+					alpha = alpha,
+					after = if previous then `host:{previous}` else nil,
+				}
+			end
+		end
+		animator:frame(goals, if props.motion == "tab" then "snap" else props.motion, props.origins, props.originSerial)
+
+		local holeKey = if holeGroup then `dhost:{holeGroup}` else nil
+		local function around(derive: (hole: Rect) -> Rect?): DockAnimator.Derived
+			return function(shownRects: { [string]: Rect }): Rect?
+				local hole = if holeKey then shownRects[holeKey] else nil
+				return derive(hole or { x = 0, y = 0, w = 0, h = 0 })
+			end
+		end
+
+		local children: { Child } = {
+			ground("ground-top", "GroundTop", animator:derive("ground-top", around(function(hole)
+				return { x = 0, y = 0, w = area.w, h = hole.y }
+			end)), 1),
+			ground("ground-bottom", "GroundBottom", animator:derive("ground-bottom", around(function(hole)
+				local top = hole.y + hole.h
+				return { x = 0, y = top, w = area.w, h = math.max(area.h - top, 0) }
+			end)), 1),
+			ground("ground-left", "GroundLeft", animator:derive("ground-left", around(function(hole)
+				return { x = 0, y = hole.y, w = hole.x, h = hole.h }
+			end)), 1),
+			ground("ground-right", "GroundRight", animator:derive("ground-right", around(function(hole)
+				local left = hole.x + hole.w
+				return { x = left, y = hole.y, w = math.max(area.w - left, 0), h = hole.h }
+			end)), 1),
+		}
+		for _, group in groups do
+			documentGroup(group, props, animator, children)
+		end
+		if holeKey and dock.radius > 0 then
+			children[#children + 1] = holeCorners(animator:derive("hole-corners", around(function(hole)
+				return hole
+			end)))
+		end
+		for _, splitter in props.docSplitters do
+			local rect = splitter.rect
+			children[#children + 1] = UI.Splitter({
+				key = `docsplit:{splitter.id}`,
+				Name = splitter.name,
+				axis = splitter.axis,
+				bare = true,
+				Position = UDim2.fromOffset(rect.x, rect.y),
+				Size = UDim2.fromOffset(rect.w, rect.h),
+				ZIndex = 6,
+				onDrag = function(delta: number)
+					actions.onResizeDocs(splitter.id, delta)
+				end,
+			})
+		end
+
+		for _, id in animator:ghosts() do
+			children[#children + 1] = UI.Frame({
+				key = `ghost:{id}`,
+				Name = "DockGhost",
+				BackgroundColor = t.color.surface,
+				BackgroundTransparency = 0,
+				CornerRadius = dock.radius,
+				CatchesPointer = false,
+				ZIndex = 2,
+				[Astrux.Ref] = animator:bind(`ghost:{id}`),
+				children = { edge(false) },
+			})
+		end
+
+		for _, stack in stacks do
+			local id: string = stack.id
+			local floating: boolean = stack.floating
+			local z: number = stack.z
+			local cardChildren: { Child } = {
+				UI.shadow({
+					key = "shadow",
+					elevation = if floating then "floating" else "raised",
+					opacity = if floating then 0.55 else 0.35,
+				}),
+				if dock.radius == 0 then edge(floating) else nil,
+			}
+			if floating then
+				cardChildren[#cardChildren + 1] = FloatBar({
+					key = "bar",
+					stack = id,
+					height = bar,
+					onPress = actions.onPressWindow,
+					onPointer = actions.onPointer,
+					onRelease = actions.onRelease,
+					onDock = actions.onDockWindow,
+					onClose = actions.onCloseStack,
+				})
+			end
+			children[#children + 1] = UI.Frame({
+				key = `card:{id}`,
+				Name = stack.name,
+				BackgroundColor = t.color.surface,
+				BackgroundTransparency = 0,
+				CornerRadius = dock.radius,
+				Active = floating,
+				ZIndex = z,
+				[Astrux.Ref] = animator:bind(`card:{id}`),
+				children = { cardChildren },
+			})
+
+			local panel = panels[stack.active]
+			if panel then
+				children[#children + 1] = UI.Frame({
+					key = `host:{stack.active}`,
+					Name = `DockPanel_{stack.active}`,
+					FocusScope = Enum.FocusScope.Region,
+					AccessibleName = shownLabel(stack.tabs, stack.active),
+					BackgroundTransparency = 1,
+					ClipsDescendants = true,
+					CornerRadius = if floating then nil else dock.radius,
+					Corners = if floating then { Bottom = dock.radius } else nil,
+					ZIndex = z + 1,
+					[Astrux.Ref] = animator:bind(`host:{stack.active}`),
+					children = {
+						PanelArrival({
+							key = "arrival",
+							from = if UI.Experiments.is("tab_motion", "stretch_slide") then direction(stack, shown[id]) else nil,
+							children = { panel },
+						}),
+					},
+				})
+			end
+			shown[id] = stack.active
+
+			children[#children + 1] = UI.Frame({
+				key = `head:{id}`,
+				Name = `DockHeader_{id}`,
+				BackgroundTransparency = 1,
+				ZIndex = z + 2,
+				[Astrux.Ref] = animator:bind(`head:{id}`),
+				children = {
+					DockTabs.DockTabs({
+						key = "tabs",
+						stack = id,
+						tabs = stack.tabs,
+						active = stack.active,
+						width = stack.header.w,
+						reserve = stack.reserve,
+						lifted = stack.lifted,
+						bindTab = actions.bindTab,
+						onActivate = actions.onActivate,
+						onClose = actions.onClose,
+						onPin = actions.onPin,
+						onPressTab = function(panelId: string, x: number, y: number)
+							actions.onPressTab(panelId, id, x, y)
+						end,
+						onPressGrip = function(x: number, y: number)
+							actions.onPressGrip(id, x, y)
+						end,
+						onPointer = actions.onPointer,
+						onRelease = actions.onRelease,
+						onContext = actions.onContext,
+						onOverflow = actions.onOverflow,
+					}),
+				},
+			})
+
+			if floating or dock.radius > 0 then
+				local over = islandDecor(floating)
+				if floating then
+					for _, grip in grips(id, actions) do
+						over[#over + 1] = grip
+					end
+				end
+				children[#children + 1] = UI.Frame({
+					key = `edge:{id}`,
+					Name = if floating then `FloatEdges_{id}` else `IslandEdge_{id}`,
+					BackgroundTransparency = 1,
+					CornerRadius = dock.radius,
+					CatchesPointer = false,
+					ZIndex = z + 3,
+					[Astrux.Ref] = animator:bind(`edge:{id}`),
+					children = { over },
+				})
+			end
+		end
+
+		for _, splitter in props.splitters do
+			local rect = splitter.rect
+			children[#children + 1] = UI.Splitter({
+				key = `split:{splitter.id}`,
+				Name = splitter.name,
+				axis = splitter.axis,
+				bare = true,
+				Position = UDim2.fromOffset(rect.x, rect.y),
+				Size = UDim2.fromOffset(rect.w, rect.h),
+				ZIndex = 6,
+				onDrag = function(delta: number)
+					actions.onResize(splitter.id, delta)
+				end,
+				onCommit = actions.onSettle,
+			})
+		end
+
+		return UI.Frame({
+			Name = "DockArea",
+			Position = props.Position,
+			Size = props.Size,
+			BackgroundTransparency = 1,
+			[Astrux.Ref] = actions.onArea,
+			children = { children },
+		})
+	end
+end)
+
+
+DockView.DockOverlay = DockOverlay.View
+
+return table.freeze(DockView)

@@ -1,0 +1,888 @@
+local Players = game:GetService("Players")
+local Time = game:GetService("Time")
+local Shared = game:GetService("Shared")
+local Server = game:GetService("Server")
+local Scenes = game:GetService("Scenes")
+local Settings = game:GetService("Settings")
+local Navigation = game:GetService("Navigation")
+local Replication = game:GetService("Replication")
+
+local Character = require("@asterune/character")
+local MovementPresets = require("@asterune/character/MovementPresets")
+local shared = Shared.FlexLab
+local Stations = require(shared.Stations)
+local giveAbilities = require(shared.Abilities)
+local Vitality = require(Shared.Components.Vitality)
+local kit = Server.FlexLab
+local Vitals = require(kit.Vitals)
+local remotes = shared.Remotes
+local lab = world.FlexLab
+
+local function notice(player, text)
+	remotes.Notice:FireClient(player, text)
+end
+
+local bodies: { [Player]: Object } = {}
+local function bodyOf(player): Object?
+	local body = bodies[player]
+	return if body and body.Parent then body else nil
+end
+
+local function onPrompt(object, triggered)
+	object:GetComponent(ProximityPrompt).Triggered:Connect(triggered)
+end
+
+local function over(part, point, height)
+	local localPoint = part.Transform:PointToObjectSpace(point)
+	local half = part:GetComponent(Geometry).Size / 2
+	return math.abs(localPoint.X) <= half.X and math.abs(localPoint.Z) <= half.Z
+		and localPoint.Y > -half.Y and localPoint.Y < half.Y + (height or 1.7)
+end
+
+local function overDisc(part, point, height)
+	local flat = Vector3.new(point.X - part.Position.X, 0, point.Z - part.Position.Z)
+	return flat.Magnitude <= part:GetComponent(Geometry).Size.Y / 2 and point.Y - part.Position.Y < (height or 1.7) and point.Y > part.Position.Y - 0.3
+end
+
+remotes.Preset:SetArgumentTypes({ "string(16)" })
+remotes.Warp:SetArgumentTypes({ "integer(-1, 9)" })
+remotes.Respawn:SetArgumentTypes({})
+remotes.Leave:SetArgumentTypes({})
+remotes.Typed:SetArgumentTypes({ "string(24)", "integer(1, 10)", "buffer(16)?" })
+remotes.Strict:SetArgumentTypes({ "string(8)", "integer(1, 3)" })
+
+
+local ghosts: { [Player]: { Light: Object, Since: number } } = {}
+local checkpoint = lab.Arena.Checkpoint
+
+local function respawn(player)
+	local ghost = ghosts[player]
+	ghosts[player] = nil
+	local body = bodyOf(player)
+	if ghost then
+		player:Control(nil)
+		ghost.Light:Destroy()
+	elseif body then
+		body:Destroy()
+	end
+end
+
+local function die(player, body)
+	local light = Object.block({ Physics = "Static" })
+	light.Name = "Ghost"
+	light:GetComponent(Geometry).Shape = Enum.Shape.Ball
+	light:GetComponent(Geometry).Size = Vector3.new(0.35, 0.35, 0.35)
+	light:GetComponent(Collider).Sensor = true
+	light:GetComponent(Renderable).Material = Enum.Material.Glow
+	light:GetComponent(Renderable).Color = Color.fromRGB(180, 220, 255)
+	light.Position = body.Position + Vector3.new(0, 1.2, 0)
+	light:SetAttribute("Ghost", true)
+	light.Parent = world
+	ghosts[player] = { Light = light, Since = os.clock() }
+	player:Control(light)
+	body:Destroy()
+	notice(player, "You died. Press R for a new body")
+end
+
+local function setUpBody(player, body)
+	bodies[player] = body
+	giveAbilities(body)
+	if not body:HasComponent(Vitality) then
+		body:AddComponent(Vitality, { Regeneration = 4 })
+	end
+	Vitals.watch(body, {
+		died = function()
+			die(player, body)
+		end,
+	})
+end
+
+local function join(player)
+	Character.OnBody(player, function(body)
+		if body == bodies[player] then
+			return
+		end
+		setUpBody(player, body)
+		if player:GetAttribute("Checkpoint") then
+			body:GetComponent(Movement):StandAt(checkpoint:GetStandTransform())
+		end
+	end)
+end
+Players.PlayerAdded:Connect(join)
+for _, player in Players:GetPlayers() do
+	join(player)
+end
+
+remotes.Preset.OnServerEvent:Connect(function(player, name)
+	local body = bodyOf(player)
+	if body and body:GetComponent(Movement) and MovementPresets.All[name] then
+		MovementPresets.Apply(body, "Default")
+		MovementPresets.Apply(body, name)
+	end
+end)
+
+remotes.Warp.OnServerEvent:Connect(function(player, key)
+	local body = bodyOf(player)
+	if not body or player.Controlled ~= body then
+		return
+	end
+	for _, station in Stations do
+		if station.Key == key then
+			body:GetComponent(Movement):StandAt(station.Arrive)
+			return
+		end
+	end
+end)
+
+remotes.Respawn.OnServerEvent:Connect(respawn)
+
+task.spawn(function()
+	while true do
+		task.wait(1)
+		for player, ghost in ghosts do
+			if os.clock() - ghost.Since > 20 then
+				respawn(player)
+			end
+		end
+	end
+end)
+Players.PlayerRemoving:Connect(function(player)
+	local body, ghost = bodyOf(player), ghosts[player]
+	bodies[player], ghosts[player] = nil, nil
+	if body then
+		body:Destroy()
+	end
+	if ghost then
+		ghost.Light:Destroy()
+	end
+end)
+
+
+local beaconLight = lab.Hub.Beacon.Light
+Time.Update:Connect(function()
+	local hue = (os.clock() * 0.05) % 1
+	beaconLight.Color = Color.fromHSV(hue, 0.7, 1)
+	lab.Hub.Beacon:GetComponent(Renderable).Color = beaconLight.Color
+end)
+
+
+local gym, park, arena = lab.Gym, lab.Gravity, lab.Arena
+local padCooldown = {}
+
+local function ready(player, key, seconds)
+	local now = os.clock()
+	padCooldown[player] = padCooldown[player] or {}
+	if (padCooldown[player][key] or 0) > now then
+		return false
+	end
+	padCooldown[player][key] = now + seconds
+	return true
+end
+
+local planet = park.Planet
+local exitPad = park.ExitPad
+local lavaPart = arena.Lava
+local fountain = arena.Fountain
+local shieldPad = arena.ShieldPad
+
+task.spawn(function()
+	while true do
+		task.wait(0.1)
+		for _, player in Players:GetPlayers() do
+			local body = bodyOf(player)
+			if body and player.Controlled == body then
+				local at = body.Position
+				local movement = body:GetComponent(Movement)
+				if over(gym.LaunchPad, at) and ready(player, "launch", 1.5) then
+					movement:Launch(Vector3.new(0, 30, 0))
+				end
+				if overDisc(park.LiftPad, at) and ready(player, "lift", 2) then
+					movement:Launch(Vector3.new(0, 28, 0))
+					notice(player, "Up into the planet's GravityField")
+				end
+				if (at - exitPad.Position).Magnitude < 1.4 and ready(player, "exit", 2) then
+					movement:StandAt(Transform.new(planet.Position.X - 8.4, 0.1, planet.Position.Z + 5.6))
+				end
+				if over(lavaPart, at, 1.4) then
+					Vitals.hurt(body, 5)
+				end
+				if overDisc(fountain, at) then
+					Vitals.heal(body, 3)
+				end
+				if over(shieldPad, at) and ready(player, "shield", 9) and body.Parent then
+					body:GetComponent(Vitality).Immune = true
+					task.delay(8, function()
+						if body.Parent then
+							body:GetComponent(Vitality).Immune = false
+						end
+					end)
+					notice(player, "Immune for eight seconds: lava can't hurt you")
+				end
+				if over(checkpoint, at) and not player:GetAttribute("Checkpoint") then
+					player:SetAttribute("Checkpoint", true)
+					notice(player, "Checkpoint: R now puts you here")
+				end
+			end
+		end
+	end
+end)
+Time.Update:Connect(Vitals.step)
+
+onPrompt(gym.FuelPump, function(player)
+	local body = bodyOf(player)
+	if body then
+		giveAbilities(body).Fuel = 6
+		notice(player, "Six seconds of fuel. Hold F")
+	end
+end)
+
+onPrompt(park.Lever, function()
+	if Settings.Physics.GravityDirection.Y > -0.99 then
+		return
+	end
+	Settings:Set("Physics.GravityDirection", Vector3.new(math.sin(math.rad(20)), -math.cos(math.rad(20)), 0))
+	for _, player in Players:GetPlayers() do
+		notice(player, "Physics.GravityDirection leans 20° for eight seconds")
+	end
+	task.delay(8, function()
+		Settings:Set("Physics.GravityDirection", Vector3.new(0, -1, 0))
+	end)
+end)
+
+
+local physics = lab.Physics
+local wallFolder = physics.Wall
+
+local function spark(at, size, color)
+	local flash = Object.block({ Physics = "Static" })
+	flash.Name = "Spark"
+	flash:GetComponent(Geometry).Shape = Enum.Shape.Ball
+	flash:GetComponent(Collider).Sensor = true
+	flash:GetComponent(Collider).CanQuery = false
+	flash:GetComponent(Collider).CanTouch = false
+	flash:GetComponent(Renderable).CastShadow = false
+	flash:GetComponent(Renderable).Material = Enum.Material.Glow
+	flash:GetComponent(Renderable).Color = color or Color.fromRGB(255, 220, 120)
+	flash:GetComponent(Geometry).Size = Vector3.new(size, size, size)
+	flash.Position = at
+	flash.Parent = world
+	flash:Destroy({ After = 0.35 })
+end
+
+local function buildWall()
+	wallFolder:ClearAllChildren()
+	local origin = wallFolder:GetAttribute("Origin")
+	for row = 0, 3 do
+		for column = 0, 5 do
+			local crate = Object.block()
+			crate.Name = "Crate"
+			crate:GetComponent(Geometry).Size = Vector3.new(0.78, 0.78, 0.78)
+			crate.Position = origin + Vector3.new((row % 2) * 0.06, 0.39 + row * 0.8, -2.4 + column * 0.95 + (row % 2) * 0.34)
+			crate:GetComponent(Renderable).Color = Color.fromRGB(200, 150, 90)
+			crate:GetComponent(Renderable).Material = Enum.Material.WoodPlanks
+			crate.Parent = wallFolder
+			crate.Touched:Connect(function(hit, contact)
+				local push = if contact and hit.Name == "CannonBall" then contact.Impulse / crate:GetComponent(RigidBody).Mass else 0
+				if push > 0.5 then
+					spark(contact.Position, math.clamp(push * 0.12, 0.17, 1))
+				end
+			end)
+		end
+	end
+end
+buildWall()
+onPrompt(physics.WallReset, buildWall)
+
+onPrompt(physics.Cannon.Base, function()
+	local barrel = physics.Cannon.Barrel
+	local direction = barrel.Transform.RightVector
+	local ball = Object.block()
+	ball.Name = "CannonBall"
+	ball:GetComponent(Geometry).Shape = Enum.Shape.Ball
+	ball:GetComponent(Geometry).Size = Vector3.new(0.62, 0.62, 0.62)
+	ball:GetComponent(Renderable).Color = Color.fromRGB(30, 30, 34)
+	ball:GetComponent(Renderable).Material = Enum.Material.Metal
+	ball.Position = barrel.Position + direction * 1.4
+	ball.Parent = world
+	ball:GetComponent(RigidBody):ApplyImpulse(direction * ball:GetComponent(RigidBody).Mass * 26)
+	spark(barrel.Position + direction * 1.26, 0.7, Color.fromRGB(255, 160, 60))
+	ball:Destroy({ After = 15 })
+end)
+
+local wheel = physics.Wheel
+onPrompt(physics.SpinButton, function()
+	wheel:GetComponent(RigidBody):ApplyAngularImpulse(wheel.Transform.RightVector * wheel:GetComponent(RigidBody).Mass * 4.7)
+end)
+task.spawn(function()
+	local readout = physics.Axle.Readout.Text
+	while true do
+		task.wait(0.1)
+		local rim = wheel.Position + wheel.Transform.UpVector * 1.54
+		readout.Text = string.format("rim: %.1f m/s · centre: %.1f", wheel:GetComponent(RigidBody):GetVelocityAtPosition(rim).Magnitude, wheel:GetComponent(RigidBody):GetVelocityAtPosition(wheel.Position).Magnitude)
+	end
+end)
+
+local passed = 0
+physics.Gate.Touched:Connect(function(hit)
+	if hit.Name == "BallCube" or hit.Name == "PlainCube" or hit.Name == "TestBall" then
+		passed += 1
+		physics.Gate.Counter.Text.Text = "through the gate: " .. passed
+	end
+end)
+
+onPrompt(physics.DropButton, function()
+	local ramp = physics.Ramp
+	local top = ramp.Transform * Transform.new(0, 0.84, -4.2)
+	for index, name in { "BallCube", "PlainCube" } do
+		local cube = Object.block()
+		cube.Name = name
+		cube:GetComponent(Geometry).Size = Vector3.new(0.84, 0.84, 0.84)
+		cube:GetComponent(Renderable).Color = if index == 1 then Color.fromRGB(255, 150, 40) else Color.fromRGB(170, 170, 175)
+		cube.Transform = top * Transform.new(if index == 1 then -0.98 else 0.98, 0, 0)
+		if index == 1 then
+			local collider = cube:GetComponent(Collider)
+			collider.Source = "Primitive"
+			collider.Shape = Enum.ColliderShape.Ball
+			collider.Size = Vector3.new(0.84, 0.84, 0.84)
+		end
+		cube.Parent = world
+		cube:Destroy({ After = 20 })
+	end
+	for _, name in { "WedgeExact", "WedgeBox" } do
+		local wedge = physics[name]
+		local ball = Object.block()
+		ball.Name = "TestBall"
+		ball:GetComponent(Geometry).Shape = Enum.Shape.Ball
+		ball:GetComponent(Geometry).Size = Vector3.new(0.45, 0.45, 0.45)
+		ball:GetComponent(Renderable).Color = Color.fromRGB(70, 200, 255)
+		ball.Position = wedge.Position + Vector3.new(0, 1.96, 0)
+		ball.Parent = world
+		ball:Destroy({ After = 20 })
+	end
+end)
+
+
+local dummyFolder = arena.Dummies
+
+local placeDummy
+function placeDummy(name)
+	local model = kit.Dummies[name]:Clone()
+	model.Parent = dummyFolder
+	local vitality = model:GetComponent(Vitality)
+	local bar = model.Body.Bar.Text
+	local function redraw()
+		local text = string.format("%d / %d", math.floor(vitality.Value + 0.5), vitality.MaxValue)
+		if vitality.Immune then
+			text ..= " · IMMUNE"
+		elseif vitality.Value <= 0 then
+			text = "down"
+		end
+		bar.Text = text
+	end
+	model:GetComponentChangedSignal(Vitality):Connect(function()
+		if model.Parent then
+			redraw()
+		end
+	end)
+	Vitals.watch(model, {
+		hurt = function(amount)
+			spark(model.Body.Position + Vector3.new(0, 0.28, -0.34), 0.28 + amount / 90, Color.fromRGB(255, 80, 70))
+		end,
+		died = function()
+			if name == "Breakable" then
+				model.Body:GetComponent(ProximityPrompt).Enabled = false
+				for _, piece in { model.Body, model.Head } do
+					piece:AddComponent(RigidBody)
+				end
+				model:Destroy({ After = 1.2 })
+				task.delay(3, placeDummy, name)
+			elseif name == "Stubborn" then
+				task.delay(2, Vitals.revive, model)
+			end
+		end,
+	})
+	onPrompt(model.Body, function()
+		Vitals.hurt(model, 30)
+	end)
+	if name == "Shielded" then
+		task.spawn(function()
+			while model.Parent do
+				vitality.Immune = not vitality.Immune
+				task.wait(6)
+			end
+		end)
+	end
+	redraw()
+end
+for _, name in { "Breakable", "Stubborn", "Shielded" } do
+	placeDummy(name)
+end
+
+
+local yard = lab.Yard
+local rover = yard.Rover
+local roverBody = rover.Body
+local roverController = rover:GetComponent(Movement)
+local roverStatus = roverBody.Status.Text
+local gate = yard.Gate
+local gateClosed = gate.Position
+local waypointFolder = yard.Waypoints
+local YARD_MIN, YARD_MAX = Vector3.new(-11.2, -0.6, 28), Vector3.new(11.2, 6.7, 50.4)
+
+local function setGate(open)
+	gate.Position = if open then gateClosed - Vector3.new(0, 2.02, 0) else gateClosed
+	gate:GetComponent(Collider).Sensor = open
+	gate:GetComponent(Renderable).Transparency = if open then 0.8 else 0
+end
+local gateOpen = false
+onPrompt(yard.GateSwitch, function()
+	gateOpen = not gateOpen
+	setGate(gateOpen)
+end)
+task.spawn(function()
+	while true do
+		task.wait(12)
+		gateOpen = not gateOpen
+		setGate(gateOpen)
+	end
+end)
+
+local path = Navigation:CreatePath({
+	AgentRadius = 0.73,
+	AgentHeight = 1.1,
+	AgentCanJump = true,
+	AgentJumpHeight = 1.1,
+	AgentMaxDropHeight = 3.4,
+	Costs = { Mud = 5, Lava = math.huge },
+})
+path.AutoReplan = true
+
+local waypoints = {}
+local nextIndex = 2
+local goal = nil
+local zipping = false
+local lastHeadway, headwayAt = nil, os.clock()
+
+local function drawWaypoints()
+	waypointFolder:ClearAllChildren()
+	for index, waypoint in waypoints do
+		local dot = Object.block({ Physics = "Static" })
+		dot.Name = "Waypoint" .. index
+		dot:GetComponent(Geometry).Shape = Enum.Shape.Ball
+		dot:GetComponent(Collider).Sensor = true
+		dot:GetComponent(Collider).CanQuery = false
+		dot:GetComponent(Collider).CanTouch = false
+		dot:GetComponent(Renderable).CastShadow = false
+		dot:GetComponent(Geometry).Size = Vector3.new(0.22, 0.22, 0.22)
+		dot:GetComponent(Renderable).Material = Enum.Material.Glow
+		dot:GetComponent(Renderable).Color = if waypoint.Action == Enum.PathWaypointAction.Custom then Color.fromRGB(70, 200, 255)
+			elseif waypoint.Action == Enum.PathWaypointAction.Jump then Color.fromRGB(255, 220, 40)
+			elseif waypoint.Label == "Mud" then Color.fromRGB(140, 90, 40)
+			else Color.fromRGB(90, 220, 120)
+		dot.Position = waypoint.Position + Vector3.new(0, 0.17, 0)
+		dot.Parent = waypointFolder
+	end
+end
+
+local function adopt(reason)
+	waypoints = path:GetWaypoints()
+	nextIndex = path.Progress + 1
+	drawWaypoints()
+	roverStatus.Text = string.format("%s: %d waypoints", reason, #waypoints)
+end
+
+path.Blocked:Connect(function(index)
+	roverStatus.Text = "path blocked at waypoint " .. index .. ": replanning"
+end)
+path.Replanned:Connect(function(status, replaced)
+	if status == Enum.PathStatus.Success then
+		adopt(if replaced then "replanned round it" else "path clear again")
+	else
+		roverStatus.Text = "replan: " .. status.Name
+	end
+end)
+
+local function feet()
+	return roverBody.Position - Vector3.new(0, roverBody:GetComponent(Geometry).Size.Y / 2 + roverController.HipHeight, 0)
+end
+
+local function targetPosition()
+	local best, bestDistance = nil, math.huge
+	for _, player in Players:GetPlayers() do
+		local body = bodyOf(player)
+		if body then
+			local p = body.Position
+			if p.X > YARD_MIN.X and p.X < YARD_MAX.X and p.Z > YARD_MIN.Z and p.Z < YARD_MAX.Z and p.Y < YARD_MAX.Y then
+				local distance = (p - roverBody.Position).Magnitude
+				if distance < bestDistance then
+					best, bestDistance = p, distance
+				end
+			end
+		end
+	end
+	return best or (yard.Home.Position - Vector3.new(0, 0.84, 0)), best ~= nil
+end
+
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		if not zipping then
+			local target, chasing = targetPosition()
+			local far = (Vector3.new(target.X, 0, target.Z) - Vector3.new(feet().X, 0, feet().Z)).Magnitude
+			if far > 1.1 and (goal == nil or (goal - target).Magnitude > 0.84 or nextIndex > #waypoints) then
+				goal = target
+				local request = path:Compute(feet(), target)
+				request.Completed:Connect(function(status)
+					if status == Enum.PathStatus.Success then
+						adopt(if chasing then "following you" else "going home")
+					elseif status ~= Enum.PathStatus.NoPath or request.Status ~= Enum.PathRequestStatus.Cancelled then
+						roverStatus.Text = "no way there (" .. status.Name .. ")"
+					end
+				end)
+			end
+		end
+	end
+end)
+
+Time.Update:Connect(function(dt)
+	if zipping then
+		return
+	end
+	local waypoint = waypoints[nextIndex]
+	if not waypoint then
+		roverController:Move(Vector3.zero)
+		return
+	end
+	local here = feet()
+	local delta = waypoint.Position - here
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	if waypoint.Action == Enum.PathWaypointAction.Custom or delta.Y > 1.4 then
+		zipping = true
+		roverController:Move(Vector3.zero)
+		roverStatus.Text = "zipline!"
+		task.spawn(function()
+			local from = roverBody.Position
+			local to = waypoint.Position + Vector3.new(0, roverBody:GetComponent(Geometry).Size.Y / 2 + roverController.HipHeight + 0.06, 0)
+			for step = 1, 30 do
+				roverController:Teleport(Transform.lookAt(from:Lerp(to, step / 30), to + flat.Unit * Vector3.new(1, 0, 1)))
+				task.wait()
+			end
+			nextIndex += 1
+			path.Progress = nextIndex - 1
+			roverStatus.Text = "rode the zipline"
+			zipping = false
+		end)
+		return
+	end
+	if flat.Magnitude < 0.45 then
+		nextIndex += 1
+		path.Progress = nextIndex - 1
+		return
+	end
+	roverController:Move(flat.Unit)
+	roverController.Jump = waypoint.Action == Enum.PathWaypointAction.Jump
+	if lastHeadway == nil or (here - lastHeadway).Magnitude > 0.28 then
+		lastHeadway, headwayAt = here, os.clock()
+	elseif os.clock() - headwayAt > 2.5 then
+		lastHeadway, headwayAt = here, os.clock()
+		goal = nil
+		roverStatus.Text = "stuck: searching again from here"
+	end
+end)
+
+
+local garage = lab.Garage
+local strider = garage.Strider
+local driver: Player? = nil
+
+onPrompt(strider.Hull, function(player)
+	local body = bodyOf(player)
+	if not body or driver then
+		return
+	end
+	driver = player
+	strider.Hull:GetComponent(ProximityPrompt).Enabled = false
+	player:Control(strider)
+	notice(player, "Driving: WASD, Space jumps (twice), X gets out")
+end)
+
+local function parkStrider()
+	driver = nil
+	strider:GetComponent(Movement):Move(Vector3.zero)
+	strider.Hull:GetComponent(ProximityPrompt).Enabled = true
+end
+
+remotes.Leave.OnServerEvent:Connect(function(player)
+	local body = bodyOf(player)
+	if driver == player then
+		parkStrider()
+		player:Control(body)
+		if body then
+			local hull = strider.Hull.Transform
+			body:GetComponent(Movement):StandAt(Transform.new(hull.Position + hull.RightVector * 1.7 - Vector3.new(0, 1.8, 0)))
+		end
+	elseif body and body.Name == "Spider" then
+		body:Destroy()
+	end
+end)
+Players.PlayerRemoving:Connect(function(player)
+	if driver == player then
+		parkStrider()
+	end
+end)
+
+local show = Scenes:Instantiate("spider", {
+	Parent = garage,
+	Pose = Transform.new(garage.SpiderPlinth.Position + Vector3.new(0, 0.73, 0)) * Transform.Angles(0, math.rad(200), 0),
+}) :: Object
+show.Name = "SpiderDisplay"
+show:RemoveComponent(Movement)
+for _, piece in show:GetChildren() do
+	if piece:IsA("Object") then
+		piece:RemoveComponent(RigidBody)
+	end
+end
+
+onPrompt(garage.SpiderPlinth, function(player)
+	local body = bodyOf(player)
+	if not body or body.Name == "Spider" or player.Controlled ~= body then
+		return
+	end
+	local spider = Scenes:Instantiate("spider", { Parent = world, Pose = body.Transform + Vector3.new(0, 0.6, 0) }) :: Object
+	spider.Name = "Spider"
+	setUpBody(player, spider)
+	player:Control(spider)
+	body:Destroy()
+	notice(player, "You are the spider: X gives you your own body back")
+end)
+
+do
+	local names = {}
+	for index, joint in show:GetRigJoints() do
+		table.insert(names, index .. " " .. joint.Key)
+	end
+	local text = garage.SpiderPlinth.Joints.Text
+	text.Text = "Object:GetRigJoints()\n" .. table.concat(names, "  ")
+	text.TextWrapped = true
+end
+
+
+local stage = lab.Sound
+onPrompt(stage.Radio, function()
+	stage.Radio:SetAttribute("On", not stage.Radio:GetAttribute("On"))
+end)
+onPrompt(stage.Metronome, function()
+	stage.Metronome:SetAttribute("On", not stage.Metronome:GetAttribute("On"))
+end)
+
+
+local terrain = world.Terrain
+local garden = lab.TerrainGarden
+local jobBoard = garden.Console.Job.Text
+local PLOT = Vector3.new(0, 0, -76.16)
+local function plot(bottom, top)
+	return Region3.new(PLOT + Vector3.new(-13.44, bottom, -13.44), PLOT + Vector3.new(13.44, top, 13.44))
+end
+local job, jobName = nil, nil
+
+local function start(name, make)
+	if job and job.Status == Enum.TerrainJobStatus.Running then
+		job:Cancel()
+	end
+	jobName = name
+	job = make()
+	job.Completed:Connect(function(status)
+		jobBoard.Text = string.format("%s: %s", name, status.Name)
+	end)
+end
+
+for _, button in garden.Console:GetChildren() do
+	if button:IsA("Object") and button:GetAttribute("Action") then
+		local action = button:GetAttribute("Action")
+		onPrompt(button, function()
+			if action == 1 then
+				start("GenerateAsync", function()
+					return terrain:GenerateAsync(plot(-2.24, 15.7), {
+						Seed = math.random(1, 1e6),
+						Biomes = { "Hills", "Mountains", "Plains" },
+						BiomeSize = 13.4,
+						SeaLevel = 0.1,
+					})
+				end)
+			elseif action == 2 then
+				local water = garden.Flood:GetComponent(Water)
+				water.Enabled = not water.Enabled
+				jobBoard.Text = if water.Enabled then "A Lake fills the plot" else "The Lake is gone"
+			elseif action == 3 then
+				local moss = terrain:GetMaterialVariant(Enum.Material.Grass) ~= "Moss"
+				terrain:SetMaterialVariant(Enum.Material.Grass, if moss then "Moss" else nil)
+				terrain:SetMaterialColor(Enum.Material.Grass, if moss then Color.fromRGB(70, 110, 40) else Color.new(0.42, 0.55, 0.27))
+				jobBoard.Text = "Grass is drawn as " .. (if moss then "the Moss MaterialVariant" else "plain Grass")
+			elseif action == 4 then
+				start("ClearRegionAsync", function()
+					return terrain:ClearRegionAsync(plot(0, 15.7))
+				end)
+			end
+		end)
+	end
+end
+Time.Update:Connect(function()
+	if job and job.Status == Enum.TerrainJobStatus.Running then
+		jobBoard.Text = string.format("%s: %d%%", jobName, math.floor(job.Progress * 100))
+	end
+end)
+
+
+local plaza = lab.Plaza
+
+local TINTS = {
+	Color.fromRGB(255, 120, 100),
+	Color.fromRGB(255, 200, 80),
+	Color.fromRGB(120, 255, 140),
+	Color.fromRGB(100, 180, 255),
+	Color.fromRGB(220, 120, 255),
+}
+for index, tint in TINTS do
+	local lamp = Scenes:Instantiate("lamp", { Parent = plaza.Lamps, Pose = Transform.new(-8.96 + (index - 1) * 4.48, 0, 14.56) }) :: Object
+	lamp.Name = "Lamp" .. index
+	lamp.Shade:GetComponent(Renderable).Color = tint
+	lamp.Shade.PointLight.Color = tint
+end
+
+local restyled = false
+onPrompt(plaza.PrefabButton, function(player)
+	restyled = not restyled
+	for _, lamp in plaza.Lamps:GetChildren() do
+		for _, name in { "Post", "Arm" } do
+			lamp[name]:GetComponent(Renderable).Color = if restyled then Color.fromRGB(200, 60, 60) else Color.fromRGB(40, 42, 48)
+		end
+		if restyled then
+			local banner = Object.block({ Physics = "Static" })
+			banner.Name = "Banner"
+			banner:GetComponent(Geometry).Size = Vector3.new(0.06, 0.84, 0.45)
+			banner.Position = lamp.Post.Position + Vector3.new(0.12, 0.28, 0)
+			banner.Parent = lamp
+		else
+			lamp.Banner:Destroy()
+		end
+	end
+	notice(player, "Every lamp restyled; each keeps its own shade")
+end)
+
+local Inventory = require(Shared.Components.Inventory)
+local chest = plaza.Chest
+local LOOT = { "Rope", "Lantern", "Map", "Compass", "Apple", "Gem", "Key", "Torch", "Bread", "Coin" }
+local function showChest()
+	local row = chest:GetComponent(Inventory)
+	local items = {}
+	for _, item in row.Items do
+		table.insert(items, item.Name .. " ×" .. item.Count)
+	end
+	local weight = 0
+	for name, each in row.Weights do
+		for _, item in row.Items do
+			if item.Name == name then
+				weight += each * item.Count
+			end
+		end
+	end
+	chest.Contents.Text.Text = string.format("%s\nweight %.1f · opened %d times%s", table.concat(items, ", "), weight, row.Opened,
+		if row.Owner then " · last by " .. row.Owner else "")
+end
+showChest()
+onPrompt(chest, function(player)
+	local row = chest:GetComponent(Inventory)
+	local items = row.Items
+	local pick = LOOT[math.random(#LOOT)]
+	local found = false
+	for _, item in items do
+		if item.Name == pick then
+			item.Count = math.min(item.Count + 1, 99)
+			found = true
+		end
+	end
+	if not found then
+		if #items >= 8 then
+			table.remove(items, 1)
+		end
+		table.insert(items, { Name = pick, Count = 1 })
+	end
+	local weights = row.Weights
+	weights[pick] = weights[pick] or math.random(5, 30) / 10
+	row.Items = items
+	row.Weights = weights
+	row.Owner = player.Name
+	row.Opened += 1
+	showChest()
+end)
+
+local runs = 0
+local function runTerminal(player)
+	runs += 1
+	local source = '{"level":"lab","spawn":null,"tags":[],"meta":{},"scores":[10,null,30]}'
+	local doc = json.decode(source, { keepNull = true })
+	doc.runs = runs
+	doc.by = if player then player.Name else json.null
+	doc.slots = json.array({ 1, nil, 3 }, 4)
+	local out = json.encode(doc)
+	local again = json.decode(out, { keepNull = true })
+	local lines = {
+		"> json.decode(source, { keepNull = true })",
+		source,
+		"",
+		"json.isNull(doc.spawn) = " .. tostring(json.isNull(doc.spawn)),
+		"json.kind(doc.tags) = " .. json.kind(doc.tags) .. "   json.kind(doc.meta) = " .. json.kind(doc.meta),
+		"#doc.scores = " .. #doc.scores .. "   (the null keeps its slot)",
+		"doc.slots = json.array({ 1, nil, 3 }, 4)",
+		"",
+		"> json.encode(doc)",
+		out,
+		"",
+		"round trip keeps kinds: " .. tostring(json.kind(again.meta) == "object" and json.kind(again.tags) == "array" and again.spawn == json.null),
+	}
+	plaza.Terminal.Screen.Text.Text = table.concat(lines, "\n")
+end
+runTerminal(nil)
+onPrompt(plaza.Terminal, runTerminal)
+
+local signalLog = plaza.SignalBooth.Log.Text
+remotes.Typed.OnServerEvent:Connect(function(player, text, count, data)
+	signalLog.Text = string.format("Typed from %s: %q ×%d%s", player.Name, text, count,
+		if data then string.format(" + buffer of %d bytes (first %d)", buffer.len(data), buffer.readu8(data, 0)) else "")
+end)
+remotes.Typed.Rejected:Connect(function(player, reason)
+	signalLog.Text = "Typed refused on arrival: " .. reason
+end)
+remotes.Strict.OnServerEvent:Connect(function(player, text, level)
+	signalLog.Text = string.format("Strict from %s: %q level %d", player.Name, text, level)
+end)
+remotes.Strict.Rejected:Connect(function(player, reason)
+	signalLog.Text = "Strict REJECTED from " .. (if player then player.Name else "?") .. ": " .. reason
+end)
+
+local treasure = kit.Treasure:Clone()
+treasure.Parent = plaza.Vault
+local holders = {}
+local audienceBoard = plaza.Vault.KeycardReader.Audience.Text
+local function updateAudience()
+	local list, names = {}, {}
+	for player in holders do
+		if player.Parent then
+			table.insert(list, player)
+			table.insert(names, player.Name)
+		end
+	end
+	Replication:SetAudience(treasure, list)
+	local audience = Replication:GetAudience(treasure)
+	audienceBoard.Text = "audience: " .. (if audience and #audience > 0 then table.concat(names, ", ") else "nobody")
+end
+updateAudience()
+onPrompt(plaza.Vault.KeycardReader, function(player)
+	holders[player] = if holders[player] then nil else true
+	updateAudience()
+	notice(player, if holders[player] then "You hold the keycard: the server now sends you the gold" else "Keycard dropped: the gold is no longer sent to you")
+end)
+Players.PlayerRemoving:Connect(function(player)
+	holders[player] = nil
+	updateAudience()
+end)

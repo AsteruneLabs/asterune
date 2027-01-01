@@ -1,0 +1,244 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local DocModel = require("@studio-internal/shell/DocModel")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Language = require("@studio-internal/shell/Language")
+local Editor = require("@studio-internal/features/editor/Editor")
+local TabsState = require("@studio-internal/features/editor/TabsState")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local Notice = require("@studio-internal/shell/Notice")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+
+local EditorCompletion = require("@studio-internal/features/editor/EditorCompletion")
+
+local Result = Runtime.Result
+
+local function shape(detail: string): string
+	local params, returns = EditorCompletion.callShape(detail)
+	if not params then
+		return "not a call"
+	end
+	return `({table.concat(params, ", ")}) {returns or "nothing"}`
+end
+assert(shape("FindFirstChild(name: string, recursive: boolean?): Instance?") == "(name, recursive?) Instance?")
+assert(shape("Clone(): Instance") == "() Instance")
+assert(shape("Connect(callback: (number, string) -> (), once: boolean): Connection") == "(callback, once) Connection")
+assert(shape("fn(&mut self, &str, u8)") == "(&str, u8) nothing")
+assert(shape("fn(self) -> Result<T, <Self as TryInto<T>>::Error>") == "() Result<T, <Self as TryInto<T>>::Error>")
+assert(shape("number") == "not a call")
+assert(EditorCompletion.clip("ComponentHandle", 40) == "ComponentHandle")
+assert(EditorCompletion.clip("abcdef", 4) == "abc…")
+
+local tab = "script-1"
+local text = "local wood = 1\nif wood then\n    print(wood)\nend\n"
+local requests = 0
+local rejectsFormat = true
+
+local function unavailable(): Runtime.Err<LanguageHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+
+local function unit(): Runtime.Ok<Runtime.Unit>
+	return Result.ok(Result.unit)
+end
+
+local host: LanguageHost.Client = table.freeze({
+	sync = unit,
+	close = unit,
+	diagnostics = function()
+		return Result.ok({ diagnostics = {} })
+	end,
+	highlights = function()
+		return Result.ok<<LanguageHost.Highlights>>({ kind = "done", lines = {} })
+	end,
+	complete = function()
+		requests += 1
+		if requests == 1 then
+			return Result.ok<<LanguageHost.CompletionReply>>({ kind = "pending" })
+		end
+		return Result.ok<<LanguageHost.CompletionReply>>({
+			kind = "done",
+			value = {
+				line = 1, column = 1, endLine = 1, endColumn = 1, context = "name",
+				items = { { label = "wood", kind = "local", insert = "wood", sort = "wood", deprecated = false } },
+			},
+		})
+	end,
+	hover = unavailable,
+	signature = unavailable,
+	definition = unavailable,
+	references = unavailable,
+	occurrences = unavailable,
+	prepareRename = function()
+		return Result.ok<<LanguageHost.PrepareRename>>({
+			kind = "ready", text = "wood",
+			range = { line = 1, column = 7, endLine = 1, endColumn = 11 },
+		})
+	end,
+	rename = function(_, _, _, name)
+		return Result.ok<<LanguageHost.Renamed>>({
+			kind = "done",
+			scripts = {
+				{
+					id = 1,
+					source = string.gsub(text, "wood", name),
+					edits = {
+						{ line = 1, column = 7, endLine = 1, endColumn = 11, text = name },
+						{ line = 2, column = 4, endLine = 2, endColumn = 8, text = name },
+						{ line = 3, column = 11, endLine = 3, endColumn = 15, text = name },
+					},
+				},
+			},
+		})
+	end,
+	symbols = function()
+		return Result.ok<<LanguageHost.Symbols>>({ kind = "done", rows = {} })
+	end,
+	folds = function()
+		return Result.ok<<LanguageHost.Folds>>({ kind = "done", rows = { { start = 2, endLine = 4 } } })
+	end,
+	format = function()
+		if rejectsFormat then
+			return Result.err<<LanguageHost.Failure>>({ kind = "Rejected", code = "failed", message = "formatter refused", details = nil })
+		end
+		return Result.ok<<LanguageHost.Formatted>>({ kind = "text", text = "return 5\n" })
+	end,
+	organizeImports = unavailable,
+	actions = unavailable,
+	applyAction = unavailable,
+	inlays = unavailable,
+	fixProblem = unavailable,
+	problems = unavailable,
+	excerpt = unavailable,
+	builtin = unavailable,
+})
+
+local function noop() end
+
+local function notFound(): Runtime.Err<Editor.NavigationError>
+	return Result.err({ kind = "DestinationUnavailable" })
+end
+
+local preferenceRegions = Invalidate.coordinator()
+local preferences = PreferencesState.create({
+	shell = preferenceRegions.region("shell"),
+	settings = preferenceRegions.region("settings"),
+	output = preferenceRegions.region("output"),
+})
+local tabs = TabsState.create(preferenceRegions.region("shell"))
+tabs.update({ tab = tab, docs = DocModel.new({ tab }, tab) })
+local shell: Editor.Shell = {
+	tabs = tabs.reader.get,
+	covered = function() return false end,
+	preferences = preferences.reader.get,
+	held = { ctrl = false, shift = false, alt = false },
+	problemsChanged = noop,
+	showProblems = noop,
+	debugger = {
+		breakpointsFor = function() return {} end,
+		canPause = function() return true end,
+		linesShifted = noop,
+		pausedIn = function() return nil end,
+		evaluate = function() return Result.err<<Editor.EvaluationError>>({ kind = "Resumed" }) end,
+		toggle = noop,
+		setBreakpoint = noop,
+		doneEditing = noop,
+		enableBreakpoint = noop,
+		removeBreakpoint = noop,
+	},
+	reveal = noop,
+	scripts = {
+		open = notFound,
+		openBuiltin = notFound,
+		openPackage = notFound,
+		select = noop,
+		caretMoved = noop,
+	},
+	say = function(notice: Notice.Notice) error(notice.text) end,
+	showMenu = noop,
+	setFontSize = unit,
+	setTabMovesFocus = unit,
+	openSearch = noop,
+	code = {
+		runTests = noop,
+		crumbs = function() return nil end,
+		modeLabel = function() return "" end,
+		roleMenu = noop,
+	},
+	packages = {
+		crumbs = function() return nil end,
+		bar = function() return nil end,
+	},
+}
+local scope = Runtime.Scope.new("editor spec")
+local registry = Commands.registry()
+local editor = Editor.layer.build({
+	shell = shell,
+	language = Language.create(host),
+	commands = registry,
+	region = Invalidate.coordinator().region("editor"),
+}, scope).service
+local session = editor.open(tab, 1, "Wood", "Script", text)
+editor.focus()
+assert(editor.model(tab), "the open script has a drawing model")
+assert(registry.available("editor.format", "test", tab).kind == "ready")
+
+assert(editor.run("complete", "test"))
+assert(requests == 1)
+assert(editor.onKey({ key = "ArrowRight" }))
+assert(editor.onKey({ key = "ArrowLeft" }))
+
+task.spawn(function()
+	task.wait()
+	assert(requests == 1, "the abandoned completion was not retried")
+	assert(assert(editor.model(tab)).completion == nil, "a stale list never appeared")
+	assert(editor.run("complete", "test"))
+	assert(assert(editor.model(tab)).completion, "a fresh completion is displayed")
+	assert(editor.run("escape", "test"))
+	assert(assert(editor.model(tab)).completion == nil)
+
+	editor.goTo(1, 7)
+	assert(editor.run("rename", "test"))
+	local draft = assert(assert(editor.model(tab)).rename, "the symbol can be renamed")
+	local box = Instance.new("TextBox")
+	draft.boxRef.current = box
+	box.Text = "stone"
+	draft.onFocusLost(true)
+	local preview = assert(assert(editor.model(tab)).rename)
+	assert(preview.preview and editor.text(tab) == text, "preview leaves the buffer intact")
+	assert(editor.onKey({ key = "Enter" }), "Enter confirms the read-only preview")
+	assert(editor.text(tab) == string.gsub(text, "wood", "stone"), "confirm applies the edits")
+	box:Destroy()
+	assert(editor.run("undo", "test"))
+	assert(editor.text(tab) == text, "rename is one buffer undo step")
+
+	assert(editor.run("format", "test"))
+	local flash = assert(assert(editor.model(tab)).notice)
+	assert(flash.text == "formatter refused" and editor.text(tab) == text)
+
+	editor.goTo(2, 1)
+	session.viewport.foldable[2] = 4
+	assert(editor.run("fold", "test"))
+	session.viewport.scrollY = 34
+	session.viewport.scrollX = 7
+	editor.close(tab)
+	assert(registry.available("editor.format", "test", tab).kind == "blocked")
+	editor.open(tab, 1, "Wood", "Script", text)
+	local restored = assert(editor.model(tab))
+	assert(restored.scrollY == 34 and restored.scrollX == 7 and restored.folded[2] == 4)
+
+	rejectsFormat = false
+	assert(editor.run("format", "test"))
+	assert(editor.text(tab) == "return 5", "a successful format changes the buffer")
+
+	editor.close(tab)
+	editor.open(tab, 1, "Wood", "Script", text, "astra", true)
+	assert(registry.available("editor.format", "test", tab).kind == "blocked")
+	assert(registry.available("editor.copy", "test", tab).kind == "ready")
+
+	scope:close()
+	assert(not registry.has("editor.format"))
+	print("editor cases passed")
+end)

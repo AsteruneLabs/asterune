@@ -1,0 +1,201 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DesktopHost = require("@studio-internal/host/generated/DesktopHost")
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+local ExportError = require("./ExportError")
+local ExportState = require("./ExportState")
+local ExportWorkflow = require("./ExportWorkflow")
+
+local Result = Runtime.Result
+local mark = I18n.mark
+local ExportCommands = {}
+
+type Unit = Runtime.Unit
+type Workflow = {
+	read open: () -> Runtime.Result<Unit, ExportError.Error>,
+	read page: (ExportState.Editing, ExportState.Page) -> Runtime.Result<Unit, ExportError.Error>,
+	read choose: (ExportState.Editing, string, boolean) -> (),
+	read build: (ExportState.Editing, string) -> Runtime.Result<Unit, ExportError.Error>,
+	read option: (ExportState.Editing, ExportHost.OptionChange) -> Runtime.Result<Unit, ExportError.Error>,
+	read reset: (ExportState.Editing) -> Runtime.Result<Unit, ExportError.Error>,
+	read folder: (ExportState.Editing, string) -> Runtime.Result<Unit, ExportError.Error>,
+	read name: (ExportState.Editing, string) -> (),
+	read openFolder: (ExportState.Editing, boolean) -> (),
+	read check: (ExportState.Editing) -> (),
+	read cli: (ExportState.Editing) -> Runtime.Result<string, ExportError.Error>,
+	read writeProfiles: (ExportState.Editing) -> Runtime.Result<Unit, ExportError.Error>,
+	read report: (string) -> Runtime.Result<Unit, ExportError.Error>,
+	read closeReport: () -> (),
+	read again: (ExportState.Draft) -> Runtime.Result<Unit, ExportError.Error>,
+	read start: (ExportState.Editing) -> (),
+}
+
+export type Requires = {
+	read state: ExportState.Reader,
+	read workflow: Workflow,
+	read host: ExportHost.Client,
+	read copy: (string) -> Runtime.Result<Unit, DesktopHost.Failure>,
+	read cancel: (ExportHost.TaskId) -> Runtime.Result<unknown, Transport.Failure<string>>,
+	read notify: (string) -> (),
+	read show: () -> (),
+	read dismiss: () -> (),
+	read appSettings: () -> (),
+}
+
+type Selection = { read key: string, read selected: boolean }
+local function selection(target: unknown): Runtime.Result<Selection, Unit>
+	if type(target) == "table" and type(target.key) == "string" and type(target.selected) == "boolean" then
+		return Result.ok({ key = target.key, selected = target.selected })
+	end
+	return Result.err(Result.unit)
+end
+
+local function text(target: unknown): Runtime.Result<string, Unit>
+	if type(target) == "string" then return Result.ok(target) end
+	return Result.err(Result.unit)
+end
+
+local function optionalText(target: unknown): Runtime.Result<string?, Unit>
+	if target == nil then return Result.ok(nil) end
+	return text(target)
+end
+
+local function flag(target: unknown): Runtime.Result<boolean, Unit>
+	if type(target) == "boolean" then return Result.ok(target) end
+	return Result.err(Result.unit)
+end
+
+local function page(target: unknown): Runtime.Result<ExportState.Page, Unit>
+	if target == "build" or target == "checks" or target == "protection"
+		or target == "content" or target == "packaging" or target == "history"
+	then
+		return Result.ok(target)
+	end
+	return Result.err(Result.unit)
+end
+
+
+function ExportCommands.register(registry: Commands.Registry, scope: Runtime.Scope, deps: Requires)
+	local workflow = deps.workflow
+	local get = deps.state.get
+	local blocked = Commands.blocked(mark("shell.reasons.not_this_target"))
+
+	local function tell<T>(answer: Runtime.Result<T, ExportError.Error>)
+		if not answer.ok then deps.notify(ExportError.message(answer.error)) end
+	end
+
+	local function tellHost<C, T>(answer: Runtime.Result<T, Transport.Failure<C>>)
+		if not answer.ok then deps.notify(Transport.message(answer.error)) end
+	end
+
+	local function define<T>(id: string, title: string, icon: string, accepts: Commands.Accepts<T>,
+		available: () -> boolean, run: (T) -> ())
+		registry.register(scope, {
+			id = `export.{id}`, title = title, icon = icon,
+			available = function(): Commands.Availability return if available() then Commands.ready else blocked end,
+			run = function(context: Commands.Context<T>) run(context.target) end,
+		}, accepts)
+	end
+
+	local function editing(): boolean
+		return get().kind == "Editing"
+	end
+
+
+	local function visible(): boolean
+		local kind = get().kind
+		return kind == "Editing" or kind == "Finished"
+	end
+
+	define("open", mark("common.actions.export"), "export", Commands.nothing, function() return get().kind == "Closed" end, function()
+		local answer = workflow.open()
+		if answer.ok then deps.show() else tell(answer) end
+	end)
+	define("dismiss", mark("common.actions.cancel"), "close", Commands.nothing, visible, deps.dismiss)
+	local function draft(): ExportState.Editing?
+		local current = get()
+		return if current.kind == "Editing" then current else nil
+	end
+
+	define("page", mark("common.actions.show"), "chevron", page, editing, function(wanted: ExportState.Page)
+		local current = draft()
+		if current then tell(workflow.page(current, wanted)) end
+	end)
+	define("choose", mark("export.labels.platforms"), "export", selection, editing, function(target: Selection)
+		local current = draft()
+		if current then workflow.choose(current, target.key, target.selected) end
+	end)
+	define("build", mark("common.labels.profile"), "export", text, editing, function(id: string)
+		local current = draft()
+		if current then tell(workflow.build(current, id)) end
+	end)
+	define("options", mark("export.labels.configuration"), "gear", Commands.decoded(ExportHost.schema.OptionChange), editing,
+		function(change: ExportHost.OptionChange)
+			local current = draft()
+			if current then tell(workflow.option(current, change)) end
+		end)
+	define("reset", mark("export.actions.reset_to_profile"), "reset", Commands.nothing, editing, function()
+		local current = draft()
+		if current then tell(workflow.reset(current)) end
+	end)
+	define("check", mark("common.labels.check_again"), "reset", Commands.nothing, editing, function()
+		local current = draft()
+		if current then workflow.check(current) end
+	end)
+	define("name", mark("common.labels.name"), "edit", text, editing, function(name: string)
+		local current = draft()
+		if current then workflow.name(current, name) end
+	end)
+	define("openFolder", mark("common.actions.show_folder"), "folder", flag, editing, function(selected: boolean)
+		local current = draft()
+		if current then workflow.openFolder(current, selected) end
+	end)
+	define("folder", mark("export.labels.destination"), "folder", text, editing, function(directory: string)
+		local current = draft()
+		local trimmed = string.gsub(directory, "^%s+", "")
+		if current and trimmed ~= "" then tell(workflow.folder(current, trimmed)) end
+	end)
+	define("chooseFolder", mark("export.actions.choose_folder"), "folder", Commands.nothing, editing, function()
+		tellHost(deps.host.chooseFolder())
+	end)
+	define("copyCli", mark("export.actions.copy_command"), "copy", Commands.nothing, editing, function()
+		local current = draft()
+		if not current then return end
+		local answer = workflow.cli(current)
+		if answer.ok then tellHost(deps.copy(answer.value)) else tell(answer) end
+	end)
+	define("writeProfiles", mark("export.actions.save_to_project"), "save", Commands.nothing, editing, function()
+		local current = draft()
+		if current then tell(workflow.writeProfiles(current)) end
+	end)
+	define("appSettings", mark("export.actions.app_settings"), "gear", Commands.nothing, editing, deps.appSettings)
+	define("reveal", mark("common.actions.show_folder"), "folder", optionalText, visible, function(path)
+		tellHost(deps.host.reveal(path))
+	end)
+	define("play", mark("export.actions.open_in_browser"), "open-external", text, visible, function(path)
+		tellHost(deps.host.play(path))
+	end)
+	define("report", mark("export.actions.build_report"), "info", text, visible, function(path) tell(workflow.report(path)) end)
+	define("closeReport", mark("export.actions.back"), "chevron-left", Commands.nothing, visible, workflow.closeReport)
+	define("again", mark("export.actions.export_again"), "export", Commands.nothing, function() return get().kind == "Finished" end, function()
+		local current = get()
+		if current.kind == "Finished" then tell(workflow.again(current.draft)) end
+	end)
+	define("start", mark("common.actions.export"), "export", Commands.nothing, function()
+		local current = get()
+		return current.kind == "Editing" and ExportWorkflow.canBuild(current)
+	end, function()
+		local current = get()
+		if current.kind == "Editing" then workflow.start(current) end
+	end)
+	define("cancel", mark("common.actions.cancel"), "close", Commands.nothing, function() return get().kind == "Running" end, function()
+		local current = get()
+		if current.kind == "Running" then tellHost(deps.cancel(current.task)) end
+	end)
+end
+
+return table.freeze(ExportCommands)

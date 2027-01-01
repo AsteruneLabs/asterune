@@ -1,0 +1,241 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Subject = require("./Subject")
+local Commands = require("./Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Open = require("@studio-internal/features/open/Open")
+local Assets = require("@studio-internal/features/assets/Assets")
+local ImageView = require("@studio-internal/features/imageview/ImageView")
+local TextureGraph = require("@studio-internal/features/texgraph/TextureGraph")
+local AnimGraph = require("@studio-internal/features/animgraph/AnimGraph")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local Focus = require("@studio-internal/features/focus/Focus")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+
+local tr = I18n.tr
+
+local OpenWiring = {}
+
+export type Parts = {
+	read open: Open.Service,
+	read assets: Assets.Service,
+	read imageView: ImageView.Service,
+	read textureGraph: TextureGraph.Service,
+	read animGraph: AnimGraph.Service,
+	read inspector: Inspector.Service,
+	read focus: Focus.Service,
+	read documentHost: DocumentHost.Client,
+	read commands: Commands.Registry,
+	read openScript: (id: number) -> boolean,
+	read revealPanel: (panel: string) -> (),
+	read pluginOpeners: () -> { { read id: string, read label: string, read icon: string?, read kinds: { [string]: boolean }, read open: (string) -> () } },
+}
+
+local IMAGE_EXTENSIONS: { [string]: boolean } = { png = true, jpg = true, jpeg = true, webp = true, dds = true, hdr = true }
+
+local function extension(path: string): string?
+	local found = string.match(path, "%.([%w]+)$")
+	return if found then string.lower(found) else nil
+end
+
+function OpenWiring.assetKind(listing: { read assets: { { read kind: string, read path: string } } }?, subject: string): string?
+	local path = Subject.assetPath(subject)
+	if not path then
+		return nil
+	end
+	local ext = extension(path)
+	if ext and IMAGE_EXTENSIONS[ext] then
+		return "image"
+	elseif ext == "texgraph" then
+		return "textureGraph"
+	elseif ext == "bake" then
+		return "bake"
+	end
+	for _, asset in if listing then listing.assets else {} do
+		if asset.path == path then
+			return asset.kind
+		end
+	end
+	return nil
+end
+
+function OpenWiring.connect(parts: Parts, scope: Runtime.Scope)
+	local open, commands, host = parts.open, parts.commands, parts.documentHost
+
+	local function kindOf(subject: string): string?
+		return OpenWiring.assetKind(parts.assets.list(), subject)
+	end
+	local function classOf(subject: string): string?
+		local id = if Subject.kind(subject) == "instance" then Subject.instanceId(subject) else nil
+		if not id or string.find(subject, "/", 1, true) then
+			return nil
+		end
+		local answer = host.propertiesOf(id)
+		return if answer.ok and answer.value then answer.value.class else nil
+	end
+	local function run(id: string, target: unknown)
+		commands.run(id, "view", target)
+	end
+
+	open.register(scope, {
+		key = "script", icon = "code",
+		label = function() return tr("open.labels.in_code_tab") end,
+		accepts = function(subject: string): boolean
+			local id = if Subject.kind(subject) == "instance" then Subject.instanceId(subject) else nil
+			if not id then
+				return false
+			end
+			local answer = host.source(id)
+			return answer.ok and answer.value ~= nil
+		end,
+		open = function(subject: string)
+			local id = Subject.instanceId(subject)
+			if id then
+				parts.openScript(id)
+			end
+		end,
+	})
+	open.register(scope, {
+		key = "code", icon = "code",
+		label = function() return tr("open.labels.in_code_tab") end,
+		accepts = function(subject: string): boolean
+			return Subject.kind(subject) == "code"
+		end,
+		open = function(subject: string)
+			local parsed = Subject.parse(subject)
+			if parsed and parsed.id then
+				run("code.open", parsed.id)
+			end
+		end,
+	})
+	open.register(scope, {
+		key = "workspace", icon = "class/cube-focus",
+		label = function() return tr("asset_workspace.labels.open_in_workspace") end,
+		accepts = function(subject: string): boolean
+			local kind = kindOf(subject)
+			return kind == "material" or kind == "textureGraph" or classOf(subject) == "Object"
+		end,
+		open = function(subject: string)
+			if Subject.kind(subject) == "instance" then
+				parts.focus.set({ subject }, "Open")
+				run("workspace.openSelection", nil)
+			else
+				run("workspace.open", Subject.assetOf(subject) or subject)
+			end
+		end,
+	})
+	open.register(scope, {
+		key = "image", icon = "class/image",
+		label = function() return tr("image_view.labels.open_in_2d_view") end,
+		accepts = function(subject: string): boolean
+			local kind = kindOf(subject)
+			return Subject.kind(subject) == "generated" or kind == "image" or kind == "textureGraph"
+		end,
+		open = function(subject: string)
+			local source = string.match(subject, "^([^#]+)") or subject
+			parts.imageView.open({ source = source, label = string.match(source, "([^/]+)$") or source })
+		end,
+	})
+	open.register(scope, {
+		key = "textureGraph", icon = "class/graph",
+		label = function() return tr("texgraph.labels.open_texture_graph") end,
+		accepts = function(subject: string): boolean
+			return kindOf(subject) == "textureGraph"
+		end,
+		open = function(subject: string)
+			local path = Subject.assetOf(subject)
+			local parsed = Subject.parse(subject)
+			if path then
+				parts.textureGraph.load(path, if parsed then parsed.node else nil)
+				parts.revealPanel("TextureGraph")
+			end
+		end,
+	})
+	open.register(scope, {
+		key = "bake", icon = "bake",
+		label = function() return tr("bakes.actions.open_bake") end,
+		accepts = function(subject: string): boolean
+			return kindOf(subject) == "bake"
+		end,
+		open = function(subject: string)
+			run("bake.open", subject)
+		end,
+	})
+	open.register(scope, {
+		key = "animation", icon = "timeline",
+		label = function() return tr("animation.actions.open_clip") end,
+		accepts = function(subject: string): boolean
+			return classOf(subject) == "KeyframeSequence"
+		end,
+		open = function(subject: string)
+			run("animation.open", Subject.instanceId(subject))
+		end,
+	})
+	open.register(scope, {
+		key = "animationGraph", icon = "class/tree-structure",
+		label = function() return tr("open.labels.in_graph_editor") end,
+		accepts = function(subject: string): boolean
+			return classOf(subject) == "AnimationGraph"
+		end,
+		open = function(subject: string)
+			parts.animGraph.openFrom(Subject.instanceId(subject))
+		end,
+	})
+	open.register(scope, {
+		key = "problem", icon = "code",
+		label = function() return tr("open.labels.at_its_line") end,
+		accepts = function(subject: string): boolean
+			return Subject.kind(subject) == "problem"
+		end,
+		open = function(subject: string)
+			local key = string.match(subject, "^problem:(.+)$")
+			if key then
+				run("problems.choose", key)
+			end
+		end,
+	})
+	open.register(scope, {
+		key = "task", icon = "class/list-bullets",
+		label = function() return tr("tasks.actions.show") end,
+		accepts = function(subject: string): boolean
+			return Subject.kind(subject) == "task"
+		end,
+		open = function(subject: string)
+			local parsed = Subject.parse(subject)
+			if parsed and parsed.id then
+				run("tasks.reveal", parsed.id)
+			end
+		end,
+	})
+	open.registerSource(scope, function(): { Open.Opener }
+		local list: { Open.Opener } = {}
+		for _, given in parts.pluginOpeners() do
+			table.insert(list, {
+				key = `plugin:{given.id}`,
+				label = function() return given.label end,
+				icon = given.icon,
+				rank = 50,
+				accepts = function(subject: string): boolean
+					local kind = Subject.kind(subject)
+					return kind ~= nil and given.kinds[kind] == true
+				end,
+				open = given.open,
+			})
+		end
+		return list
+	end)
+
+	open.register(scope, {
+		key = "inspect", icon = "sliders", rank = Open.INSPECT,
+		label = function() return tr("open.labels.inspect") end,
+		accepts = function(subject: string): boolean
+			return Subject.parse(subject) ~= nil
+		end,
+		open = function(subject: string)
+			run("inspector.show", subject)
+		end,
+	})
+end
+
+return table.freeze(OpenWiring)

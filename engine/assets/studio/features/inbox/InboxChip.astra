@@ -1,0 +1,444 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local Fill = require("@studio-internal/ui/Fill")
+local I18n = require("@studio-internal/i18n/I18n")
+local ProgressRing = require("@studio-internal/ui/ProgressRing")
+local StudioTokens = require("@studio-internal/ui/StudioTokens")
+local TextFit = require("@studio-internal/ui/TextFit")
+local Inbox = require("./Inbox")
+
+type Element = Astrux.Element
+
+local t = UI.tokens
+local m = StudioTokens.metrics
+
+local InboxChip = {}
+
+local GLYPH = t.size.iconSmall
+local HEIGHT = m.iconButton - 2
+local END = (m.iconButton - GLYPH) // 2
+local GLYPH_GAP = 8
+local METER_GAP = 6
+local START = 11
+local BADGE = 14
+local LABEL_MOST = 160
+
+local LABEL: TextFit.Style = { size = t.type.body - 1, weight = t.font.medium }
+local METER: TextFit.Style = { size = t.type.caption, weight = t.font.medium }
+local METER_WIDTH = TextFit.width("100%", METER) + 2
+
+export type Hint = UI.Report
+
+export type Props = { key: string?, order: number?, view: Inbox.View, onHint: Hint }
+
+type Glyph = "bell" | "bell-slash" | "ring" | "success" | "error" | "stop"
+
+type Look = {
+	glyph: Glyph,
+	label: string?,
+	meter: string?,
+	progress: number?,
+	raised: boolean,
+	failed: boolean,
+	running: boolean,
+}
+
+local function look(view: Inbox.View): Look
+	local summary = view.summary()
+	local first = summary.first
+	local outcome = summary.outcome
+	local running = summary.running > 0
+	local label: string? = nil
+	local glyph: Glyph = if view.quiet() then "bell-slash" else "bell"
+	if summary.running == 1 and first then
+		label = first.title or first.text
+	elseif running then
+		label = I18n.tr("tasks.counts.running", { count = summary.running })
+	elseif outcome == "success" then
+		label, glyph = I18n.tr("tasks.states.done"), "success"
+	elseif outcome == "error" then
+		label, glyph = I18n.tr("tasks.states.failed"), "error"
+	elseif outcome ~= nil then
+		label, glyph = I18n.tr("tasks.states.cancelled"), "stop"
+	end
+	if running then
+		glyph = "ring"
+	end
+	local progress = if running then summary.progress else nil
+	return {
+		glyph = glyph,
+		label = label,
+		meter = if progress then I18n.percent(progress) else nil,
+		progress = progress,
+		raised = label ~= nil or view.isOpen(),
+		failed = outcome == "error" and not running,
+		running = running,
+	}
+end
+
+local function widthOf(shown: Look, labelWidth: number): number
+	if shown.label == nil then
+		return m.iconButton
+	end
+	local width = END + GLYPH + GLYPH_GAP + labelWidth + START
+	if shown.meter then
+		width += METER_WIDTH + METER_GAP
+	end
+	return width
+end
+
+type CountProps = { key: string, count: number, alarm: boolean }
+
+local Count = Astrux.component<<CountProps>>("InboxChip.Count", function(self)
+	local pill = Astrux.ref<<Frame>>()
+	local before = 0
+	self.watch(function(props: CountProps)
+		return props.count
+	end, function(count)
+		local shown = UDim2.fromOffset(BADGE, BADGE)
+		if count == 0 then
+			UI.Motion.to(pill.current, { Size = UDim2.fromOffset(0, 0) }, UI.Motion.preset.quick)
+		elseif count > before then
+			UI.Motion.from(pill.current, { Size = UDim2.fromOffset(4, 4) }, { Size = shown }, UI.Motion.preset.responsive)
+		else
+			UI.Motion.to(pill.current, { Size = shown }, UI.Motion.preset.quick)
+		end
+		before = count
+	end)
+
+	return function(props: CountProps)
+		return UI.Frame({
+			Name = "InboxCount",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new(1, -END - 1, 0, (HEIGHT - GLYPH) // 2 + 1),
+			Size = UDim2.fromOffset(0, 0),
+			BackgroundColor = UI.litColor(),
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.pill,
+			ZIndex = 3,
+			CatchesPointer = false,
+			[Astrux.Ref] = pill,
+			children = {
+				UI.Frame({
+					key = "disc",
+					Name = "InboxCountDisc",
+					Size = UDim2.new(1, -2, 1, -2),
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					BackgroundColor = if props.alarm then t.color.danger else t.color.accent,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.pill,
+					ClipsDescendants = true,
+					CatchesPointer = false,
+					children = {
+						UI.Text({
+							key = "figure",
+							Name = "InboxCountText",
+							Text = if props.count > 9 then "9+" elseif props.count > 0 then tostring(props.count) else "",
+							TextSize = t.type.micro - 1,
+							FontWeight = t.font.semibold,
+							TextColor = t.color.white,
+							Size = UDim2.fromScale(1, 1),
+							TextXAlignment = Enum.TextXAlignment.Center,
+							TextYAlignment = Enum.TextYAlignment.Center,
+							CatchesPointer = false,
+						}),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+InboxChip.InboxChip = Astrux.component<<Props>>("InboxChip.InboxChip", function(self)
+	local revision = self.state(0)
+	local anchor = Astrux.ref<<Frame>>()
+	local plate = Astrux.ref<<Frame>>()
+	local wash = Astrux.ref<<Frame>>()
+	local slot = Astrux.ref<<Frame>>()
+	local words = Astrux.ref<<Frame>>()
+	local label = Astrux.ref<<TextLabel>>()
+	local meter = Astrux.ref<<TextLabel>>()
+	local now: Look = look(self.props().view)
+	local said = ""
+	local saidWidth = 0
+	local folded = self.state(now.label == nil)
+	local first = true
+
+	local function detailOf(view: Inbox.View): string?
+		local summary = view.summary()
+		local running, progress = summary.first, summary.progress
+		local detail: string? = nil
+		if running then
+			detail = `{running.title or running.text or ""}{if progress then " · " .. I18n.percent(progress) else ""}`
+		elseif summary.unread > 0 then
+			detail = I18n.tr("inbox.counts.unread", { count = summary.unread })
+		elseif view.quiet() then
+			detail = I18n.tr("inbox.labels.do_not_disturb_on")
+		end
+		return detail
+	end
+
+	local enter, leave = UI.hinting(self, function(current: Props)
+		return { label = I18n.tr("inbox.labels.inbox"), detail = detailOf(current.view) }, current.onHint
+	end, anchor)
+
+	self.watch(function(props: Props)
+		return props.view
+	end, function(view, scope)
+		view.listen(scope, function()
+			revision.update(function(before: number)
+				return before + 1
+			end)
+		end)
+	end)
+
+	local function motion(): TweenInfo
+		return if first then TweenInfo.new(0) else UI.Motion.preset.responsive
+	end
+
+	self.watch(function(): number
+		return widthOf(now, saidWidth)
+	end, function(width)
+		UI.Motion.to(anchor.current, { Size = UDim2.fromOffset(width, HEIGHT) }, motion())
+	end)
+
+	self.watch(function(): string
+		return `{now.raised}:{now.failed}`
+	end, function()
+		UI.Motion.to(plate.current, {
+			Opacity = if now.raised then 1 else 0,
+			BackgroundColor = if now.failed then t.color.dangerSoft else UI.litColor(),
+		}, motion())
+	end)
+
+	self.watch(function(): string
+		return if now.running then `run:{now.progress or -1}` else now.glyph
+	end, function()
+		local fill = wash.current
+		if now.running then
+			local progress = now.progress
+			UI.Motion.to(fill, {
+				Size = UDim2.fromScale(progress or 0, 1),
+				Opacity = if progress then 1 else 0,
+			}, motion())
+		elseif now.glyph == "success" then
+			UI.Motion.to(fill, { Size = UDim2.fromScale(1, 1), Opacity = 0 }, UI.Motion.preset.gentle)
+		else
+			UI.Motion.to(fill, { Size = UDim2.fromScale(0, 1), Opacity = 0 }, UI.Motion.preset.quick)
+		end
+	end)
+
+	self.watch(function(): string
+		return now.glyph
+	end, function()
+		if not first then
+			UI.Motion.from(
+				slot.current,
+				{ Size = UDim2.fromOffset(GLYPH // 2, GLYPH // 2), Opacity = 0 },
+				{ Size = UDim2.fromOffset(GLYPH, GLYPH), Opacity = 1 },
+				UI.Motion.preset.responsive
+			)
+		end
+	end)
+
+	self.watch(function(): string
+		return now.label or ""
+	end, function(text, scope)
+		if text ~= "" then
+			folded.set(false)
+			if not first then
+				UI.Motion.from(label.current, { Position = UDim2.new(0, 0, 0.5, 6), Opacity = 0 }, {
+					Position = UDim2.new(0, 0, 0.5, 0),
+					Opacity = 1,
+				}, UI.Motion.preset.responsive)
+			end
+		else
+			scope:delay(UI.Motion.preset.responsive.Time, function()
+				folded.set(true)
+			end)
+		end
+		UI.Motion.to(words.current, { Opacity = if text ~= "" then 1 else 0 }, motion())
+	end)
+
+	self.watch(function(): boolean
+		return now.meter ~= nil
+	end, function(shows)
+		UI.Motion.to(meter.current, { Opacity = if shows then 1 else 0 }, motion())
+	end)
+
+	self.afterDraw(function()
+		first = false
+	end)
+
+	return function(props: Props)
+		local view = props.view
+		local summary = view.summary()
+		local shown = look(view)
+		now = shown
+		local text = shown.label
+		if text then
+			said, saidWidth = TextFit.line(text, LABEL, LABEL_MOST)
+		end
+
+		local glyph: Element = if shown.glyph == "ring"
+			then ProgressRing.ProgressRing({
+				key = "ring",
+				Name = "InboxChipRing",
+				size = GLYPH,
+				thickness = 2,
+				progress = shown.progress,
+				ink = t.color.accent,
+			})
+			else UI.Icon({
+				key = shown.glyph,
+				Name = "InboxChipGlyph",
+				name = shown.glyph,
+				color = if shown.glyph == "error" then t.color.danger
+					elseif shown.glyph == "success" then t.color.success
+					elseif view.isOpen() then t.color.text
+					else t.color.icon,
+				Size = UDim2.fromScale(1, 1),
+			})
+
+		local meterRight = END + GLYPH + GLYPH_GAP
+		local labelRight = meterRight + (if shown.meter then METER_WIDTH + METER_GAP else 0)
+
+		return UI.Frame({
+			Name = "InboxChipHolder",
+			LayoutOrder = props.order,
+			Size = UDim2.fromOffset(m.iconButton, HEIGHT),
+			CornerRadius = t.radius.soft,
+			[Astrux.Ref] = anchor,
+			children = {
+				UI.Frame({
+					key = "plate",
+					Name = "InboxChipPlate",
+					Size = UDim2.fromScale(1, 1),
+					BackgroundColor = UI.litColor(),
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.soft,
+					ClipsDescendants = true,
+					Opacity = 0,
+					CatchesPointer = false,
+					[Astrux.Ref] = plate,
+					children = {
+						UI.Frame({
+							key = "wash",
+							Name = "InboxChipWash",
+							Size = UDim2.fromScale(0, 1),
+							BackgroundColor = t.color.accent,
+							BackgroundTransparency = 0,
+							Opacity = 0,
+							CatchesPointer = false,
+							[Astrux.Ref] = wash,
+							children = {
+								UI.gradient({
+									key = "edge",
+									direction = Vector2.new(1, 0),
+									stops = {
+										{ At = 0, Color = t.color.accent, Opacity = 0.16 },
+										{ At = 0.8, Color = t.color.accent, Opacity = 0.14 },
+										{ At = 1, Color = t.color.accent, Opacity = 0 },
+									},
+								}),
+							},
+						}),
+						if shown.failed
+							then UI.stroke({ key = "edge", color = t.color.danger, opacity = 0.45, thickness = 1, align = "inside" })
+							else UI.lit({ blur = 0 }),
+					},
+				}),
+				UI.Pressable({
+					key = "press",
+					Name = "InboxChip",
+					AccessibleName = I18n.tr("inbox.labels.inbox"),
+					AccessibleDescription = detailOf(view) or "",
+					AccessibleExpanded = if view.isOpen() then Enum.AccessibleExpanded.Expanded else Enum.AccessibleExpanded.Collapsed,
+					Size = UDim2.fromScale(1, 1),
+					CornerRadius = t.radius.soft,
+					ClipsDescendants = true,
+					onHover = enter,
+					onHoverEnd = leave,
+					onActivated = function()
+						leave()
+						view.toggle(anchor.current)
+					end,
+					paint = function(state)
+						return Fill.paint(state, if shown.failed then "danger" else "plain")
+					end,
+					deps = { shown.failed },
+					children = {
+						UI.Frame({
+							key = "slot",
+							Name = "InboxChipSlot",
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.new(1, -END - GLYPH // 2, 0.5, 0),
+							Size = UDim2.fromOffset(GLYPH, GLYPH),
+							CatchesPointer = false,
+							[Astrux.Ref] = slot,
+							children = { glyph },
+						}),
+						UI.Frame({
+							key = "words",
+							Name = "InboxChipWords",
+							Size = UDim2.fromScale(1, 1),
+							Opacity = 0,
+							Visible = not folded.get(),
+							CatchesPointer = false,
+							[Astrux.Ref] = words,
+							children = {
+								UI.Frame({
+									key = "label",
+									AnchorPoint = Vector2.new(1, 0.5),
+									Position = UDim2.new(1, -labelRight, 0.5, 0),
+									Size = UDim2.fromOffset(saidWidth, HEIGHT),
+									CatchesPointer = false,
+									children = {
+										UI.Text({
+											key = "text",
+											Name = "InboxChipLabel",
+											AnchorPoint = Vector2.new(0, 0.5),
+											Position = UDim2.new(0, 0, 0.5, 0),
+											Text = said,
+											TextSize = LABEL.size,
+											FontWeight = LABEL.weight,
+											TextColor = if shown.failed then t.color.danger
+												elseif shown.glyph == "success" then t.color.textMuted
+												else t.color.text,
+											Size = UDim2.fromScale(1, 1),
+											TextYAlignment = Enum.TextYAlignment.Center,
+											CatchesPointer = false,
+											[Astrux.Ref] = label,
+										}),
+									},
+								}),
+								UI.Text({
+									key = "meter",
+									Name = "InboxChipMeter",
+									AnchorPoint = Vector2.new(1, 0.5),
+									Position = UDim2.new(1, -meterRight, 0.5, 0),
+									Size = UDim2.fromOffset(METER_WIDTH, HEIGHT),
+									Text = shown.meter or "",
+									TextSize = METER.size,
+									FontWeight = METER.weight,
+									TextColor = t.color.accentText,
+									TextXAlignment = Enum.TextXAlignment.Right,
+									TextYAlignment = Enum.TextYAlignment.Center,
+									Opacity = 0,
+									CatchesPointer = false,
+									[Astrux.Ref] = meter,
+								}),
+							},
+						}),
+					},
+				}),
+				Count({ key = "count", count = summary.unread, alarm = summary.alarm }),
+			},
+		})
+	end
+end)
+
+return table.freeze(InboxChip)

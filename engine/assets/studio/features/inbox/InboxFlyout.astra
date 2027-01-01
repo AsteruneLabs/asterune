@@ -1,0 +1,1022 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local MarkdownView = require("@studio-internal/ui/markdown/MarkdownView")
+local Desktop = require("@studio-internal/shell/Desktop")
+local UI = require("@studio-internal/ui/StudioUI")
+local TextFit = require("@studio-internal/ui/TextFit")
+local Inbox = require("./Inbox")
+local InboxLook = require("./InboxLook")
+
+type Element = Astrux.Element
+type Entry = Inbox.Entry
+type View = Inbox.View
+
+local t = UI.tokens
+local tr = UI.tr
+
+local InboxFlyout = {}
+
+local PAD = UI.MENU_PAD
+local INSET = t.space.sm + 2
+local RIGHT = INSET - 4
+local BADGE = 22
+local GAP = t.space.sm + 2
+local WORDS = INSET + BADGE + GAP
+local ROW = 32
+local TWO_LINES = 44
+local LINE = 18
+local SECOND = 24
+local FOOT = 8
+local SEPARATOR = 11
+local LABEL = 26
+local HEADER = 44
+local FILTER = 32
+local EMPTY = 140
+local SHOWN = 8
+InboxFlyout.WIDTH = 404
+InboxFlyout.MOST = 580
+local ROOM = InboxFlyout.WIDTH - PAD * 2 - WORDS - RIGHT
+
+local TITLE: TextFit.Style = { size = t.type.body - 1, weight = t.font.regular }
+local SAID: TextFit.Style = { size = t.type.micro + 1, weight = t.font.regular }
+local NOTES: MarkdownView.Options = table.freeze({ size = t.type.caption })
+local PREVIEW = 150
+local READ_ALL = 22
+
+export type LineProps = {
+	read key: string,
+	read Name: string?,
+	read LayoutOrder: number?,
+	read Text: string,
+	read style: TextFit.Style?,
+	read FontWeight: Enum.FontWeight?,
+	read TextColor: Color?,
+	read Grow: number?,
+	read TextXAlignment: Enum.TextXAlignment?,
+	read hug: boolean?,
+	read maxWidth: number?,
+}
+
+local function line(props: LineProps): Element
+	local style = props.style or TITLE
+	return UI.Text({
+		key = props.key,
+		Name = props.Name,
+		LayoutOrder = props.LayoutOrder,
+		Text = props.Text,
+		TextSize = style.size,
+		FontWeight = props.FontWeight or style.weight,
+		TextColor = props.TextColor or t.color.textSoft,
+		TextXAlignment = props.TextXAlignment,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextTruncate = if props.hug then Enum.TextTruncate.None else Enum.TextTruncate.AtEnd,
+		AutomaticSize = if props.hug or props.maxWidth then Enum.AutomaticSize.X else nil,
+		Grow = props.Grow,
+		Size = UDim2.new(0, 0, 1, 0),
+		CatchesPointer = false,
+		children = if props.maxWidth then { UI.limit({ key = "most", maxWidth = props.maxWidth }) } else nil,
+	})
+end
+
+local function figures(key: string, name: string, value: string, order: number, ink: Color?): Element
+	return line({
+		key = key,
+		Name = name,
+		LayoutOrder = order,
+		Text = value,
+		style = { size = t.type.micro, weight = t.font.regular },
+		TextColor = ink or t.color.textSubtle,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		hug = true,
+	})
+end
+
+type Hover = { enter: () -> (), leave: () -> (), focusEnter: (() -> ())?, focusLeave: (() -> ())? }
+
+local function glyphButton(name: string, label: string, icon: string, order: number, run: () -> (), hover: Hover, ink: Color?): Element
+	return UI.IconButton({
+		key = name,
+		Name = name,
+		label = label,
+		onFocused = hover.focusEnter,
+		onBlurred = hover.focusLeave,
+		LayoutOrder = order,
+		icon = icon,
+		kind = "ghost",
+		iconColor = ink or t.color.textMuted,
+		iconSize = UDim2.fromOffset(13, 13),
+		Size = UDim2.fromOffset(22, 22),
+		CornerRadius = t.radius.tight,
+		onActivated = run,
+		onHover = hover.enter,
+		onHoverEnd = hover.leave,
+	})
+end
+
+local function wordButton(name: string, label: string, order: number, run: () -> (), hover: Hover, primary: boolean?): Element
+	return UI.Button({
+		key = name,
+		Name = name,
+		LayoutOrder = order,
+		Text = label,
+		kind = "ghost",
+		TextColor = if primary then t.color.accentText else t.color.textMuted,
+		FontWeight = t.font.medium,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 22),
+		TextSize = t.type.micro + 1,
+		CornerRadius = t.radius.tight,
+		onActivated = run,
+		onHover = hover.enter,
+		onHoverEnd = hover.leave,
+		onFocused = hover.focusEnter,
+		onBlurred = hover.focusLeave,
+		children = { UI.inset({ x = 6 }) },
+	})
+end
+
+local function badgeCell(entry: Entry, top: number, fresh: boolean): Element
+	return UI.Frame({
+		key = "badge",
+		Name = "InboxGlyph",
+		Position = UDim2.fromOffset(INSET, top),
+		Size = UDim2.fromOffset(BADGE, BADGE),
+		CatchesPointer = false,
+		children = {
+			InboxLook.Badge({ key = "badge", entry = entry, size = BADGE }),
+			if fresh
+				then UI.Frame({
+					key = "new",
+					Name = "InboxNew",
+					AnchorPoint = Vector2.new(1, 0.5),
+					Position = UDim2.new(0, -3, 0.5, 0),
+					Size = UDim2.fromOffset(5, 5),
+					BackgroundColor = t.color.accent,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.pill,
+					CatchesPointer = false,
+				})
+				else nil,
+		},
+	})
+end
+
+local function strip(key: string, top: number, height: number, children: { Element }): Element
+	return UI.Frame({
+		key = key,
+		Position = UDim2.fromOffset(WORDS, top),
+		Size = UDim2.new(1, -WORDS - RIGHT, 0, height),
+		CatchesPointer = false,
+		children = { children },
+	})
+end
+
+type Spoken = { name: string, description: string?, open: boolean? }
+
+local function plate(name: string, order: number, height: number, hover: Hover, children: { Element }, onActivated: (() -> ())?, spoken: Spoken?): Element
+	return UI.Pressable({
+		Name = name,
+		LayoutOrder = order,
+		Focusable = if spoken then true else nil,
+		AccessibleRole = if spoken then Enum.AccessibleRole.ListItem else nil,
+		AccessibleName = if spoken then spoken.name else nil,
+		AccessibleDescription = if spoken then spoken.description or "" else nil,
+		AccessibleExpanded = if spoken and spoken.open ~= nil
+			then (if spoken.open then Enum.AccessibleExpanded.Expanded else Enum.AccessibleExpanded.Collapsed)
+			else nil,
+		onFocused = hover.focusEnter,
+		onBlurred = hover.focusLeave,
+		Size = UDim2.new(1, 0, 0, height),
+		CornerRadius = UI.menuRowRadius(),
+		onHover = hover.enter,
+		onHoverEnd = hover.leave,
+		onActivated = onActivated,
+		paint = function(state)
+			return UI.menuRowPaint(state)
+		end,
+		children = { children },
+	})
+end
+
+local STEP = 18
+
+local function liveHeight(entry: Entry): number
+	local live = entry.live
+	local steps = if live then live.steps else nil
+	if steps == nil or #steps == 0 then
+		return TWO_LINES
+	end
+	return TWO_LINES + #steps * STEP + FOOT
+end
+
+local function stepLines(steps: { Inbox.LiveStep }): Element
+	local rows: { Element } = { UI.stack({ flow = "column" }) }
+	for index, step in steps do
+		local mark = UI.Icon({
+			key = "mark",
+			Name = "InboxStepMark",
+			name = if step.failed then "close" else "check",
+			color = if step.failed then t.color.danger else t.color.textSubtle,
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(11, 11),
+		})
+		rows[#rows + 1] = UI.Frame({
+			key = `step-{index}`,
+			Name = "InboxStep",
+			LayoutOrder = index,
+			Size = UDim2.new(1, 0, 0, STEP),
+			CatchesPointer = false,
+			children = {
+				UI.stack({ flow = "row", gap = 6, align = "center" }),
+				UI.Frame({
+					key = "cell",
+					LayoutOrder = 1,
+					Size = UDim2.fromOffset(12, STEP),
+					CatchesPointer = false,
+					children = { mark },
+				}),
+				line({
+					key = "text",
+					Name = "InboxStepText",
+					LayoutOrder = 2,
+					Text = step.text,
+					style = SAID,
+					TextColor = t.color.textSubtle,
+					Grow = 1,
+				}),
+			},
+		})
+	end
+	return strip("steps", TWO_LINES - 4, #steps * STEP, rows)
+end
+
+export type LiveProps = { key: string, order: number, entry: Entry, view: View }
+
+local LiveRow = Astrux.component<<LiveProps>>("InboxFlyout.LiveRow", function(self)
+	local isHot, part = UI.hoverTracking(self)
+
+	return function(props: LiveProps)
+		local entry = props.entry
+		local live = entry.live
+		if not live then
+			return UI.Frame({ Name = "InboxLive", Size = UDim2.fromOffset(0, 0) })
+		end
+		local hot = isHot()
+		local enter, leave = part("row")
+		local buttonEnter, buttonLeave = part("button")
+		local focusEnter, focusLeave = part("focus")
+		local id = InboxLook.slug(entry.key)
+		local whose = InboxLook.whose(entry)
+		local first: { Element } = {
+			UI.stack({ flow = "row", gap = 6, align = "center" }),
+			line({
+				key = "title",
+				Name = "InboxTitle",
+				LayoutOrder = 1,
+				Text = entry.title or entry.text or "",
+				TextColor = if live.waiting then t.color.textMuted elseif hot then t.color.text else t.color.textSoft,
+				Grow = 1,
+			}),
+		}
+		if whose then
+			first[#first + 1] = line({ key = "whose", LayoutOrder = 2, Text = whose, style = SAID, TextColor = t.color.textSubtle, hug = true })
+		end
+		local cancel = live.cancel
+		local hover = { enter = buttonEnter, leave = buttonLeave, focusEnter = focusEnter, focusLeave = focusLeave }
+		if hot then
+			for index, action in entry.actions do
+				local function run()
+					props.view.act(entry.key, index)
+				end
+				local name = `InboxAction_{id}_{index}`
+				first[#first + 1] = if action.icon
+					then glyphButton(name, action.label, action.icon, 2 + index / 100, run, hover)
+					else wordButton(name, action.label, 2 + index / 100, run, hover, action.primary)
+			end
+		end
+		if hot and cancel then
+			first[#first + 1] = glyphButton(`InboxCancel_{id}`, tr("tasks.actions.cancel"), "stop", 3, cancel, hover)
+		elseif live.meter ~= "" then
+			first[#first + 1] = figures("meter", "InboxMeter", live.meter, 3, if live.progress then t.color.accentText else nil)
+		end
+		local title = entry.title or entry.text or ""
+		local spoken: Spoken = {
+			name = if whose then `{title}, {whose}` else title,
+			description = if live.meter ~= "" then `{live.stage}, {live.meter}` else live.stage,
+		}
+		local hover = { enter = enter, leave = leave, focusEnter = focusEnter, focusLeave = focusLeave }
+		local steps = live.steps
+		local children: { Element } = {
+			badgeCell(entry, (TWO_LINES - BADGE) // 2, false),
+			strip("first", 5, LINE, first),
+			strip("second", SECOND, LINE - 3, {
+				UI.stack({ flow = "row", align = "center" }),
+				line({
+					key = "stage",
+					Name = "InboxStage",
+					Text = live.stage,
+					style = SAID,
+					TextColor = if live.warn then t.color.warning else t.color.textSubtle,
+					Grow = 1,
+				}),
+			}),
+		}
+		if steps and #steps > 0 then
+			children[#children + 1] = stepLines(steps)
+		end
+		return plate(`InboxLive_{id}`, props.order, liveHeight(entry), hover, children, nil, spoken)
+	end
+end)
+
+type Group = { latest: Entry, count: number, keys: { string } }
+
+export type Shape = {
+	read title: string,
+	read said: string?,
+	read shown: string?,
+	read shownHeight: number,
+	read more: { { read text: string, read height: number } },
+	read notes: MarkdownView.Box?,
+	read cut: boolean,
+	read openable: boolean,
+	read height: number,
+}
+
+local shut: { [Entry]: Shape } = {}
+setmetatable(shut, { __mode = "k" })
+
+local function shape(entry: Entry, lines: { string }?): Shape
+	local cached = if lines then nil else shut[entry]
+	if cached then
+		return cached
+	end
+	local title, said = InboxLook.lines(entry)
+	local shown: string? = nil
+	local shownHeight = 0
+	local cut = false
+	if said then
+		if lines then
+			shown, shownHeight = said, TextFit.height(said, SAID, ROOM)
+		else
+			local fitted = TextFit.line(said, SAID, ROOM)
+			shown, shownHeight, cut = fitted, LINE - 3, fitted ~= said
+		end
+	end
+	local more: { { read text: string, read height: number } } = {}
+	local height = if said then SECOND + shownHeight else ROW
+	if lines then
+		for _, text in lines do
+			if text ~= said and text ~= title then
+				local tall = TextFit.height(text, SAID, ROOM)
+				more[#more + 1] = { text = text, height = tall }
+				height += 3 + tall
+			end
+		end
+	end
+	local notes: MarkdownView.Box? = nil
+	local clipped = false
+	if lines and entry.notes then
+		local excerpt, cut = MarkdownView.excerpt(entry.notes, ROOM, NOTES, PREVIEW)
+		notes, clipped = excerpt, cut
+		height += t.space.sm + excerpt.height
+		if cut then
+			height += 2 + READ_ALL
+		end
+	end
+	if lines then
+		height += FOOT
+	elseif said then
+		height = TWO_LINES
+	end
+	local made: Shape = table.freeze({
+		title = title or "",
+		said = said,
+		shown = shown,
+		shownHeight = shownHeight,
+		more = table.freeze(more),
+		notes = notes,
+		cut = clipped,
+		openable = lines ~= nil or cut or entry.detail ~= nil or entry.notes ~= nil,
+		height = height,
+	})
+	if not lines then
+		shut[entry] = made
+	end
+	return made
+end
+
+export type PastProps = { key: string, order: number, group: Group, shape: Shape, view: View }
+
+local PastRow = Astrux.component<<PastProps>>("InboxFlyout.PastRow", function(self)
+	local isHot, part = UI.hoverTracking(self)
+
+	return function(props: PastProps)
+		local group = props.group
+		local entry = group.latest
+		local made = props.shape
+		local view = props.view
+		local hot = isHot()
+		local enter, leave = part("row")
+		local focusEnter, focusLeave = part("focus")
+		local id = InboxLook.slug(entry.key)
+		local fresh = view.isNew(entry.key)
+		local open = view.details(entry.key) ~= nil
+		local single = made.said == nil
+		local first: { Element } = {
+			UI.stack({ flow = "row", gap = 6, align = "center" }),
+			line({
+				key = "title",
+				Name = "InboxTitle",
+				LayoutOrder = 1,
+				Text = made.title,
+				FontWeight = if fresh then t.font.medium else nil,
+				TextColor = if hot or fresh or open then t.color.text else t.color.textSoft,
+				maxWidth = ROOM - 64,
+			}),
+		}
+		if group.count > 1 then
+			first[#first + 1] = line({
+				key = "times",
+				Name = "InboxTimes",
+				LayoutOrder = 2,
+				Text = tr("tasks.counts.times", { count = group.count }),
+				style = SAID,
+				TextColor = t.color.textSubtle,
+				hug = true,
+			})
+		end
+		first[#first + 1] = UI.Frame({ key = "fill", LayoutOrder = 3, Grow = 1, Size = UDim2.new(0, 0, 1, 0) })
+		if hot then
+			local buttonEnter, buttonLeave = part("button")
+			local hover = { enter = buttonEnter, leave = buttonLeave, focusEnter = focusEnter, focusLeave = focusLeave }
+			for index, action in entry.actions do
+				local name = `InboxAction_{id}_{index}`
+				local function run()
+					view.act(entry.key, index)
+				end
+				first[#first + 1] = if action.icon
+					then glyphButton(name, action.label, action.icon, 4 + index, run, hover, if action.primary then t.color.accentText else nil)
+					else wordButton(name, action.label, 4 + index, run, hover, action.primary)
+			end
+			if made.openable then
+				first[#first + 1] = glyphButton(`InboxDetails_{id}`, tr("inbox.actions.details"), if open then "chevron-up" else "chevron-down", 20, function()
+					view.run({ kind = "details", key = entry.key })
+				end, hover)
+			end
+			if entry.remove then
+				first[#first + 1] = glyphButton(`InboxRemove_{id}`, tr("inbox.actions.remove"), "close", 21, function()
+					for _, key in group.keys do
+						view.run({ kind = "remove", key = key })
+					end
+				end, hover)
+			end
+		else
+			first[#first + 1] = figures("ago", "InboxAgo", UI.I18n.agoShort(view.ago(entry)), 20)
+		end
+		local top = if single then (ROW - LINE) // 2 else 5
+		local children: { Element } = {
+			badgeCell(entry, if single then (ROW - BADGE) // 2 else (TWO_LINES - BADGE) // 2, fresh),
+			strip("first", top, LINE, first),
+		}
+		local shown = made.shown
+		if shown then
+			children[#children + 1] = strip("second", SECOND, made.shownHeight, {
+				UI.Text({
+					key = "said",
+					Name = "InboxText",
+					Text = shown,
+					TextSize = SAID.size,
+					TextColor = if open then t.color.textSoft else t.color.textSubtle,
+					TextWrapped = open,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Top,
+					Size = UDim2.fromScale(1, 1),
+					CatchesPointer = false,
+				}),
+			})
+		end
+		if open then
+			local lines: { Element } = { UI.stack({ flow = "column", gap = 3 }) }
+			local tall = 0
+			for index, more in made.more do
+				lines[#lines + 1] = UI.Text({
+					key = `more-{index}`,
+					LayoutOrder = index,
+					Text = more.text,
+					TextSize = SAID.size,
+					TextColor = t.color.textMuted,
+					TextWrapped = true,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					TextYAlignment = Enum.TextYAlignment.Top,
+					Size = UDim2.new(1, 0, 0, more.height),
+					CatchesPointer = false,
+				})
+				tall += 3 + more.height
+			end
+			children[#children + 1] = UI.Frame({
+				key = "more",
+				Name = `InboxDetail_{id}`,
+				Position = UDim2.fromOffset(WORDS, SECOND + made.shownHeight + 3),
+				Size = UDim2.new(1, -WORDS - RIGHT, 0, tall),
+				CatchesPointer = false,
+				children = { lines },
+			})
+			local notes = made.notes
+			if notes and entry.notes then
+				local top = SECOND + made.shownHeight + 3 + tall + t.space.sm
+				children[#children + 1] = MarkdownView.Markdown({
+					key = "notes",
+					Name = `InboxNotes_{id}`,
+					Position = UDim2.fromOffset(WORDS, top),
+					document = entry.notes,
+					width = ROOM,
+					laid = notes,
+					onLink = MarkdownView.openOutside(Desktop.openUrl),
+				})
+				if made.cut then
+					children[#children + 1] = UI.Button({
+						key = "read-all",
+						Name = `InboxReadAll_{id}`,
+						Text = tr("inbox.actions.read_all"),
+						kind = "ghost",
+						TextSize = SAID.size,
+						TextColor = t.color.accentText,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Position = UDim2.fromOffset(WORDS - 6, top + notes.height + 2),
+						Size = UDim2.fromOffset(0, READ_ALL),
+						onActivated = function()
+							view.run({ kind = "notes", key = entry.key })
+						end,
+						children = { UI.inset({ x = 6 }) },
+					})
+				end
+			end
+		end
+		local spoken: Spoken = {
+			name = if group.count > 1 then `{made.title}, {tr("tasks.counts.times", { count = group.count })}` else made.title,
+			description = made.said or "",
+			open = if made.openable then open else nil,
+		}
+		local rowHover = { enter = enter, leave = leave, focusEnter = focusEnter, focusLeave = focusLeave }
+		return plate(`InboxRow_{id}`, props.order, made.height, rowHover, children, if made.openable
+			then function()
+				view.run({ kind = "details", key = entry.key })
+			end
+			else nil, spoken)
+	end
+end)
+
+local function separator(key: string, order: number, inset: number): Element
+	return UI.Frame({
+		key = key,
+		Name = "InboxSeparator",
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, SEPARATOR),
+		children = {
+			UI.Divider({
+				key = "line",
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.new(1, -inset * 2, 0, 1),
+			}),
+		},
+	})
+end
+
+local function label(key: string, order: number, words: string, trailing: Element?): Element
+	return UI.Frame({
+		key = key,
+		Name = `InboxLabel_{key}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, LABEL),
+		children = {
+			UI.stack({ flow = "row", gap = GAP, align = "center" }),
+			UI.inset({ left = WORDS, right = RIGHT }),
+			line({
+				key = "words",
+				LayoutOrder = 1,
+				Grow = 1,
+				Text = words,
+				style = SAID,
+				FontWeight = t.font.medium,
+				TextColor = t.color.textSubtle,
+			}),
+			trailing,
+		},
+	})
+end
+
+local function smallButton(name: string, words: string, run: () -> ()): Element
+	return UI.Button({
+		key = name,
+		Name = name,
+		LayoutOrder = 2,
+		Text = words,
+		kind = "ghost",
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 20),
+		TextSize = t.type.micro + 1,
+		onActivated = run,
+		children = { UI.inset({ x = 6 }) },
+	})
+end
+
+export type MoreProps = { key: string, order: number, hidden: number, open: boolean, onActivated: () -> () }
+
+local MoreRow = Astrux.component<<MoreProps>>("InboxFlyout.MoreRow", function(self)
+	local _, part = UI.hoverTracking(self)
+
+	return function(props: MoreProps)
+		local enter, leave = part("row")
+		local glyph = t.size.iconSmall
+		return plate("InboxMore", props.order, ROW, { enter = enter, leave = leave }, {
+			UI.Icon({
+				key = "icon",
+				name = if props.open then "chevron-up" else "chevron-down",
+				color = t.color.textSubtle,
+				Position = UDim2.fromOffset(INSET + (BADGE - glyph) // 2, (ROW - glyph) // 2),
+				Size = UDim2.fromOffset(glyph, glyph),
+			}),
+			strip("words", (ROW - LINE) // 2, LINE, {
+				UI.stack({ flow = "row", align = "center" }),
+				line({
+					key = "words",
+					Grow = 1,
+					Text = if props.open then tr("tasks.actions.show_fewer") else tr("tasks.actions.show_more", { count = props.hidden }),
+					TextColor = t.color.textMuted,
+				}),
+			}),
+		}, props.onActivated)
+	end
+end)
+
+local function grouped(entries: { Entry }): { Group }
+	local groups: { Group } = {}
+	local byFold: { [string]: Group } = {}
+	for _, entry in entries do
+		local fold = entry.fold
+		local group = if fold then byFold[fold] else nil
+		if group then
+			group.count += 1
+			table.insert(group.keys, entry.key)
+		else
+			group = { latest = entry, count = 1, keys = { entry.key } }
+			if fold then
+				byFold[fold] = group
+			end
+			groups[#groups + 1] = group
+		end
+	end
+	return groups
+end
+
+export type Part =
+	{ read kind: "live", read key: string, read height: number, read entry: Entry }
+	| { read kind: "past", read key: string, read height: number, read group: Group, read shape: Shape }
+	| { read kind: "more", read key: string, read height: number, read hidden: number, read open: boolean }
+	| { read kind: "label", read key: string, read height: number, read section: "now" | "earlier" }
+	| { read kind: "separator", read key: string, read height: number }
+
+function InboxFlyout.plan(view: View): { Part }
+	local parts: { Part } = {}
+	local function add(part: Part)
+		parts[#parts + 1] = part
+	end
+	local filter = view.filter()
+	local past: { Entry } = {}
+	local live: { Entry } = {}
+	for _, entry in view.entries() do
+		if Inbox.admitted(entry, filter) then
+			if entry.live then
+				live[#live + 1] = entry
+			else
+				past[#past + 1] = entry
+			end
+		end
+	end
+	if #live > 0 then
+		add({ kind = "label", key = "now", height = LABEL, section = "now" })
+		for _, entry in live do
+			add({ kind = "live", key = `live-{entry.key}`, height = liveHeight(entry), entry = entry })
+		end
+	end
+	if #past > 0 then
+		if #parts > 0 then
+			add({ kind = "separator", key = "between", height = SEPARATOR })
+		end
+		add({ kind = "label", key = "earlier", height = LABEL, section = "earlier" })
+		local groups = grouped(past)
+		local open = view.showingAll()
+		local hidden = 0
+		for index, group in groups do
+			local key = group.latest.key
+			if index > SHOWN and not open and not view.isNew(key) then
+				hidden += 1
+			else
+				local made = shape(group.latest, view.details(key))
+				add({ kind = "past", key = `past-{key}`, height = made.height, group = group, shape = made })
+			end
+		end
+		if hidden > 0 or (open and #groups > SHOWN) then
+			add({ kind = "more", key = "more", height = ROW, hidden = hidden, open = open })
+		end
+	end
+	return parts
+end
+
+function InboxFlyout.measure(parts: { Part }): number
+	local top = HEADER + FILTER + SEPARATOR
+	if #parts == 0 then
+		return top + EMPTY
+	end
+	local height = top + PAD
+	for _, part in parts do
+		height += part.height
+	end
+	return height
+end
+
+local function summary(view: View): string
+	local running, fresh, waiting = 0, 0, 0
+	for _, entry in view.entries() do
+		local live = entry.live
+		if live then
+			if live.waiting then
+				waiting += 1
+			else
+				running += 1
+			end
+		elseif view.isNew(entry.key) then
+			fresh += 1
+		end
+	end
+	local said: { string } = {}
+	if running > 0 then
+		said[#said + 1] = tr("tasks.counts.running_now", { count = running })
+	end
+	if waiting > 0 then
+		said[#said + 1] = tr("tasks.counts.waiting", { count = waiting })
+	end
+	if fresh > 0 then
+		said[#said + 1] = tr("inbox.counts.new", { count = fresh })
+	end
+	return table.concat(said, " · ")
+end
+
+local PILL: TextFit.Style = { size = t.type.micro + 1, weight = t.font.medium }
+
+local function filterPill(view: View, id: Inbox.Filter, words: string, count: number?, order: number): Element
+	local chosen = view.filter() == id
+	local figure = if count and count > 0 then tostring(count) else nil
+	local width = 16 + TextFit.width(words, PILL) + (if figure then 5 + TextFit.width(figure, PILL) else 0)
+	return UI.Pressable({
+		key = id,
+		Name = `InboxFilter_{id}`,
+		AccessibleRole = Enum.AccessibleRole.Tab,
+		AccessibleName = words,
+		AccessibleDescription = figure or "",
+		AccessibleSelected = chosen,
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(width, 22),
+		CornerRadius = t.radius.pill,
+		onActivated = function()
+			view.setFilter(id)
+		end,
+		paint = function(state)
+			return if chosen then { BackgroundColor = UI.litColor(), BackgroundTransparency = 0 } else UI.fill(state, "plain")
+		end,
+		deps = { chosen },
+		children = {
+			if chosen then UI.lit({ blur = 3 }) else nil,
+			UI.stack({ flow = "row", gap = 5, align = "center", justify = "center" }),
+			line({
+				key = "words",
+				LayoutOrder = 1,
+				Text = words,
+				style = PILL,
+				TextColor = if chosen then t.color.text else t.color.textMuted,
+				hug = true,
+			}),
+			if figure
+				then line({
+					key = "count",
+					LayoutOrder = 2,
+					Text = figure,
+					style = PILL,
+					FontWeight = t.font.regular,
+					TextColor = if chosen then t.color.textMuted else t.color.textSubtle,
+					hug = true,
+				})
+				else nil,
+		},
+	})
+end
+
+local function tally(view: View): { tasks: number, notices: number }
+	local counts = { tasks = 0, notices = 0 }
+	for _, entry in view.entries() do
+		if entry.kind == "task" then
+			counts.tasks += 1
+		else
+			counts.notices += 1
+		end
+	end
+	return counts
+end
+
+export type FlyoutProps = { view: View }
+
+InboxFlyout.InboxFlyout = Astrux.view<<FlyoutProps>>("InboxFlyout.InboxFlyout", function(props: FlyoutProps)
+	local view = props.view
+	local quiet = view.quiet()
+	local counts = tally(view)
+	local parts = InboxFlyout.plan(view)
+	local cancellable = view.summary().cancellable
+	local rows: { Element } = {
+		UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+	}
+	for order, part in parts do
+		if part.kind == "live" then
+			rows[#rows + 1] = LiveRow({ key = part.key, order = order, entry = part.entry, view = view })
+		elseif part.kind == "past" then
+			rows[#rows + 1] = PastRow({ key = part.key, order = order, group = part.group, shape = part.shape, view = view })
+		elseif part.kind == "more" then
+			rows[#rows + 1] = MoreRow({
+				key = part.key,
+				order = order,
+				hidden = part.hidden,
+				open = part.open,
+				onActivated = view.toggleAll,
+			})
+		elseif part.kind == "label" then
+			if part.section == "now" then
+				rows[#rows + 1] = label(part.key, order, tr("inbox.labels.now"), if cancellable > 1
+					then smallButton("InboxCancelAll", tr("tasks.actions.cancel_all"), function()
+						view.run({ kind = "cancelAll" })
+					end)
+					else nil)
+			else
+				rows[#rows + 1] = label(part.key, order, tr("inbox.labels.earlier"), smallButton("InboxClear", tr("tasks.actions.clear"), function()
+					view.run({ kind = "clear" })
+				end))
+			end
+		elseif part.kind == "separator" then
+			rows[#rows + 1] = separator(part.key, order, INSET)
+		else
+			Runtime.absurd(part)
+		end
+	end
+	local top = HEADER + FILTER + SEPARATOR
+	return UI.MenuPanel({
+		Name = "InboxFlyout",
+		Size = UDim2.fromScale(1, 1),
+		children = {
+			UI.Frame({
+				key = "header",
+				Name = "InboxHeader",
+				Size = UDim2.new(1, 0, 0, HEADER),
+				children = {
+					UI.stack({ flow = "row", gap = GAP, align = "center" }),
+					UI.inset({ left = PAD + INSET, right = PAD + INSET - 6 }),
+					UI.Text({
+						key = "title",
+						Name = "InboxHeading",
+						LayoutOrder = 1,
+						Text = tr("inbox.labels.inbox"),
+						TextSize = t.type.body,
+						FontWeight = t.font.semibold,
+						TextColor = t.color.text,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+					line({
+						key = "summary",
+						Name = "InboxSummary",
+						LayoutOrder = 2,
+						Grow = 1,
+						Text = summary(view),
+						style = SAID,
+						TextColor = t.color.textSubtle,
+					}),
+					UI.Pressable({
+						key = "quiet",
+						Name = "InboxQuiet",
+						AccessibleRole = Enum.AccessibleRole.Switch,
+						AccessibleName = tr("inbox.labels.do_not_disturb"),
+						AccessibleChecked = if quiet then Enum.AccessibleChecked.On else Enum.AccessibleChecked.Off,
+						LayoutOrder = 3,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.fromOffset(0, 24),
+						CornerRadius = t.radius.pill,
+						onActivated = function()
+							view.run({ kind = "quiet" })
+						end,
+						paint = function(state)
+							return if quiet then UI.on.paint(state) else UI.fill(state, "plain")
+						end,
+						deps = { quiet },
+						children = {
+							if quiet then UI.on.decor() else nil,
+							UI.stack({ flow = "row", gap = 5, align = "center" }),
+							UI.inset({ left = 7, right = 9 }),
+							UI.Icon({
+								key = "glyph",
+								LayoutOrder = 1,
+								name = if quiet then "bell-slash" else "bell",
+								color = if quiet then UI.on.ink() else t.color.textMuted,
+								Size = UDim2.fromOffset(12, 12),
+							}),
+							line({
+								key = "words",
+								LayoutOrder = 2,
+								Text = tr("inbox.labels.do_not_disturb"),
+								style = SAID,
+								FontWeight = t.font.medium,
+								TextColor = if quiet then t.color.text else t.color.textMuted,
+								hug = true,
+							}),
+						},
+					}),
+				},
+			}),
+			UI.Frame({
+				key = "filter",
+				Name = "InboxFilterRow",
+				AccessibleRole = Enum.AccessibleRole.TabList,
+				FocusScope = Enum.FocusScope.Group,
+				ArrowKeys = Enum.ArrowKeys.Horizontal,
+				Position = UDim2.fromOffset(0, HEADER),
+				Size = UDim2.new(1, 0, 0, FILTER),
+				children = {
+					UI.stack({ flow = "row", gap = 2, align = "center" }),
+					UI.inset({ left = PAD + INSET - 6, right = PAD + INSET, bottom = 4 }),
+					filterPill(view, "all", tr("inbox.filters.all"), nil, 1),
+					filterPill(view, "tasks", tr("inbox.filters.tasks"), counts.tasks, 2),
+					filterPill(view, "notices", tr("inbox.filters.notices"), counts.notices, 3),
+				},
+			}),
+			UI.Frame({
+				key = "seam",
+				Position = UDim2.fromOffset(0, HEADER + FILTER),
+				Size = UDim2.new(1, 0, 0, SEPARATOR),
+				children = {
+					UI.Divider({
+						key = "line",
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.new(1, -(PAD + INSET) * 2, 0, 1),
+					}),
+				},
+			}),
+			if #parts == 0
+				then UI.Frame({
+					key = "empty",
+					Position = UDim2.fromOffset(0, top),
+					Size = UDim2.new(1, 0, 1, -top),
+					children = {
+						EmptyState.EmptyState({
+							key = "state",
+							Name = "InboxEmpty",
+							icon = if quiet then "bell-slash" else "bell",
+							title = tr("inbox.labels.caught_up"),
+							text = if quiet then tr("inbox.labels.quiet_hint") else nil,
+							density = "compact",
+						}),
+					},
+				})
+				else UI.ScrollArea({
+					key = "list",
+					Name = "InboxList",
+					Position = UDim2.fromOffset(0, top),
+					Size = UDim2.new(1, 0, 1, -top),
+					ground = t.color.surfaceRaised,
+					children = {
+						UI.Frame({
+							key = "rows",
+							Name = "InboxRows",
+							AccessibleRole = Enum.AccessibleRole.List,
+							AccessibleName = tr("inbox.labels.inbox"),
+							Size = UDim2.new(1, 0, 0, 0),
+							AutomaticSize = Enum.AutomaticSize.Y,
+							children = {
+								UI.inset({ x = PAD, bottom = PAD }),
+								UI.Frame({
+									key = "column",
+									Size = UDim2.new(1, 0, 0, 0),
+									AutomaticSize = Enum.AutomaticSize.Y,
+									children = { rows },
+								}),
+							},
+						}),
+					},
+				}),
+		},
+	})
+end)
+
+return table.freeze(InboxFlyout)

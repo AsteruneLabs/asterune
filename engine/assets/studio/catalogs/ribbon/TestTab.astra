@@ -1,0 +1,418 @@
+--!strict
+
+local Playtest = require("@studio-internal/features/playtest/Playtest")
+local Items = require("./RibbonItems")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioWindow = require("@studio-internal/shell/Window")
+local tr = I18n.tr
+
+local TestTab = {}
+
+local DESKTOP: { [string]: boolean } = { multiplayer = true, ["run-device"] = true, devices = true, ["pair-device"] = true }
+
+local function reachable(items: { Items.Item }): { Items.Item }
+	if not StudioWindow.inPage() then
+		return items
+	end
+	local kept: { Items.Item } = {}
+	for _, item in items do
+		if not DESKTOP[item.id] then
+			table.insert(kept, item)
+		end
+	end
+	return kept
+end
+
+local function debugGroup(context: Items.Context): Items.Group
+	local debug = context.debug
+	local paused = debug ~= nil and debug.paused
+	local running = debug ~= nil and debug.running and debug.debugging
+	local function run(id: string, target: unknown?): (() -> ())?
+		return Items.runs(context, id, target)
+	end
+	local items: { Items.Item } = {}
+	if debug == nil or debug.canPause then
+		items = {
+			{
+				id = "debug-continue",
+				label = if paused then tr("common.actions.continue") else tr("common.actions.pause"),
+				icon = if paused then "play" else "pause",
+				tone = if paused then "mode" else nil,
+				active = paused,
+				disabled = not running,
+				run = if paused then run("debugger.continue") else run("debugger.pause"),
+			},
+			{
+				id = "step-over",
+				label = tr("shell.labels.over"),
+				icon = "class/arrow-arc-right",
+				kind = "small",
+				disabled = not paused,
+				run = run("debugger.stepOver"),
+			},
+			{
+				id = "step-into",
+				label = tr("shell.labels.into"),
+				icon = "arrow-down",
+				kind = "small",
+				disabled = not paused,
+				run = run("debugger.stepInto"),
+			},
+			{
+				id = "step-out",
+				label = tr("shell.labels.out"),
+				icon = "class/arrow-up-right",
+				kind = "small",
+				disabled = not paused,
+				run = run("debugger.stepOut"),
+			},
+		}
+	end
+	table.insert(items, {
+		id = "debug-runs",
+		label = if debug and debug.breakpoints > 0 then tr("shell.messages.breakpoints_breakpoints", { breakpoints = debug.breakpoints }) else tr("common.labels.breakpoints"),
+		icon = "target",
+		kind = "small",
+		tone = "mode",
+		active = debug ~= nil and debug.enabled,
+		disabled = debug == nil,
+		run = run("debugger.setEnabled", not (debug and debug.enabled)),
+	})
+	table.insert(items, {
+		id = "debugger",
+		label = tr("common.labels.debugger"),
+		icon = "class/bug",
+		active = (context.panels or {}).Debugger == true,
+		disabled = debug == nil,
+		run = run("debugger.show"),
+	})
+	return { id = "debug", label = tr("common.labels.debug"), items = items }
+end
+
+local function devtoolsGroup(context: Items.Context): Items.Group
+	local openMenu = context.openMenu
+	local tools = context.devtools
+	local live = context.running and tools ~= nil and tools.enabled == true
+	local shown: { [string]: boolean } = {}
+	local overlays: { string } = if tools and live then tools.overlays else {}
+	for _, name in overlays do
+		shown[name] = true
+	end
+	local function send(patch: Playtest.DevToolsPatch): (() -> ())?
+		return if live then Items.runs(context, "playtest.devtools", patch) else nil
+	end
+	local function stat(name: string, label: string, icon: string, kind: string?): Items.Item
+		return {
+			id = `dev-{name}`,
+			label = label,
+			icon = icon,
+			kind = kind,
+			tone = "mode",
+			active = shown[name] == true,
+			disabled = not live,
+			hint = `stat {name}`,
+			run = send({ stat = name }),
+		}
+	end
+	local function opens(menu: string): (Instance) -> ()
+		return function(anchor)
+			if live and openMenu then
+				openMenu(menu, anchor)
+			end
+		end
+	end
+	return {
+		id = "devtools",
+		label = tr("playtest.labels.dev_tools"),
+		hidden = not context.running,
+		items = {
+			stat("unit", tr("playtest.stats.unit"), "class/timer"),
+			stat("unitgraph", tr("playtest.stats.unitgraph"), "class/chart-line", "small"),
+			{
+				id = "dev-stats",
+				label = tr("playtest.labels.stats"),
+				icon = "gauge",
+				kind = "small",
+				menu = true,
+				disabled = not live,
+				onMenu = opens("Stats"),
+			},
+			{
+				id = "dev-view",
+				label = tr("playtest.labels.render_view"),
+				icon = "class/circle-half",
+				kind = "small",
+				tone = "mode",
+				active = live and tools ~= nil and tools.debugView ~= 0,
+				menu = true,
+				disabled = not live,
+				onMenu = opens("RenderView"),
+			},
+			{
+				id = "dev-panel",
+				label = tr("playtest.labels.dev_panel"),
+				icon = "sliders",
+				kind = "small",
+				tone = "mode",
+				active = live and tools ~= nil and tools.panel,
+				disabled = not live,
+				run = send({ panel = not (tools and tools.panel) }),
+			},
+		},
+	}
+end
+
+local VR_MODES: { [string]: string } = {
+	off = I18n.mark("common.labels.desktop_only"),
+	supported = I18n.mark("shell.labels.vr_optional"),
+	required = I18n.mark("common.labels.vr_only"),
+}
+
+local function vrGroup(context: Items.Context): Items.Group
+	local vr = context.vr or { mode = "off", runtime = { found = false } }
+	local runtime = vr.runtime or { found = false }
+	local function starts(device: string): (() -> ())?
+		return if not context.running and not context.building then Items.runs(context, "playtest.vr", device) else nil
+	end
+	return {
+		id = "vr",
+		label = tr("common.labels.vr"),
+		items = {
+			{
+				id = "play-vr",
+				label = tr("shell.actions.play_vr"),
+				icon = "class/virtual-reality",
+				disabled = context.running or context.building ~= nil,
+				hint = if runtime.found
+					then (if runtime.name
+						then tr("shell.messages.use_connected_headset_through_runtime_put_headset", { runtime = runtime.name })
+						else tr("shell.messages.use_connected_headset_through_open_xr_runtime"))
+					else tr("shell.messages.no_open_xr_runtime_detected_install_steam"),
+				run = starts("vr"),
+			},
+			{
+				id = "vr-sim",
+				label = tr("shell.labels.simulator"),
+				icon = "keyboard",
+				kind = "small",
+				disabled = context.running or context.building ~= nil,
+				hint = tr("shell.messages.vr_simulator_mouse_look_aim_clicks_triggers"),
+				run = starts("vr-sim"),
+			},
+			{
+				id = "vr-runtime",
+				label = if runtime.found then (runtime.name or "OpenXR") else tr("shell.labels.no_runtime"),
+				icon = if runtime.found then "success" else "warning",
+				kind = "small",
+				hint = if runtime.found
+					then tr("shell.actions.open_xr_runtime_headset_sessions")
+					else tr("shell.messages.install_steam_vr_monado_wi_vrn_select"),
+				run = Items.runs(context, "dialogs.settings", "vr"),
+			},
+			{
+				id = "vr-mode",
+				label = tr(VR_MODES[vr.mode] or VR_MODES.off),
+				icon = "gear",
+				kind = "small",
+				tone = "mode",
+				active = vr.mode ~= "off",
+				hint = tr("shell.messages.vr_mode_export_settings_opens_project_settings"),
+				run = Items.runs(context, "dialogs.settings", "vr"),
+			},
+		},
+	}
+end
+
+local function playItem(context: Items.Context): Items.Item
+	local building = context.building
+	if building then
+		return {
+			id = "play",
+			label = tr("playtest.labels.building"),
+			icon = "stop",
+			active = true,
+			hint = building.stage or tr("playtest.messages.cancel_build_hint"),
+			run = Items.runs(context, "playtest.toggle"),
+		}
+	end
+	return {
+		id = "play",
+		label = if context.running then tr("common.actions.stop") else tr("common.actions.play"),
+		icon = if context.running then "stop" else "play",
+		active = context.running,
+		hint = if context.rustGame and not context.running then tr("playtest.messages.rust_play_hint") else nil,
+		run = Items.runs(context, "playtest.toggle"),
+	}
+end
+
+function TestTab.groups(context: Items.Context): { Items.Group }
+	local openMenu = context.openMenu
+	local selected = context.selection > 0
+	local busy = context.running or context.building ~= nil
+
+	local console: string = context.consoleSection or "Output"
+	local function opensConsole(section: string): (() -> ())?
+		return Items.runs(context, "layout.showConsole", section)
+	end
+	local groups: { Items.Group } = {
+		{
+			id = "playtest",
+			label = tr("shell.labels.playtest"),
+			items = reachable({
+				playItem(context),
+				{
+					id = "multiplayer",
+					label = tr("shell.labels.multiplayer"),
+					icon = "people",
+					menu = true,
+					disabled = busy,
+					onMenu = function(anchor)
+						if openMenu and not busy then
+							openMenu("Multiplayer", anchor)
+						end
+					end,
+				},
+				{
+					id = "play-here",
+					label = tr("playtest.labels.play_here_short"),
+					icon = "focus",
+					kind = "small",
+					disabled = busy,
+					hint = tr("playtest.messages.play_here_hint"),
+					run = if busy then nil else Items.runs(context, "playtest.playHere"),
+				},
+			}),
+		},
+		devtoolsGroup(context),
+		debugGroup(context),
+		{
+			id = "console",
+			label = tr("common.labels.console"),
+			items = {
+				{
+					id = "output",
+					label = tr("common.labels.output"),
+					icon = "terminal",
+					active = console == "Output",
+					run = opensConsole("Output"),
+				},
+				{
+					id = "problems",
+					label = tr("common.labels.problems"),
+					icon = "warning",
+					active = console == "Problems",
+					run = Items.runs(context, "problems.open"),
+				},
+				{
+					id = "find",
+					label = tr("common.actions.find"),
+					icon = "search",
+					active = console == "Find",
+					run = opensConsole("Find"),
+				},
+				{
+					id = "clear",
+					label = tr("common.actions.clear"),
+					icon = "broom",
+					kind = "small",
+					run = Items.runs(context, "output.clear"),
+				},
+			},
+		},
+		{
+			id = "device",
+			label = tr("common.labels.device"),
+			items = reachable({
+				{
+					id = "run-device",
+					label = tr("shell.actions.run_device"),
+					icon = "class/rocket-launch",
+					menu = true,
+					onMenu = function(anchor)
+						if openMenu then
+							openMenu("Device", anchor)
+						end
+					end,
+				},
+				{
+					id = "emulate",
+					label = if context.emulation == "phone"
+						then tr("common.labels.phone")
+						elseif context.emulation == "phone-portrait" then tr("common.labels.portrait")
+						elseif context.emulation == "tablet" then tr("common.labels.tablet")
+						elseif context.emulation == "vr" then tr("common.labels.vr")
+						elseif context.emulation == "vr-sim" then tr("shell.labels.vr_sim")
+						else tr("shell.labels.emulate"),
+					icon = if context.emulation == "tablet"
+						then "device-tablet"
+						elseif context.emulation == "vr" then "class/virtual-reality"
+						elseif context.emulation == "vr-sim" then "keyboard"
+						elseif context.emulation == "phone" then "device-landscape"
+						else "device-mobile",
+					kind = "small",
+					tone = "mode",
+					menu = true,
+					active = context.emulation ~= nil and context.emulation ~= "none",
+					onMenu = function(anchor)
+						if openMenu then
+							openMenu("Emulate", anchor)
+						end
+					end,
+				},
+				{
+					id = "devices",
+					label = tr("shell.labels.devices"),
+					icon = "devices",
+					kind = "small",
+					tone = "mode",
+					active = (context.panels or {}).Devices == true,
+					run = Items.runs(context, "devices.show"),
+				},
+				{
+					id = "pair-device",
+					label = tr("common.labels.pair"),
+					icon = "plus",
+					kind = "small",
+					run = Items.runs(context, "devices.pair"),
+				},
+			}),
+		},
+		{
+			id = "profile",
+			label = tr("common.labels.profile"),
+			items = {
+				{
+					id = "profiler",
+					label = tr("shell.labels.profiler"),
+					icon = "class/chart-bar",
+					active = (context.panels or {}).Profiler == true,
+					run = Items.runs(context, "profiler.show"),
+				},
+				{
+					id = "profile-record",
+					label = if context.profiling then tr("common.actions.stop") else tr("common.labels.record"),
+					icon = "recording",
+					kind = "small",
+					tone = "mode",
+					active = context.profiling == true,
+					run = Items.runs(context, "profiler.record"),
+				},
+				{
+					id = "network",
+					label = tr("shell.labels.network"),
+					icon = "class/globe-simple",
+					kind = "small",
+					tone = "mode",
+					active = (context.panels or {}).Network == true,
+					run = Items.runs(context, "layout.reveal", "Network"),
+				},
+			},
+		},
+	}
+	if not StudioWindow.inPage() then
+		table.insert(groups, vrGroup(context))
+	end
+	return groups
+end
+
+return TestTab

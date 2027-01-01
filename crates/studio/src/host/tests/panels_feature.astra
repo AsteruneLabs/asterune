@@ -1,0 +1,200 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local DocModel = require("@studio-internal/shell/DocModel")
+local DockModel = require("@studio-internal/features/layout/DockModel")
+local Layout = require("@studio-internal/features/layout/Layout")
+local PanelWiring = require("@studio-internal/shell/PanelWiring")
+local Subject = require("@studio-internal/shell/Subject")
+
+local scope = Runtime.Scope.new()
+local commands = Commands.registry()
+local invalidation = Invalidate.coordinator()
+local docs = DocModel.new({ DocModel.WORLD }, DocModel.WORLD)
+local saved: unknown = nil
+local noOp = function() end
+local rust = true
+
+local layout = Layout.layer.build({
+	shell = {
+		screen = Instance.new("ScreenGui"),
+		documents = function(): DocModel.Docs return docs end,
+		currentTab = function(): string return DocModel.current(docs) end,
+		publish = noOp,
+		resetAssetPath = noOp,
+		setAnimationGraph = noOp,
+		isRust = function(): boolean return rust end,
+		refreshProblems = noOp,
+		askToSave = noOp,
+		focusEditor = noOp,
+		showMenu = noOp,
+		showScenes = noOp,
+		commitDocs = function(next: DocModel.Docs) docs = next end,
+		focusGroup = noOp,
+	},
+	commands = commands,
+	region = invalidation.region("layout"),
+	notify = function(_: Notice.Notice) end,
+	write = function(edit: SettingsHost.Edit): Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>
+		if edit.kind == "object" and edit.key == "workspace.layout" then
+			saved = edit.value
+		end
+		local values: { [string]: unknown } = {}
+		return Runtime.Result.ok({ scope = "studio", values = values })
+	end,
+}, scope).service
+
+local function savedPanels(): { [string]: boolean }
+	assert(type(saved) == "table", "the layout was saved")
+	local found: { [string]: boolean } = {}
+	local function walk(value: unknown)
+		if type(value) == "string" then
+			found[value] = true
+		elseif type(value) == "table" then
+			for key, child in value do
+				if key ~= "closed" then
+					walk(child)
+				end
+			end
+		end
+	end
+	walk(saved)
+	return found
+end
+
+local dock = layout.state.get().dock
+for _, panel in {
+	"Explorer", "Properties", "Tools", "Terrain", "Rig", "Output", "Problems", "Find", "Tests",
+	"Debugger", "Profiler", "Animation", "Assets",
+} do
+	assert(DockModel.locate(dock, panel) ~= nil, `{panel} is in the default layout`)
+end
+for _, panel in { "Image", "TextureGraph", "Bakes" } do
+	assert(DockModel.locate(dock, panel) == nil, `{panel} waits to be needed`)
+end
+
+layout.summon("Bakes")
+assert(layout.isOpen("Bakes") and layout.showing("Bakes") and layout.came("Bakes"))
+assert(not savedPanels().Bakes, "a panel that came by itself is left out of the saved layout")
+assert(savedPanels().Explorer)
+layout.dismiss("Bakes")
+assert(not layout.isOpen("Bakes") and not layout.came("Bakes"))
+
+layout.summon("Bakes")
+assert(commands.available("layout.pinPanel", "menu", "Bakes").kind == "ready")
+assert(commands.run("layout.pinPanel", "menu", "Bakes"))
+assert(not layout.came("Bakes"))
+assert(commands.available("layout.pinPanel", "menu", "Bakes").kind == "blocked")
+assert(savedPanels().Bakes, "a kept panel is saved")
+layout.dismiss("Bakes")
+assert(layout.isOpen("Bakes"), "a kept panel stays")
+
+layout.summon("Image")
+assert(commands.run("layout.reveal", "menu", "Image"))
+assert(not layout.came("Image"))
+layout.dismiss("Image")
+assert(layout.isOpen("Image"))
+
+layout.summon("Explorer")
+assert(not layout.came("Explorer"))
+layout.dismiss("Explorer")
+assert(layout.isOpen("Explorer"))
+
+layout.summon("TextureGraph")
+assert(layout.came("TextureGraph"))
+layout.close("TextureGraph")
+assert(not layout.came("TextureGraph"))
+
+local kinds: { [string]: string } = {
+	["asset://Textures/Stone.texgraph"] = "textureGraph",
+	["asset://Bakes/Lights.bake"] = "bake",
+	["asset://Models/Crate.glb"] = "model",
+}
+local function kindOf(subject: string): string?
+	return kinds[subject]
+end
+local function skeletonOf(subject: string): boolean
+	return subject == Subject.instance(7)
+end
+local function wants(subject: string?, mode: string?): string
+	local names: { string } = {}
+	for panel in PanelWiring.wanted(subject, mode, kindOf, skeletonOf) do
+		table.insert(names, panel)
+	end
+	table.sort(names)
+	return table.concat(names, ",")
+end
+assert(wants("asset://Textures/Stone.texgraph", nil) == "TextureGraph")
+assert(wants(Subject.node("asset://Textures/Stone.texgraph", 3), nil) == "TextureGraph")
+assert(wants("asset://Textures/Stone.texgraph#Albedo", nil) == "TextureGraph")
+assert(wants("asset://Bakes/Lights.bake", nil) == "Bakes")
+assert(wants(Subject.bake("Bakes/Lights.bake"), nil) == "Bakes")
+assert(wants("generated://lightmap/0", nil) == "Image")
+assert(wants(Subject.instance(7), nil) == "Rig")
+assert(wants(Subject.instance(8), nil) == "")
+assert(wants(Subject.instance(8), "uv") == "Image")
+assert(wants(Subject.instance(8), "mesh") == "")
+assert(wants("asset://Models/Crate.glb", nil) == "")
+assert(wants(nil, nil) == "")
+
+local function listed(id: string): boolean
+	for _, entry in layout.panelEntries() do
+		if entry.id == id then
+			return true
+		end
+	end
+	return false
+end
+local stack = DockModel.locate(layout.state.get().dock, "Tests")
+assert(stack and layout.measured().stacks[stack])
+assert(table.find(layout.measured().stacks[stack].panels, "Tests") and listed("dock-panel-tests"))
+layout.activate("Tests")
+rust = false
+local hidden = layout.measured().stacks[stack]
+assert(not table.find(hidden.panels, "Tests") and hidden.active ~= "Tests")
+assert(not listed("dock-panel-tests"))
+assert(commands.available("layout.reveal", "menu", "Tests").kind == "blocked")
+layout.settle()
+assert(savedPanels().Tests, "its place is saved")
+rust = true
+assert(layout.showing("Tests"))
+
+layout.activate("Find")
+rust = false
+layout.close("Find")
+assert(layout.showing("Debugger"))
+rust = true
+assert(layout.showing("Debugger"), "the unseen tab was not chosen")
+layout.reveal("Find")
+
+local untouched = layout.state.get().dock
+for name, act in {
+	close = function() layout.closeStack(stack) end,
+	float = function() layout.float("Output") end,
+	move = function() layout.moveToEdge("Output", "left") end,
+} do
+	rust = true
+	layout.restore(untouched)
+	rust = false
+	if name ~= "close" then
+		for _, panel in table.clone(layout.measured().stacks[stack].panels) do
+			if panel ~= "Output" then
+				layout.close(panel)
+			end
+		end
+		assert(#layout.measured().stacks[stack].panels == 1)
+	end
+	act()
+	assert(not layout.measured().stacks[stack], `{name}: nothing seen is left`)
+	assert(layout.isOpen("Output") == (name ~= "close"), name)
+	rust = true
+	local left = layout.measured().stacks[stack]
+	assert(left and #left.panels == 1 and left.panels[1] == "Tests", `{name}: Tests keeps its place`)
+end
+
+scope:close()
+print("panels that come when needed cases passed")

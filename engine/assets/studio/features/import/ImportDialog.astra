@@ -1,0 +1,594 @@
+--!strict
+
+local ImportHost = require("@studio-internal/host/generated/ImportHost")
+local ImportError = require("./ImportError")
+local ImportReport = require("./ImportReport")
+local ImportDraft = require("./ImportDraft")
+local ImportState = require("./ImportState")
+local Astrux = require("@asterune/astrux")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetImportDialog = require("./AssetImportDialog")
+local ImportParts = require("./ImportParts")
+local ModelImportPanel = require("./ModelImportPanel")
+local tr = UI.tr
+
+local MaterialPanel = AssetImportDialog.MaterialPanel
+local FilesPanel = AssetImportDialog.FilesPanel
+local t = UI.tokens
+
+local ImportDialog = {}
+
+local SINGLE = 580
+local WIDE = 940
+local SPLIT = 920
+local RAIL = 264
+local ROW = 56
+local MARGIN = 48
+
+export type Look = { read icon: string, read color: Color }
+export type Props = {
+	read session: ImportState.Session,
+	read capabilities: ImportHost.Capabilities?,
+	read bases: { string },
+	read layer: string,
+	read looks: (string) -> Look,
+	read bodyHeight: number?,
+	read screenWidth: number?,
+	read count: number,
+	read ready: boolean,
+	read text: (string, ImportDraft.Field) -> string?,
+	read canMaterial: (ImportState.Row) -> boolean,
+	read onSelect: (string) -> (),
+	read onInclude: (string, boolean) -> (),
+	read onChoice: (string, string, unknown) -> (),
+	read onAsMaterial: (string, boolean) -> (),
+	read onAddFiles: () -> (),
+	read onImport: () -> (),
+	read onDismiss: () -> (),
+}
+
+export type ListProps = {
+	read key: string, read index: number, read row: ImportState.Row, read selected: boolean, read look: Look,
+	read folder: string?, read onSelect: () -> (), read onInclude: (boolean) -> (),
+}
+
+type PaintState = { read pressed: boolean, read hovered: boolean }
+type Paint = { BackgroundColor: Color, BackgroundTransparency: number }
+
+function ImportDialog.kindText(row: ImportState.Row): string
+	local count = #row.files
+	if row.kind == "model" then
+		return tr("assets.import.kind_model")
+	elseif row.kind == "instances" then
+		return tr("assets.import.kind_instances")
+	elseif row.asMaterial then
+		return tr("assets.import.kind_material", { count = count })
+	elseif row.kind == "plugin" then
+		return if row.plugin
+			then row.plugin.label
+			else tr("assets.import.kind_plugin_gone")
+	elseif row.kind == "unsupported" then
+		return tr("assets.import.kind_unsupported")
+	end
+	return tr("assets.counts.files", { count = count })
+end
+
+function ImportDialog.whereText(row: ImportState.Row, folder: string?): string
+	if row.kind == "unsupported" then
+		return tr("assets.import.left_out")
+	elseif row.kind == "material" or row.kind == "assets" then
+		local choices = row.choices
+		local into = folder or (if choices.kind == "Asset" then choices.asset.folder else nil) or ""
+		return if into == ""
+			then tr("assets.import.into_assets")
+			else tr("assets.import.into_folder", { folder = into })
+	end
+	return tr("assets.import.into_scene")
+end
+
+function ImportDialog.rowTitle(row: ImportState.Row): string
+	if row.asMaterial then
+		local choices = row.choices
+		local name = (if choices.kind == "Asset" then choices.asset.name else nil) or row.name
+		return if name and name ~= "" then name else tr("common.labels.material")
+	elseif row.kind == "material" then
+		return tr("assets.import.maps_as_images", { name = row.name })
+	elseif row.kind == "assets" then
+		return tr("assets.import.library_files")
+	elseif row.kind == "unsupported" then
+		return tr("assets.import.unreadable")
+	end
+	return row.name
+end
+
+function ImportDialog.look(row: ImportState.Row, looks: (string) -> Look): Look
+	if row.kind == "model" then
+		return { icon = "class/cube", color = UI.classTint.world }
+	elseif row.kind == "instances" then
+		return { icon = "class/model", color = UI.classTint.world }
+	elseif row.asMaterial then
+		return looks("material")
+	elseif row.kind == "material" or row.kind == "assets" then
+		local kinds: { [string]: boolean } = {}
+		local only: string? = nil
+		for _, file in row.files do
+			local kind = file.kind or "image"
+			if not kinds[kind] then
+				kinds[kind] = true
+				only = if only == nil then kind else "mixed"
+			end
+		end
+		if only and only ~= "mixed" then
+			return looks(only)
+		end
+		return { icon = "class/images", color = looks("image").color }
+	elseif row.kind == "plugin" then
+		return { icon = "class/puzzle-piece", color = UI.classTint.effect }
+	end
+	return { icon = "class/prohibit", color = t.color.textSubtle }
+end
+
+local function busy(row: ImportState.Row): boolean
+	return ImportReport.stage(row.state) == "reading"
+end
+
+local function failure(row: ImportState.Row): string?
+	local failed = row.failed
+	if failed then return ImportError.message(failed) end
+	local report = row.state
+	if report.kind == "Failed" then return ImportError.message(report.error) end
+	return nil
+end
+
+local ListRow = Astrux.view<<ListProps>>("ImportDialog.ListRow", function(props)
+	local row = props.row
+	local selected = props.selected == true
+	local look: Look = props.look
+	local problem = failure(row)
+	local importable = row.kind ~= "unsupported"
+	local dimmed = not row.include
+
+	local function paint(state: PaintState): Paint
+		if selected then
+			return {
+				BackgroundColor = if state.pressed then t.color.accentSoftPressed
+					elseif state.hovered then t.color.accentSoftHover
+					else t.color.accentSoft,
+				BackgroundTransparency = 0,
+			}
+		end
+		return {
+			BackgroundColor = if state.pressed then t.color.surfacePressed else t.color.surfaceHover,
+			BackgroundTransparency = if state.hovered or state.pressed then 0 else 1,
+		}
+	end
+
+	local trailing: Astrux.Element? = nil
+	if busy(row) then
+		trailing = UI.Spinner({ key = "status", size = 14, LayoutOrder = 4 })
+	elseif problem then
+		trailing = UI.Icon({
+			key = "status",
+			Name = "ImportRowError",
+			name = "error",
+			color = t.color.danger,
+			LayoutOrder = 4,
+			Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+		})
+	end
+
+	return UI.Pressable({
+		Name = `ImportRow_{props.index}`,
+		LayoutOrder = props.index,
+		Size = UDim2.new(1, 0, 0, ROW),
+		CornerRadius = t.radius.soft,
+		BackgroundColor = t.color.surfaceHover,
+		BackgroundTransparency = 1,
+		paint = paint,
+		deps = { selected, n = 1 },
+		onActivated = props.onSelect,
+		children = {
+			UI.stack({ gap = t.space.sm, align = "center" }),
+			UI.inset({ left = t.space.sm, right = t.space.md }),
+			if importable
+				then UI.Checkbox({
+					key = "include",
+					Name = `ImportInclude_{props.index}`,
+					state = if row.include then "checked" else "unchecked",
+					LayoutOrder = 1,
+					onChange = props.onInclude,
+				})
+				else UI.Frame({ key = "include", LayoutOrder = 1, Size = UDim2.fromOffset(16, 16) }),
+			UI.Frame({
+				key = "glyph",
+				LayoutOrder = 2,
+				Size = UDim2.fromOffset(32, 32),
+				BackgroundColor = look.color,
+				BackgroundTransparency = if dimmed then 0.94 else 0.84,
+				CornerRadius = t.radius.soft,
+				children = {
+					UI.Icon({
+						key = "icon",
+						name = look.icon,
+						color = look.color,
+						Position = UDim2.fromScale(0.5, 0.5),
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+						ImageTransparency = if dimmed then 0.5 else 0,
+					}),
+				},
+			}),
+			UI.Frame({
+				key = "lines",
+				Grow = 1,
+				LayoutOrder = 3,
+				Size = UDim2.new(0, 0, 1, 0),
+				children = {
+					UI.stack({ flow = "column", gap = 2, align = "stretch", justify = "center" }),
+					UI.Text({
+						key = "title",
+						Name = "ImportRowTitle",
+						LayoutOrder = 1,
+						Text = ImportDialog.rowTitle(row),
+						TextSize = t.type.body,
+						FontWeight = if selected then t.font.medium else t.font.regular,
+						TextColor = if dimmed then t.color.textSubtle elseif selected then t.color.accentText else t.color.text,
+						Size = UDim2.new(1, 0, 0, 18),
+						TextTruncate = Enum.TextTruncate.AtEnd,
+					}),
+					UI.Text({
+						key = "note",
+						Name = "ImportRowNote",
+						LayoutOrder = 2,
+						Text = if problem
+							then problem
+							else tr("assets.import.row_note", {
+								kind = ImportDialog.kindText(row),
+								where = ImportDialog.whereText(row, props.folder),
+							}),
+						TextSize = t.type.caption,
+						TextColor = if problem then t.color.danger else t.color.textSubtle,
+						Size = UDim2.new(1, 0, 0, 15),
+						TextTruncate = Enum.TextTruncate.AtEnd,
+					}),
+				},
+			}),
+			trailing,
+		},
+	})
+end)
+
+local function Detail(props: Props, row: ImportState.Row, action: ImportParts.Action?, columns: number): { Astrux.Element? }
+	local id = row.id
+	local function text(field: ImportDraft.Field): string?
+		local text = props.text
+		return text(id, field)
+	end
+	local function onDecision(field: string, value: unknown)
+		local onChoice = props.onChoice
+		onChoice(id, field, value)
+	end
+	local problem = if row.failed then ImportError.message(row.failed) else nil
+	local mapSet = if props.canMaterial(row)
+		then {
+			asMaterial = row.asMaterial == true,
+			onChange = function(asMaterial: boolean)
+				local onAsMaterial = props.onAsMaterial
+				onAsMaterial(id, asMaterial)
+			end,
+		}
+		else nil
+
+	local current, choices = row.state, row.choices
+	local panel: Astrux.Element
+	if row.kind == "model" and choices.kind == "Model" then
+		local job: ImportHost.Job = if current.kind == "Model" then current.job
+			elseif current.kind == "Failed" then { stage = "failed", name = row.name, error = ImportError.message(current.error) }
+			else { stage = "idle" }
+		panel = ModelImportPanel.Panel({
+			key = "panel",
+			order = 2,
+			state = job,
+			options = choices.model,
+			capabilities = props.capabilities,
+			layer = props.layer,
+			name = row.name,
+			action = action,
+			fitText = text(ImportDraft.fit),
+			weldText = text(ImportDraft.weld),
+			onOption = onDecision,
+		})
+	elseif row.asMaterial and choices.kind == "Asset" then
+		panel = MaterialPanel({
+			key = "panel",
+			order = 2,
+			state = if current.kind == "Batch" then current.batch
+				elseif current.kind == "Failed" then { stage = "failed", error = ImportError.message(current.error) }
+				else { stage = "idle" },
+			decision = choices.asset,
+			bases = props.bases,
+			layer = props.layer,
+			look = props.looks,
+			text = text,
+			onDecision = onDecision,
+			action = action,
+			mapSet = mapSet,
+			columns = columns,
+		})
+	elseif (row.kind == "material" or row.kind == "assets") and choices.kind == "Asset" then
+		panel = FilesPanel({
+			key = "panel",
+			order = 2,
+			state = if current.kind == "Batch" then current.batch
+				elseif current.kind == "Failed" then { stage = "failed", error = ImportError.message(current.error) }
+				else { stage = "idle" },
+			decision = choices.asset,
+			layer = props.layer,
+			look = props.looks,
+			text = text,
+			onDecision = onDecision,
+			action = action,
+			mapSet = mapSet,
+		})
+	else
+		local look = ImportDialog.look(row, props.looks)
+		local file = row.files[1]
+		local note: string
+		local words: string
+		if row.kind == "instances" then
+			note = UI.I18n.bytes(file.bytes or 0)
+			words = tr("assets.import.instances_note")
+		elseif row.kind == "plugin" then
+			note = if row.plugin
+				then tr("assets.import.plugin_reads", { importer = row.plugin.label, plugin = row.plugin.plugin })
+				else tr("assets.import.kind_plugin_gone")
+			words = if row.plugin then tr("assets.import.plugin_note") else tr("assets.import.plugin_gone")
+		else
+			local names = {}
+			for _, unread in row.files do
+				names[#names + 1] = unread.name
+			end
+			note = table.concat(names, ", ")
+			words = tr("assets.import.unsupported_note")
+		end
+		panel = UI.Frame({
+			key = "panel",
+			Name = "ImportPlainPanel",
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = {
+				UI.stack({ flow = "column", gap = t.space.md, align = "stretch" }),
+				ImportParts.Well({
+					key = "well",
+					order = 1,
+					icon = look.icon,
+					tint = look.color,
+					title = ImportDialog.rowTitle(row),
+					note = note,
+					chosen = row.kind ~= "unsupported",
+					action = action,
+				}),
+				ImportParts.note("about", 2, words),
+			},
+		})
+	end
+
+	return {
+		UI.Frame({ key = "showing", Name = `ImportShowing_{id}`, Visible = false, LayoutOrder = 0 }),
+		if problem
+			then UI.InfoBar({
+				key = "failed",
+				Name = "ImportRowFailed",
+				severity = "error",
+				title = tr("assets.import.failed"),
+				message = problem,
+				LayoutOrder = 1,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+			})
+			else nil,
+		panel,
+	}
+end
+
+ImportDialog.ImportDialog = Astrux.component<<Props>>("ImportDialog.ImportDialog", function(self)
+	local contentRef = Astrux.ref<<Frame>>()
+	local readSize = Measure.size(self, contentRef)
+
+	return function(props)
+		local session = props.session
+		local rows = session.rows
+		local adding = session.stage ~= "open"
+		local split = #rows > 1
+		local selected = rows[1]
+		for _, row in rows do
+			if row.id == session.selected then
+				selected = row
+			end
+		end
+
+		local contentSize = readSize()
+		local available = props.bodyHeight or 600
+
+		local addFiles = {
+			label = if adding then tr("assets.labels.waiting_file_chooser") else tr("assets.import.add_files"),
+			name = "ImportAddFiles",
+			disabled = adding,
+			width = if adding then 180 else 112,
+			run = props.onAddFiles,
+		}
+
+		local wide = not split
+			and selected ~= nil
+			and selected.asMaterial
+			and ImportReport.stage(selected.state) == "ready"
+		local width = math.min(if split then SPLIT elseif wide then WIDE else SINGLE, (props.screenWidth or 1600) - MARGIN)
+
+		local body: Astrux.Element
+		if split then
+			local list: { Astrux.Element? } = { UI.stack({ flow = "column", gap = 2, align = "stretch" }) }
+			for index, row in rows do
+				list[#list + 1] = ListRow({
+					key = row.id,
+					index = index,
+					row = row,
+					selected = row == selected,
+					look = ImportDialog.look(row, props.looks),
+					onSelect = function()
+						local onSelect = props.onSelect
+						onSelect(row.id)
+					end,
+					onInclude = function(include: boolean)
+						local onInclude = props.onInclude
+						onInclude(row.id, include)
+					end,
+				})
+			end
+			local height = math.min(available, 560)
+			local detail: { Astrux.Element? } = {
+				UI.stack({ flow = "column", gap = t.space.sm, align = "stretch" }),
+				UI.inset({ right = t.space.sm, bottom = t.space.md }),
+			}
+			if selected then
+				for _, part in Detail(props, selected, nil, 1) do
+					detail[#detail + 1] = part
+				end
+			end
+			body = UI.Frame({
+				key = "body",
+				Name = "ImportSplit",
+				Size = UDim2.new(1, 0, 0, height),
+				children = {
+					UI.inset({ top = t.space.lg }),
+					UI.stack({ flow = "row", gap = t.space.lg, align = "stretch" }),
+					UI.Frame({
+						key = "rail",
+						Name = "ImportRail",
+						LayoutOrder = 1,
+						Size = UDim2.new(0, RAIL, 1, 0),
+						BackgroundColor = UI.cardColor(),
+						BackgroundTransparency = 0,
+						CornerRadius = UI.cardRadius(),
+						children = {
+							UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+							UI.cardDecor()[1],
+							UI.cardDecor()[2],
+							UI.ScrollArea({
+								key = "rows",
+								Name = "ImportRows",
+								LayoutOrder = 1,
+								Grow = 1,
+								Size = UDim2.new(1, 0, 0, 0),
+								CanvasSize = UDim2.new(1, 0, 0, #rows * (ROW + 2) + 12),
+								children = {
+									UI.Frame({
+										key = "list",
+										Size = UDim2.new(1, 0, 0, 0),
+										AutomaticSize = Enum.AutomaticSize.Y,
+										children = {
+											UI.inset({ x = 6, y = 6 }),
+											UI.Frame({
+												key = "inner",
+												Size = UDim2.new(1, 0, 0, 0),
+												AutomaticSize = Enum.AutomaticSize.Y,
+												children = { list },
+											}),
+										},
+									}),
+								},
+							}),
+							UI.Divider({ key = "seam", LayoutOrder = 2 }),
+							UI.Frame({
+								key = "add",
+								Name = "ImportRailFooter",
+								LayoutOrder = 3,
+								Size = UDim2.new(1, 0, 0, 48),
+								children = {
+									UI.inset({ x = t.space.sm }),
+									UI.stack({ gap = t.space.sm, align = "center" }),
+									UI.Button({
+										key = "add",
+										Name = "ImportAddFiles",
+										kind = "subtle",
+										Text = addFiles.label,
+										TextSize = t.type.body,
+										FontWeight = t.font.medium,
+										Size = UDim2.new(1, 0, 0, t.size.md),
+										CornerRadius = t.radius.soft,
+										disabled = adding,
+										onActivated = props.onAddFiles,
+									}),
+								},
+							}),
+						},
+					}),
+					UI.ScrollArea({
+						key = "detail",
+						Name = "ImportScroll",
+						LayoutOrder = 2,
+						Grow = 1,
+						Size = UDim2.new(0, 0, 1, 0),
+						ground = t.color.surfaceRaised,
+						children = {
+							UI.Frame({
+								key = "content",
+								Name = "ImportBody",
+								Size = UDim2.new(1, 0, 0, 0),
+								AutomaticSize = Enum.AutomaticSize.Y,
+								children = { detail },
+							}),
+						},
+					}),
+				},
+			})
+		else
+			local content: { Astrux.Element? } = {
+				UI.stack({ flow = "column", gap = t.space.sm, align = "stretch" }),
+				UI.inset({ top = t.space.lg }),
+			}
+			if selected then
+				for _, part in Detail(props, selected, addFiles, if wide then 2 else 1) do
+					content[#content + 1] = part
+				end
+			end
+			local height = math.min(if contentSize.Y > 0 then contentSize.Y else 420, available)
+			body = UI.ScrollArea({
+				key = "body",
+				Name = "ImportScroll",
+				Size = UDim2.new(1, 0, 0, height),
+				ground = t.color.surfaceRaised,
+				children = {
+					UI.Frame({
+						key = "content",
+						Name = "ImportBody",
+						Size = UDim2.new(1, 0, 0, 0),
+						AutomaticSize = Enum.AutomaticSize.Y,
+						[Astrux.Ref] = contentRef,
+						children = { content },
+					}),
+				},
+			})
+		end
+
+		return UI.Dialog({
+			Name = "ImportDialog",
+			title = tr("common.actions.import"),
+			width = width,
+			actions = {
+				{
+					label = tr("assets.import.confirm", { count = props.count or 0 }),
+					name = "ImportConfirm",
+					kind = "primary",
+					disabled = not props.ready,
+					onActivated = props.onImport,
+				},
+				{ label = tr("common.actions.cancel"), name = "ImportCancel", onActivated = props.onDismiss },
+			},
+			children = { body },
+		})
+	end
+end)
+
+return table.freeze(ImportDialog)

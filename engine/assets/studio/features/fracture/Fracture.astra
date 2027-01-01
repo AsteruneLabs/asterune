@@ -1,0 +1,184 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Document = require("@studio-internal/shell/Document")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local Fracture = {}
+
+export type Hit = { read id: number, read point: { number }, read normal: { number } }
+
+export type Shell = {
+	read edit: (Document.Command) -> boolean,
+	read card: () -> StudioEventsHost.SelectionCard?,
+	read selection: () -> { number },
+	read hitAt: (x: number, y: number) -> Hit?,
+	read try: (Document.Command) -> boolean,
+	read beginStroke: (label: string) -> (),
+	read endStroke: () -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+}
+
+export type Service = {
+	read apply: (pattern: string?) -> boolean,
+	read addPoint: () -> boolean,
+	read preview: () -> boolean,
+	read remove: () -> boolean,
+	read painting: () -> boolean,
+	read setPainting: (on: boolean) -> (),
+	read pressed: (x: number, y: number) -> boolean,
+	read moved: (x: number, y: number) -> boolean,
+	read released: () -> boolean,
+}
+
+Fracture.SPACING = 0.25
+Fracture.INSET = 0.02
+
+Fracture.PATTERNS = table.freeze({ "Voronoi", "Clustered", "Slices", "Points" })
+
+local function has(card: StudioEventsHost.SelectionCard?, component: string): boolean
+	return card ~= nil and table.find(card.components, component) ~= nil
+end
+
+function Fracture.cuttable(card: StudioEventsHost.SelectionCard?): boolean
+	return card ~= nil
+		and card.class == "Object"
+		and (has(card, "Geometry") or has(card, "Destructible"))
+		and not has(card, "Water")
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell = deps.shell
+	local painting = false
+	local stroke: { target: number, last: Vector3? }? = nil
+
+	local function vector(values: { number }): Vector3
+		return Vector3.new(values[1], values[2], values[3])
+	end
+
+	local function place(hit: Hit?)
+		local current = stroke
+		if not current or not hit then
+			return
+		end
+		local point = vector(hit.point)
+		if current.last and (point - current.last).Magnitude < Fracture.SPACING then
+			return
+		end
+		local at = point - vector(hit.normal) * Fracture.INSET
+		if shell.try({
+			command = "fracture.addPoint",
+			id = hit.id,
+			position = { at.X, at.Y, at.Z },
+			select = false,
+			within = current.target,
+		}) then
+			current.last = point
+		end
+	end
+
+	local function needsShape(): Commands.Availability
+		if Fracture.cuttable(shell.card()) then
+			return { kind = "ready" }
+		end
+		return { kind = "blocked", reason = tr("fracture.messages.select_shape") }
+	end
+
+	local function needsFracture(): Commands.Availability
+		if has(shell.card(), "Destructible") then
+			return { kind = "ready" }
+		end
+		return { kind = "blocked", reason = tr("fracture.messages.not_fractured") }
+	end
+
+	local service: Service = {
+		apply = function(pattern: string?): boolean
+			if pattern then
+				return shell.edit({ command = "fracture.apply", pattern = pattern })
+			end
+			return shell.edit({ command = "fracture.apply" })
+		end,
+		addPoint = function(): boolean
+			return shell.edit({ command = "fracture.addPoint" })
+		end,
+		preview = function(): boolean
+			return shell.edit({ command = "fracture.preview" })
+		end,
+		remove = function(): boolean
+			return shell.edit({ command = "fracture.remove" })
+		end,
+		painting = function(): boolean
+			return painting
+		end,
+		setPainting = function(on: boolean)
+			painting = on
+		end,
+		pressed = function(x: number, y: number): boolean
+			local target = shell.selection()[1]
+			if not painting or not target or not Fracture.cuttable(shell.card()) then
+				return false
+			end
+			local hit = shell.hitAt(x, y)
+			if not hit then
+				return false
+			end
+			stroke = { target = target, last = nil }
+			shell.beginStroke(tr("fracture.labels.paint_points"))
+			place(hit)
+			if stroke and stroke.last == nil then
+				stroke = nil
+				shell.endStroke()
+				return false
+			end
+			return true
+		end,
+		moved = function(x: number, y: number): boolean
+			if not stroke then
+				return false
+			end
+			place(shell.hitAt(x, y))
+			return true
+		end,
+		released = function(): boolean
+			if not stroke then
+				return false
+			end
+			stroke = nil
+			shell.endStroke()
+			return true
+		end,
+	}
+
+	local registry = deps.commands
+	Commands.action(registry, scope, { id = "fracture.apply", title = mark("fracture.labels.fracture"), icon = "class/cracked-block" },
+		function() service.apply(nil) end, needsShape)
+	Commands.choice(registry, scope, { id = "fracture.pattern", title = mark("fracture.labels.pattern"), icon = "class/cracked-block" },
+		Schema.refine(Schema.string(), function(pattern: string): boolean
+			return table.find(Fracture.PATTERNS, pattern) ~= nil
+		end, "Voronoi, Clustered, Slices or Points"), function(pattern: string) service.apply(pattern) end)
+	Commands.action(registry, scope, { id = "fracture.addPoint", title = mark("fracture.labels.add_point"), icon = "plus" },
+		function() service.addPoint() end, needsShape)
+	Commands.action(registry, scope, { id = "fracture.paintPoints", title = mark("fracture.labels.paint_points"), icon = "class/paint-brush-broad" },
+		function() service.setPainting(not painting) end, needsShape)
+	Commands.action(registry, scope, { id = "fracture.preview", title = mark("fracture.labels.preview"), icon = "play" },
+		function() service.preview() end, needsFracture)
+	Commands.action(registry, scope, { id = "fracture.remove", title = mark("fracture.labels.remove"), icon = "class/trash" },
+		function() service.remove() end, needsFracture)
+	return table.freeze(service)
+end
+
+Fracture.layer = Layer.make("fracture", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Fracture)

@@ -1,0 +1,170 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local CollaborateTestHost = require("@studio-internal/host/generated/CollaborateTestHost")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local CollaborateTest = require("@studio-internal/features/collaborate/CollaborateTest")
+
+local Result = Runtime.Result
+
+local now = 1000
+local function clock(): number
+	return now
+end
+
+local held: CollaborateTestHost.TestView = { offers = {}, ended = {}, canHost = true }
+local asked: { string } = {}
+local changedHandler: ((Runtime.Unit) -> ())? = nil
+
+local function ok(what: string): Runtime.Result<Runtime.Unit, CollaborateTestHost.Failure>
+	table.insert(asked, what)
+	return Result.ok(Runtime.unit)
+end
+
+local host: CollaborateTestHost.Client = {
+	state = function()
+		return Result.ok(held)
+	end,
+	host = function()
+		return ok("host")
+	end,
+	finish = function()
+		return ok("finish")
+	end,
+	join = function(test: number)
+		return ok(`join {test}`)
+	end,
+	leave = function()
+		return ok("leave")
+	end,
+	onChanged = function(_scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+		changedHandler = handler
+	end,
+}
+
+local function heard()
+	local handler = changedHandler
+	assert(handler, "the host can say it changed")
+	handler(Runtime.unit)
+end
+
+local liveState: CollaborateHost.CollaborateState = {
+	revision = 1,
+	servers = {},
+	busy = {},
+	canShare = false,
+	live = { server = "http://collaborate", project = "castle", status = "live", waiting = 0, workspace = "main", people = {}, clashes = {}, refused = {} },
+}
+local isLive = true
+local collaborate: CollaborateTest.CollaboratePort = {
+	state = function(): Collaborate.State?
+		return if isLive then liveState else nil
+	end,
+	subscribe = function(_scope: Runtime.Scope, _listener: () -> ()) end,
+}
+
+local started: { string } = {}
+local running = false
+local playtest: CollaborateTest.PlaytestPort = {
+	start = function(options: { server: boolean?, clients: number?, connect: number? })
+		table.insert(started, if options.connect then `connect {options.connect}` else `server {options.server == true}`)
+		running = true
+	end,
+	stop = function()
+		table.insert(started, "stop")
+		running = false
+	end,
+	running = function(): boolean
+		return running
+	end,
+}
+
+local toasts: { CollaborateTest.Toast } = {}
+local notices: { string } = {}
+local scope = Runtime.Scope.new("collaborate test spec")
+local commands = Commands.registry()
+local service = CollaborateTest.layer.build({
+	host = host,
+	collaborate = collaborate,
+	playtest = playtest,
+	shell = {
+		say = function(notice: Notice.Notice)
+			table.insert(notices, notice.text)
+		end,
+		toast = function(toast: CollaborateTest.Toast)
+			table.insert(toasts, toast)
+		end,
+	},
+	commands = commands,
+	region = { name = "spec", mark = function() end, subscribe = function(_s: Runtime.Scope, _l: () -> ()) end },
+	clock = clock,
+}, scope).service
+
+local function tick()
+	now += 0.2
+	service.tick(0.2)
+end
+
+local function offer(test: number, mine: boolean, playing: boolean): CollaborateTestHost.TestOffer
+	return { test = test, host = if mine then "Ana" else "Bea", colour = "#e5484d", title = "Castle", seq = 4, mine = mine, playing = playing }
+end
+
+tick()
+assert(commands.available("collaborate.test", "menu", nil).kind == "ready", "an editor may host")
+assert(commands.available("collaborate.test.end", "menu", nil).kind == "blocked", "nothing hosted to end")
+assert(commands.run("collaborate.test", "menu", nil), "Collaborate Test runs")
+assert(started[1] == "server true" and asked[1] == "host", `{started[1]} / {asked[1]}`)
+held = { offers = { offer(7, true, false) }, hosting = { test = 7, players = { "Bea" } }, ended = {}, canHost = true }
+heard()
+tick()
+assert(#toasts == 0, "no toast for one's own test")
+assert(commands.available("collaborate.test", "menu", nil).kind == "blocked", "hosting already")
+assert(commands.available("collaborate.test.restart", "menu", nil).kind == "ready", "a hosted test restarts")
+assert(service.describe(held.offers[1]) == "Ana · Castle · collaborate.test.players", service.describe(held.offers[1]))
+
+service.restart()
+assert(asked[2] == "host" and started[2] == "server true", "told, then started again")
+service.finish()
+assert(asked[3] == "finish", "ended")
+
+running = false
+held = { offers = { offer(9, false, false) }, ended = {}, canHost = true }
+heard()
+tick()
+heard()
+tick()
+assert(#toasts == 1, `toasted once, not {#toasts}`)
+assert(toasts[1].title == "collaborate.test.started", toasts[1].title)
+local actions = toasts[1].actions
+assert(actions and actions[1].label == "collaborate.test.join", "with Join")
+actions[1].run()
+assert(asked[#asked] == "join 9", asked[#asked])
+
+held = { offers = { offer(9, false, true) }, playing = { test = 9, started = false }, ended = {}, canHost = true }
+heard()
+tick()
+assert(#started == 2, "no client before its port")
+held = { offers = { offer(9, false, true) }, playing = { test = 9, port = 40123, started = false }, ended = {}, canHost = true }
+heard()
+tick()
+assert(started[3] == "connect 40123", started[3])
+heard()
+tick()
+assert(#started == 3, "started once")
+
+held = { offers = {}, ended = { { id = 1, reason = "the host left" } }, canHost = true }
+heard()
+tick()
+heard()
+tick()
+assert(#notices == 1 and notices[1] == "collaborate.test.ended", `said once: {#notices}`)
+
+isLive = false
+tick()
+assert(#service.state().offers == 0, "not live: nothing")
+assert(commands.available("collaborate.test", "menu", nil).kind == "blocked", "not live: no Collaborate Test")
+
+print("collaborate test feature: cases passed")

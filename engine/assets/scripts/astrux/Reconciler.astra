@@ -1,0 +1,173 @@
+--!strict
+
+local Elements = require("./Element")
+local Host = require("./Host")
+local Symbols = require("./Symbols")
+
+type Element = Elements.Element
+type Fiber = Elements.Fiber
+type Scheduler = Elements.Scheduler
+
+local Reconciler = {}
+
+local function create(scheduler: Scheduler, parent: Fiber?, host: Instance, key: unknown, element: Element): Fiber
+	return {
+		scheduler = scheduler,
+		parent = parent,
+		host = host,
+		key = key,
+		element = element,
+		children = {},
+		pass = 0,
+		dirty = true,
+		pending = false,
+		dead = false,
+	}
+end
+
+local function unmount(fiber: Fiber): ()
+	if fiber.dead then
+		return
+	end
+	fiber.dead = true
+	for _, child in fiber.children do
+		if child then
+			unmount(child)
+		end
+	end
+	table.clear(fiber.children)
+	local element = fiber.element
+	if element.variant == "legacy" then
+		element.drop(fiber)
+	elseif element.variant == "component" then
+		local drop = element.drop
+		if drop then
+			drop(fiber)
+		end
+	end
+	Host.unmount(fiber)
+end
+
+local draw: (Fiber, Element) -> ()
+local refresh: (Fiber) -> ()
+
+local passes = 0
+
+local function reconcileChildren(fiber: Fiber, elements: { Element }, host: Instance)
+	passes += 1
+	local pass = passes
+	local children = fiber.children
+	local scheduler = fiber.scheduler
+	local count = #elements
+	for index = 1, count do
+		if scheduler.stopped then
+			return
+		end
+		local element = elements[index]
+		local key = if element.key == nil then index else element.key
+		local child = children[key]
+		if child and child.pass == pass then
+			error(`Astrux sibling keys must be unique: {tostring(key)}`, 0)
+		end
+		if child and child.element.type ~= element.type then
+			children[key] = nil
+			unmount(child)
+			child = nil
+		end
+		if not child then
+			child = create(scheduler, fiber, host, key, element)
+			children[key] = child
+		end
+		child.pass = pass
+		draw(child, element)
+	end
+	for key, child in children do
+		if child and child.pass ~= pass then
+			children[key] = nil
+			unmount(child)
+		end
+	end
+end
+
+local function hasEqualProps(fiber: Fiber, element: Element): boolean
+	if element.variant == "component" then
+		local same = element.same
+		return same ~= nil and same(fiber)
+	elseif element.variant == "legacy" then
+		local previous = fiber.element
+		local same = element.same
+		return previous.variant == "legacy" and same ~= nil and same(previous.props, element.props)
+	end
+	return false
+end
+
+draw = function(fiber: Fiber, element: Element)
+	local same = not fiber.dirty and hasEqualProps(fiber, element)
+	fiber.element = element
+	if same then
+		if fiber.pending then
+			refresh(fiber)
+		end
+		return
+	end
+
+	fiber.dirty = false
+	fiber.pending = false
+
+	if element.variant == "component" then
+		reconcileChildren(fiber, Elements.children(element.draw(fiber)), fiber.host)
+	elseif element.variant == "legacy" then
+		reconcileChildren(fiber, Elements.children(element.draw(fiber, element.props)), fiber.host)
+	elseif element.type == Symbols.Fragment then
+		reconcileChildren(fiber, element.children, fiber.host)
+	else
+		local descriptor = Host.componentKind(element.type)
+		if descriptor then
+			Host.drawComponent(fiber, descriptor, element.props)
+		else
+			local class = element.type
+			assert(type(class) == "string", "Astrux expected an Instance class, component descriptor or Fragment")
+			local instance = Host.drawInstance(fiber, class, element.props)
+			Host.beginChildren(instance)
+			reconcileChildren(fiber, element.children, instance)
+		end
+	end
+end
+
+refresh = function(fiber: Fiber)
+	fiber.pending = false
+	for _, child in fiber.children do
+		if child and not fiber.scheduler.stopped then
+			if child.dirty then
+				Host.beginChildren(child.host)
+				draw(child, child.element)
+			elseif child.pending then
+				refresh(child)
+			end
+		end
+	end
+end
+
+function Reconciler.markDirty(fiber: Fiber)
+	fiber.dirty = true
+	local above = fiber.parent
+	while above and not above.pending do
+		above.pending = true
+		above = above.parent
+	end
+end
+
+function Reconciler.update(fiber: Fiber)
+	if fiber.dirty then
+		Host.beginChildren(fiber.host)
+		draw(fiber, fiber.element)
+	elseif fiber.pending then
+		refresh(fiber)
+	end
+end
+
+Reconciler.create = create
+Reconciler.draw = draw
+Reconciler.unmount = unmount
+
+return table.freeze(Reconciler)

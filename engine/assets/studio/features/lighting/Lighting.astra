@@ -1,0 +1,287 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local InstanceIds = require("@studio-internal/host/ids/InstanceId")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local LightingHost = require("@studio-internal/host/generated/LightingHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local Layer = Runtime.Layer
+local Result = Runtime.Result
+
+local Lighting = {}
+
+export type Summary = LightingHost.Summary
+export type BakeStatus = LightingHost.BakeStatus
+export type Scope = LightingHost.Scope
+export type BakeComponent = LightingHost.BakeComponent
+
+Lighting.NOT_BAKED = 0
+Lighting.BAKING = 1
+Lighting.BAKED = 2
+Lighting.STALE = 3
+
+export type Ribbon = {
+	read baking: boolean,
+	read waiting: number,
+	read baked: number,
+	read autoBake: boolean,
+	read quality: string,
+}
+
+export type Toast = {
+	source: { kind: string, label: string, icon: string },
+	tone: string,
+	title: string,
+	text: string,
+}
+
+export type Requires = {
+	read host: LightingHost.Client,
+	read region: Invalidate.Region,
+	read toast: (toast: Toast) -> (),
+	read commands: Commands.Registry,
+}
+
+export type Service = {
+	read bake: (scope: Scope, ids: { number }?, component: BakeComponent?) -> (),
+	read bakeDue: () -> (),
+	read bakeLightmaps: () -> (),
+	read viewLightmaps: () -> (),
+	read cancel: () -> (),
+	read clear: (scope: Scope, ids: { number }?, component: BakeComponent?) -> (),
+	read setAutoBake: (on: boolean) -> (),
+	read setQuality: (quality: string) -> (),
+	read summary: () -> Summary,
+	read waiting: () -> number,
+	read statusOf: (id: number, component: BakeComponent) -> BakeStatus?,
+	read ribbon: () -> Ribbon,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+}
+
+local EMPTY: Summary = table.freeze({
+	statuses = table.freeze({}),
+	baked = 0,
+	stale = 0,
+	notBaked = 0,
+	baking = false,
+	task = nil,
+	autoBake = false,
+	quality = "Production",
+	lightmaps = nil,
+})
+
+local function ids(numbers: { number }?): { InstanceIds.InstanceId }?
+	if not numbers then
+		return nil
+	end
+	local out: { InstanceIds.InstanceId } = {}
+	for index, value in numbers do
+		local decoded = InstanceIds.decode(value, `ids[{index}]`)
+		if decoded.ok then
+			table.insert(out, decoded.value)
+		end
+	end
+	return out
+end
+
+Lighting.layer = Layer.make("lighting", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local summary: Summary = EMPTY
+	local listeners: { () -> () } = {}
+
+	local function take(next: Summary)
+		summary = next
+		deps.region.mark()
+		for _, listener in table.clone(listeners) do
+			listener()
+		end
+	end
+
+	local function adopt(answer: Runtime.Result<Summary, LightingHost.Failure>)
+		if answer.ok then
+			take(answer.value)
+		end
+	end
+
+	deps.host.onStatus(scope, take)
+
+	local function lightmapsStale(): boolean
+		local lightmaps = summary.lightmaps
+		return lightmaps ~= nil and lightmaps.state == Lighting.STALE
+	end
+
+	local function waiting(): number
+		return summary.stale + summary.notBaked + (if lightmapsStale() then 1 else 0)
+	end
+
+	local function refused(failure: LightingHost.Failure)
+		if failure.kind ~= "Rejected" then
+			return
+		end
+		if failure.message == "" then
+			return
+		end
+		deps.toast({
+			source = { kind = "studio", label = I18n.tr("common.labels.lighting"), icon = "bake" },
+			tone = "warning",
+			title = I18n.tr("lighting.labels.nothing_baked"),
+			text = failure.message,
+		})
+	end
+
+	local function failed<T>(answer: Runtime.Result<T, LightingHost.Failure>)
+		if answer.ok then
+			return
+		end
+		deps.toast({
+			source = { kind = "studio", label = I18n.tr("common.labels.lighting"), icon = "bake" },
+			tone = "warning",
+			title = I18n.tr("common.labels.lighting"),
+			text = Transport.message(answer.error),
+		})
+	end
+
+	local function bake(what: Scope, named: { number }?, component: BakeComponent?)
+		local started = deps.host.bake(what, ids(named), component, nil)
+		if not started.ok then
+			refused(started.error)
+		end
+	end
+
+	local function bakeLightmaps()
+		local started = deps.host.bakeLightmaps(nil)
+		if not started.ok then
+			refused(started.error)
+		end
+	end
+
+	local actions = {
+		bake = bake,
+		bakeLightmaps = bakeLightmaps,
+		viewLightmaps = function()
+			local pages = deps.host.viewLightmaps()
+			if not pages.ok then
+				failed(pages)
+				return
+			end
+			if pages.value[1] then
+				deps.commands.run("image.open", "menu", pages.value[1])
+			end
+		end,
+		bakeDue = function()
+			local probes = summary.stale + summary.notBaked
+			if lightmapsStale() then
+				bakeLightmaps()
+			end
+			if probes > 0 then
+				bake("stale", nil)
+			elseif not lightmapsStale() then
+				bake("all", nil)
+			end
+		end,
+		cancel = function()
+			failed(deps.host.cancel())
+		end,
+		clear = function(what: Scope, named: { number }?, component: BakeComponent?)
+			failed(deps.host.clear(what, ids(named), component))
+		end,
+		setAutoBake = function(on: boolean)
+			adopt(deps.host.setOptions(on, nil))
+		end,
+		setQuality = function(quality: string)
+			adopt(deps.host.setOptions(nil, quality))
+		end,
+	}
+
+	local function ribbon(): Ribbon
+		return table.freeze({
+			baking = summary.baking,
+			waiting = waiting(),
+			baked = summary.baked,
+			autoBake = summary.autoBake,
+			quality = summary.quality,
+		})
+	end
+
+	local function start(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+		local first = deps.host.status()
+		if not first.ok then
+			return Result.err(Layer.startError("lighting", "the host's bakes did not arrive", first.error))
+		end
+		summary = first.value
+		return Result.ok(Result.unit)
+	end
+
+	local service: Service = table.freeze({
+		subscribe = function(lifetime: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			lifetime:add(function()
+				local index = table.find(listeners, listener)
+				if index then
+					table.remove(listeners, index)
+				end
+			end)
+		end,
+		waiting = waiting,
+		bake = actions.bake,
+		bakeDue = actions.bakeDue,
+		bakeLightmaps = actions.bakeLightmaps,
+		viewLightmaps = actions.viewLightmaps,
+		cancel = actions.cancel,
+		clear = actions.clear,
+		setAutoBake = actions.setAutoBake,
+		setQuality = actions.setQuality,
+		summary = function(): Summary
+			return summary
+		end,
+		statusOf = function(id: number, component: BakeComponent): BakeStatus?
+			for _, status in summary.statuses do
+				if status.component == component and InstanceIds.encode(status.id) == id then
+					return status
+				end
+			end
+			return nil
+		end,
+		ribbon = ribbon,
+	})
+	local function scopeOf(target: unknown): Runtime.Result<Scope, Runtime.Unit>
+		if target == "all" or target == "selected" or target == "stale" then
+			return Runtime.Result.ok(target)
+		end
+		return Runtime.Result.err(Runtime.Result.unit)
+	end
+	local idle = Commands.blocked(I18n.mark("lighting.messages.stop_bake_hint"))
+	local function notBaking(): Commands.Availability
+		return if summary.baking then idle else Commands.ready
+	end
+	deps.commands.register(scope, {
+		id = "lighting.bake", title = I18n.mark("lighting.actions.bake"), icon = "bake",
+		available = function(_: Commands.Context<Scope>) return notBaking() end,
+		run = function(ctx: Commands.Context<Scope>) actions.bake(ctx.target, nil) end,
+	}, scopeOf)
+	deps.commands.register(scope, {
+		id = "lighting.clear", title = I18n.mark("lighting.actions.clear_selected"), icon = "broom",
+		available = function(_: Commands.Context<Scope>) return notBaking() end,
+		run = function(ctx: Commands.Context<Scope>) actions.clear(ctx.target, nil) end,
+	}, scopeOf)
+	Commands.action(deps.commands, scope, { id = "lighting.cancel", title = I18n.mark("lighting.actions.stop"), icon = "stop" },
+		actions.cancel)
+	Commands.action(deps.commands, scope, { id = "lighting.bakeDue", title = I18n.mark("lighting.actions.bake"), icon = "bake" },
+		actions.bakeDue, notBaking)
+	Commands.action(deps.commands, scope, { id = "lighting.bakeLightmaps", title = I18n.mark("lighting.actions.bake_lightmaps"), icon = "bake" },
+		actions.bakeLightmaps)
+	Commands.action(deps.commands, scope, { id = "lighting.viewLightmaps", title = I18n.mark("lighting.actions.view_lightmaps"), icon = "class/image" },
+		actions.viewLightmaps)
+	Commands.choice(deps.commands, scope, { id = "lighting.quality", title = I18n.mark("lighting.labels.production"), icon = "bake" },
+		Runtime.Schema.refine(Runtime.Schema.string(), function(quality: string): boolean
+			return quality == "production" or quality == "preview"
+		end, "production or preview"), actions.setQuality)
+	Commands.choice(deps.commands, scope, { id = "lighting.autoBake", title = I18n.mark("lighting.labels.auto_bake"), icon = "sync" },
+		Runtime.Schema.boolean(), actions.setAutoBake)
+
+	return { service = service, start = start }
+end)
+
+return table.freeze(Lighting)

@@ -1,0 +1,600 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local LayoutUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local TextFit = require("@studio-internal/ui/TextFit")
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+
+local TestsPanel = {}
+
+local WELL_INSET = 8
+local GROUP, ROW, SAID = 30, 26, 17
+local LEAD, TEXT_LEFT = 30, 51
+local SPARE = 240
+local COMPACT = 420
+local PROBLEM_STYLE: TextFit.Style = { size = t.type.caption, weight = t.font.regular }
+
+export type Props = {
+	read Size: UDim2?,
+	read width: number,
+	read tests: CodeHost.Tests?,
+	read onRun: (string?, { string }?) -> (),
+	read onGo: (string, number, number?) -> (),
+}
+
+type Case = CodeHost.TestCase
+type Outcome = "passed" | "failed" | "ignored"
+type Counts = { [Outcome]: number }
+type Test = {
+	key: string,
+	name: string,
+	label: string,
+	outcome: Outcome,
+	cases: { Case },
+}
+type Module = { name: string, tests: { Test }, counts: Counts }
+
+type ProblemLine = { kind: "problem", top: number, height: number, text: string }
+type ModuleLine = { kind: "module", top: number, height: number, module: Module, folded: boolean }
+type TestLine = { kind: "test", top: number, height: number, test: Test, said: { string } }
+type Line = ProblemLine | ModuleLine | TestLine
+
+type ModuleProps = { read key: string, read line: ModuleLine, read onFold: (string) -> () }
+type RowProps = { read key: string, read line: TestLine, read roles: boolean, read compact: boolean, read onGo: (string, number, number?) -> () }
+
+local OUTCOMES: { Outcome } = { "failed", "passed", "ignored" }
+local GLYPH: { [Outcome]: string } = { passed = "check", failed = "error", ignored = "minus" }
+
+local function tint(outcome: Outcome): Color
+	return if outcome == "passed" then t.color.success elseif outcome == "failed" then t.color.danger else t.color.textMuted
+end
+
+local function split(name: string): (string, string)
+	local path, label = string.match(name, "^(.+)::([^:]+)$")
+	if not path or not label then
+		return "crate", name
+	end
+	local tested = string.gsub(string.gsub(path, "::tests?$", ""), "^tests?$", "")
+	return if tested == "" then "crate" else tested, label
+end
+
+local function outcomeOf(cases: { Case }): Outcome
+	local outcome: Outcome = "ignored"
+	for _, case in cases do
+		if case.outcome == "failed" then
+			return "failed"
+		elseif case.outcome == "passed" then
+			outcome = "passed"
+		end
+	end
+	return outcome
+end
+
+local function testsOf(name: string, label: string, cases: { Case }): { Test }
+	local roles: { [string]: boolean } = {}
+	for _, case in cases do
+		if roles[case.role] then
+			local apart: { Test } = {}
+			for index, each in cases do
+				table.insert(apart, { key = `{name}#{index}`, name = name, label = label, outcome = "ignored", cases = { each } })
+			end
+			return apart
+		end
+		roles[case.role] = true
+	end
+	return { { key = name, name = name, label = label, outcome = "ignored", cases = cases } }
+end
+
+local function modules(cases: { Case }): ({ Module }, Counts)
+	local total: Counts = { passed = 0, failed = 0, ignored = 0 }
+	local names: { string } = {}
+	local byName: { [string]: { Case } } = {}
+	for _, case in cases do
+		local known = byName[case.name]
+		if known then
+			table.insert(known, case)
+		else
+			byName[case.name] = { case }
+			table.insert(names, case.name)
+		end
+	end
+	local byModule: { [string]: Module } = {}
+	local out: { Module } = {}
+	for _, name in names do
+		local path, label = split(name)
+		local module = byModule[path]
+		if not module then
+			module = { name = path, tests = {}, counts = { passed = 0, failed = 0, ignored = 0 } }
+			byModule[path] = module
+			table.insert(out, module)
+		end
+		for _, test in testsOf(name, label, byName[name]) do
+			table.insert(module.tests, test)
+		end
+	end
+	for _, module in out do
+		for _, test in module.tests do
+			local outcome: Outcome = outcomeOf(test.cases)
+			test.outcome = outcome
+			module.counts[outcome] += 1
+			total[outcome] += 1
+		end
+		table.sort(module.tests, function(a, b)
+			if (a.outcome == "failed") ~= (b.outcome == "failed") then
+				return a.outcome == "failed"
+			end
+			return a.key < b.key
+		end)
+	end
+	table.sort(out, function(a, b)
+		if (a.counts.failed > 0) ~= (b.counts.failed > 0) then
+			return a.counts.failed > 0
+		end
+		return a.name < b.name
+	end)
+	return out, total
+end
+
+local function saidBy(test: Test): { string }
+	local messages: { { role: string, text: string } } = {}
+	local seen: { [string]: boolean } = {}
+	for _, case in test.cases do
+		local message = case.message
+		if case.outcome == "failed" and message and not seen[message] then
+			seen[message] = true
+			table.insert(messages, { role = case.role, text = message })
+		end
+	end
+	local lines: { string } = {}
+	for _, message in messages do
+		local text = if #messages > 1 then `{message.role}: {message.text}` else message.text
+		for _, line in string.split(text, "\n") do
+			table.insert(lines, line)
+		end
+	end
+	return lines
+end
+
+local function layout(found: { Module }, folded: { [string]: boolean }, problem: string?, width: number): ({ Line }, number)
+	local lines: { Line } = {}
+	local top = t.space.xs
+	if problem then
+		local room = width - (WELL_INSET + t.space.xs) * 2 - t.space.xs - 13 - t.space.sm * 2
+		local height = TextFit.height(problem, PROBLEM_STYLE, room) + t.space.sm
+		table.insert(lines, { kind = "problem", top = top, height = height, text = problem })
+		top += height
+	end
+	for _, module in found do
+		local closed = folded[module.name] == true
+		table.insert(lines, { kind = "module", top = top, height = GROUP, module = module, folded = closed })
+		top += GROUP
+		if closed then
+			continue
+		end
+		for _, test in module.tests do
+			local said = saidBy(test)
+			local height = if #said > 0 then ROW + #said * SAID + t.space.xs else ROW
+			table.insert(lines, { kind = "test", top = top, height = height, test = test, said = said })
+			top += height
+		end
+	end
+	return lines, top + t.space.xs
+end
+
+local function tally(outcome: Outcome, order: number, count: number): Astrux.Element
+	local colour = tint(outcome)
+	return UI.Frame({
+		key = outcome,
+		Name = `TestsCount_{outcome}`,
+		LayoutOrder = order,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 18),
+		BackgroundColor = colour,
+		BackgroundTransparency = 0.86,
+		CornerRadius = t.radius.pill,
+		children = {
+			UI.stack({ flow = "row", gap = 3, align = "center" }),
+			UI.inset({ left = 5, right = 7 }),
+			UI.Icon({ key = "icon", LayoutOrder = 1, name = GLYPH[outcome], color = colour, Size = UDim2.fromOffset(11, 11) }),
+			UI.Text({
+				key = "count",
+				LayoutOrder = 2,
+				Text = UI.I18n.number(count, 0),
+				TextSize = t.type.micro,
+				FontWeight = t.font.semibold,
+				TextColor = colour,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local function roleChip(index: number, case: Case): Astrux.Element
+	local failed = case.outcome == "failed"
+	return UI.Text({
+		key = `role{index}`,
+		Name = `TestRole_{case.role}`,
+		LayoutOrder = 10 + index,
+		Text = case.role,
+		TextSize = t.type.micro,
+		TextColor = if failed then t.color.danger else t.color.textSubtle,
+		BackgroundColor = if failed then t.color.danger else t.color.surfaceRaised,
+		BackgroundTransparency = if failed then 0.86 else 0,
+		CornerRadius = t.radius.tight,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 17),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		children = { UI.inset({ x = 5 }) },
+	})
+end
+
+local ModuleRow = Astrux.view<<ModuleProps>>("TestsPanel.Module", function(props)
+	local line = props.line
+	local module = line.module
+	local fold = props.onFold
+	local children: { Astrux.Element } = {
+		UI.stack({ flow = "row", gap = t.space.xs + 2, align = "center" }),
+		UI.inset({ left = t.space.xs, right = t.space.sm }),
+		UI.Icon({
+			key = "twisty",
+			Name = "GroupTwisty",
+			LayoutOrder = 1,
+			name = if line.folded then "chevron" else "chevron-down",
+			color = t.color.textMuted,
+			Size = UDim2.fromOffset(12, 12),
+		}),
+		UI.Icon({
+			key = "glyph",
+			LayoutOrder = 2,
+			name = "class/file-code",
+			color = t.color.icon,
+			Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+		}),
+		UI.Text({
+			key = "name",
+			Name = "GroupName",
+			LayoutOrder = 3,
+			Text = module.name,
+			TextSize = t.type.caption,
+			FontWeight = t.font.semibold,
+			TextColor = t.color.text,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+	}
+	for index, outcome in OUTCOMES do
+		local count = module.counts[outcome]
+		if count > 0 then
+			table.insert(children, tally(outcome, 3 + index, count))
+		end
+	end
+	return UI.Pressable({
+		Name = `TestsModule_{module.name}`,
+		Position = UDim2.fromOffset(t.space.xs, line.top),
+		Size = UDim2.new(1, -t.space.xs * 2, 0, GROUP),
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			fold(module.name)
+		end,
+		paint = function(state)
+			return UI.fill(state)
+		end,
+		children = { children },
+	})
+end)
+
+local TestRow = Astrux.view<<RowProps>>("TestsPanel.Test", function(props)
+	local line = props.line
+	local test = line.test
+	local go = props.onGo
+	local failure: Case? = nil
+	for _, case in test.cases do
+		if case.outcome == "failed" and case.file then
+			failure = case
+			break
+		end
+	end
+	local file = if failure then failure.file else nil
+	local head: { Astrux.Element } = {
+		UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+		UI.inset({ left = LEAD, right = t.space.sm }),
+		UI.Icon({
+			key = "glyph",
+			Name = `TestOutcome_{test.outcome}`,
+			LayoutOrder = 1,
+			name = GLYPH[test.outcome],
+			color = tint(test.outcome),
+			Size = UDim2.fromOffset(13, 13),
+		}),
+		UI.Text({
+			key = "name",
+			Name = "TestName",
+			LayoutOrder = 2,
+			Grow = 1,
+			Text = test.label,
+			TextSize = t.type.caption,
+			FontMono = true,
+			TextColor = if test.outcome == "failed" then t.color.text elseif test.outcome == "passed" then t.color.textSoft else t.color.textMuted,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+	}
+	if props.roles then
+		for index, case in test.cases do
+			if not props.compact or case.outcome == "failed" then
+				table.insert(head, roleChip(index, case))
+			end
+		end
+	end
+	if failure and file and not props.compact then
+		table.insert(head, UI.Text({
+			key = "where",
+			Name = "TestWhere",
+			LayoutOrder = 20,
+			Text = `{string.match(file, "[^/]+$") or file}:{failure.line}`,
+			TextSize = t.type.micro,
+			FontMono = true,
+			TextColor = t.color.textSubtle,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}))
+	end
+	local children: { Astrux.Element } = {
+		UI.Frame({
+			key = "head",
+			Name = "TestHead",
+			Size = UDim2.new(1, 0, 0, ROW),
+			CatchesPointer = false,
+			children = { head },
+		}),
+	}
+	if #line.said > 0 then
+		table.insert(children, UI.Frame({
+			key = "rule",
+			Name = "TestRule",
+			Position = UDim2.fromOffset(LEAD + 6, ROW),
+			Size = UDim2.fromOffset(1, #line.said * SAID),
+			BackgroundColor = t.color.danger,
+			BackgroundTransparency = 0.5,
+			CatchesPointer = false,
+		}))
+		for index, said in line.said do
+			table.insert(children, UI.Text({
+				key = `said{index}`,
+				Name = "TestMessage",
+				Position = UDim2.fromOffset(TEXT_LEFT, ROW + (index - 1) * SAID),
+				Size = UDim2.new(1, -TEXT_LEFT - t.space.sm, 0, SAID),
+				Text = said,
+				TextSize = t.type.micro + 1,
+				FontMono = true,
+				TextColor = if index == 1 then t.color.danger else t.color.textSoft,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+				CatchesPointer = false,
+			}))
+		end
+	end
+	local name = `TestCase_{test.name}`
+	local position = UDim2.fromOffset(t.space.xs, line.top)
+	local size = UDim2.new(1, -t.space.xs * 2, 0, line.height)
+	if not failure or not file then
+		return UI.Frame({ Name = name, Position = position, Size = size, children = { children } })
+	end
+	return UI.Pressable({
+		Name = name,
+		Position = position,
+		Size = size,
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			go(file, failure.line, failure.column)
+		end,
+		paint = function(state)
+			return UI.fill(state)
+		end,
+		children = { children },
+	})
+end)
+
+local function problemRow(line: ProblemLine): Astrux.Element
+	return UI.Frame({
+		key = "problem",
+		Name = "TestsProblem",
+		Position = UDim2.fromOffset(t.space.xs, line.top),
+		Size = UDim2.new(1, -t.space.xs * 2, 0, line.height),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.inset({ left = t.space.xs, right = t.space.sm }),
+			UI.Icon({ key = "glyph", LayoutOrder = 1, name = "error", color = t.color.danger, Size = UDim2.fromOffset(13, 13) }),
+			UI.Text({
+				key = "text",
+				LayoutOrder = 2,
+				Grow = 1,
+				Text = line.text,
+				TextSize = t.type.caption,
+				TextColor = t.color.danger,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextWrapped = true,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local function empty(model: CodeHost.Tests?): EmptyState.Props
+	if model and model.running then
+		return {
+			icon = "class/test-tube",
+			tone = "accent",
+			title = tr("diagnostics.labels.tests_running"),
+			text = tr("diagnostics.messages.tests_building"),
+		}
+	elseif model and model.problem then
+		return {
+			icon = "error",
+			tone = "danger",
+			title = tr("diagnostics.labels.tests_did_not_run"),
+			text = model.problem,
+		}
+	end
+	return {
+		icon = "class/test-tube",
+		title = tr("diagnostics.labels.tests_none"),
+		text = tr("diagnostics.messages.tests_none_rust"),
+	}
+end
+
+local function barItems(props: Props, running: boolean, counts: Counts, any: boolean): { UI.BarItem }
+	local run = props.onRun
+	local items: { UI.BarItem } = {
+		{
+			id = "run",
+			name = "TestsRunAll",
+			icon = "play",
+			label = tr("diagnostics.actions.run_tests"),
+			look = "primary",
+			group = "run",
+			pinned = true,
+			disabled = running,
+			onActivated = function()
+				run(nil, nil)
+			end,
+		},
+		{
+			id = "roles",
+			name = "TestsRunRoles",
+			icon = "class/users",
+			label = tr("diagnostics.actions.run_tests_every_role"),
+			hint = {
+				label = tr("diagnostics.actions.run_tests_every_role"),
+				detail = tr("diagnostics.messages.run_tests_every_role_detail"),
+			},
+			group = "run",
+			disabled = running,
+			onActivated = function()
+				run(nil, { "offline", "client", "server" })
+			end,
+		},
+	}
+	if any then
+		local summary = { passed = counts.passed, failed = counts.failed }
+		table.insert(items, {
+			id = "summary",
+			kind = "status",
+			name = "TestsSummary",
+			zone = "end",
+			label = if running then tr("diagnostics.labels.tests_progress", summary) else tr("diagnostics.labels.tests_summary", summary),
+			color = if counts.failed > 0 then t.color.danger elseif running then t.color.info else t.color.success,
+		})
+	end
+	return items
+end
+
+TestsPanel.TestsPanel = Astrux.component<<Props>>("TestsPanel", function(self)
+	local scrollRef = Astrux.ref<<ScrollingFrame>>()
+	local window = self.state(Vector2.new(0, 600))
+	local folded = self.state<<{ [string]: boolean }>>({})
+	LayoutUI.LayoutReads.watch(self.scope, function()
+		local view = scrollRef.current
+		if not view then
+			return nil
+		end
+		local now = Vector2.new(view.CanvasPosition.Y, view.AbsoluteSize.Y)
+		local last = window.get()
+		if math.abs(now.X - last.X) >= ROW * 4 or math.abs(now.Y - last.Y) >= 1 then
+			return function()
+				window.set(now)
+			end
+		end
+		return nil
+	end)
+	local function fold(name: string)
+		local next = table.clone(folded.get())
+		next[name] = not next[name]
+		folded.set(next)
+	end
+
+	return function(props)
+		local model = props.tests
+		local cases: { Case } = if model then model.cases else {}
+		local running = model ~= nil and model.running
+		local window = window.get()
+		local found, counts = modules(cases)
+		local lines, canvas = layout(found, folded.get(), if model then model.problem else nil, props.width)
+		local roles = false
+		for _, case in cases do
+			if case.role ~= "offline" then
+				roles = true
+				break
+			end
+		end
+
+		local from = window.X - SPARE
+		local to = window.X + window.Y + SPARE
+		local drawn: { Astrux.Element } = {}
+		for _, line in lines do
+			if line.top + line.height < from or line.top > to then
+				continue
+			end
+			if line.kind == "problem" then
+				table.insert(drawn, problemRow(line))
+			elseif line.kind == "module" then
+				table.insert(drawn, ModuleRow({ key = `module-{line.module.name}`, line = line, onFold = fold }))
+			else
+				table.insert(drawn, TestRow({ key = `test-{line.test.key}`, line = line, roles = roles, compact = props.width < COMPACT, onGo = props.onGo }))
+			end
+		end
+
+		return UI.Frame({
+			Name = "TestsPanel",
+			Size = props.Size or UDim2.fromScale(1, 1),
+			children = {
+				UI.PanelBar({
+					key = "bar",
+					Name = "TestsBar",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					items = barItems(props, running, counts, #cases > 0),
+				}),
+				UI.Frame({
+					key = "content",
+					Name = "TestsContent",
+					Position = UDim2.fromOffset(WELL_INSET, m.tabStrip + m.bar),
+					Size = UDim2.new(1, -WELL_INSET * 2, 1, -m.tabStrip - m.bar - WELL_INSET),
+					ClipsDescendants = true,
+					children = {
+						if #cases == 0
+							then UI.emptyState(empty(model), { key = "empty", Name = "TestsEmpty" })
+							else UI.ScrollArea({
+								key = "list",
+								Name = "TestsList",
+								Size = UDim2.fromScale(1, 1),
+								CanvasSize = UDim2.new(1, 0, 0, canvas),
+								[Astrux.Ref] = scrollRef,
+								children = {
+									UI.Frame({
+										key = "rows",
+										Name = "TestsRows",
+										Size = UDim2.new(1, 0, 0, canvas),
+										children = { drawn },
+									}),
+								},
+							}),
+					},
+				}),
+			},
+		})
+	end
+end)
+return table.freeze(TestsPanel)

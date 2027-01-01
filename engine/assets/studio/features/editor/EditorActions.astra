@@ -1,0 +1,434 @@
+--!strict
+
+local Desktop = require("@studio-internal/shell/Desktop")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorBuffer = require("./EditorBuffer")
+local EditorTheme = require("./EditorTheme")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorCommands = require("./EditorCommands")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorNotice = require("./EditorNotice")
+local EditorCompletion = require("./EditorCompletion")
+local EditorSignature = require("./EditorSignature")
+local EditorHover = require("./EditorHover")
+local EditorFind = require("./EditorFind")
+local EditorRename = require("./EditorRename")
+local EditorEdits = require("./EditorEdits")
+local EditorBreakpoints = require("./EditorBreakpoints")
+local EditorFolding = require("./EditorFolding")
+local EditorError = require("./EditorError")
+local EditorNavigationRequests = require("./EditorNavigationRequests")
+local EditorCollaborate = require("./EditorCollaborate")
+local Notice = require("@studio-internal/shell/Notice")
+local tr = I18n.tr
+local UIService = game:GetService("UI")
+
+type Session = EditorSessions.Session
+
+local EditorActions = {}
+
+export type Service = {
+	read writable: (Session) -> boolean,
+}
+
+function EditorActions.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	analysis: EditorLanguage.Service,
+	completion: EditorCompletion.Service,
+	signature: EditorSignature.Service,
+	hover: EditorHover.Service,
+	navigation: EditorNavigationRequests.Service,
+	edits: EditorEdits.Service,
+	rename: EditorRename.Service,
+	folding: EditorFolding.Service,
+	find: EditorFind.Service,
+	breakpoints: EditorBreakpoints.Service,
+	notices: EditorNotice.Service,
+	registry: EditorCommands.Registry,
+	collaborate: EditorCollaborate.Service?
+): Service
+	local pixel = viewport.pixel
+	local grid = viewport.grid
+	local redraw = viewport.redraw
+	local geometry = viewport.geometry
+	local edited = focus.edited
+	local moved = focus.moved
+	local touch = focus.touch
+	local closePopups = focus.closePopups
+	local complete = completion.open
+	local showHover = hover.show
+	local openFind = find.open
+	local lineClip: string? = nil
+
+	local function pageLines(session: Session): number
+		local g = geometry(session)
+		return math.max(math.floor(g.viewHeight / g.pitch) - 1, 1)
+	end
+
+	local function writable(session: Session): boolean
+		if session.readOnly then
+			local caret = EditorBuffer.primary(session.buffer)
+			local x, y = pixel(session, caret.line, caret.col)
+			notices.show({ text = tr("editor.states.read_only_label"), icon = "lock", x = x, y = y + grid().pitch, until_ = os.clock() + 1.5 })
+			redraw()
+			return false
+		end
+		return true
+	end
+
+	local function copyToClipboard(session: Session, cut: boolean)
+		local text, whole
+		if cut then
+			if not writable(session) then
+				return
+			end
+			text, whole = EditorBuffer.cut(session.buffer)
+			edited(session)
+		else
+			text, whole = EditorBuffer.copyText(session.buffer)
+		end
+		session.buffer.lineClip = whole
+		lineClip = if whole then text else nil
+		Desktop.setClipboardText(text)
+	end
+
+	local function paste(session: Session)
+		if not writable(session) then
+			return
+		end
+		local text = Desktop.clipboardText()
+		if not text or text == "" then
+			return
+		end
+		local whole = lineClip ~= nil and lineClip == text
+		EditorBuffer.paste(session.buffer, text, whole)
+		edited(session)
+	end
+
+	local function nextProblem(session: Session, direction: number)
+		analysis.refreshDiagnostics(session, shell.problemsChanged)
+		local list = {}
+		for _, diagnostic in session.analysis.diagnostics do
+			if diagnostic.severity ~= "hint" then
+				list[#list + 1] = diagnostic
+			end
+		end
+		if #list == 0 then
+			return
+		end
+		table.sort(list, function(a, b)
+			return EditorBuffer.before(a.line, a.column, b.line, b.column)
+		end)
+		local caret = EditorBuffer.primary(session.buffer)
+		local chosen = nil
+		if direction > 0 then
+			for _, diagnostic in list do
+				if EditorBuffer.before(caret.line, caret.col, diagnostic.line, diagnostic.column) then
+					chosen = diagnostic
+					break
+				end
+			end
+			chosen = chosen or list[1]
+		else
+			for index = #list, 1, -1 do
+				local diagnostic = list[index]
+				if EditorBuffer.before(diagnostic.line, diagnostic.column, caret.line, caret.col) then
+					chosen = diagnostic
+					break
+				end
+			end
+			chosen = chosen or list[#list]
+		end
+		EditorBuffer.select(session.buffer, {
+			fromLine = chosen.line,
+			fromCol = chosen.column,
+			toLine = chosen.line,
+			toCol = chosen.column,
+		})
+		moved(session)
+		showHover(session, chosen.line, chosen.column)
+	end
+
+	local function zoom(delta: number?)
+		local sizeNow = shell.preferences().scriptFontSize
+		local next = if delta then math.clamp(sizeNow + delta, 9, 28) else PreferencesState.SCRIPT_FONT_SIZE
+		local result = shell.setFontSize(next)
+		if not result.ok then
+			shell.say(Notice.make(EditorError.message(result.error), "warning"))
+			return
+		end
+		for _, session in sessions.reader.get().open do
+			session.analysis.rich = {}
+		end
+		redraw()
+	end
+
+	local commands: { [string]: (Session) -> () } = {}
+
+	local function moveCommand(unit: string, amount: number | (Session) -> number, extend: boolean)
+		return function(session: Session)
+			local count = if type(amount) == "function" then amount(session) else amount
+			EditorBuffer.move(session.buffer, unit, count, extend)
+			moved(session)
+		end
+	end
+
+	commands.left = moveCommand("char", -1, false)
+	commands.right = moveCommand("char", 1, false)
+	commands.up = moveCommand("line", -1, false)
+	commands.down = moveCommand("line", 1, false)
+	commands.wordLeft = moveCommand("word", -1, false)
+	commands.wordRight = moveCommand("word", 1, false)
+	commands.home = moveCommand("home", -1, false)
+	commands["end"] = moveCommand("end", 1, false)
+	commands.documentStart = moveCommand("document", -1, false)
+	commands.documentEnd = moveCommand("document", 1, false)
+	commands.pageUp = moveCommand("page", function(session)
+		return -pageLines(session)
+	end, false)
+	commands.pageDown = moveCommand("page", pageLines, false)
+	commands.selectLeft = moveCommand("char", -1, true)
+	commands.selectRight = moveCommand("char", 1, true)
+	commands.selectUp = moveCommand("line", -1, true)
+	commands.selectDown = moveCommand("line", 1, true)
+	commands.selectWordLeft = moveCommand("word", -1, true)
+	commands.selectWordRight = moveCommand("word", 1, true)
+	commands.selectHome = moveCommand("home", -1, true)
+	commands.selectEnd = moveCommand("end", 1, true)
+	commands.selectDocumentStart = moveCommand("document", -1, true)
+	commands.selectDocumentEnd = moveCommand("document", 1, true)
+	commands.selectPageUp = moveCommand("page", function(session)
+		return -pageLines(session)
+	end, true)
+	commands.selectPageDown = moveCommand("page", pageLines, true)
+
+	function commands.scrollUp(session: Session)
+		viewport.scrollTo(session, session.viewport.scrollX, session.viewport.scrollY - grid().pitch)
+	end
+	function commands.scrollDown(session: Session)
+		viewport.scrollTo(session, session.viewport.scrollX, session.viewport.scrollY + grid().pitch)
+	end
+	function commands.selectAll(session: Session)
+		EditorBuffer.selectAll(session.buffer)
+		touch(session)
+	end
+	function commands.selectLine(session: Session)
+		EditorBuffer.selectLine(session.buffer)
+		moved(session)
+	end
+	function commands.addNextOccurrence(session: Session)
+		EditorBuffer.addNextOccurrence(session.buffer)
+		moved(session)
+	end
+	function commands.selectAllOccurrences(session: Session)
+		EditorBuffer.selectAllOccurrences(session.buffer)
+		touch(session)
+	end
+	function commands.caretAbove(session: Session)
+		EditorBuffer.addCaretVertical(session.buffer, -1)
+		moved(session)
+	end
+	function commands.caretBelow(session: Session)
+		EditorBuffer.addCaretVertical(session.buffer, 1)
+		moved(session)
+	end
+
+	local function editing(run: (Session) -> ()): (Session) -> ()
+		return function(session: Session)
+			if not writable(session) then
+				return
+			end
+			run(session)
+			edited(session)
+		end
+	end
+
+	commands.backspace = editing(function(session)
+		EditorBuffer.backspace(session.buffer)
+	end)
+	commands.delete = editing(function(session)
+		EditorBuffer.delete(session.buffer)
+	end)
+	commands.backspaceWord = editing(function(session)
+		EditorBuffer.backspace(session.buffer, true)
+	end)
+	commands.deleteWord = editing(function(session)
+		EditorBuffer.delete(session.buffer, true)
+	end)
+	commands.newline = editing(function(session)
+		EditorBuffer.newline(session.buffer)
+	end)
+	commands.lineBelow = editing(function(session)
+		EditorBuffer.insertLine(session.buffer, false)
+	end)
+	commands.lineAbove = editing(function(session)
+		EditorBuffer.insertLine(session.buffer, true)
+	end)
+	commands.tab = editing(function(session)
+		EditorBuffer.indent(session.buffer)
+	end)
+	commands.indentLines = editing(function(session)
+		EditorBuffer.indent(session.buffer, true)
+	end)
+	commands.outdent = editing(function(session)
+		EditorBuffer.outdent(session.buffer)
+	end)
+	commands.toggleComment = editing(function(session)
+		EditorBuffer.toggleComment(
+			session.buffer,
+			if session.language == "wgsl" or session.language == "rust"
+				then "//"
+				elseif session.language == "toml" then "#"
+				else nil
+		)
+	end)
+	commands.deleteLines = editing(function(session)
+		EditorBuffer.deleteLines(session.buffer)
+	end)
+	commands.moveLinesUp = editing(function(session)
+		EditorBuffer.moveLines(session.buffer, -1)
+	end)
+	commands.moveLinesDown = editing(function(session)
+		EditorBuffer.moveLines(session.buffer, 1)
+	end)
+	commands.copyLinesUp = editing(function(session)
+		EditorBuffer.copyLines(session.buffer, -1)
+	end)
+	commands.copyLinesDown = editing(function(session)
+		EditorBuffer.copyLines(session.buffer, 1)
+	end)
+	function commands.cut(session: Session)
+		copyToClipboard(session, true)
+	end
+	function commands.copy(session: Session)
+		copyToClipboard(session, false)
+	end
+	function commands.paste(session: Session)
+		paste(session)
+	end
+	function commands.undo(session: Session)
+		if collaborate and collaborate.undo(session, false) then
+			edited(session)
+		elseif EditorBuffer.undo(session.buffer) then
+			edited(session)
+		end
+	end
+	function commands.redo(session: Session)
+		if collaborate and collaborate.undo(session, true) then
+			edited(session)
+		elseif EditorBuffer.redo(session.buffer) then
+			edited(session)
+		end
+	end
+	function commands.complete(_session: Session)
+		complete(false)
+	end
+	function commands.signature(_session: Session)
+		signature.show(false)
+	end
+	function commands.hover(session: Session)
+		local caret = EditorBuffer.primary(session.buffer)
+		showHover(session, caret.line, caret.col)
+	end
+	function commands.definition(_session: Session)
+		navigation.goToDefinition()
+	end
+	function commands.references(_session: Session)
+		navigation.findReferences()
+	end
+	function commands.rename(_session: Session)
+		rename.start()
+	end
+	function commands.format(_session: Session)
+		edits.format()
+	end
+	function commands.quickFix(_session: Session)
+		edits.quickFix()
+	end
+	function commands.organizeImports(_session: Session)
+		edits.organizeImports()
+	end
+	function commands.nextProblem(session: Session)
+		nextProblem(session, 1)
+	end
+	function commands.previousProblem(session: Session)
+		nextProblem(session, -1)
+	end
+	function commands.fold(session: Session)
+		folding.fold(session)
+	end
+	function commands.unfold(session: Session)
+		folding.unfold(session)
+	end
+	function commands.find(_session: Session)
+		openFind(false)
+	end
+	function commands.replace(_session: Session)
+		openFind(true)
+	end
+	function commands.findNext(session: Session)
+		find.next(session)
+	end
+	function commands.findPrevious(session: Session)
+		find.previous(session)
+	end
+	function commands.goToLine(_session: Session)
+		shell.openSearch("line")
+	end
+	function commands.goToSymbol(_session: Session)
+		shell.openSearch("symbols")
+	end
+	function commands.zoomIn(_session: Session)
+		zoom(1)
+	end
+	function commands.zoomOut(_session: Session)
+		zoom(-1)
+	end
+	function commands.zoomReset(_session: Session)
+		zoom(nil)
+	end
+	function commands.toggleTabFocus(_session: Session)
+		local on = not (shell.preferences().editorSettings.tabMovesFocus == true)
+		local result = shell.setTabMovesFocus(on)
+		if not result.ok then
+			shell.say(Notice.make(EditorError.message(result.error), "warning"))
+			return
+		end
+		UIService:Announce(
+			if on then tr("editor.messages.tab_moves_focus") else tr("editor.messages.tab_indents"),
+			"polite"
+		)
+	end
+	function commands.toggleBreakpoint(_session: Session)
+		breakpoints.toggle()
+	end
+	function commands.escape(session: Session)
+		if rename.card() then
+			rename.cancel()
+		elseif completion.card() or hover.card() or signature.card() or navigation.card() or notices.card() then
+			closePopups()
+			redraw()
+		elseif find.isOpen() then
+			find.close()
+		else
+			EditorBuffer.collapse(session.buffer)
+			touch(session)
+		end
+	end
+
+	registry.registerKeys(commands)
+
+	return table.freeze({
+		writable = writable,
+	})
+end
+
+return table.freeze(EditorActions)

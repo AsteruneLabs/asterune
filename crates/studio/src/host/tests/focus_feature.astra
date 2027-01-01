@@ -1,0 +1,183 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Subject = require("@studio-internal/shell/Subject")
+local Focus = require("@studio-internal/features/focus/Focus")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+
+local function kind(subject: string): string?
+	return Subject.kind(subject)
+end
+
+local function parse(subject: string): Subject.Parsed
+	local parsed = Subject.parse(subject)
+	assert(parsed, `{subject} is a subject`)
+	return parsed
+end
+
+assert(kind("instance:12") == "instance")
+assert(kind("instance:12/Renderable") == "component" and Subject.instanceId("instance:12/Renderable") == 12,
+	"a component belongs to its instance")
+assert(kind("asset://Materials/Rust") == "asset" and Subject.assetPath("asset://Materials/Rust") == "Materials/Rust")
+assert(kind("asset://T/Bricks.texgraph#node=7") == "node", "a graph node")
+assert(parse("asset://T/Bricks.texgraph#node=7").node == 7)
+assert(Subject.assetOf("asset://T/Bricks.texgraph#node=7") == "asset://T/Bricks.texgraph", "a node's graph")
+assert(kind("asset://T/Bricks.texgraph#Color?seed=3") == "output", "a graph output with parameters")
+assert(parse("asset://T/Bricks.texgraph#Color?seed=3").name == "Color")
+assert(kind("asset://Materials/Rust?tint=1") == "asset" and parse("asset://Materials/Rust?tint=1").path == "asset://Materials/Rust",
+	"parameters pick a variation of the same asset")
+assert(kind("generated://lightmaps/2") == "generated")
+assert(kind("bake:Bakes/Crate.bake") == "bake" and kind("problem:a") == "problem" and kind("setting:camera.fov") == "setting")
+assert(kind("scene:") == "scene")
+assert(kind("asset://") == "asset" and Subject.assetPath("asset://") == "", "the library's root folder")
+assert(kind("nonsense") == nil and kind("instance:x") == nil, "not subjects")
+assert(Subject.asset("Materials/Rust") == "asset://Materials/Rust" and Subject.asset("asset://X") == "asset://X")
+local mixed = Subject.instances({ "instance:3", "asset://A", "instance:5" })
+assert(#mixed == 2 and mixed[1] == 3 and mixed[2] == 5, "the instances among subjects")
+
+local selected: { number } = {}
+local selectionChanged = Runtime.Signal.new("spec selection")
+local selects = 0
+local hovered: number? = nil
+local function setSelection(ids: { number })
+	selected = ids
+	selectionChanged:Fire()
+end
+
+local scope = Runtime.Scope.new("focus spec")
+local registry = Commands.registry()
+local invalidate = Invalidate.coordinator()
+local focus = Focus.layer.build({
+	shell = {
+		selected = function() return selected end,
+		select = function(ids: { number })
+			selects += 1
+			setSelection(ids)
+		end,
+		onSelection = function(lifetime: Runtime.Scope, handler: () -> ())
+			lifetime:connect(selectionChanged, handler)
+		end,
+		hoverInstance = function(id: number?)
+			hovered = id
+		end,
+	},
+	commands = registry,
+	region = invalidate.region("shell"),
+}, scope).service
+local locks: { [string]: { string } } = {}
+local inspector = Inspector.layer.build({
+	shell = {
+		label = function(subject: string) return `Object {Subject.instanceId(subject)}`, "box" end,
+		reveal = function() end,
+		locks = function() return locks end,
+		setLock = function(panel: string, subjects: { string }?) locks[panel] = subjects end,
+		openSecond = function() end,
+	},
+	focus = focus,
+	commands = registry,
+	region = invalidate.region("shell"),
+}, scope).service
+inspector.register(scope, "asset", function(subject: string)
+	return { subject = subject, title = Subject.assetPath(subject) or "", kind = "Asset" }
+end)
+inspector.register(scope, "scene", function(subject: string)
+	return { subject = subject, title = "The place", kind = "Place" }
+end)
+
+assert(#focus.subjects() == 0 and not focus.state().canBack, "nothing focused at first")
+local place = inspector.view().page
+assert(place and place.title == "The place", "nothing focused shows the place")
+
+setSelection({ 4 })
+assert(focus.first() == "instance:4" and focus.state().origin == "selection", "a selection is the focus")
+assert(inspector.view().page == nil, "Objects are Properties' to draw")
+assert(#inspector.view().trail == 1 and inspector.view().trail[1].label == "Object 4", "the trail starts at it")
+
+inspector.follow("asset://Materials/Rust")
+assert(focus.first() == "asset://Materials/Rust" and focus.state().origin == "Inspector")
+assert(selected[1] == 4 and selects == 0, "focusing an asset keeps the Objects selected")
+local view = inspector.view()
+assert(view.page and view.page.title == "Materials/Rust", "an asset is paged")
+assert(#view.trail == 2 and view.trail[2].label == "Materials/Rust", "a followed link grows the trail")
+
+assert(registry.run("focus.back", "test", nil), "Back runs")
+assert(focus.first() == "instance:4", "Back returns to the Object")
+assert(#inspector.view().trail == 1, "and the trail with it")
+assert(focus.state().canForward and registry.run("focus.forward", "test", nil))
+assert(focus.first() == "asset://Materials/Rust", "Forward goes to the asset again")
+
+assert(focus.back() and focus.state().canForward, "back again, the asset is ahead")
+focus.set({ "instance:9" }, "Explorer")
+assert(selected[1] == 9 and selects == 1, "focusing an instance selects it")
+assert(focus.state().origin == "Explorer", "the echo of its own selection is not a new focus")
+assert(#inspector.view().trail == 1, "a focus chosen elsewhere starts the trail again")
+assert(not focus.state().canForward, "a new focus forgets what was ahead")
+
+focus.set({ "asset://Graphs/Rock.texgraph" }, "TextureGraph")
+focus.set({ "asset://Graphs/Rock.texgraph#node=3" }, "TextureGraph")
+local parts = inspector.view().trail
+assert(#parts == 2 and parts[1].subject == "asset://Graphs/Rock.texgraph", "a node follows its graph on the trail")
+focus.set({ "asset://Graphs/Rock.texgraph#node=5" }, "TextureGraph")
+assert(#inspector.view().trail == 2 and inspector.view().trail[2].subject == "asset://Graphs/Rock.texgraph#node=5",
+	"another node of it takes the first one's place")
+setSelection({ 9 })
+
+local function titled(): string?
+	local shown = inspector.view().page
+	return if shown then shown.title else nil
+end
+
+local graphScope = Runtime.Scope.new("graph page")
+inspector.register(graphScope, "instance", function(subject: string)
+	return if subject == "instance:9" then { subject = subject, title = "Locomotion", kind = "Graph" } else nil
+end)
+assert(titled() == "Locomotion", "the open graph's Object is paged")
+setSelection({ 4 })
+assert(inspector.view().page == nil, "another Object is cards")
+inspector.register(graphScope, "asset", function(subject: string)
+	return if subject == "asset://Rock.texgraph" then { subject = subject, title = "Rock graph", kind = "Texture graph" } else nil
+end)
+inspector.follow("asset://Rock.texgraph")
+assert(titled() == "Rock graph", "the specialist answers first")
+inspector.follow("asset://Materials/Rust")
+assert(titled() == "Materials/Rust", "and the general page the rest")
+graphScope:close()
+inspector.follow("asset://Rock.texgraph")
+assert(titled() == "Rock.texgraph", "a provider leaves with its scope")
+setSelection({ 9 })
+
+inspector.toggleLock()
+setSelection({ 11 })
+local locked = inspector.view()
+assert(locked.locked and locked.subjects[1] == "instance:9", "locked, the Inspector keeps its subject")
+assert(locked.away and locked.away[1] == "instance:11", "and says where the focus went")
+inspector.toggleLock()
+assert(inspector.view().subjects[1] == "instance:11" and inspector.view().away == nil, "unlocked, it follows again")
+
+inspector.openSecond()
+assert(locks[Inspector.SECOND] and locks[Inspector.SECOND][1] == "instance:11", "New Inspector locks on the focus")
+setSelection({ 9 })
+assert(inspector.view(Inspector.SECOND).subjects[1] == "instance:11", "the second keeps its subject")
+assert(inspector.view().subjects[1] == "instance:9" and not inspector.view().locked, "the first still follows")
+inspector.toggleLock(Inspector.SECOND)
+assert(inspector.view(Inspector.SECOND).subjects[1] == "instance:9", "unlocked, the second follows too")
+assert(locks[Inspector.SECOND] == nil, "and its lock leaves the layout")
+
+focus.hover("instance:3")
+assert(hovered == 3, "hovering an instance lights it in the viewport")
+focus.hover("asset://Materials/Rust")
+assert(hovered == nil, "hovering something else lights no instance")
+
+for index = 1, Focus.HISTORY + 10 do
+	focus.set({ `asset://A{index}` }, "Assets")
+end
+local steps = 0
+while focus.back() do
+	steps += 1
+end
+assert(steps == Focus.HISTORY, `Back reaches the last {Focus.HISTORY} focuses ({steps})`)
+
+scope:close()
+print("focus spec: cases passed")

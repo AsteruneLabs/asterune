@@ -1,0 +1,365 @@
+--!strict
+
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local Island = require("@studio-internal/ui/Island")
+local Desktop = require("@studio-internal/shell/Desktop")
+local I18n = require("@studio-internal/i18n/I18n")
+local tr = I18n.tr
+
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local Runtime = require("@asterune/runtime")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local Preferences = require("../preferences/Preferences")
+local Specs = require("./SettingsSpecs")
+local SettingsState = require("./SettingsState")
+local SettingsError = require("./SettingsError")
+local SettingsStudio = require("./SettingsStudio")
+local SettingsAutosave = require("./SettingsAutosave")
+local SettingsScroll = require("./SettingsScroll")
+local SettingsShortcuts = require("./SettingsShortcuts")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Catalog = require("./SettingsCatalog")
+local SettingsAgents = require("./SettingsAgents")
+local SettingsTelemetry = require("./SettingsTelemetry")
+local SettingsProject = require("./SettingsProject")
+local SettingsFiles = require("./SettingsFiles")
+local SettingsContext = require("./SettingsContext")
+local SettingsSheet = require("./SettingsSheet")
+local Updates = require("@studio-internal/features/updates/Updates")
+
+local Layer = Runtime.Layer
+
+local Settings = {}
+
+export type Shell = {
+	read agents: AgentsHost.Client,
+	read listAssets: () -> AssetsHost.Listing?,
+	read devicesService: () -> Specs.DeviceActions,
+	read layer: string,
+	read screen: GuiBase2d,
+	read dialog: () -> string?,
+	read busy: () -> boolean,
+	read publishProjectTitle: (string, string) -> (),
+	read devices: { read model: () -> Specs.DeviceModel, read setNetwork: (boolean) -> () },
+	read dialogs: { read close: () -> (), read open: (string) -> () },
+	read layout: { read reset: () -> () },
+	read preferences: {
+		read state: PreferencesState.Reader,
+		read followSystem: () -> (),
+		read write: (SettingsHost.Edit) -> Runtime.Result<Runtime.Unit, Preferences.Failure>,
+		read writeValue: (Specs.Scope, string, unknown) -> Runtime.Result<Runtime.Unit, Preferences.Failure>,
+		read descriptors: () -> { [string]: SettingsHost.StoredKind },
+		read adopt: (SettingsHost.State) -> (),
+		read refuse: (string) -> (),
+	},
+	read search: { read restore: (unknown) -> () },
+	read session: { read snapshotInBackground: (string) -> (), read unsaved: () -> boolean },
+	read relocalize: () -> (),
+}
+
+export type Requires = {
+	read pickers: Pickers.Service,
+	read relabelWindow: (boolean) -> (),
+	read shell: Shell,
+	read host: SettingsHost.Client,
+	read updates: Updates.Service,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+	read now: () -> number,
+}
+
+export type Service = Specs.Actions & {
+	read state: SettingsState.Reader,
+	read close: () -> (),
+	read island: Island.Redraw,
+	read open: (string?) -> (),
+	read openPage: (string) -> (),
+	read context: () -> Specs.Context,
+	read setPage: (string) -> (),
+	read setQuery: (string) -> (),
+	read switchWindow: (string) -> (),
+	read bindBody: (string) -> ((ScrollingFrame?) -> ()),
+	read bindShortcutSearch: (GuiObject?) -> (),
+	read refresh: () -> (),
+	read tick: () -> (),
+	read lastAutosave: () -> number?,
+	read dismissNotice: () -> (),
+	read notify: (string, string?, { label: string, run: () -> () }?) -> (),
+	read onKey: ({ [string]: unknown }) -> boolean,
+	read provide: (page: string, draw: () -> SettingsSheet.Provided) -> (),
+	read provided: (page: string) -> SettingsSheet.Provided?,
+}
+
+local NOTICE_SECONDS = 6
+
+export type Notice = SettingsState.Notice
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell = deps.shell
+	local host = deps.host
+	local sheet = SettingsState.create(Catalog.DEFAULT, scope)
+	sheet.reader.subscribe(scope, deps.region.mark)
+	scope:connect(game:GetService("UI"):GetPropertyChangedSignal("ScreenReaderActive"), function()
+		deps.region.mark()
+	end)
+
+	local settings = { state = sheet.reader, close = sheet.close }
+	settings.island = Island.redraw()
+
+	local agents = SettingsAgents.create(shell.agents, sheet)
+	local telemetry = SettingsTelemetry.create(host, sheet, function(text: string, tone: string?)
+		sheet.notify({ text = text, tone = tone, at = deps.now() })
+	end)
+	local scroller = SettingsScroll.create(sheet)
+
+	local function studio(): { [string]: unknown }
+		local settings = shell.preferences.state.get().settings
+		return if settings then settings.studio else {}
+	end
+
+	local autosave = SettingsAutosave.create({
+		now = deps.now,
+		enabled = function() return studio()["general.autosave"] == true end,
+		minutes = function() return tonumber(studio()["general.autosaveMinutes"]) or 5 end,
+		unsaved = shell.session.unsaved,
+		playing = shell.busy,
+		save = function() shell.session.snapshotInBackground("autosave") end,
+	})
+
+	local function adopt(answer: Runtime.Result<SettingsHost.State, SettingsHost.Failure>)
+		if answer.ok then
+			shell.preferences.adopt(answer.value)
+		else
+			shell.preferences.refuse(SettingsError.message(SettingsError.host(answer.error)))
+		end
+	end
+
+	function settings.notify(text: string, tone: string?, action: { label: string, run: () -> () }?)
+		sheet.notify({ text = text, tone = tone, action = action, at = deps.now() })
+	end
+
+	function settings.dismissNotice()
+		sheet.notify(nil)
+	end
+
+	function settings.refresh()
+		adopt(host.state())
+		sheet.seeAgents(agents.status())
+		local reports = telemetry.status()
+		if reports then
+			sheet.seeTelemetry(reports)
+		end
+	end
+
+	local function showing(): boolean
+		local dialog = shell.dialog()
+		return dialog == "settings" or dialog == "projectSettings"
+	end
+
+	function settings.openAdvanced(section: string?)
+		settings.setPage("advanced")
+		scroller.focus(section)
+	end
+
+
+	function settings.open(page: string?)
+		sheet.open(page)
+		settings.refresh()
+	end
+
+	settings.setPage = sheet.selectPage
+
+	function settings.switchWindow(window: string)
+		local current: SettingsState.Window = if shell.dialog() == "projectSettings" then "project" else "studio"
+		if (window ~= "studio" and window ~= "project") or window == current then
+			return
+		end
+		local snapshot = sheet.reader.get()
+		local last = snapshot.lastPage[window]
+		local page = if last and Catalog.has(last, window) then last else Catalog.WINDOWS[window].default
+		sheet.switchWindow(current, window, page, Catalog.has(snapshot.page, current))
+		deps.relabelWindow(window == "project")
+	end
+
+	settings.bindBody = scroller.bindBody
+
+	settings.setQuery = sheet.search
+
+	settings.bindShortcutSearch = scroller.bindShortcutSearch
+
+	local files = SettingsFiles.create(host, function(text: string, tone: string?) settings.notify(text, tone) end, shell.relocalize)
+	settings.reloadLanguages = files.reloadLanguages
+	settings.revealLanguages = files.revealLanguages
+	settings.openLogs = files.openLogs
+
+	local own = SettingsStudio.create({
+		registry = deps.commands,
+		showing = showing,
+		notify = function(text: string, tone: string?) settings.notify(text, tone) end,
+		dismiss = function() settings.dismissNotice() end,
+		preferences = shell.preferences,
+		layout = shell.layout,
+		search = shell.search,
+	}, scope)
+	settings.write = own.write
+	settings.writeValue = own.writeValue
+	settings.reset = own.reset
+	settings.resetMany = own.resetMany
+	settings.resetLayout = own.resetLayout
+	settings.resetStudio = own.resetStudio
+	settings.forgetSearches = own.forgetSearches
+
+	local project = SettingsProject.create({
+		host = host,
+		pickers = deps.pickers,
+		layer = shell.layer,
+		screen = shell.screen,
+		listAssets = shell.listAssets,
+		preferences = shell.preferences,
+		devices = shell.devices,
+		publishProjectTitle = shell.publishProjectTitle,
+		adopt = adopt,
+		notify = function(text: string, tone: string?) settings.notify(text, tone) end,
+	})
+	settings.setProject = project.setProject
+	settings.setApplication = project.setApplication
+	settings.setCapabilities = project.setCapabilities
+	settings.setTrusted = project.setTrusted
+	settings.setRuntime = project.setRuntime
+	settings.setSetting = project.setSetting
+	settings.shader = project.shader
+	settings.setServerProfiles = project.setServerProfiles
+	settings.setVr = project.setVr
+	settings.pickIcon = project.pickIcon
+	settings.pickLibraryIcon = project.pickLibraryIcon
+	settings.setDeviceNetwork = project.setDeviceNetwork
+
+	function settings.reveal(path: string?)
+		if path and path ~= "" then
+			Desktop.reveal(path)
+		end
+	end
+
+	function settings.copy(text: string, what: string?)
+		Desktop.setClipboardText(text)
+		settings.notify(if what then tr("settings.general.copied_what", { what = what }) else tr("settings.general.copied"), "success")
+	end
+
+	local function updating(run: () -> string?)
+		local problem = run()
+		if problem then
+			settings.notify(problem, "danger")
+		end
+	end
+	deps.updates.subscribe(scope, function()
+		if showing() and sheet.reader.get().page == "updates" then
+			deps.region.mark()
+		end
+	end)
+	function settings.checkUpdates()
+		updating(deps.updates.check)
+	end
+	function settings.downloadUpdate()
+		updating(deps.updates.download)
+	end
+	function settings.restartForUpdate()
+		updating(deps.updates.restart)
+	end
+	function settings.rollBackUpdate()
+		updating(deps.updates.rollBack)
+	end
+	function settings.openUrl(url: string)
+		Desktop.openUrl(url)
+	end
+
+	settings.revealReports = telemetry.revealReports
+	settings.resetTelemetry = telemetry.resetTelemetry
+	settings.setAgents = agents.setAgents
+	settings.installAgent = agents.installAgent
+	settings.copyAgentConfig = agents.copyAgentConfig
+
+	function settings.setKeyView(fields: Specs.KeyView)
+		scroller.reset()
+		sheet.filterKeys(fields)
+	end
+
+	local shortcuts = SettingsShortcuts.create({
+		commands = deps.commands,
+		sheet = sheet,
+		bindings = own.bindings,
+		storeBindings = own.storeBindings,
+		showing = showing,
+		notify = settings.notify,
+		dismissNotice = settings.dismissNotice,
+	}, scope)
+	settings.record = shortcuts.record
+	settings.resetKey = shortcuts.resetKey
+	settings.clearKey = shortcuts.clearKey
+	settings.resetKeys = shortcuts.resetKeys
+	settings.onKey = shortcuts.onKey
+
+	function settings.openPage(page: string)
+		settings.setPage(page)
+	end
+
+	local providers: { [string]: () -> SettingsSheet.Provided } = {}
+	function settings.provide(page: string, draw: () -> SettingsSheet.Provided)
+		providers[page] = draw
+	end
+	function settings.provided(page: string): SettingsSheet.Provided?
+		local draw = providers[page]
+		return if draw then draw() else nil
+	end
+
+	function settings.openExport()
+		shell.dialogs.close()
+		shell.dialogs.open("export")
+	end
+
+	function settings.context(): Specs.Context
+		return SettingsContext.build({
+			shell = shell,
+			studio = studio(),
+			view = sheet.reader.get(),
+			scroll = scroller.position(),
+			lastAutosave = autosave.lastSaved(),
+			updates = deps.updates.status(),
+			now = deps.now(),
+			act = settings,
+		})
+	end
+
+	settings.lastAutosave = autosave.lastSaved
+
+	function settings.tick()
+		autosave.tick()
+		project.tick()
+		shell.preferences.followSystem()
+		if not showing() then
+			return
+		end
+		local view = sheet.reader.get()
+		scroller.tick()
+		local notice = view.notice
+		if notice and not notice.action and deps.now() - notice.at > NOTICE_SECONDS then
+			sheet.notify(nil)
+		end
+		if view.page == "agents" then
+			agents.poll(deps.now())
+		elseif view.page == "privacy" then
+			telemetry.poll(deps.now())
+		end
+	end
+
+	return table.freeze(settings)
+end
+
+
+Settings.layer = Layer.make("settings", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Settings)

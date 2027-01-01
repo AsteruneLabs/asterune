@@ -1,0 +1,390 @@
+--!strict
+
+local AnimGraph = require("@studio-internal/features/animgraph/AnimGraph")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local Animation = require("@studio-internal/features/animation/Animation")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+type Wire = { [string]: unknown }
+type Sent = { read method: string, read payload: Wire }
+
+local function state(name: string, motion: Wire?): Wire
+	return { name = name, motion = motion or { kind = "empty" }, at = { 0, 0 } }
+end
+
+local function graph(): Wire
+	return {
+		version = 1,
+		parameters = { { name = "Speed", kind = "float" }, { name = "Jump", kind = "trigger" } },
+		layers = {
+			{
+				name = "Base",
+				machine = {
+					states = {
+						state("Idle"),
+						state("Walk"),
+						state("Move", { kind = "blend1d", param = "Speed", points = {} }),
+					},
+					transitions = {
+						{ from = "Idle", to = "Walk", duration = 0.2 },
+						{ from = "Walk", to = "Idle", duration = 0.2 },
+					},
+					entryAt = { 0, 0 },
+					anyAt = { 0, 0 },
+				},
+			},
+		},
+	}
+end
+
+local function model(open: boolean): Wire
+	return {
+		open = if open then 7 else nil,
+		name = if open then "Locomotion" else nil,
+		graph = if open then graph() else nil,
+		clips = if open then { { name = "Walk", sequence = 3, length = 1, looped = true, tracks = 4, events = {} } } else nil,
+		graphs = { { id = 7, name = "Locomotion", layers = 1, states = 3, parameters = 2, errors = 0, warnings = 0 } },
+		rigs = {},
+		templates = { { key = "blank", name = "Blank", detail = "Nothing yet" } },
+		stock = { "idle-1" },
+		presets = {},
+	}
+end
+
+type Scripted = {
+	open: boolean,
+	edits: { Wire },
+	sent: { Sent },
+	refuse: { [string]: { code: string, message: string } },
+	answer: Wire?,
+	bridge: { read call: (method: string, payload: unknown) -> (boolean, unknown), read poll: () -> { unknown } },
+}
+
+local function scripted(open: boolean): Scripted
+	local host: Scripted
+	local answers: { [string]: (payload: Wire) -> (boolean, unknown) } = {
+		["animgraph.state"] = function()
+			return true, model(host.open)
+		end,
+		["animgraph.open"] = function(payload)
+			host.open = payload.id ~= 0
+			return true, model(host.open)
+		end,
+		["animgraph.create"] = function()
+			host.open = true
+			return true, model(true)
+		end,
+		["animgraph.addClip"] = function()
+			return true, { sequence = 9 }
+		end,
+		["animgraph.blendField"] = function()
+			return true, { kind = "blend1d", cells = 1, low = 0, high = 1, lanes = {} }
+		end,
+		["animgraph.edit"] = function(payload)
+			local edit = payload.edit
+			assert(type(edit) == "table", "an edit is sent")
+			table.insert(host.edits, edit)
+			local answer = host.answer or { kind = "done" }
+			host.answer = nil
+			return true, answer
+		end,
+		["animgraph.preview"] = function()
+			return true, nil
+		end,
+	}
+	host = {
+		open = open,
+		edits = {},
+		sent = {},
+		refuse = {},
+		answer = nil,
+		bridge = {
+			call = function(method: string, payload: unknown): (boolean, unknown)
+				local wire: Wire = if type(payload) == "table" then payload else {}
+				table.insert(host.sent, { method = method, payload = wire })
+				local refusal = host.refuse[method]
+				if refusal then
+					return false, refusal
+				end
+				local answer = answers[method]
+				assert(answer, `the scripted host has no {method}`)
+				return answer(wire)
+			end,
+			poll = function(): { unknown }
+				return {}
+			end,
+		},
+	}
+	return host
+end
+
+type Launched = {
+	scope: Runtime.Scope,
+	commands: Commands.Registry,
+	service: AnimGraph.Service,
+	menus: { { MenuEntry.Entry } },
+	dialogs: { string },
+}
+
+local function launch(host: Scripted): Launched
+	local scope = Runtime.Scope.new("animgraph feature")
+	local commands = Commands.registry()
+	local launched: Launched
+	local view: Animation.View = "graph"
+	local region = table.freeze({
+		name = "animgraph",
+		mark = function() end,
+		subscribe = function() end,
+	})
+	local shell: AnimGraph.Requires = {
+		host = AnimGraphHost.client(Transport.over(host.bridge)),
+		commands = commands,
+		region = region,
+		shellRegion = region,
+		rail = region,
+		shell = {
+			edit = function() end,
+			revision = function() end,
+			stopClipPlayback = function() end,
+			held = { ctrl = false, shift = false, alt = false },
+			layout = {
+				showing = function(): boolean return true end,
+				reveal = function() end,
+				ensure = function() end,
+				isOpen = function(): boolean return true end,
+			},
+			select = function() end,
+			openDialog = function(name: string)
+				table.insert(launched.dialogs, name)
+			end,
+			showMenu = function(entries: { MenuEntry.Entry })
+				table.insert(launched.menus, entries)
+			end,
+			animation = {
+				mode = function(): Animation.View return view end,
+				setView = function(next: Animation.View) view = next end,
+				open = function(): Animation.Outcome<Runtime.Unit> return Runtime.Result.ok(Runtime.Result.unit) end,
+			},
+		},
+	}
+	launched = { scope = scope, commands = commands, service = AnimGraph.layer.build(shell, scope).service, menus = {}, dialogs = {} }
+	return launched
+end
+
+local function find(entries: { MenuEntry.Entry }, key: string): MenuEntry.Entry?
+	for _, entry in entries do
+		if entry.id == key then
+			return entry
+		end
+		local items = entry.items
+		if items then
+			local found = find(items, key)
+			if found then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
+local function shown(launched: Launched, key: string): MenuEntry.Entry
+	local entries = launched.menus[#launched.menus]
+	assert(entries, "a menu was shown")
+	local entry = find(entries, key)
+	assert(entry, `the menu has a {key} row`)
+	return entry
+end
+
+local function click(entry: MenuEntry.Entry)
+	local run = entry.run
+	assert(run, `{entry.id} runs something`)
+	run()
+end
+
+local function lastEdit(host: Scripted): Wire
+	local edit = host.edits[#host.edits]
+	assert(edit, "an edit was sent")
+	return edit
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["a parameter's rows are edits of that parameter"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "parameter", name = "Jump", index = 2, parameter = "trigger" })
+	local kind = shown(s, "kind:bool")
+	assert(kind.command and kind.command.id == "animgraph.edit", "changing the kind is an edit")
+	assert(shown(s, "kind:trigger").checked == true, "its own kind is checked")
+	assert(shown(s, "down").disabled == true, "the last parameter cannot move down")
+	click(kind)
+	local edit = lastEdit(host)
+	assert(edit.op == "setParameter" and edit.name == "Jump" and edit.kind == "bool", "exactly that edit is sent")
+	click(shown(s, "up"))
+	edit = lastEdit(host)
+	assert(edit.op == "moveParameter" and edit.to == 0, `moved to {edit.to}, counting from zero`)
+	s.scope:close()
+end
+
+cases["without a graph, the graph's rows are greyed and send nothing"] = function()
+	local host = scripted(false)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "more" })
+	local extract = shown(s, "extract")
+	assert(extract.disabled == true, "no graph, no edit")
+	click(extract)
+	assert(#host.edits == 0, "nothing was sent")
+	s.service.panel.openMenu({ kind = "graphs" })
+	local open = shown(s, "graph:7")
+	assert(open.disabled ~= true, "a graph can still be opened")
+	click(open)
+	assert(host.open, "and opening it reaches the host")
+	s.scope:close()
+end
+
+cases["a stock clip is copied in under its own name before a state plays it"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "canvas", at = { 40, 80 } })
+	click(shown(s, "stock:idle-1"))
+	local copied = false
+	for _, sent in host.sent do
+		if sent.method == "animgraph.addClip" then
+			copied = sent.payload.stock == "idle-1" and sent.payload.name == "Idle1"
+		end
+	end
+	assert(copied, "the stock clip is copied as Idle1")
+	local edit = lastEdit(host)
+	local motion = edit.motion
+	assert(edit.op == "addState" and edit.layer == "Base" and edit.name == "Idle1", "a state named for it")
+	assert(type(motion) == "table" and motion.kind == "clip" and motion.clip == "Idle1", "that plays it")
+	local at = edit.at
+	assert(type(at) == "table" and at[1] == 40 and at[2] == 80, "where the canvas was clicked")
+	s.scope:close()
+end
+
+cases["a placed blend opens for editing, a direct state does not"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "addState" })
+	host.answer = { kind = "named", name = "Blend" }
+	click(shown(s, "add-blend1d"))
+	local edit = lastEdit(host)
+	local motion = edit.motion
+	assert(type(motion) == "table" and motion.param == "Speed", "a 1D blend follows the first number parameter")
+	local drill = s.service.state.view().drill
+	assert(drill and drill.state == "Blend", "the blend is opened")
+	s.service.panel.leaveDrill()
+	s.service.panel.openMenu({ kind = "addState" })
+	host.answer = { kind = "named", name = "Direct" }
+	click(shown(s, "add-direct"))
+	assert(s.service.state.view().drill == nil, "a direct state is placed without opening it")
+	s.scope:close()
+end
+
+cases["moving a transition earlier selects it at its new place"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "transition", index = 2 })
+	click(shown(s, "earlier"))
+	local edit = lastEdit(host)
+	assert(edit.op == "moveTransition" and edit.index == 1 and edit.to == 0, "the wire counts from zero")
+	local selection = s.service.state.view().selection
+	assert(selection.kind == "transition" and selection.index == 1, "the moved transition stays selected")
+	s.service.panel.openMenu({ kind = "transition", index = 1 })
+	assert(shown(s, "earlier").disabled == true, "the first cannot go earlier")
+	s.scope:close()
+end
+
+cases["a refused edit is the graph's notice until an edit lands"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	host.refuse["animgraph.edit"] = { code = "failed", message = "already a state called Move" }
+	s.service.panel.apply({ op = "renameState", layer = "Base", name = "Idle", to = "Move" })
+	local notice = s.service.state.view().notice
+	assert(notice and notice.kind == "host", "the refusal is shown")
+	assert(AnimGraph.message(notice) ~= "", "in words")
+	host.refuse["animgraph.edit"] = nil
+	s.service.panel.apply({ op = "autoLayout", layer = "Base" })
+	assert(s.service.state.view().notice == nil, "a landed edit clears it")
+	s.scope:close()
+end
+
+cases["a target that is not an edit is refused, not sent"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	assert(not s.commands.run("animgraph.edit", "menu", { op = "explode" }), "an unknown edit does not run")
+	assert(not s.commands.run("animgraph.moveTransition", "menu", { index = 0, to = 1 }), "nor a transition before the first")
+	assert(not s.commands.run("animgraph.useClip", "menu", { clip = { kind = "graph", name = "Walk" } }), "nor a clip with nowhere to go")
+	assert(#host.edits == 0, "nothing was sent")
+	s.scope:close()
+end
+
+cases["a clip for a blend point needs a blend open"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "clip", use = { kind = "addPoint" } })
+	click(shown(s, "clip:Walk"))
+	assert(#host.edits == 0, "no edit outside a blend")
+	local notice = s.service.state.view().notice
+	assert(notice and notice.kind == "noBlend", "it says a blend must be open")
+	s.service.panel.drill("Base", "Move", {})
+	host.answer = { kind = "index", index = 0 }
+	s.service.panel.openMenu({ kind = "clip", use = { kind = "addPoint" } })
+	click(shown(s, "clip:Walk"))
+	local edit = lastEdit(host)
+	local path = edit.path
+	assert(edit.op == "addPoint" and edit.clip == "Walk", "inside the blend, the point is added")
+	assert(type(path) == "table" and path.layer == "Base" and path.state == "Move", "to that blend")
+	assert(s.service.state.view().point == 1, "and the new point is selected")
+	s.scope:close()
+end
+
+cases["the preview's speed row sets the shown speed"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "speed" })
+	click(shown(s, "speed:0.5"))
+	assert(s.service.state.view().speed == 0.5, "the speed is kept")
+	s.service.panel.openMenu({ kind = "speed" })
+	assert(shown(s, "speed:0.5").checked == true, "and checked")
+	s.scope:close()
+end
+
+cases["renaming opens the dialog on what the row names"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.openMenu({ kind = "layer", name = "Base" })
+	click(shown(s, "rename"))
+	assert(s.dialogs[1] == "renameGraphItem", "the rename dialog opens")
+	local renaming = s.service.panel.renaming()
+	assert(renaming and renaming.kind == "layer" and renaming.name == "Base", "for that layer")
+	assert(shown(s, "delete").disabled == true, "the only layer cannot be deleted")
+	s.scope:close()
+end
+
+cases["the commands last as long as the feature"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	assert(s.commands.has("animgraph.useClip"), "registered")
+	s.scope:close()
+	assert(not s.commands.has("animgraph.useClip"), "and gone with the feature")
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`animgraph feature: {#names} cases passed`)

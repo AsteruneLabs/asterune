@@ -1,0 +1,370 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local CollaborateBranchHost = require("@studio-internal/host/generated/CollaborateBranchHost")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local CollaborateBranch = require("@studio-internal/features/collaborate/CollaborateBranch")
+local CollaborateBranches = require("@studio-internal/features/collaborate/CollaborateBranches")
+local CollaboratePresence = require("@studio-internal/features/collaborate/CollaboratePresence")
+
+local Result = Runtime.Result
+
+local now = 1000
+local function clock(): number
+	return now
+end
+
+local function branchRow(name: string, over: { here: boolean?, canMerge: boolean?, canDelete: boolean?, changes: number?, parent: string? }): CollaborateBranchHost.BranchRow
+	return {
+		name = name,
+		parent = over.parent,
+		forkSeq = 4,
+		seq = 9,
+		mergedSeq = 0,
+		changes = over.changes or 0,
+		created = 5000,
+		here = over.here == true,
+		canMerge = over.canMerge == true,
+		canDelete = over.canDelete == true,
+		people = { { name = "Bea", initials = "B", colour = "#e5484d" } },
+	}
+end
+
+local function change(key: string, tint: string, instance: number?, accepted: boolean, clash: boolean?): CollaborateBranchHost.ChangeRow
+	return {
+		key = key,
+		kind = "field",
+		label = `Change {key}`,
+		detail = nil,
+		clash = clash == true,
+		accepted = accepted,
+		instance = instance,
+		tint = tint,
+	}
+end
+
+type Held = {
+	current: string,
+	parent: string?,
+	branches: { CollaborateBranchHost.BranchRow },
+	canBranch: boolean,
+	review: CollaborateBranchHost.ReviewView?,
+}
+
+local held: Held = {
+	current = "main",
+	branches = {
+		branchRow("main", { here = true }),
+		branchRow("lighting", { parent = "main", canMerge = true, changes = 3 }),
+		branchRow("level-2", { parent = "main", canMerge = true, canDelete = true }),
+	},
+	canBranch = true,
+}
+
+local states = 0
+local calls: { string } = {}
+local refuse: string? = nil
+local changedHandler: ((Runtime.Unit) -> ())? = nil
+
+local function answer<T>(what: string, value: T): Runtime.Result<T, CollaborateBranchHost.Failure>
+	if refuse then
+		return Result.err({ kind = "Rejected", code = "failed", message = refuse, details = nil })
+	end
+	table.insert(calls, what)
+	return Result.ok(value)
+end
+
+local host: CollaborateBranchHost.Client = {
+	state = function()
+		states += 1
+		return Result.ok(table.clone(held))
+	end,
+	make = function(name: string)
+		return answer(`make {name}`, Runtime.unit)
+	end,
+	switch = function(name: string)
+		return answer(`switch {name}`, { path = `/projects/castle` })
+	end,
+	review = function(name: string)
+		return answer(`review {name}`, Runtime.unit)
+	end,
+	toggle = function(key: string?, accepted: boolean)
+		return answer(`toggle {key or "*"} {accepted}`, Runtime.unit)
+	end,
+	show = function(after: boolean)
+		return answer(`show {after}`, Runtime.unit)
+	end,
+	merge = function()
+		return answer("merge", { objects = 2, others = 1 })
+	end,
+	close = function()
+		return answer("close", Runtime.unit)
+	end,
+	delete = function(name: string)
+		return answer(`delete {name}`, Runtime.unit)
+	end,
+	mergeIntoParent = function()
+		return answer("mergeIntoParent", { path = `/projects/castle` })
+	end,
+	onChanged = function(_scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+		changedHandler = handler
+	end,
+}
+
+local function heard()
+	local handler = changedHandler
+	assert(handler, "the branch host can say it changed")
+	handler(Runtime.unit)
+end
+
+local isLive = false
+local liveState: CollaborateHost.CollaborateState = {
+	revision = 1,
+	servers = {},
+	busy = {},
+	canShare = false,
+	live = { server = "http://collaborate", project = "castle", status = "live", waiting = 0, workspace = "main", people = {}, clashes = {}, refused = {} },
+}
+local shown: { string } = {}
+local collaborateListener: (() -> ())? = nil
+local selections: { string } = {}
+local notices: { string } = {}
+local reopened: { string } = {}
+local outlines: { string } = {}
+
+local function describe(list: { CollaboratePresence.Outline }): string
+	local parts = {}
+	for _, each in list do
+		table.insert(parts, `{table.concat(each.colour, ",")}={table.concat(each.ids, ",")}`)
+	end
+	return table.concat(parts, " ")
+end
+
+local scope = Runtime.Scope.new("collaborate branch spec")
+local commands = Commands.registry()
+local service = CollaborateBranch.layer.build({
+	host = host,
+	collaborate = {
+		state = function(): Collaborate.State?
+			return if isLive then liveState else nil
+		end,
+		subscribe = function(_scope: Runtime.Scope, listener: () -> ())
+			collaborateListener = listener
+		end,
+		show = function(tab: string, _person: number?)
+			table.insert(shown, tab)
+		end,
+		showMenu = function(_entries: { MenuEntry.Entry }, _anchor: Instance?) end,
+	},
+	commands = commands,
+	region = { name = "spec", mark = function() end, subscribe = function(_s: Runtime.Scope, _l: () -> ()) end },
+	clock = clock,
+	shell = {
+		select = function(ids: { number })
+			table.insert(selections, table.concat(ids, ","))
+		end,
+		reopen = function(path: string)
+			table.insert(reopened, path)
+		end,
+		outline = function(list: { CollaboratePresence.Outline })
+			table.insert(outlines, describe(list))
+		end,
+		say = function(notice: Notice.Notice)
+			table.insert(notices, notice.text)
+		end,
+	},
+}, scope).service
+
+local function tick(seconds: number?)
+	now += seconds or 0.2
+	service.tick(0.2)
+end
+
+tick()
+assert(states == 0, "not live: the host is not asked")
+assert(commands.available("collaborate.branch", "menu", nil).kind == "blocked", "not live: no Branch…")
+
+isLive = true
+local listener = assert(collaborateListener, "Collaborate can say it changed")
+listener()
+tick()
+assert(states == 1, `asked once on going live, not {states}`)
+tick()
+assert(states == 1, "nothing changed: not asked again")
+heard()
+tick()
+assert(states == 2, "told it changed: asked again")
+assert(#outlines == 0, "no review: nothing outlined")
+
+assert(commands.available("collaborate.branch", "menu", nil).kind == "ready", "an editor may branch")
+assert(service.naming() == nil, "the field starts closed")
+assert(commands.run("collaborate.branch", "menu", nil), "Branch… runs")
+assert(shown[#shown] == "branches" and service.naming() == "", "Branch… opens the tab with an empty name")
+
+assert(not service.make("   "), "a blank name is not sent")
+assert(#calls == 0, "nothing asked of the host")
+assert(service.make("  lighting-2 "), "a name makes a branch")
+assert(calls[#calls] == "make lighting-2", calls[#calls])
+assert(service.naming() == nil, "the field closes")
+
+service.setNaming("main")
+refuse = "“main” cannot name a branch"
+assert(not service.make("main"), "refused")
+assert(notices[#notices] == refuse, notices[#notices])
+assert(service.naming() == "main", "the name stays")
+
+assert(not service.switch("lighting"), "a refused switch")
+assert(#reopened == 0, "nothing opens on a refusal")
+refuse = nil
+service.setNaming(nil)
+assert(service.switch("lighting"), "switches")
+assert(reopened[1] == "/projects/castle", "the folder opens again")
+
+held.canBranch = false
+heard()
+tick()
+assert(commands.available("collaborate.branch", "menu", nil).kind == "blocked", "a viewer cannot branch")
+held.canBranch = true
+
+service.review("lighting")
+assert(calls[#calls] == "review lighting", calls[#calls])
+held.review = { branch = "lighting", state = "fetching", seq = 9, changes = {}, after = false, accepted = 0, clashes = 0 }
+heard()
+tick()
+assert(#outlines == 0, "fetching: nothing outlined")
+local ready: CollaborateBranchHost.ReviewView = {
+	branch = "lighting",
+	state = "ready",
+	seq = 9,
+	changes = {
+		change("created:1", "added", 41, true),
+		change("field:2:Name", "changed", 42, true, true),
+		change("field:2:Colour", "changed", 42, true),
+		change("deleted:3", "removed", 43, false),
+		change("file:a.png", "changed", nil, true),
+	},
+	after = false,
+	accepted = 4,
+	clashes = 1,
+}
+held.review = ready
+heard()
+tick()
+local green, amber = table.concat(CollaborateBranch.TINTS.added, ","), table.concat(CollaborateBranch.TINTS.changed, ",")
+assert(outlines[#outlines] == `{green}=41 {amber}=42`, outlines[#outlines])
+local drawn = #outlines
+heard()
+tick()
+assert(#outlines == drawn, "the same outlines are not drawn again")
+
+service.toggle("deleted:3", true)
+assert(calls[#calls] == "toggle deleted:3 true", calls[#calls])
+service.toggle(nil, false)
+assert(calls[#calls] == "toggle * false", calls[#calls])
+service.show(true)
+assert(calls[#calls] == "show true", calls[#calls])
+service.focus(ready.changes[2])
+assert(selections[#selections] == "42", "a change selects its object")
+local before = #selections
+service.focus(ready.changes[5])
+assert(#selections == before, "a file change has no object to select")
+
+local screen = Instance.new("ScreenGui")
+screen.Parent = game:GetService("EngineUI")
+local root = Astrux.createRoot(screen, "BranchesRoot")
+root:render(CollaborateBranches.Merge({ branch = service }))
+assert(screen:FindFirstChild("MergeButton", true), "the review has Merge")
+assert(screen:FindFirstChild("MergeChange_15", true), "and its five changes")
+assert(not screen:FindFirstChild("MergeChange_16", true), "only five")
+assert(screen:FindFirstChild("MergeBeforeAfter", true), "and Before/After")
+
+assert(service.merge(), "merges")
+assert(calls[#calls] == "merge", calls[#calls])
+assert(notices[#notices] == "collaborate.branch.merged", notices[#notices])
+service.close()
+assert(calls[#calls] == "close", calls[#calls])
+held.review = nil
+heard()
+tick()
+assert(outlines[#outlines] == "", "the review closed: outlines cleared")
+
+local merges = 0
+for _, tab in shown do
+	merges += if tab == "merge" then 1 else 0
+end
+held.review = ready
+heard()
+tick()
+local after = 0
+for _, tab in shown do
+	after += if tab == "merge" then 1 else 0
+end
+assert(after == merges + 1, "a review that turns up opens Merge")
+held.review = nil
+heard()
+tick()
+
+assert(service.delete("level-2"), "deletes")
+assert(calls[#calls] == "delete level-2", calls[#calls])
+refuse = "2 still on level-2"
+assert(not service.delete("level-2"), "a refused delete")
+assert(notices[#notices] == refuse, notices[#notices])
+refuse = nil
+local function entry(entries: { MenuEntry.Entry }, id: string): MenuEntry.Entry?
+	for _, each in entries do
+		if each.id == id then
+			return each
+		end
+	end
+	return nil
+end
+local view = service.state()
+local deletable = entry(CollaborateBranches.entries(service, view, view.branches[3]), "branch-delete")
+assert(deletable and not deletable.disabled, "a branch nobody is on can be deleted")
+local confirm = deletable.items and deletable.items[1]
+local run = confirm and confirm.run
+assert(run, "deleting asks first")
+run()
+assert(calls[#calls] == "delete level-2", "the confirm deletes")
+local busy = entry(CollaborateBranches.entries(service, view, view.branches[2]), "branch-delete")
+assert(busy and busy.disabled, "one that cannot go is greyed")
+assert(entry(CollaborateBranches.entries(service, view, view.branches[1]), "branch-delete") == nil, "main has no Delete")
+assert(entry(CollaborateBranches.entries(service, view, view.branches[2]), "branch-review") ~= nil, "a branch's work can be reviewed here")
+
+assert(service.mergeIntoParent(), "merges into the parent")
+assert(calls[#calls] == "mergeIntoParent" and reopened[#reopened] == "/projects/castle", "and opens the parent")
+
+root:render(CollaborateBranches.Merge({ branch = service }))
+assert(not screen:FindFirstChild("MergeButton", true), "no review: no Merge")
+assert(screen:FindFirstChild("MergeOpenBranches", true), "but the way to the branches")
+root:render(CollaborateBranches.Flyout({ branch = service }))
+assert(screen:FindFirstChild("Branch_lighting", true), "a branch is listed")
+assert(screen:FindFirstChild("Branch_main", true), "the workspace itself is listed, as the one here")
+assert(screen:FindFirstChild("BranchReview_lighting", true), "a branch with changes can be merged")
+assert(not screen:FindFirstChild("BranchReview_level-2", true), "one with none cannot")
+assert(screen:FindFirstChild("BranchNameBox", true), "an editor can name a new branch")
+assert(screen:FindFirstChild("BranchMenu_level-2", true), "each branch has its ⋯")
+assert(not screen:FindFirstChild("BranchMergeBack", true), "on main: nothing to merge back")
+held.current, held.parent = "lighting", "main"
+held.branches = {
+	branchRow("main", {}),
+	branchRow("lighting", { parent = "main", here = true, changes = 2 }),
+}
+heard()
+tick()
+root:render(CollaborateBranches.Flyout({ branch = service }))
+assert(screen:FindFirstChild("BranchMergeIntoParent", true), "on a branch: Merge into its parent")
+root:unmount()
+screen:Destroy()
+
+isLive = false
+listener()
+tick()
+assert(service.state().current == "" and #service.state().branches == 0, "offline: nothing held")
+
+print("collaborate branch feature: cases passed")

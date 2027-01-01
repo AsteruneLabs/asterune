@@ -1,0 +1,426 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local CoreUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local Metrics = require("./PropertyMetrics")
+local PropertyRows = require("./PropertyRows")
+local PropertyControls = require("./PropertyControls")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local CONTROL = Metrics.CONTROL
+local HEADER = Metrics.HEADER
+local GAP = Metrics.CARD_GAP
+local FOOT = Metrics.CARD_FOOT
+
+local PropertyCard = {}
+
+export type Values = {
+	colour: Color?, picking: string?, selected: number?, className: string?,
+	layer: string?, pluginsRevision: number?, width: number?, nameFraction: number?,
+}
+
+export type Context = PropertyRows.Context & {
+	read toggle: (string, boolean) -> (),
+	read toggleAdvanced: (string) -> (),
+	read add: (string) -> (),
+	read setFrame: (string) -> (),
+	read onComponentMenu: ((string) -> ())?,
+	read onComponentEnabled: ((string, boolean) -> ())?,
+	read onFix: ((string) -> ())?,
+	read onGoToInstance: ((number) -> ())?,
+}
+
+export type Spec = {
+	read name: string, read label: string, read component: ComponentInfo?, read summary: string?,
+	read open: boolean, read notes: { Note }?, read frames: boolean?, read rows: { Property }?,
+	read empty: string?, read advanced: number?, read showAdvanced: boolean?, read add: boolean?, read addName: string?,
+	read icon: string?,
+}
+
+export type Props = {
+	read key: string?, read spec: Spec, read context: Context, read values: Values?,
+	read frame: string, read order: number, read height: number,
+}
+
+export type HeaderProps = {
+	read key: string?, read name: string, read label: string, read info: ComponentInfo?, read summary: string?,
+	read open: boolean, read onToggle: () -> (), read onMenu: ((string) -> ())?,
+	read onEnabled: ((string, boolean) -> ())?, read onAdd: (() -> ())?, read addName: string?,
+	read report: CoreUI.Report?, read icon: string?,
+}
+
+type Property = PropertyControls.Property
+type ComponentInfo = PropertyControls.ComponentInfo
+
+export type Note = {
+	key: string,
+	text: string,
+	tone: string,
+	label: string?,
+	target: number?,
+	fix: string?,
+	fixKey: string?,
+}
+
+local function noteHeight(note: Note, width: number): number
+	if note.tone == "fact" then
+		return PropertyRows.FACT
+	elseif note.tone == "doc" then
+		return PropertyRows.noteHeight(note.text, width)
+	end
+	return PropertyRows.calloutHeight(note.text, width, note.fix ~= nil and note.fixKey ~= nil)
+end
+PropertyCard.noteHeight = noteHeight
+
+function PropertyCard.note(note: Note, width: number, context: Context, order: number): Astrux.Element
+	if note.tone == "fact" then
+		local target = note.target
+		return PropertyRows.fact(note.key, note.label or "", note.text, if target and context.onGoToInstance
+			then function()
+				context.onGoToInstance(target)
+			end
+			else nil, order)
+	elseif note.tone == "doc" then
+		return PropertyRows.note(note.key, note.text, width, order)
+	end
+	return PropertyRows.callout(note.key, note.text, note.tone, width, note.fix, if note.fixKey and context.onFix
+		then function()
+			context.onFix(note.fixKey)
+		end
+		else nil, order)
+end
+
+local GROUP_ICONS: { [string]: string } = {
+	Transform = "class/arrows-out-cardinal",
+	Instance = "class/tag",
+	Appearance = "palette",
+	Behavior = "sliders",
+	Data = "class/stack",
+	State = "info",
+	Physics = "class/atom",
+	Text = "class/text-t",
+	Script = "class/file-code",
+	Image = "class/image",
+	Input = "class/cursor-click",
+	["Gamepad navigation"] = "class/game-controller",
+	Screen = "class/monitor",
+	Projection = "class/aperture",
+	Control = "class/video-camera",
+	Light = "class/lightbulb",
+	Shadows = "class/circle-half-tilt",
+	Rendering = "class/sparkle",
+	Playback = "class/music-note",
+	["3D sound"] = "class/speaker-high",
+	Ducking = "class/equalizer",
+	Emission = "class/fire-simple",
+	Motion = "class/wind",
+	Flipbook = "class/film-strip",
+	Collision = "class/cube-transparent",
+	["Sub-emitters"] = "class/shooting-star",
+	Sun = "class/sun",
+	Exposure = "class/aperture",
+	["Ambient and Fog"] = "class/cloud-fog",
+	Renderer = "class/sparkle",
+	Water = "class/drop",
+	Waves = "class/wave-sine",
+	Foam = "class/drop-half",
+	Streaming = "class/broadcast",
+	["@attributes"] = "class/tag",
+}
+
+function PropertyCard.height(spec: Spec, context: Context): number
+	local height = HEADER
+	if not spec.open then
+		return height
+	end
+	local width: number = context.width or 0
+	for _, note in spec.notes or {} do
+		height += noteHeight(note, width)
+	end
+	if spec.frames then
+		height += PropertyRows.FRAMES
+	end
+	for _, entry in spec.rows or {} do
+		height += PropertyRows.height(entry, context)
+	end
+	if (spec.advanced or 0) > 0 then
+		height += PropertyRows.MORE
+	end
+	if spec.empty then
+		height += PropertyRows.noteHeight(spec.empty, width)
+	end
+	return height + FOOT
+end
+
+local Header = Astrux.component<<HeaderProps>>("PropertyCard.Header", function(self)
+	local toggleRef = Astrux.ref<<Instance>>()
+	local hintForEnter: CoreUI.TooltipHint? = nil
+	local reportForEnter: CoreUI.Report? = nil
+	local enter, leave = UI.hinting(self, function()
+		return hintForEnter, reportForEnter
+	end, toggleRef)
+
+	return function(props: HeaderProps)
+		local info: ComponentInfo? = props.info
+		local open: boolean = props.open
+		local muted = info ~= nil and (info.orphan == true or info.enabled == false)
+		local changeEnabled = props.onEnabled
+		local enabled = info and info.enabled
+		local switch = enabled ~= nil and changeEnabled ~= nil
+		local trailing = (if props.onMenu then CONTROL + t.space.xs else 0)
+			+ (if switch then 28 + t.space.sm else 0)
+			+ (if props.onAdd then CONTROL + t.space.xs else 0)
+		local icon: string = if info
+			then info.icon or "class/grid-four"
+			else (props.icon or GROUP_ICONS[props.name] or "class/folder")
+		local tint: Color = if muted
+			then t.color.textSubtle
+			elseif info then ((if info.tint then UI.classTint[info.tint] else nil) or UI.classTint.script)
+			else t.color.textSubtle
+		local summary: string? = if info then info.summary else props.summary
+		local doc: string? = if info and info.doc and info.doc ~= "" then info.doc else nil
+		hintForEnter = if doc
+			then { label = props.label, detail = doc }
+			else nil
+		reportForEnter = props.report or function() end
+		local children: { Astrux.Element } = {
+			UI.Pressable({
+				key = "toggle",
+				Name = `Group_{props.name}`,
+				Size = UDim2.new(1, -trailing - t.space.xs, 1, 0),
+				[Astrux.Ref] = toggleRef,
+				onHover = if doc and props.report then enter else nil,
+				onHoverEnd = if doc and props.report then leave else nil,
+				onActivated = props.onToggle,
+				paint = function(state)
+					if state.hovered or state.pressed then
+						return UI.fill(state)
+					end
+					return { BackgroundTransparency = 1 }
+				end,
+				deps = { open },
+				children = {
+					UI.stack({ gap = t.space.xs, align = "center" }),
+					UI.inset({ left = t.space.xs, right = t.space.xs }),
+					UI.Icon({
+						key = "twisty",
+						name = "chevron-down",
+						color = t.color.textSubtle,
+						Rotation = if open then 0 else -90,
+						Size = UDim2.fromOffset(12, 12),
+					}),
+					UI.Icon({
+						key = "glyph",
+						LayoutOrder = 1,
+						name = icon,
+						color = tint,
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+					}),
+					UI.Text({
+						key = "title",
+						Name = "GroupTitle",
+						LayoutOrder = 2,
+						Text = props.label,
+						TextSize = t.type.body,
+						FontWeight = t.font.semibold,
+						TextColor = if muted then t.color.textMuted else t.color.text,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+					if summary and summary ~= ""
+						then UI.Text({
+							key = "summary",
+							Name = "ComponentSummary",
+							LayoutOrder = 3,
+							Text = summary,
+							TextSize = t.type.caption,
+							TextColor = t.color.textSubtle,
+							Grow = 1,
+							Size = UDim2.new(0, 0, 1, 0),
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							TextYAlignment = Enum.TextYAlignment.Center,
+						})
+						else nil,
+				},
+			}),
+		}
+		local right = t.space.xs
+		if props.onMenu then
+			children[#children + 1] = UI.IconButton({
+				key = "menu",
+				Name = `ComponentMenu_{props.name}`,
+				label = tr("common.labels.more_actions"),
+				icon = "more",
+				kind = "ghost",
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -right, 0.5, 0),
+				Size = UDim2.fromOffset(CONTROL, CONTROL),
+				iconSize = UDim2.fromOffset(12, 12),
+				iconColor = t.color.textSubtle,
+				onActivated = function()
+					props.onMenu(props.name)
+				end,
+			})
+			right += CONTROL + t.space.xs
+		end
+		if props.onAdd then
+			children[#children + 1] = UI.IconButton({
+				key = "add",
+				Name = props.addName or `Add_{props.name}`,
+				label = tr("common.actions.add"),
+				icon = "plus",
+				kind = "ghost",
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -right, 0.5, 0),
+				Size = UDim2.fromOffset(CONTROL, CONTROL),
+				iconSize = UDim2.fromOffset(12, 12),
+				iconColor = t.color.textSubtle,
+				onActivated = props.onAdd,
+			})
+			right += CONTROL + t.space.xs
+		end
+		if switch then
+			children[#children + 1] = UI.Switch({
+				key = "enabled",
+				Name = `ComponentEnabled_{props.name}`,
+				on = enabled == true,
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, -right - 2, 0.5, 0),
+				onChange = function(on: boolean)
+					if changeEnabled then
+						changeEnabled(props.name, on)
+					end
+				end,
+			})
+		end
+		return UI.Frame({
+			key = "header",
+			Name = `Component_{props.name}`,
+			LayoutOrder = 0,
+			Size = UDim2.new(1, 0, 0, HEADER),
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0,
+			children = { children },
+		})
+	end
+end)
+
+function PropertyCard.withValues(context: Context, values: Values?): Context
+	local fields = table.clone(context)
+	if values then
+		fields.width = values.width
+		fields.nameFraction = values.nameFraction
+		fields.selected = values.selected
+		fields.className = values.className
+		return setmetatable({
+			width = values.width,
+			nameFraction = values.nameFraction,
+			selected = values.selected,
+			className = values.className,
+			colour = values.colour,
+			picking = values.picking,
+			layer = values.layer,
+		}, { __index = fields })
+	end
+	return fields
+end
+
+local function renderCard(props: Props): Astrux.Element
+	local spec = props.spec
+	local context = PropertyCard.withValues(props.context, props.values)
+	local open: boolean = spec.open
+	local rows: { Astrux.Element } = {
+		UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+		Header({
+			key = "header",
+			name = spec.name,
+			label = spec.label,
+			info = spec.component,
+			icon = spec.icon,
+			summary = spec.summary,
+			open = open,
+			onToggle = function()
+				context.toggle(spec.name, spec.open)
+			end,
+			onMenu = if spec.component and context.onComponentMenu then context.onComponentMenu else nil,
+			onEnabled = context.onComponentEnabled,
+			onAdd = if spec.add
+				then function()
+					context.add(spec.name)
+				end
+				else nil,
+			addName = spec.addName,
+			report = context.report,
+		}),
+	}
+	if open then
+		local order = 1
+		local width: number = context.width or 0
+		for _, note in spec.notes or {} do
+			order += 1
+			rows[#rows + 1] = PropertyCard.note(note, width, context, order)
+		end
+		if spec.empty then
+			order += 1
+			rows[#rows + 1] = PropertyRows.note("empty", spec.empty, width, order)
+		end
+		if spec.frames then
+			order += 1
+			rows[#rows + 1] = PropertyRows.frameToggle("frames", props.frame, context.setFrame, order)
+		end
+		for _, entry in spec.rows or {} do
+			order += 1
+			rows[#rows + 1] = PropertyRows.property(`row:{entry.name}`, entry, context, order)
+		end
+		local advanced = spec.advanced or 0
+		if advanced > 0 then
+			order += 1
+			rows[#rows + 1] = PropertyRows.more("more", spec.name, advanced, spec.showAdvanced == true, function()
+				context.toggleAdvanced(spec.name)
+			end, order)
+		end
+	end
+	return UI.Frame({
+		Name = `Card_{spec.name}`,
+		LayoutOrder = props.order,
+		Size = UDim2.new(1, 0, 0, props.height),
+		children = {
+			UI.Frame({
+				key = "body",
+				Name = "CardBody",
+				Size = UDim2.new(1, 0, 1, -GAP),
+				children = { rows },
+			}),
+			UI.Divider({
+				key = "seam",
+				AnchorPoint = Vector2.new(0, 1),
+				Position = UDim2.fromScale(0, 1),
+			}),
+		},
+	})
+end
+
+PropertyCard.Card = Astrux.component<<Props>>("PropertyCard.Card", function()
+	return renderCard
+end, {
+	equal = function(a: Props, b: Props): boolean
+	return a.height == b.height
+		and a.order == b.order
+		and a.frame == b.frame
+		and a.context == b.context
+		and Runtime.Equal.deep(a.values, b.values)
+		and Runtime.Equal.deep(a.spec, b.spec)
+	end,
+})
+
+PropertyCard.GROUP_ICONS = GROUP_ICONS
+PropertyCard.label = function(name: string): string
+	return if name == "@attributes" then tr("shell.labels.attributes") else name
+end
+
+return table.freeze(PropertyCard)

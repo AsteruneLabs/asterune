@@ -1,0 +1,223 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Code = require("@studio-internal/features/code/Code")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local EditOperations = require("./EditOperations")
+local EditError = require("./EditError")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Edit = {}
+local Result = Runtime.Result
+local tr, mark = I18n.tr, I18n.mark
+
+export type Entry = { read kind: string, read id: string }
+export type ObjectInsert = {
+	read recipe: string?,
+	read shape: string?,
+	read with: { string }?,
+	read name: string?,
+	read size: { number }?,
+	read physics: DocumentHost.PhysicsName?,
+	read parent: number?,
+}
+export type Shell = {
+	read selection: () -> { number },
+	read moveStep: () -> number?,
+	read toast: EditOperations.Toast,
+	read openDialog: (name: string) -> (),
+	read code: {
+		read isRust: () -> boolean,
+		read chosen: () -> Code.Row?,
+		read newFolder: (id: number) -> (),
+		read insertModule: (path: string?) -> (),
+	},
+}
+export type Requires = { read shell: Shell, read document: DocumentHost.Client, read commands: Commands.Registry }
+export type Service = {
+	read command: (DocumentHost.Command) -> DocumentHost.Outcome?,
+	read execute: EditOperations.Service,
+	read insertClass: (string) -> (),
+	read insertEntry: (Entry) -> (),
+	read insertEntryInto: (Entry, number?) -> (),
+	read insertObject: (ObjectInsert?) -> (),
+	read dropGuiEntry: (Entry) -> boolean,
+	read dropToFloor: () -> (),
+	read dropSelectionToFloor: () -> (),
+	read snapToGrid: () -> (),
+	read resetRotation: () -> (),
+	read undo: () -> (),
+	read redo: () -> (),
+	read paste: () -> (),
+	read rename: (string) -> (),
+}
+
+local SCRIPTS = table.freeze({ Script = true, LocalScript = true, ModuleScript = true })
+local BLOCKED = Commands.blocked(mark("shell.reasons.not_this_target"))
+
+Edit.layer = Runtime.Layer.make("edit", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell, document, registry = deps.shell, deps.document, deps.commands
+	local execute = EditOperations.create(document, shell.toast)
+
+	local function command(edit: DocumentHost.Command): DocumentHost.Outcome?
+		local answer = execute.command(edit)
+		execute.report(answer)
+		return if answer.ok then answer.value else nil
+	end
+
+	local function surface(): (DocumentHost.SurfaceAt?, number)
+		return DocumentView.placement(), shell.moveStep() or 0
+	end
+
+	local function insertClass(class: string)
+		if shell.code.isRust() then
+			if class == "Folder" then
+				local selected = shell.code.chosen()
+				if selected and selected.kind ~= "file" then
+					shell.code.newFolder(selected.id)
+					return
+				end
+			elseif SCRIPTS[class] then
+				local id = shell.selection()[1]
+				local path: string? = nil
+				if id then
+					local answer = document.path(id)
+					if not answer.ok then
+						execute.report(Result.err(EditError.host(answer.error)))
+						return
+					end
+					path = answer.value
+				end
+				shell.code.insertModule(path)
+				return
+			end
+		end
+		local at, snap = surface()
+		command({ command = "insert", class = class, surface = at, snap = snap })
+	end
+
+	local function insertObject(asked: ObjectInsert?)
+		local at, snap = surface()
+		local object: ObjectInsert = asked or {}
+		command({
+			command = "insertObject", recipe = object.recipe, shape = object.shape, with = object.with,
+			name = object.name, size = object.size, physics = object.physics, parent = object.parent, surface = at, snap = snap,
+		})
+	end
+
+	local function insert(entry: Entry, target: number?)
+		if entry.kind == "component" then
+			local answer = command({ command = "addComponent", name = entry.id, ids = if target then { target } else shell.selection() })
+			if answer and answer.kind == "components" and #answer.brought > 0 then
+				shell.toast(tr("insert.messages.component_brought", { name = entry.id, brought = table.concat(answer.brought, ", ") }), "info", nil)
+			end
+		elseif entry.kind == "recipe" then
+			if target then command({ command = "insertObject", recipe = entry.id, parent = target })
+			else insertObject({ recipe = entry.id }) end
+		elseif entry.kind == "scene" then
+			if target then
+				command({ command = "insertScene", key = entry.id, parent = target })
+			else
+				local at, snap = surface()
+				command({ command = "insertScene", key = entry.id, surface = at, snap = snap })
+			end
+		elseif target and entry.kind == "class" then
+			command({ command = "insert", class = entry.id, parent = target })
+		elseif not target and entry.kind == "newComponent" then
+			shell.openDialog("newComponent")
+		elseif not target then
+			insertClass(entry.id)
+		end
+	end
+
+	local function transform(property: DocumentHost.TransformProperty, map: (DocumentHost.Transform) -> { number }?): EditOperations.Answer<unknown>
+		local selected: { [number]: boolean } = {}
+		for _, id in shell.selection() do selected[id] = true end
+		local transforms = try document.transforms() |> Result.mapError(EditError.host)
+		local edits: { DocumentHost.TransformEdit } = {}
+		for _, row in transforms do
+			if selected[row.id] then
+				local value = map(row)
+				if value then table.insert(edits, { id = row.id, value = value }) end
+			end
+		end
+		if #edits == 0 then return Result.ok(Result.unit) end
+		return document.transform(property, edits) |> Result.mapError(EditError.host)
+	end
+
+	local function register(id: string, title: string, icon: string, selected: boolean, run: () -> ()): () -> ()
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			available = function(): Commands.Availability
+				return if not selected or #shell.selection() > 0 then Commands.ready else BLOCKED
+			end,
+			run = run,
+		}, Commands.nothing)
+		return function() registry.run(id, "view", nil) end
+	end
+
+	local drop = register("edit.dropToFloor", mark("document.labels.drop_floor"), "arrow-down", true, function()
+		command({ command = "dropToFloor" })
+	end)
+	local snap = register("edit.snapToGrid", mark("shell.labels.grid_label"), "grid", true, function()
+		local step = shell.moveStep() or 0.25
+		if step <= 0 then return end
+		execute.report(transform("Position", function(row)
+			local x, y, z = row.position[1], row.position[2], row.position[3]
+			if x and y and z then
+				return { math.round(x / step) * step, math.round(y / step) * step, math.round(z / step) * step }
+			end
+			return nil
+		end))
+	end)
+	local reset = register("edit.resetRotation", mark("document.actions.reset_rotation"), "arrow-rotate", true, function()
+		execute.report(transform("Rotation", function() return { 0, 0, 0 } end))
+	end)
+	local undo = register("edit.undoDocument", mark("common.actions.undo"), "undo", false, function() command({ command = "undo" }) end)
+	local redo = register("edit.redoDocument", mark("common.actions.redo"), "redo", false, function() command({ command = "redo" }) end)
+	local paste = register("edit.pasteDocument", mark("common.actions.paste"), "clipboard", false, function() command({ command = "paste" }) end)
+	Commands.choice(registry, scope, { id = "edit.insertClass", title = mark("common.actions.insert"), icon = "plus" },
+		Runtime.Schema.string(), insertClass)
+	Commands.choice(registry, scope, { id = "edit.insertObject", title = mark("common.actions.insert"), icon = "class/cube" },
+		DocumentHost.schema.Command, function(edit: DocumentHost.Command)
+			if edit.command == "insertObject" then
+				insertObject(edit)
+			end
+		end)
+	Commands.choice(registry, scope, { id = "edit.command", title = mark("common.actions.edit"), icon = "edit" },
+		DocumentHost.schema.Command, function(edit: DocumentHost.Command) command(edit) end)
+	local service: Service = {
+		command = command,
+		execute = execute,
+		insertClass = insertClass,
+		insertEntry = function(entry: Entry) insert(entry, nil) end,
+		insertEntryInto = insert,
+		insertObject = insertObject,
+		dropGuiEntry = function(entry: Entry): boolean
+			local hit = DocumentView.guiDrop()
+			if not hit then return false end
+			if entry.kind == "recipe" then
+				command({ command = "insertObject", recipe = entry.id, parent = hit.parent, guiDrop = hit })
+			else
+				command({ command = "insert", class = entry.id, parent = hit.parent, guiDrop = hit })
+			end
+			return true
+		end,
+		dropToFloor = drop,
+		dropSelectionToFloor = drop,
+		snapToGrid = snap,
+		resetRotation = reset,
+		undo = undo,
+		redo = redo,
+		paste = paste,
+		rename = function(name: string)
+			local id = shell.selection()[1]
+			if id then command({ command = "rename", id = id, name = name }) end
+		end,
+	}
+	return { service = table.freeze(service) }
+end)
+
+return table.freeze(Edit)

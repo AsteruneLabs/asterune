@@ -1,0 +1,412 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./GraphLooks")
+local tr = UI.tr
+
+local UIRef = require("@asterune/ui")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraph = require("./AnimGraph")
+
+local PartsUI = require("./AnimGraphInspectorParts")
+
+local AnimGraphInspectState = {}
+
+export type SwatchProps = {
+	key: string,
+	order: number,
+	tint: Looks.Tint,
+	chosen: boolean,
+	report: UIRef.Report,
+	onPick: () -> (),
+}
+
+type Element = Astrux.Element
+type Props = PartsUI.Props
+local t = UI.tokens
+
+local Section = PartsUI.Section
+local Row = PartsUI.Row
+local ListRow = PartsUI.ListRow
+local select = PartsUI.select
+local segments = PartsUI.segments
+
+local Swatch = Astrux.component<<SwatchProps>>("AnimGraphInspectState.Swatch", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local enter, leave = UI.hinting(self, function(props: SwatchProps): (UIRef.TooltipHint?, UIRef.Report?)
+		return { label = props.tint.label }, props.report
+	end, anchor)
+
+	return function(props: SwatchProps)
+		local chosen = props.chosen
+		local dot = if chosen then 12 else 16
+		return UI.Pressable({
+			Name = `StateTint_{props.tint.id}`,
+			AccessibleName = props.tint.label,
+			LayoutOrder = props.order,
+			Size = UDim2.fromOffset(20, 20),
+			CornerRadius = t.radius.pill,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = props.onPick,
+			paint = function(state)
+				return UI.fill(state, "plain")
+			end,
+			deps = { chosen },
+			children = {
+				if chosen then UI.stroke({ key = "ring", color = props.tint.color, thickness = 2, align = "inside" }) else nil,
+				UI.Frame({
+					key = "dot",
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(dot, dot),
+					BackgroundColor = props.tint.color,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.pill,
+				}),
+			},
+		})
+	end
+end)
+
+local function selected(props: Props): (AnimGraphHost.LayerDef?, AnimGraphHost.StateDef?)
+	local selection = props.view.selection
+	local layer = PartsUI.findLayer(props.model, props.view.layer)
+	return layer, PartsUI.findState(layer, if selection.kind == "state" then selection.name else nil)
+end
+
+local function entryOf(layer: AnimGraphHost.LayerDef): string?
+	local machine = layer.machine
+	return machine.entry or (machine.states[1] and machine.states[1].name)
+end
+
+function AnimGraphInspectState.stateHead(props: Props): PartsUI.Head?
+	local ag, view, report = props.ag, props.view, props.report
+	local layer, state = selected(props)
+	if not layer or not state then
+		return nil
+	end
+	local look = Looks.motion(state.motion)
+	local entry = entryOf(layer) == state.name
+	local count = 0
+	for _ in view.states do
+		count += 1
+	end
+	return {
+		icon = look.icon,
+		color = Looks.tint(state.color),
+		title = if count > 1
+			then tr("animgraph.messages.name_count_more", { name = state.name, count = count - 1 })
+			else state.name,
+		subtitle = if entry then tr("animgraph.messages.label_layer_start_state", { label = look.label }) else look.label,
+		actions = {
+			PartsUI.headButton("play", "StatePreview", "play", {
+				label = tr("animgraph.actions.play_preview"),
+				detail = tr("animgraph.messages.crossfade_rig_state"),
+			}, report, function()
+				ag.crossFade(state.name)
+			end),
+			PartsUI.headButton("more", "StateMore", "more", { label = tr("common.labels.more_actions") }, report, function(anchor: Instance?)
+				ag.openMenu({ kind = "state", name = state.name, color = state.color, motion = state.motion, entry = entry }, anchor)
+			end),
+		},
+	}
+end
+
+local function clipCard(props: Props, state: AnimGraphHost.StateDef, clipName: string): Element
+	local ag, report = props.ag, props.report
+	local clip = PartsUI.findClip(props.model, clipName)
+	local loops = if state.playback == "loop" then true elseif state.playback == "once" then false else clip ~= nil and clip.looped == true
+	local look = Looks.MOTIONS.clip
+	local detail = if clip
+		then (if loops
+			then tr("animgraph.messages.length_loops", { length = Looks.seconds(clip.length) })
+			else tr("animgraph.messages.length_once", { length = Looks.seconds(clip.length) }))
+		elseif clipName ~= "" then tr("animgraph.labels.clip_missing")
+		else tr("animgraph.labels.no_clip_selected")
+	return PartsUI.MotionCard({
+		key = "clip",
+		order = 3,
+		Name = "StateClip",
+		icon = look.icon,
+		color = if clip then look.color elseif clipName ~= "" then t.color.danger else t.color.warning,
+		title = if clipName ~= "" then clipName else tr("animgraph.actions.select_clip"),
+		detail = detail,
+		detailColor = if clip then nil elseif clipName ~= "" then t.color.danger else t.color.warning,
+		glyph = "chevron-down",
+		hint = { label = tr("animgraph.actions.select_clip"), detail = if clipName ~= "" then clipName else nil },
+		report = report,
+		run = function(anchor: Instance?)
+			ag.openMenu({ kind = "clip", use = { kind = "state", state = state.name } }, anchor)
+		end,
+		beside = if clip
+			then PartsUI.besideButton("StateEditClip", "timeline", {
+				label = tr("animgraph.actions.edit_clip_name", { clip = clipName }),
+				detail = tr("animgraph.messages.edit_clip_detail"),
+			}, report, function()
+				ag.editClip(clipName, state.name)
+			end)
+			else nil,
+	})
+end
+
+local function blendRows(props: Props, state: AnimGraphHost.StateDef, children: { Element })
+	local ag, model, view, report, width = props.ag, props.model, props.view, props.report, props.width
+	local motion = state.motion
+	local look = Looks.motion(motion)
+	local own: AnimGraphHost.MotionPath = { layer = view.layer, state = state.name, steps = {} }
+	local function open()
+		ag.drill(view.layer, state.name, {})
+	end
+	if Looks.childCount(motion) == 0 then
+		children[#children + 1] = PartsUI.action({
+			key = "openBlend",
+			order = 3,
+			width = width,
+			Name = "OpenBlend",
+			label = tr("animgraph.actions.add_motions_blend"),
+			icon = "plus",
+			tone = "primary",
+			report = report,
+			run = open,
+		})
+	else
+		children[#children + 1] = PartsUI.MotionCard({
+			key = "openBlend",
+			order = 3,
+			Name = "OpenBlend",
+			icon = look.icon,
+			color = look.color,
+			title = tr("animgraph.actions.open_blend_count", { count = Looks.childCount(motion) }),
+			detail = table.concat(Looks.motionNames(motion), " · "),
+			glyph = "chevron",
+			hint = { label = tr("animgraph.actions.open_blend_label"), detail = tr("animgraph.labels.position_blend_motions_preview") },
+			report = report,
+			run = open,
+		})
+	end
+	local numbers = PartsUI.numericParams(model)
+	local function parameter(order: number, name: string, label: string, kind: "param" | "x" | "y", value: string)
+		children[#children + 1] = Row({
+			key = kind,
+			order = order,
+			width = width,
+			label = label,
+			value = value,
+			report = report,
+			control = select(name, numbers, value, function(picked: string)
+				ag.apply({ op = "setMotionField", path = own, field = { kind = kind, value = picked } })
+			end),
+		})
+	end
+	if motion.kind == "blend1d" then
+		parameter(4, "BlendParam", tr("animgraph.labels.blend_label"), "param", motion.param)
+	elseif motion.kind == "blend2d" then
+		parameter(4, "BlendX", tr("animgraph.labels.across_x"), "x", motion.x)
+		parameter(5, "BlendY", tr("animgraph.labels.along_y"), "y", motion.y)
+		children[#children + 1] = segments<<AnimGraphHost.Blend2DMode>>("blendMode", 6, "BlendMode", {
+			{ id = "cartesian", label = tr("animgraph.labels.cartesian"), detail = tr("animgraph.labels.positions_represent_coordinates") },
+			{ id = "directional", label = tr("animgraph.labels.directional"), detail = tr("animgraph.messages.positions_represent_velocity_directions_speeds") },
+		}, motion.mode, function(mode: AnimGraphHost.Blend2DMode)
+			ag.apply({ op = "setMotionField", path = own, field = { kind = "mode", value = mode } })
+		end, report)
+	end
+end
+
+local function playbackRows(props: Props, state: AnimGraphHost.StateDef, children: { Element })
+	local ag, view, report, width = props.ag, props.view, props.report, props.width
+	children[#children + 1] = Section({ key = "playback", order = 20, width = width, title = tr("animgraph.labels.playback") })
+	children[#children + 1] = segments<<AnimGraphHost.Playback>>("playbackMode", 21, "Playback", {
+		{ id = "auto", label = tr("animgraph.labels.auto"), detail = tr("animgraph.labels.follows_clip_loop_settings") },
+		{ id = "loop", label = tr("common.labels.loop"), detail = tr("animgraph.labels.always_loops") },
+		{ id = "once", label = tr("animgraph.labels.once"), detail = tr("animgraph.messages.plays_once_holds_final_frame") },
+	}, state.playback or "auto", function(value: AnimGraphHost.Playback)
+		ag.apply({ op = "setState", layer = view.layer, name = state.name, playback = value })
+	end, report)
+	children[#children + 1] = PartsUI.slider("speed", 22, width, {
+		name = "StateSpeed",
+		label = tr("animgraph.labels.speed"),
+		value = if state.speed == nil then 1 else state.speed,
+		min = -2,
+		max = 3,
+		step = 0.05,
+		unit = "×",
+		onValue = function(value: number)
+			ag.apply({ op = "setState", layer = view.layer, name = state.name, speed = value })
+		end,
+	})
+	local choices: { PartsUI.Choice } = { { id = "", label = tr("settings.accessibility.none") } }
+	for _, name in PartsUI.numericParams(props.model) do
+		choices[#choices + 1] = { id = name, label = name }
+	end
+	children[#children + 1] = Row({
+		key = "speedParam",
+		order = 23,
+		width = width,
+		label = tr("animgraph.labels.times_parameter"),
+		detail = tr("animgraph.messages.speed_times_parameter"),
+		value = state.speedParam,
+		report = report,
+		control = select("StateSpeedParam", choices, state.speedParam or "", function(value: string)
+			ag.apply({ op = "setState", layer = view.layer, name = state.name, speedParam = value })
+		end),
+	})
+	children[#children + 1] = Row({
+		key = "sync",
+		order = 24,
+		width = width,
+		label = tr("animgraph.labels.sync_group"),
+		detail = tr("animgraph.messages.sync_group_e_g_feet_keeps_grouped"),
+		report = report,
+		control = PartsUI.field("StateSync", state.sync or "", function(text: string)
+			ag.apply({ op = "setState", layer = view.layer, name = state.name, sync = text })
+		end, tr("common.labels.none")),
+	})
+end
+
+local function transitionRows(props: Props, layer: AnimGraphHost.LayerDef, from: string?, children: { Element }, name: string, first: boolean?)
+	local ag, report, width = props.ag, props.report, props.width
+	local outs = PartsUI.outgoing(layer, from)
+	local targets = #(layer.machine.states or {}) - (if from then 1 else 0)
+	children[#children + 1] = Section({
+		key = "outs",
+		order = 40,
+		width = width,
+		first = first,
+		title = tr("animgraph.labels.transitions_out"),
+		tail = if #outs > 0 then tostring(#outs) else nil,
+		action = PartsUI.addButton(
+			"StateAddTransition",
+			tr("animgraph.actions.add_transition"),
+			tr("animgraph.messages.drag_card_connector"),
+			report,
+			function(anchor: Instance?)
+				ag.openMenu({ kind = "wire", from = from }, anchor)
+			end,
+			targets <= 0
+		),
+	})
+	if #outs == 0 then
+		children[#children + 1] = PartsUI.note("noOuts", 41, tr("animgraph.messages.no_transitions_out"))
+	end
+	for position, out in outs do
+		local transition = out.transition
+		children[#children + 1] = ListRow({
+			key = `out:{out.index}`,
+			order = 41 + position,
+			width = width,
+			report = report,
+			Name = `{name}_{position}`,
+			rank = position,
+			label = transition.to,
+			labelColor = if transition.muted then t.color.textSubtle else nil,
+			tail = if transition.muted
+				then tr("animgraph.messages.rule_muted", { rule = Looks.rule(transition) })
+				else Looks.rule(transition),
+			run = function()
+				ag.select({ kind = "transition", index = out.index })
+			end,
+		})
+	end
+end
+
+local function appearanceRows(props: Props, state: AnimGraphHost.StateDef, children: { Element })
+	local ag, view, report, width = props.ag, props.view, props.report, props.width
+	children[#children + 1] = Section({ key = "appearance", order = 900, width = width, title = tr("common.labels.appearance") })
+	local swatches: { Element } = { UI.stack({ gap = 6, align = "center" }) }
+	for index, tint in Looks.TINTS do
+		local chosen = state.color == tint.id
+		swatches[#swatches + 1] = Swatch({
+			key = tint.id,
+			order = index,
+			tint = tint,
+			chosen = chosen,
+			report = report,
+			onPick = function()
+				ag.apply({ op = "setState", layer = view.layer, name = state.name, color = if chosen then false else tint.id })
+			end,
+		})
+	end
+	children[#children + 1] = PartsUI.gutter("swatches", 901, 28, swatches)
+	children[#children + 1] = PartsUI.TextArea({
+		key = `note:{state.name}`,
+		order = 902,
+		Name = "StateNote",
+		value = state.note or "",
+		placeholder = tr("animgraph.messages.note_shown_on_hover"),
+		onSubmit = function(text: string)
+			ag.apply({ op = "setState", layer = view.layer, name = state.name, note = text })
+		end,
+	})
+end
+
+function AnimGraphInspectState.stateItems(props: Props, children: { Element })
+	local ag, view, report, width = props.ag, props.view, props.report, props.width
+	local layer, state = selected(props)
+	if not state or not layer then
+		return
+	end
+	local motion = state.motion
+	local own: AnimGraphHost.MotionPath = { layer = view.layer, state = state.name, steps = {} }
+	children[#children + 1] = Section({ key = "motion", order = 1, width = width, first = true, title = tr("common.labels.motion") })
+	children[#children + 1] = PartsUI.kinds<<AnimGraphHost.MotionKind>>("kind", 2, width, "MotionKind", Looks.MOTION_ORDER, Looks.MOTIONS, motion.kind, function(kind: AnimGraphHost.MotionKind)
+		if kind ~= motion.kind then
+			ag.apply({ op = "setMotionKind", path = own, kind = kind })
+		end
+	end, report)
+	if motion.kind == "clip" then
+		children[#children + 1] = clipCard(props, state, motion.clip)
+	elseif motion.kind == "empty" then
+		children[#children + 1] = PartsUI.note("empty", 3, tr("animgraph.messages.empty_state_keeps_pose"))
+	else
+		blendRows(props, state, children)
+	end
+	playbackRows(props, state, children)
+	transitionRows(props, layer, state.name, children, "StateOut")
+	appearanceRows(props, state, children)
+end
+
+function AnimGraphInspectState.entryHead(props: Props, any: boolean): PartsUI.Head?
+	if not PartsUI.findLayer(props.model, props.view.layer) then
+		return nil
+	end
+	return {
+		icon = if any then "class/star-four" else "class/flag-pennant",
+		color = if any then Looks.ANY else Looks.ENTRY,
+		title = if any then tr("animgraph.labels.any_state") else tr("animgraph.labels.entry"),
+		subtitle = if any then tr("animgraph.labels.transitions_available_any_state") else tr("animgraph.labels.layer_start_state"),
+	}
+end
+
+function AnimGraphInspectState.entryItems(props: Props, children: { Element }, any: boolean)
+	local layer = PartsUI.findLayer(props.model, props.view.layer)
+	if not layer then
+		return
+	end
+	if any then
+		transitionRows(props, layer, nil, children, "AnyOut", true)
+		children[#children + 1] = UI.Frame({ key = "anyGap", LayoutOrder = 898, Size = UDim2.new(1, 0, 0, 8) })
+		children[#children + 1] = PartsUI.note("anyNote", 899, tr("animgraph.messages.any_state_transitions_take_priority_every_state"))
+		return
+	end
+	local names: { string } = {}
+	for index, state in layer.machine.states or {} do
+		names[index] = state.name
+	end
+	children[#children + 1] = UI.Frame({ key = "lead", LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 6) })
+	children[#children + 1] = Row({
+		key = "entry",
+		order = 1,
+		width = props.width,
+		label = tr("animgraph.labels.starts_label"),
+		value = entryOf(layer),
+		report = props.report,
+		control = select("EntryState", names, entryOf(layer) or "", function(value: string)
+			props.ag.setEntry(value)
+		end),
+	})
+end
+
+return table.freeze(AnimGraphInspectState)

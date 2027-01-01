@@ -1,0 +1,310 @@
+--!strict
+
+-- Generated from crates/studio/src/host/collaborate_test.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Runs a shared network playtest through the Collaborate server relay.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+export type TestView = {
+	read offers: { TestOffer },
+	read hosting: HostingView?,
+	read playing: PlayingView?,
+	-- Why tests this Studio was in ended, numbered (newest last).
+	read ended: { Ending },
+	read canHost: boolean,
+}
+
+export type TestOffer = {
+	read test: number,
+	-- The host's name and colour.
+	read host: string,
+	read colour: string,
+	read title: string,
+	read seq: number,
+	-- This Studio hosts it.
+	read mine: boolean,
+	-- This Studio plays it.
+	read playing: boolean,
+}
+
+export type HostingView = {
+	-- Once the server has said.
+	read test: number?,
+	read players: { string },
+}
+
+export type PlayingView = {
+	read test: number,
+	-- The port to start this player's client on, once it may start.
+	read port: number?,
+	-- True while the client is running.
+	read started: boolean,
+}
+
+export type Ending = {
+	read id: number,
+	read reason: string,
+}
+
+export type Client = {
+	-- Active workspace tests and the session hosted or joined locally.
+	read state: () -> Runtime.Result<TestView, Failure>,
+	-- Offers the network playtest just started (its server) to the workspace; hosting already, the next one replaces it (restart with the latest edits).
+	read host: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Ends the test hosted here, and its playtest.
+	read finish: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Joins a test: `playing.port` says when this player's client may start.
+	read join: (test: number) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Stops playing, and the playtest.
+	read leave: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- A test started, ended or changed: ask again.
+	read onChanged: (scope: Runtime.Scope, handler: (Runtime.Unit) -> ()) -> (),
+}
+
+local CollaborateTestHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeTestView: (value: unknown) -> Decoded<TestView>
+local decodeTestOffer: (value: unknown) -> Decoded<TestOffer>
+local decodeHostingView: (value: unknown) -> Decoded<HostingView>
+local decodePlayingView: (value: unknown) -> Decoded<PlayingView>
+local decodeEnding: (value: unknown) -> Decoded<Ending>
+
+decodeTestView = function(value: unknown): Decoded<TestView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_offers = try within(list(value.offers, decodeTestOffer), ".offers")
+	local f_hosting = if value.hosting == nil then nil else try within(decodeHostingView(value.hosting), ".hosting")
+	local f_playing = if value.playing == nil then nil else try within(decodePlayingView(value.playing), ".playing")
+	local f_ended = try within(list(value.ended, decodeEnding), ".ended")
+	local f_canHost = value.canHost
+	if type(f_canHost) ~= "boolean" then
+		return invalid(".canHost", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ offers = f_offers, hosting = f_hosting, playing = f_playing, ended = f_ended, canHost = f_canHost }))
+end
+
+decodeTestOffer = function(value: unknown): Decoded<TestOffer>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_test = value.test
+	if type(f_test) ~= "number" then
+		return invalid(".test", "expected a number")
+	end
+	local f_host = value.host
+	if type(f_host) ~= "string" then
+		return invalid(".host", "expected a string")
+	end
+	local f_colour = value.colour
+	if type(f_colour) ~= "string" then
+		return invalid(".colour", "expected a string")
+	end
+	local f_title = value.title
+	if type(f_title) ~= "string" then
+		return invalid(".title", "expected a string")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_mine = value.mine
+	if type(f_mine) ~= "boolean" then
+		return invalid(".mine", "expected a boolean")
+	end
+	local f_playing = value.playing
+	if type(f_playing) ~= "boolean" then
+		return invalid(".playing", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ test = f_test, host = f_host, colour = f_colour, title = f_title, seq = f_seq, mine = f_mine, playing = f_playing }))
+end
+
+decodeHostingView = function(value: unknown): Decoded<HostingView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_test = value.test
+	if f_test ~= nil and type(f_test) ~= "number" then
+		return invalid(".test", "expected a number")
+	end
+	local f_players = try within(texts(value.players), ".players")
+	return Result.ok(table.freeze({ test = f_test, players = f_players }))
+end
+
+decodePlayingView = function(value: unknown): Decoded<PlayingView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_test = value.test
+	if type(f_test) ~= "number" then
+		return invalid(".test", "expected a number")
+	end
+	local f_port = value.port
+	if f_port ~= nil and type(f_port) ~= "number" then
+		return invalid(".port", "expected a number")
+	end
+	local f_started = value.started
+	if type(f_started) ~= "boolean" then
+		return invalid(".started", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ test = f_test, port = f_port, started = f_started }))
+end
+
+decodeEnding = function(value: unknown): Decoded<Ending>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_reason = value.reason
+	if type(f_reason) ~= "string" then
+		return invalid(".reason", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, reason = f_reason }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+CollaborateTestHost.schema = table.freeze({
+	TestView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TestView>
+		return within(decodeTestView(value), at)
+	end),
+	TestOffer = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TestOffer>
+		return within(decodeTestOffer(value), at)
+	end),
+	HostingView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<HostingView>
+		return within(decodeHostingView(value), at)
+	end),
+	PlayingView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<PlayingView>
+		return within(decodePlayingView(value), at)
+	end),
+	Ending = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Ending>
+		return within(decodeEnding(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CollaborateTestHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<TestView, Failure>
+			local answer = transport.call("collaborateTest.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<TestView> = within(decodeTestView(answer.value), "collaborateTest.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		host = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateTest.host", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateTest.host")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		finish = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateTest.end", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateTest.end")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		join = function(test: number): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateTest.join", { test = test })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateTest.join")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		leave = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateTest.leave", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateTest.leave")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onChanged = function(scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+			transport.subscribe("collaborateTestChanged", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateTestChanged")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(CollaborateTestHost)

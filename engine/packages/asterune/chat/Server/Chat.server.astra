@@ -1,0 +1,129 @@
+--!strict
+
+local Network = game:GetService("Network")
+local Players = game:GetService("Players")
+local Shared = game:GetService("Shared")
+
+local PER_SECOND = 1
+local BURST = 5
+local MAX_CHARS = 200
+local TOO_FAST = "You're sending messages too fast. Wait a moment and try again."
+local NOT_SENT = "Your message couldn't be sent."
+
+local function child(parent: Instance, class: string, name: string): Instance
+	local found = parent:FindFirstChild(name)
+	if found and found:IsA(class) then
+		return found
+	end
+	local made = Instance.new(class)
+	made.Name = name
+	made.Parent = parent
+	return made
+end
+
+local folder = child(Shared, "Folder", "Chat")
+child(folder, "BindableEvent", "Submitted")
+local chatted = child(folder, "BindableEvent", "Chatted") :: BindableEvent
+local system = child(folder, "BindableEvent", "System") :: BindableEvent
+local filter = child(folder, "BindableFunction", "Filter") :: BindableFunction
+local say = child(folder, "RemoteEvent", "Say") :: RemoteEvent
+local line = child(folder, "RemoteEvent", "Line") :: RemoteEvent
+local notice = child(folder, "RemoteEvent", "Notice") :: RemoteEvent
+
+local function offline(): boolean
+	return Network.Mode == "Offline"
+end
+
+local function trim(text: string): string
+	return string.match(text, "^%s*(.-)%s*$") or ""
+end
+
+local function clean(text: string): string
+	text = string.gsub(trim(text), "%c", "")
+	local cut = utf8.offset(text, MAX_CHARS + 1)
+	if cut then
+		text = string.sub(text, 1, cut - 1)
+	end
+	return text
+end
+
+local function tell(player: Player, text: string)
+	if offline() then
+		system:Fire(text)
+	else
+		notice:FireClient(player, text)
+	end
+end
+
+local budgets: { [Player]: { left: number, at: number } } = {}
+
+local function spend(player: Player): boolean
+	local now = os.clock()
+	local budget = budgets[player] or { left = BURST, at = now }
+	budgets[player] = budget
+	budget.left = math.min(BURST, budget.left + (now - budget.at) * PER_SECOND)
+	budget.at = now
+	if budget.left < 1 then
+		return false
+	end
+	budget.left -= 1
+	return true
+end
+
+local function screen(player: Player, message: string): (string?, string?)
+	if filter.OnInvoke == nil then
+		return message, nil
+	end
+	local ok, said, reason = pcall(filter.Invoke, filter, player, message)
+	if not ok then
+		warn("Shared.Chat.Filter failed: " .. tostring(said))
+		return nil, NOT_SENT
+	end
+	if type(said) == "string" then
+		local cleaned = clean(said)
+		if cleaned ~= "" then
+			return cleaned, nil
+		end
+	end
+	if type(reason) == "string" and trim(reason) ~= "" then
+		return nil, trim(reason)
+	end
+	return nil, nil
+end
+
+say.OnServerEvent:Connect(function(player: Player, text: unknown)
+	if type(text) ~= "string" or utf8.len(text) == nil then
+		return
+	end
+	local message = clean(text)
+	if message == "" then
+		return
+	end
+	if not offline() and not spend(player) then
+		tell(player, TOO_FAST)
+		return
+	end
+	local said, reason = screen(player, message)
+	if player.Parent == nil then
+		return
+	end
+	if said == nil then
+		if reason then
+			tell(player, reason)
+		end
+		return
+	end
+	chatted:Fire(player, said)
+	line:FireAllClients(player.UserId, said)
+end)
+
+system.Event:Connect(function(text: unknown)
+	if offline() or type(text) ~= "string" or trim(text) == "" then
+		return
+	end
+	notice:FireAllClients(trim(text))
+end)
+
+Players.PlayerRemoving:Connect(function(player: Player)
+	budgets[player] = nil
+end)

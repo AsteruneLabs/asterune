@@ -1,0 +1,353 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local DropTarget = require("@studio-internal/ui/setup/DropTarget")
+local DragSource = require("@studio-internal/ui/setup/DragSource")
+local PropertyModel = require("./PropertyModel")
+local CoreUI = require("@asterune/ui")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local UI = require("@studio-internal/ui/StudioUI")
+local ReferencePicker = require("@studio-internal/features/pickers/ReferencePicker")
+local Metrics = require("./PropertyMetrics")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local CONTROL = Metrics.CONTROL
+
+local ReferenceField = {}
+
+export type Props = {
+	read key: string?,
+	read entry: PropertyModel.Property,
+	read context: PropertyModel.Context,
+	read writable: boolean,
+}
+
+export type HintProps = {
+	read key: string,
+	read Name: string,
+	read icon: string,
+	read LayoutOrder: number,
+	read active: boolean?,
+	read report: CoreUI.Report?,
+	read hint: string,
+	read run: () -> (),
+}
+
+local SHADERS: { [string]: boolean } = {
+	SurfaceShader = true,
+	ParticleOperator = true,
+	ShaderEffect = true,
+}
+
+function ReferenceField.accepts(entry: PropertyModel.Property, payload: DragDrop.Payload): boolean
+	local accepts: PropertyModel.Accepts = entry.accepts or {}
+	if entry.kind == "ref" then
+		if payload.kind ~= "instance" or not payload.id then
+			return false
+		end
+		local classes: { string } = accepts.classes or {}
+		if #classes == 0 then
+			return true
+		end
+		return table.find(classes, payload.class or "") ~= nil
+	end
+	if payload.kind ~= "content" or not payload.contentId then
+		return false
+	end
+	if payload.assetKind then
+		local kinds: { string } = accepts.assets or {}
+		return table.find(kinds, payload.assetKind) ~= nil
+			or (payload.assetKind == "image" and payload.lutStrip == true and table.find(kinds, "lutStrip") ~= nil)
+	end
+	if payload.builtinKind then
+		return table.find(accepts.builtin or {}, payload.builtinKind) ~= nil
+	end
+	return false
+end
+
+local IMAGE_EXTENSIONS: { [string]: boolean } = { png = true, jpg = true, jpeg = true, webp = true, dds = true, hdr = true }
+
+local function assetKindOf(content: string, target: PropertyModel.Target?): string?
+	if string.find(content, "#node=", 1, true) then
+		return nil
+	end
+	local path = string.match(content, "^([^#?]+)") or content
+	local ext = string.match(path, "%.(%w+)$")
+	local lowered = if ext then string.lower(ext) else nil
+	if lowered == "texgraph" then
+		return if string.find(content, "#", 1, true) then "image" else "textureGraph"
+	elseif lowered and IMAGE_EXTENSIONS[lowered] then
+		return "image"
+	elseif lowered == "bake" then
+		return "bake"
+	end
+	return if target then target.kind else nil
+end
+
+function ReferenceField.carried(entry: PropertyModel.Property): DragDrop.Payload?
+	local target = entry.target
+	if target and target.id then
+		return { kind = "instance", id = target.id, class = target.class, name = target.name or tostring(target.id) }
+	end
+	local value = entry.value
+	local content = if type(value) == "string" and value ~= "" then value elseif target then target.contentId else nil
+	if not content or not (string.sub(content, 1, 8) == "asset://" or string.sub(content, 1, 12) == "generated://") then
+		return nil
+	end
+	return {
+		kind = "content",
+		contentId = content,
+		assetKind = assetKindOf(content, target),
+		name = if target and target.name then target.name else (string.match(content, "([^/]+)$") or content),
+		icon = "class/image",
+	}
+end
+
+function ReferenceField.valueOf(entry: PropertyModel.Property, payload: DragDrop.Payload): { read id: number? } | string?
+	if entry.kind == "ref" then
+		return { id = payload.id }
+	end
+	return payload.contentId
+end
+
+local HintButton = Astrux.component<<HintProps>>("ReferenceField.HintButton", function(self)
+	local ref = Astrux.ref<<Instance>>()
+	local hintForEnter: CoreUI.TooltipHint? = nil
+	local reportForEnter: CoreUI.Report? = nil
+	local enter, leave = UI.hinting(self, function()
+		return hintForEnter, reportForEnter
+	end, ref)
+
+	return function(props: HintProps)
+		hintForEnter = { label = props.hint }
+		reportForEnter = props.report or function() end
+		return UI.IconButton({
+			Name = props.Name,
+			label = props.hint,
+			icon = props.icon,
+			kind = "ghost",
+			LayoutOrder = props.LayoutOrder,
+			Size = UDim2.fromOffset(CONTROL, CONTROL),
+			iconSize = UDim2.fromOffset(12, 12),
+			iconColor = if props.active then t.color.accent else t.color.textSubtle,
+			[Astrux.Ref] = ref,
+			onHover = if props.report then enter else nil,
+			onHoverEnd = if props.report then leave else nil,
+			onActivated = props.run,
+		})
+	end
+end)
+
+local function iconButton(key: string, name: string, icon: string, hint: string, order: number, run: () -> (), report: CoreUI.Report?): Astrux.Element
+	return HintButton({
+		key = key,
+		Name = name,
+		icon = icon,
+		hint = hint,
+		LayoutOrder = order,
+		run = run,
+		report = report,
+	})
+end
+
+ReferenceField.ReferenceField = Astrux.component<<Props>>("ReferenceField", function(self)
+	local wellRef = Astrux.ref<<GuiObject>>()
+	local edgeRef = Astrux.ref<<Stroke>>()
+	local readLook = DropTarget.track(self, wellRef, function(props: Props, payload: DragDrop.Payload)
+		return props.writable == true
+			and not (props.context.live and payload.kind == "instance")
+			and ReferenceField.accepts(props.entry, payload)
+	end, function(props: Props, payload: DragDrop.Payload)
+		local change = props.context.onChange
+		local entry = props.entry
+		if change then
+			change(entry.name, ReferenceField.valueOf(entry, payload))
+		end
+	end, function(props: Props): string?
+		return tr("properties.references.drop_use_as", { name = props.entry.label or props.entry.name })
+	end)
+	local dragging = DragSource.create(self, function(props: Props): DragDrop.Payload?
+		return ReferenceField.carried(props.entry)
+	end, function() end)
+
+	return function(props: Props)
+		local entry: PropertyModel.Property = props.entry
+		local context: PropertyModel.Context = props.context
+		local writable: boolean = props.writable == true
+		local target: PropertyModel.Target? = entry.target
+		local kind = entry.kind or "ref"
+		local name: string = entry.name
+		local look = ReferencePicker.looks(kind, target)
+		local missing = target ~= nil and target.missing == true
+
+		local drop = readLook()
+
+		local label: string
+		if target then
+			label = target.name or tostring(entry.value)
+		elseif kind == "content" and entry.value and entry.value ~= "" then
+			label = tostring(entry.value)
+		else
+			label = tr("properties.references.none")
+		end
+		local empty = target == nil and (entry.value == nil or entry.value == "")
+		local carried = ReferenceField.carried(entry)
+
+		local function open()
+			if writable and context.onPickReference then
+				context.onPickReference(entry, wellRef.current)
+			end
+		end
+
+		local children: { Astrux.Element } = {
+			UI.stack({ flow = "row", gap = 2, align = "center" }),
+		}
+		children[#children + 1] = UI.Pressable({
+			key = "well",
+			Name = `Reference_{entry.label or name}`,
+			LayoutOrder = 1,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 0, CONTROL),
+			CornerRadius = t.radius.tight,
+			disabled = not writable and carried == nil,
+			[Astrux.Ref] = wellRef,
+			[Astrux.Event.Pressed] = if carried then dragging.press else nil,
+			[Astrux.Event.PointerMoved] = if carried then dragging.move else nil,
+			[Astrux.Event.Released] = if carried then dragging.release else nil,
+			onActivated = open,
+			onHover = if context.onPointAt and target then function()
+				local point = context.onPointAt
+				if point then
+					point(entry)
+				end
+			end else nil,
+			onHoverEnd = if context.onPointAt and target then function()
+				local point = context.onPointAt
+				if point then
+					point(nil)
+				end
+			end else nil,
+			paint = function(state)
+				if drop == "over" then
+					return { BackgroundColor = t.color.accent, BackgroundTransparency = 0.8 }
+				end
+				if writable and (state.hovered or state.pressed) then
+					return UI.fill(state)
+				end
+				return {
+					BackgroundColor = t.color.well,
+					BackgroundTransparency = if writable then 0 else 1,
+				}
+			end,
+			deps = { drop, writable },
+			onState = if writable then function(state)
+				UI.followControlEdge(edgeRef, state)
+			end else nil,
+			children = {
+				if drop ~= "idle"
+					then UI.stroke({
+						key = "drop",
+						color = t.color.accent,
+						opacity = if drop == "over" then 1 else 0.55,
+						thickness = if drop == "over" then 1.5 else 1,
+						align = "inside",
+					})
+					elseif writable then UI.controlStroke(edgeRef)
+					else nil,
+				UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+				UI.inset({ left = 3, right = t.space.xs }),
+				if empty
+					then nil
+					else ReferencePicker.glyph("glyph", look, if kind == "content" and type(entry.value) == "string" then entry.value else nil, 1),
+				UI.Text({
+					key = "name",
+					Name = "ReferenceName",
+					LayoutOrder = 2,
+					Text = label,
+					TextSize = t.type.body,
+					TextColor = if missing then t.color.warning elseif empty then t.color.textSubtle else t.color.text,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextTruncate = Enum.TextTruncate.AtEnd,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				if missing
+					then UI.Text({
+						key = "missing",
+						Name = "ReferenceMissing",
+						LayoutOrder = 3,
+						Text = tr("properties.references.missing"),
+						TextSize = t.type.micro,
+						TextColor = t.color.warning,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					})
+					else nil,
+				if writable
+					then UI.Icon({
+						key = "more",
+						name = "chevron-down",
+						color = t.color.textSubtle,
+						LayoutOrder = 4,
+						Size = UDim2.fromOffset(10, 10),
+					})
+					else nil,
+			},
+		})
+		if kind == "ref" and writable and context.onArmPick then
+			local armed = context.picking == name
+			children[#children + 1] = HintButton({
+				key = "pick",
+				Name = `ReferencePick_{entry.label or name}`,
+				icon = "class/crosshair-simple",
+				hint = if armed then tr("properties.references.picking_cancel") else tr("properties.references.pick_in_scene"),
+				LayoutOrder = 1.5,
+				active = armed,
+				run = function()
+					context.onArmPick(entry)
+				end,
+				report = context.report,
+			})
+		end
+		local editSource = context.onEditSource
+		local targetId = target and target.id
+		if target and kind == "ref" and targetId and SHADERS[target.class or ""] and editSource then
+			children[#children + 1] = iconButton("edit", `ReferenceEdit_{entry.label or name}`, "edit", tr("properties.references.edit_source"), 2, function()
+				editSource(targetId)
+			end, context.report)
+		end
+		if (target and (target.id or target.source == "project")) and context.onGoTo then
+			children[#children + 1] = iconButton("goto", `ReferenceGoTo_{entry.label or name}`, "chevron", tr("properties.references.go_to"), 3, function()
+				context.onGoTo(entry)
+			end, context.report)
+		end
+		if writable and not empty then
+			children[#children + 1] = iconButton("clear", `ReferenceClear_{entry.label or name}`, "close", tr("properties.references.clear"), 4, function()
+				if context.onChange then
+					context.onChange(name, "")
+				end
+			end, context.report)
+		end
+		local onSubjectMenu = context.onSubjectMenu
+		return UI.Frame({
+			key = "value",
+			Name = `ReferenceValue_{entry.label or name}`,
+			[Astrux.Event.InputBegan] = if target and onSubjectMenu
+				then function(input: InputObject)
+					if input.UserInputType == Enum.UserInputType.MouseButton2 then
+						onSubjectMenu(entry, Vector2.new(input.Position.X, input.Position.Y))
+					end
+				end
+				else nil,
+			LayoutOrder = 2,
+			Grow = 1,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(ReferenceField)

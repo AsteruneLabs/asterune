@@ -1,0 +1,300 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SetupIsland = require("@studio-internal/ui/Island")
+local AsteruneUI = require("@asterune/ui")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local Graph = require("./ProfilerGraph")
+local Detail = require("./ProfilerDetail")
+local tr = UI.tr
+local t = UI.tokens
+local m = UI.metrics
+local Parts = require("./ProfilerPanelParts")
+type Element = Astrux.Element
+type Panel = ProfilerHost.Panel
+type SourceSummary = ProfilerHost.SourceSummary
+type Summary = ProfilerHost.Summary
+type Control = ProfilerHost.Control
+type Settings = ProfilerModel.Settings
+type Model = ProfilerModel.Model
+type Service = ProfilerModel.Service
+type Report = AsteruneUI.Report
+type TextProps = Parts.TextProps
+type TileSpec = Parts.TileSpec
+type RecordButtonProps = Parts.RecordButtonProps
+type ToolbarProps = Parts.ToolbarProps
+type TileProps = Parts.TileProps
+type StatsProps = Parts.StatsProps
+type NoticeProps = Parts.NoticeProps
+
+local INSET, CONTROL, STATS, SPLIT, MIN_DETAIL, MIN_GRAPH =
+	Parts.INSET, Parts.CONTROL, Parts.STATS, Parts.SPLIT, Parts.MIN_DETAIL, Parts.MIN_GRAPH
+local unheard, text, chosenSource = Parts.unheard, Parts.text, Parts.chosenSource
+
+local ProfilerStats = {}
+
+local Tile = Astrux.view<<TileProps>>("ProfilerPanel.Tile", function(props: TileProps)
+	local spec = props.spec
+	local deltaText, deltaColor = "", t.color.textSubtle
+	if spec.delta ~= nil then
+		deltaText, deltaColor = Looks.delta(spec.delta, spec.deltaFormat, spec.higherIsBetter)
+	end
+	return UI.Frame({
+		Name = `ProfilerStat_{spec.id}`,
+		LayoutOrder = props.LayoutOrder,
+		Size = UDim2.new(0, props.width, 1, 0),
+		children = {
+			UI.stack({ flow = "column", gap = 1, justify = "center" }),
+			UI.inset({ x = t.space.md }),
+			UI.Label({
+				key = "label",
+				Name = "StatLabel",
+				LayoutOrder = 1,
+				Text = spec.label,
+				Size = UDim2.new(1, 0, 0, 12),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+			UI.Frame({
+				key = "line",
+				LayoutOrder = 2,
+				Size = UDim2.new(1, 0, 0, 20),
+				children = {
+					UI.stack({ gap = t.space.xs, align = "end" }),
+					UI.Text({
+						key = "value",
+						Name = "StatValue",
+						LayoutOrder = 1,
+						Text = spec.value,
+						TextSize = t.type.subtitle,
+						FontWeight = t.font.semibold,
+						TextColor = spec.color or t.color.text,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Bottom,
+					}),
+					if spec.unit
+						then UI.Text({
+							key = "unit",
+							LayoutOrder = 2,
+							Text = spec.unit,
+							TextSize = t.type.micro,
+							TextColor = t.color.textMuted,
+							AutomaticSize = Enum.AutomaticSize.X,
+							Size = UDim2.new(0, 0, 1, -2),
+							TextYAlignment = Enum.TextYAlignment.Bottom,
+						})
+						else nil,
+					if deltaText ~= ""
+						then UI.Text({
+							key = "delta",
+							Name = "StatDelta",
+							LayoutOrder = 3,
+							Text = deltaText,
+							TextSize = t.type.micro,
+							FontWeight = t.font.semibold,
+							TextColor = deltaColor,
+							AutomaticSize = Enum.AutomaticSize.X,
+							Size = UDim2.new(0, 0, 1, -2),
+							TextYAlignment = Enum.TextYAlignment.Bottom,
+						})
+						else nil,
+				},
+			}),
+			UI.Text({
+				key = "sub",
+				Name = "StatDetail",
+				LayoutOrder = 3,
+				Text = spec.detail or "",
+				TextSize = t.type.micro,
+				TextColor = t.color.textMuted,
+				Size = UDim2.new(1, 0, 0, 12),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			}),
+		},
+	})
+end)
+
+local function split(value: number?): (string, string?)
+	if value == nil then
+		return "–", nil
+	end
+	local v = value
+	if v <= 0 then
+		return UI.I18n.plain(0, 0), tr("common.labels.ms")
+	elseif v < 0.01 then
+		return UI.I18n.plain(v * 1000, 1), tr("profiler.labels.s")
+	elseif v < 1 then
+		return UI.I18n.plain(v, 2), tr("common.labels.ms")
+	elseif v < 100 then
+		return UI.I18n.plain(v, 1), tr("common.labels.ms")
+	end
+	return UI.I18n.plain(math.round(v), 0), tr("common.labels.ms")
+end
+
+local NO_STATS: ProfilerHost.Stats = table.freeze({ mean = 0, p50 = 0, p95 = 0, p99 = 0, max = 0, min = 0 })
+
+local Stats = Astrux.view<<StatsProps>>("ProfilerPanel.Stats", function(props: StatsProps)
+	local summary = props.summary
+	local settings = props.settings
+	local budget = 1000 / settings.budgetFps
+	local width = props.width
+	local tiles: { Element } = {}
+	if summary then
+		local interval = summary.interval or NO_STATS
+		local cpu = summary.cpu or NO_STATS
+		local gpu = summary.gpu
+		local fps = summary.fps
+		local frameValue, frameUnit = split(interval.mean)
+		local cpuValue, cpuUnit = split(cpu.mean)
+		local astraValue, astraUnit = split(summary.astraMs)
+		local list: { TileSpec } = {
+			{
+				id = "fps",
+				label = tr("common.labels.frame_rate"),
+				value = if fps >= 100 then UI.I18n.plain(math.round(fps), 0) else UI.I18n.plain(fps, 1),
+				unit = tr("common.labels.fps"),
+				color = Looks.toneColor(Looks.tone(1000 / math.max(fps, 0.01), budget)),
+				-- i18n: the frame rate of the slowest 1% of frames
+				detail = tr("profiler.messages.n1_low_fps", { fps = UI.I18n.plain(summary.fpsLow, 1) }),
+			},
+			{
+				id = "frame",
+				label = tr("common.labels.frame_time"),
+				-- i18n: the frame rate of the slowest 1% of frames
+				value = frameValue,
+				unit = frameUnit,
+				color = Looks.toneColor(Looks.tone(interval.mean, budget)),
+				detail = tr("profiler.messages.p95_p95_p99_p99", { p95 = Looks.shortMs(interval.p95), p99 = Looks.shortMs(interval.p99) }),
+			},
+			{
+				id = "cpu",
+				label = tr("profiler.labels.cpu_label"),
+				value = cpuValue,
+				unit = cpuUnit,
+				color = Looks.toneColor(Looks.tone(cpu.mean, budget)),
+				detail = tr("profiler.messages.p95_p95_max_max", { p95 = Looks.shortMs(cpu.p95), max = Looks.shortMs(cpu.max) }),
+			},
+		}
+		if gpu then
+			local gpuValue, gpuUnit = split(gpu.mean)
+			list[#list + 1] = {
+				id = "gpu",
+				label = tr("profiler.labels.gpu"),
+				value = gpuValue,
+				unit = gpuUnit,
+				color = Looks.toneColor(Looks.tone(gpu.mean, budget)),
+				detail = tr("profiler.messages.p95_p95_max_max", { p95 = Looks.shortMs(gpu.p95), max = Looks.shortMs(gpu.max) }),
+			}
+		end
+		list[#list + 1] = {
+			id = "astra",
+			label = tr("profiler.labels.astra"),
+			value = astraValue,
+			unit = astraUnit,
+			color = if summary.astraMs > budget * 0.5 then t.color.warning else t.color.text,
+			detail = if summary.samples > 0
+				then tr("profiler.counts.samples", { count = summary.samples })
+				else tr("profiler.labels.sampling_disabled"),
+		}
+		local hitches = summary.hitches
+		local over = summary.overBudget
+		list[#list + 1] = {
+			id = "hitches",
+			label = tr("profiler.labels.hitches"),
+			value = UI.I18n.number(hitches, 0),
+			color = if hitches > 0 then Looks.BAD elseif over > 0 then t.color.warning else Looks.GOOD,
+			detail = tr("profiler.messages.over_over_budget", { over = over }),
+		}
+		local heap = summary.astraHeap
+		if heap then
+			local resident = summary.resident
+			list[#list + 1] = {
+				id = "memory",
+				label = tr("profiler.labels.astra_heap"),
+				value = Looks.bytes(heap.latest),
+				detail = if resident
+					then tr("profiler.messages.process_size", { size = Looks.bytes(resident.latest) })
+					else tr("profiler.messages.peak_size", { size = Looks.bytes(heap.peak) }),
+			}
+		end
+		list[#list + 1] = {
+			id = "frames",
+			label = if props.selected then tr("common.states.selected") else tr("profiler.labels.showing"),
+			value = Looks.count(summary.frames),
+			unit = tr("profiler.nouns.frames", { count = summary.frames }),
+			detail = tr("profiler.messages.seconds_s", { seconds = UI.I18n.plain(summary.seconds, 2) }),
+		}
+		local base = props.baseline
+		if base then
+			local function at(tile: string): TileSpec?
+				for _, entry in list do
+					if entry.id == tile then
+						return entry
+					end
+				end
+				return nil
+			end
+			local function set(tile: string, delta: number?, format: ((number) -> string)?, higher: boolean?)
+				local entry = at(tile)
+				if entry and delta then
+					entry.delta = delta
+					entry.deltaFormat = format
+					entry.higherIsBetter = higher
+				end
+			end
+			local function mean(stats: ProfilerHost.Stats?): number?
+				return if stats then stats.mean else nil
+			end
+			set("fps", summary.fps - base.fps, function(value: number): string
+				return string.format("%.1f", value)
+			end, true)
+			local frameNow, frameBase = mean(summary.interval), mean(base.interval)
+			set("frame", if frameNow and frameBase then frameNow - frameBase else nil)
+			local cpuNow, cpuBase = mean(summary.cpu), mean(base.cpu)
+			set("cpu", if cpuNow and cpuBase then cpuNow - cpuBase else nil)
+			local gpuNow, gpuBase = mean(summary.gpu), mean(base.gpu)
+			set("gpu", if gpuNow and gpuBase then gpuNow - gpuBase else nil)
+			set("astra", summary.astraMs - base.astraMs)
+			local baseHeap = base.astraHeap
+			if heap and baseHeap then
+				set("memory", heap.latest - baseHeap.latest, Looks.bytes)
+			end
+		end
+		local fits = math.max(math.min(math.floor(width / 112), #list), 1)
+		local tileWidth = math.floor(width / fits)
+		for index, tile in list do
+			if index > fits then
+				break
+			end
+			if index > 1 then
+				tiles[#tiles + 1] = UI.Frame({
+					key = `seam{index}`,
+					LayoutOrder = index * 2 - 1,
+					Size = UDim2.new(0, t.size.hairline, 0, STATS - 16),
+					BackgroundColor = t.color.border,
+					BackgroundTransparency = 0.4,
+				})
+			end
+			tiles[#tiles + 1] = Tile({ key = tile.id, LayoutOrder = index * 2, width = tileWidth - 1, spec = tile })
+		end
+	end
+	local children: { Element } = { UI.stack({ gap = 0, align = "center" }) }
+	for _, tile in tiles do
+		children[#children + 1] = tile
+	end
+	return UI.Frame({
+		Name = "ProfilerStats",
+		Position = props.Position,
+		Size = UDim2.new(1, 0, 0, STATS),
+		children = { children },
+	})
+end)
+
+
+ProfilerStats.Tile = Tile
+ProfilerStats.Stats = Stats
+
+return table.freeze(ProfilerStats)

@@ -1,0 +1,272 @@
+--!strict
+
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Commands = require("@studio-internal/shell/Commands")
+local InstanceIds = require("@studio-internal/host/ids/InstanceId")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Rig = require("@studio-internal/features/rig/Rig")
+local RigHost = require("@studio-internal/host/generated/RigHost")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+type Wire = { [string]: unknown }
+type InstanceId = InstanceIds.InstanceId
+
+local RIG = 40
+
+local function control(id: number, enabled: boolean, priority: number): Wire
+	return {
+		id = id, name = `Control{id}`, class = "IKControl", kind = "ik", enabled = enabled,
+		weight = 1, priority = priority, smoothTime = 0, detail = "", target = 60,
+	}
+end
+
+local function profile(): Wire
+	return {
+		id = 70, name = "Retarget", source = { name = "Body", joints = {}, height = 5 }, entries = {},
+		mapped = 0, unmapped = 0, facingYaw = 0, scale = 1, matchRest = true, translation = false,
+	}
+end
+
+type Scripted = {
+	controls: { Wire },
+	profiled: boolean,
+	previewing: boolean,
+	calls: { { read method: string, read payload: Wire } },
+	refuse: { [string]: { code: string, message: string } },
+	bridge: { read call: (method: string, payload: unknown) -> (boolean, unknown), read poll: () -> { unknown } },
+}
+
+local function scripted(): Scripted
+	local host: Scripted
+	local function state(): Wire
+		return {
+			rigs = { { id = RIG, name = "Hero", path = "World.Hero", joints = 6, human = true }, { id = 41, name = "Robot", path = "World.Robot", joints = 9, human = false } },
+			templates = { "Body" },
+			preview = if host.previewing then RIG else nil,
+			rig = {
+				id = RIG, name = "Hero", path = "World.Hero", root = "HumanoidRootPart", human = true, animated = false,
+				joints = {}, controls = host.controls, profile = if host.profiled then profile() else nil,
+			},
+		}
+	end
+	local answers: { [string]: (payload: Wire) -> (boolean, unknown) } = {
+		["rig.state"] = function() return true, state() end,
+		["rig.of"] = function() return true, RIG end,
+		["rig.addControl"] = function()
+			table.insert(host.controls, control(50 + #host.controls, true, #host.controls))
+			return true, 50
+		end,
+		["rig.setControl"] = function() return true, nil end,
+		["rig.createProfile"] = function()
+			host.profiled = true
+			return true, 70
+		end,
+		["rig.retarget"] = function() return true, nil end,
+		["rig.preview"] = function(payload)
+			host.previewing = payload.on == true
+			return true, if host.previewing then RIG else nil
+		end,
+		["rig.tick"] = function() return true, nil end,
+	}
+	host = {
+		controls = { control(51, true, 1) },
+		profiled = false,
+		previewing = false,
+		calls = {},
+		refuse = {},
+		bridge = {
+			call = function(method: string, payload: unknown): (boolean, unknown)
+				local wire: Wire = if type(payload) == "table" then payload else {}
+				table.insert(host.calls, { method = method, payload = wire })
+				local refusal = host.refuse[method]
+				if refusal then
+					return false, refusal
+				end
+				local answer = answers[method]
+				assert(answer, `the scripted host has no {method}`)
+				return answer(wire)
+			end,
+			poll = function(): { unknown } return {} end,
+		},
+	}
+	return host
+end
+
+local function calls(host: Scripted, method: string): { Wire }
+	local found: { Wire } = {}
+	for _, call in host.calls do
+		if call.method == method then
+			table.insert(found, call.payload)
+		end
+	end
+	return found
+end
+
+type Launched = {
+	scope: Runtime.Scope,
+	commands: Commands.Registry,
+	service: Rig.Service,
+	menus: { { MenuEntry.Entry } },
+	selected: { { number } },
+	edits: { string },
+	built: { string },
+}
+
+local function launch(host: Scripted): Launched
+	local scope = Runtime.Scope.new("rig feature")
+	local commands = Commands.registry()
+	local launched: Launched
+	local deps: Rig.Requires = {
+		host = RigHost.client(Transport.over(host.bridge)),
+		commands = commands,
+		selection = { state = { first = function(): InstanceId? return nil end, ids = function(): { InstanceId } return {} end } },
+		shell = {
+			edit = function(edit: DocumentHost.Command) table.insert(launched.edits, edit.command) end,
+			documentRevision = function(): number return 1 end,
+			animatedRig = function(): InstanceId? return nil end,
+			layout = { showing = function(): boolean return true end, reveal = function() end },
+			select = function(ids: { number }) table.insert(launched.selected, ids) end,
+			showMenu = function(entries: { MenuEntry.Entry }) table.insert(launched.menus, entries) end,
+			buildRig = function(kind: string) table.insert(launched.built, kind) end,
+		},
+	}
+	launched = { scope = scope, commands = commands, service = Rig.layer.build(deps, scope).service, menus = {}, selected = {}, edits = {}, built = {} }
+	launched.service.refresh(true)
+	return launched
+end
+
+local function shown(launched: Launched, key: string): MenuEntry.Entry
+	local entries = launched.menus[#launched.menus]
+	assert(entries, "a menu was shown")
+	for _, entry in entries do
+		if entry.id == key then
+			return entry
+		end
+	end
+	error(`the menu has no {key} row`)
+end
+
+local function click(entry: MenuEntry.Entry)
+	local run = entry.run
+	assert(run, `{entry.id} runs something`)
+	run()
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["a control added from a preset is previewed at once"] = function()
+	local host = scripted()
+	local s = launch(host)
+	s.service.openAddMenu(nil)
+	click(shown(s, "head"))
+	local added = calls(host, "rig.addControl")
+	assert(#added == 1 and added[1].preset == "head" and added[1].rig == RIG, "the head preset on the shown rig")
+	assert(host.previewing, "the preview starts so the control is seen working")
+	assert(s.service.view().tab == "controls", "on the Controls tab")
+	s.scope:close()
+end
+
+cases["a control's menu switches, reorders and deletes it"] = function()
+	local host = scripted()
+	local s = launch(host)
+	local detail = s.service.state().rig
+	assert(detail, "a rig is shown")
+	local card = detail.controls[1]
+	s.service.openControlMenu(card, nil)
+	click(shown(s, "toggle"))
+	local set = calls(host, "rig.setControl")
+	assert(#set == 1 and set[1].enabled == false and set[1].id == 51, "the control is switched off")
+	click(shown(s, "earlier"))
+	set = calls(host, "rig.setControl")
+	assert(set[2].priority == 0, "and runs one place earlier")
+	click(shown(s, "target"))
+	assert(s.selected[1][1] == 60, "its target is chosen")
+	click(shown(s, "delete"))
+	assert(s.selected[2][1] == 51 and s.edits[1] == "delete", "deleting chooses it and deletes the selection")
+	s.scope:close()
+end
+
+cases["a profile comes from a built-in rig or another rig, never the rig itself"] = function()
+	local host = scripted()
+	local s = launch(host)
+	s.service.openSourceMenu(nil, false)
+	local entries = s.menus[#s.menus]
+	for _, entry in entries do
+		assert(entry.id ~= `rig:{RIG}`, "the rig is not its own source")
+	end
+	click(shown(s, "rig:41"))
+	local made = calls(host, "rig.createProfile")
+	local source = made[1].source
+	assert(type(source) == "table" and source.kind == "rig" and source.id == 41, "from the other rig")
+	assert(s.service.view().tab == "retarget", "and the Retarget tab shows it")
+	s.service.openSourceMenu(nil, true)
+	click(shown(s, "template:Body"))
+	local edits = calls(host, "rig.retarget")
+	local edit = edits[1].edit
+	assert(type(edit) == "table" and edit.op == "recapture", "recapturing changes the profile's source")
+	s.scope:close()
+end
+
+cases["retargeting without a profile says so and sends nothing"] = function()
+	local host = scripted()
+	local s = launch(host)
+	s.service.retarget({ op = "autoMap" })
+	assert(#calls(host, "rig.retarget") == 0, "nothing was sent")
+	local notice = s.service.view().notice
+	assert(notice and notice.kind == "noProfile", "the pane says there is no profile")
+	assert(Rig.message(notice) ~= "", "in words")
+	s.scope:close()
+end
+
+cases["a refusal is the pane's notice until something works"] = function()
+	local host = scripted()
+	host.refuse["rig.addControl"] = { code = "malformed", message = "no IK chain from the selection" }
+	local s = launch(host)
+	s.service.addControl("ik")
+	local notice = s.service.view().notice
+	assert(notice and notice.kind == "host" and Rig.message(notice) == "no IK chain from the selection", "said in the pane")
+	assert(not host.previewing, "nothing was started")
+	host.refuse["rig.addControl"] = nil
+	s.service.addControl("feet")
+	assert(s.service.view().notice == nil, "a control that lands clears it")
+	s.scope:close()
+end
+
+cases["pinning keeps the shown rig, and a second press lets it go"] = function()
+	local host = scripted()
+	local s = launch(host)
+	s.service.pin()
+	local pinned = s.service.view().pinned
+	assert(pinned and InstanceIds.encode(pinned) == RIG, "the shown rig is pinned")
+	local asked = calls(host, "rig.state")
+	assert(asked[#asked].id == RIG, "and the host is asked for it")
+	s.service.pin()
+	assert(s.service.view().pinned == nil, "unpinned")
+	s.scope:close()
+end
+
+cases["a target of the wrong kind is refused, not sent"] = function()
+	local host = scripted()
+	local s = launch(host)
+	assert(not s.commands.run("rig.setTab", "test", "timeline"), "not one of the tabs")
+	assert(not s.commands.run("rig.setControl", "test", { enabled = true }), "a change names its control")
+	assert(not s.commands.run("rig.retarget", "test", { op = "explode" }), "not a profile edit")
+	assert(#calls(host, "rig.setControl") == 0, "nothing was sent")
+	s.scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`rig feature: {#names} cases passed`)

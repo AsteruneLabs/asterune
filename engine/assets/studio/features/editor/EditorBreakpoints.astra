@@ -1,0 +1,355 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local CodeView = require("./CodeView")
+local EditorCommands = require("./EditorCommands")
+local EditorBuffer = require("./EditorBuffer")
+local EditorPopups = require("./EditorPopups")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorNavigation = require("./EditorNavigation")
+local MenuList = require("@studio-internal/ui/MenuList")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local tr = I18n.tr
+
+type Session = EditorSessions.Session
+
+local EditorBreakpoints = {}
+
+export type Paused = { read id: number, read line: number, read top: boolean }
+
+export type Service = {
+	read toggle: (number?) -> (),
+	read changed: (number?) -> (),
+	read setPaused: (number?, number?, boolean?) -> (),
+	read expressionAt: (Session, number, number) -> string?,
+	read edit: (number, CodeView.Breakpoint?) -> (),
+	read menu: (number, number) -> (),
+	read card: () -> EditorPopups.BreakpointEdit?,
+	read paused: () -> Paused?,
+	read tick: () -> (),
+}
+
+function EditorBreakpoints.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	commands: EditorCommands.Registry
+): Service
+	local current = viewport.current
+	local grid = viewport.grid
+	local pixel = viewport.pixel
+	local hit = viewport.hit
+	local revealCaret = viewport.revealCaret
+	local redraw = viewport.redraw
+
+	local editBreakpoint: (number, CodeView.Breakpoint?) -> ()
+
+	local function toggleBreakpoint(line: number?)
+		local session = current()
+		if not session or not EditorLanguage.isScript(session) then
+			return
+		end
+		local at = line or EditorBuffer.primary(session.buffer).line
+		if at < 1 or at > #session.buffer.lines then
+			return
+		end
+		shell.debugger.toggle(session.id, at)
+		session.breakpoints = shell.debugger.breakpointsFor(session.id)
+		redraw()
+		if session.breakpoints[at] and not shell.debugger.canPause() then
+			editBreakpoint(at, { log = "" })
+		end
+	end
+
+	local function breakpointsChanged(id: number?)
+		for _, session in sessions.reader.get().open do
+			if EditorLanguage.isScript(session) and (id == nil or session.id == id) then
+				session.breakpoints = shell.debugger.breakpointsFor(session.id)
+				viewport.mark(session.tab)
+			end
+		end
+		redraw()
+	end
+
+	local pausedAt: Paused? = nil
+
+	local function setPaused(id: number?, line: number?, top: boolean?)
+		if id and line then
+			pausedAt = table.freeze({ id = id, line = line, top = top ~= false })
+			local session = current()
+			if session and session.id == id then
+				EditorBuffer.placeCaret(session.buffer, line, 1)
+				EditorNavigation.reveal(session, line)
+				revealCaret(session)
+			end
+		else
+			pausedAt = nil
+		end
+		redraw()
+	end
+
+	local function expressionAt(session: Session, line: number, col: number): string?
+		local text = session.buffer.lines[line] or ""
+		local from, to = EditorBuffer.wordAt(session.buffer, line, col)
+		if not from or not to then
+			return nil
+		end
+		local head = string.sub(text, from, from)
+		if string.match(head, "%d") then
+			return nil
+		end
+		local start = from
+		while start > 2 do
+			local separator = string.sub(text, start - 1, start - 1)
+			if separator ~= "." and separator ~= ":" then
+				break
+			end
+			local previousFrom = EditorBuffer.wordAt(session.buffer, line, start - 2)
+			if not previousFrom then
+				break
+			end
+			start = previousFrom
+		end
+		local expression = string.sub(text, start, to - 1)
+		expression = string.gsub(expression, ":", ".")
+		local keyword = {
+			["local"] = true, ["function"] = true, ["end"] = true, ["if"] = true, ["then"] = true,
+			["else"] = true, ["elseif"] = true, ["for"] = true, ["do"] = true, ["while"] = true,
+			["return"] = true, ["and"] = true, ["or"] = true, ["not"] = true, ["in"] = true,
+			["repeat"] = true, ["until"] = true, ["break"] = true, ["continue"] = true,
+		}
+		if keyword[expression] then
+			return nil
+		end
+		return expression
+	end
+
+	local breakpointEdit: EditorPopups.BreakpointEdit? = nil
+	local breakpointBox: EditorPopups.TextRef = { current = nil }
+
+	local function setBreakpointText(edit: EditorPopups.BreakpointEdit, text: string)
+		if edit.kind == "hits" then
+			edit.hits = text
+		elseif edit.kind == "log" then
+			edit.log = text
+		else
+			edit.condition = text
+		end
+	end
+
+	editBreakpoint = function(line: number, mark: CodeView.Breakpoint?)
+		local session = current()
+		if not session or not EditorLanguage.isScript(session) then
+			return
+		end
+		focus.closePopups()
+		EditorNavigation.reveal(session, line)
+		revealCaret(session)
+		local _, y = pixel(session, line, 1)
+		local kind: EditorPopups.BreakpointKind = if mark and mark.log then "log" elseif mark and mark.hitCount then "hits" else "condition"
+		breakpointEdit = {
+			line = line,
+			kind = kind,
+			condition = if mark then mark.condition or "" else "",
+			log = if mark then mark.log or "" else "",
+			hits = if mark and mark.hitCount then tostring(mark.hitCount) else "",
+			x = 6,
+			y = y + grid().pitch + 2,
+			boxRef = breakpointBox,
+			focusPending = true,
+			onKind = function(next: EditorPopups.BreakpointKind)
+				local edit = breakpointEdit
+				if not edit then
+					return
+				end
+				local box = breakpointBox.current
+				if box then
+					setBreakpointText(edit, box.Text)
+				end
+				edit.kind = next
+				edit.focusPending = true
+				redraw()
+			end,
+			onCommit = function()
+				commands.runFor(session, "commitBreakpoint")
+			end,
+			onCancel = function()
+				commands.runFor(session, "cancelBreakpoint")
+			end,
+		}
+		redraw()
+	end
+
+	local function commitBreakpoint()
+		local session = current()
+		local edit = breakpointEdit
+		if not session or not edit then
+			return
+		end
+		local box = breakpointBox.current
+		if box then
+			setBreakpointText(edit, box.Text)
+		end
+		local function text(value: string?): string?
+			local trimmed = string.match(value or "", "^%s*(.-)%s*$") or ""
+			return if trimmed == "" then nil else trimmed
+		end
+		local mark = session.breakpoints[edit.line]
+		shell.debugger.setBreakpoint(session.id, edit.line, {
+			condition = text(edit.condition),
+			hitCount = tonumber(text(edit.hits) or ""),
+			log = text(edit.log),
+			enabled = if mark then mark.enabled ~= false else true,
+		})
+		breakpointEdit = nil
+		shell.debugger.doneEditing()
+		focus.focus()
+		redraw()
+	end
+
+	local function cancelBreakpointEdit()
+		if breakpointEdit then
+			breakpointEdit = nil
+			shell.debugger.doneEditing()
+			focus.focus()
+			redraw()
+		end
+	end
+
+	local function gutterMenu(x: number, y: number)
+		local session = current()
+		if not session or not EditorLanguage.isScript(session) then
+			return
+		end
+		local line = hit(session, x, y)
+		local mark = session.breakpoints[line]
+		local function run(id: string): () -> ()
+			return function()
+				commands.runAt(session, id, line, "menu")
+			end
+		end
+		local entries: { MenuList.Entry }
+		if mark then
+			entries = {
+				{ id = "bp-edit", label = tr("editor.actions.edit_breakpoint"), icon = "edit", run = run("editBreakpointAt") },
+				{ id = "bp-enable", label = if mark.enabled == false then tr("editor.actions.enable_breakpoint") else tr("editor.actions.disable_breakpoint"), icon = "target", run = run("enableBreakpointAt") },
+				{ id = "bp-remove", label = tr("editor.actions.remove_breakpoint"), icon = "close", shortcut = "F9", run = run("removeBreakpointAt") },
+			}
+		elseif not shell.debugger.canPause() then
+			entries = {
+				{ id = "bp-log", label = tr("editor.actions.add_log_point"), icon = "terminal", shortcut = "F9", run = run("logBreakpointAt") },
+			}
+		else
+			entries = {
+				{ id = "bp-add", label = tr("editor.actions.add_breakpoint"), icon = "target", shortcut = "F9", run = run("toggleBreakpointAt") },
+				{ id = "bp-condition", label = tr("editor.actions.add_conditional_breakpoint"), icon = "filter", run = run("conditionBreakpointAt") },
+				{ id = "bp-log", label = tr("editor.actions.add_log_point"), icon = "terminal", run = run("logBreakpointAt") },
+			}
+		end
+		local hasBreakpoints = next(session.breakpoints) ~= nil
+		entries[#entries + 1] = { id = "sep" }
+		entries[#entries + 1] = { id = "bp-clear-script", label = tr("editor.actions.remove_breakpoints_script"), icon = "trash", disabled = not hasBreakpoints, run = function()
+			commands.runFor(session, "clearBreakpoints", "menu")
+		end }
+		shell.showMenu(entries, nil, Vector2.new(x, y))
+	end
+
+	local function card(): EditorPopups.BreakpointEdit?
+		return breakpointEdit
+	end
+
+	local function paused(): Paused?
+		return pausedAt
+	end
+
+	local function tick()
+		if breakpointEdit and breakpointEdit.focusPending then
+			local box = breakpointBox.current
+			if box then
+				breakpointEdit.focusPending = false
+				box:CaptureFocus()
+				box.CursorPosition = #box.Text + 1
+			end
+		end
+	end
+
+	commands.registerAt({
+		id = "toggleBreakpointAt", title = I18n.mark("editor.actions.toggle_breakpoint"), icon = "target", language = true,
+		run = function(_, line: number)
+			toggleBreakpoint(line)
+		end,
+	})
+	commands.registerAt({
+		id = "editBreakpointAt", title = I18n.mark("editor.actions.edit_breakpoint"), icon = "edit", language = true,
+		run = function(session: Session, line: number)
+			local mark = session.breakpoints[line]
+			if mark then
+				editBreakpoint(line, mark)
+			end
+		end,
+	})
+	commands.registerAt({
+		id = "enableBreakpointAt", title = I18n.mark("editor.actions.enable_breakpoint"), icon = "target", language = true,
+		run = function(session: Session, line: number)
+			local mark = session.breakpoints[line]
+			if mark then
+				shell.debugger.enableBreakpoint(session.id, line, mark.enabled == false)
+			end
+		end,
+	})
+	commands.registerAt({
+		id = "removeBreakpointAt", title = I18n.mark("editor.actions.remove_breakpoint"), icon = "close", language = true,
+		run = function(session: Session, line: number)
+			shell.debugger.removeBreakpoint(session.id, line)
+		end,
+	})
+	commands.registerAt({
+		id = "conditionBreakpointAt", title = I18n.mark("editor.actions.add_conditional_breakpoint"), icon = "filter", language = true,
+		run = function(session: Session, line: number)
+			if not session.breakpoints[line] then
+				toggleBreakpoint(line)
+			end
+			editBreakpoint(line, { condition = "" })
+		end,
+	})
+	commands.registerAt({
+		id = "logBreakpointAt", title = I18n.mark("editor.actions.add_log_point"), icon = "terminal", language = true,
+		run = function(session: Session, line: number)
+			if not session.breakpoints[line] then
+				toggleBreakpoint(line)
+			end
+			editBreakpoint(line, { log = "" })
+		end,
+	})
+	commands.register({
+		id = "clearBreakpoints", title = I18n.mark("editor.actions.remove_breakpoints_script"), icon = "trash", language = true,
+		run = function(session: Session)
+			shell.debugger.removeBreakpoint(session.id, nil)
+		end,
+	})
+	commands.register({
+		id = "commitBreakpoint", title = I18n.mark("common.actions.apply"), icon = "target", language = true, run = commitBreakpoint,
+	})
+	commands.register({
+		id = "cancelBreakpoint", title = I18n.mark("common.actions.cancel"), icon = "close", run = cancelBreakpointEdit,
+	})
+
+	return table.freeze({
+		toggle = toggleBreakpoint,
+		changed = breakpointsChanged,
+		setPaused = setPaused,
+		expressionAt = expressionAt,
+		edit = editBreakpoint,
+		menu = gutterMenu,
+		card = card,
+		paused = paused,
+		tick = tick,
+	})
+end
+
+return table.freeze(EditorBreakpoints)

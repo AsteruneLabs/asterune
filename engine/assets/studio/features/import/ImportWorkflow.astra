@@ -1,0 +1,651 @@
+--!strict
+
+local AssetCommit = require("./AssetCommit")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local ImportHost = require("@studio-internal/host/generated/ImportHost")
+local Transport = require("@studio-internal/host/Transport")
+local ImportDraft = require("./ImportDraft")
+local ImportChoices = require("./ImportChoices")
+local ImportReport = require("./ImportReport")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local ImportState = require("./ImportState")
+local ImportJob = require("./ImportJob")
+local ImportError = require("./ImportError")
+
+local Runtime = require("@asterune/runtime")
+
+local ImportWorkflow = {}
+local Result = Runtime.Result
+
+export type Ports = {
+	read screen: Instance,
+	read snapMove: () -> number,
+	read landed: (string) -> (),
+	read importers: () -> { ImportHost.Filter },
+	read importerFor: (string) -> ImportState.Importer?,
+}
+
+export type Shell = Ports & {
+	read show: () -> (),
+	read dismiss: () -> (),
+	read report: (string) -> (),
+}
+
+export type Job = ImportHost.Job
+export type Options = ImportHost.Options
+
+export type SessionActions = {
+	read open: (options: OpenOptions?) -> (),
+	read addFiles: () -> (),
+	read select: (string) -> (),
+	read setIncluded: (string, boolean) -> (),
+	read setChoice: (string, string, unknown) -> (),
+	read canMaterial: (Row) -> boolean,
+	read setAsMaterial: (string, boolean) -> (),
+	read text: (string, ImportDraft.Field) -> string?,
+	read summary: () -> (number, boolean),
+	read commit: ({ TuningField }) -> (),
+	read poll: () -> (),
+	read reading: () -> boolean,
+	read closed: () -> (),
+	read state: ImportState.Reader,
+}
+export type TuningField = { read id: ImportDraft.TuningId, read default: number }
+
+export type Row = ImportState.Row
+export type Session = ImportState.Session
+export type OpenOptions = { folder: string?, paths: { string }?, material: boolean? }
+
+local function pathsOf(row: Row): { string }
+	local paths = {}
+	for _, file in row.files do
+		paths[#paths + 1] = file.path
+	end
+	return paths
+end
+
+local function samePaths(left: { ImportHost.RoutedFile }, right: { ImportHost.RoutedFile }): boolean
+	if #left ~= #right then
+		return false
+	end
+	for index, file in left do
+		if right[index].path ~= file.path then
+			return false
+		end
+	end
+	return true
+end
+
+function ImportWorkflow.onlyImages(group: { read files: { ImportHost.RoutedFile }, read kind: string }): boolean
+	if group.kind ~= "material" and group.kind ~= "assets" then
+		return false
+	end
+	for _, file in group.files do
+		if file.kind ~= "image" then
+			return false
+		end
+	end
+	return #group.files > 0
+end
+
+function ImportWorkflow.create(shell: Shell, host: ImportHost.Client, assets: AssetsHost.Client, document: DocumentHost.Client, region: Invalidate.Region): SessionActions
+	local sessionState = ImportState.create(region)
+	local import = {}
+
+	local drafts: { [string]: ImportDraft.Draft } = {}
+
+	local function draft(row: string, field: ImportDraft.Field): string?
+		local fields = drafts[row]
+		return if fields then ImportDraft.get(fields, field) else nil
+	end
+
+
+	local jobs = ImportJob.make(host)
+
+	local function session(): Session?
+		return sessionState.reader.get().session
+	end
+
+	local function put(next: Session)
+		sessionState.replace(next)
+	end
+
+	local function readFields(id: string)
+		local dialog = shell.screen and shell.screen:FindFirstChild("ImportDialog", true)
+		if not dialog or not dialog:FindFirstChild(`ImportShowing_{id}`, true) then
+			return
+		end
+		local fields = drafts[id] or ImportDraft.empty
+		for _, box in dialog:GetDescendants() do
+			if not box:IsA("TextBox") then
+				continue
+			end
+			local field = ImportDraft.field(box.Name)
+			if field then
+				fields = ImportDraft.set(fields, field, box.Text)
+			end
+		end
+		drafts[id] = fields
+	end
+
+	local function formats(): ImportHost.Capabilities?
+		local held: ImportHost.Capabilities? = sessionState.reader.get().capabilities
+		if held then
+			return held
+		end
+		local read = host.formats()
+		if not read.ok then
+			shell.report(Transport.message(read.error))
+			return nil
+		end
+		sessionState.setCapabilities(read.value)
+		return read.value
+	end
+
+	local function pluginKinds(): ({ { label: string, extensions: { string } } }, { string })
+		local filters: { { label: string, extensions: { string } } }, claims: { string } = {}, {}
+		for _, importer in shell.importers() do
+			filters[#filters + 1] = importer
+			for _, extension in importer.extensions do
+				claims[#claims + 1] = string.lower((string.gsub(extension, "^%.", "")))
+			end
+		end
+		return filters, claims
+	end
+
+	local function defaults(kind: ImportState.RowKind, folder: string): ImportChoices.Choices
+		if kind == "model" then
+			local known = formats()
+			return ImportChoices.model(if known then known.defaults else {})
+		end
+		return ImportChoices.asset({ folder = folder, conflict = "keepBoth" })
+	end
+
+	local function start(current: Row): Row
+		local row = ImportState.copyRow(current)
+		local choices = row.choices
+		if row.kind == "model" and choices.kind == "Model" then
+			row.state = ImportReport.model(jobs.open(row.files[1].path, choices.model, row.id))
+		elseif row.kind == "material" or row.kind == "assets" then
+			local purpose = if row.asMaterial then "material" else "files"
+			local batch = assets.open(pathsOf(row), purpose, row.id)
+			row.state = ImportReport.batch(batch)
+		elseif row.kind == "plugin" then
+			local found = shell.importerFor(row.files[1].extension)
+			row.plugin = found
+			row.state = if found then table.freeze({ kind = "Ready" })
+				else table.freeze({ kind = "Failed", error = table.freeze({ kind = "MissingPlugin" }) })
+		else
+			row.state = table.freeze({ kind = "Ready" })
+		end
+		drafts[row.id] = nil
+		return row
+	end
+
+	local function stop(row: Row)
+		if row.kind == "model" then
+			local closed = jobs.close(row.id)
+			if not closed.ok then shell.report(ImportError.message(closed.error)) end
+		elseif row.kind == "material" or row.kind == "assets" then
+			local closed = assets.close(row.id)
+			if not closed.ok then shell.report(Transport.message(closed.error)) end
+		end
+		drafts[row.id] = nil
+	end
+
+	local function route(current: Session, paths: { string }): Runtime.Result<Session, ImportError.Error>
+		local _, claims = pluginKinds()
+		local before: { [string]: Row } = {}
+		for _, row in current.rows do
+			before[row.id] = row
+		end
+		local rows: { Row } = {}
+		local kept: { [string]: boolean } = {}
+		local routed = try host.route(paths, claims) |> Result.mapError(ImportError.host)
+		for _, group in routed.groups do
+			local prior = before[group.id]
+			if prior and samePaths(prior.files, group.files) then
+				rows[#rows + 1] = prior
+			else
+				if prior then
+					stop(prior)
+				end
+				local kind = ImportState.rowKind(group.kind)
+				local row: Row = {
+					id = group.id,
+					kind = kind,
+					name = group.name,
+					files = group.files,
+					state = table.freeze({ kind = "Idle" }),
+					include = kind ~= "unsupported",
+					choices = if prior then prior.choices else defaults(kind, current.folder),
+					asMaterial = if prior
+						then prior.asMaterial
+						else kind == "material" or (current.material == true and ImportWorkflow.onlyImages(group)),
+				}
+				rows[#rows + 1] = start(row)
+			end
+			kept[group.id] = true
+		end
+		for id, row in before do
+			if not kept[id] then
+				stop(row)
+			end
+		end
+		local selected = current.selected
+		if not selected or not kept[selected] then
+			selected = if rows[1] then rows[1].id else nil
+		end
+		local next: Session = {
+			stage = "open",
+			rows = rows,
+			selected = selected,
+			folder = current.folder,
+			paths = paths,
+			material = current.material,
+		}
+		return Result.ok(next)
+	end
+
+	local function withPaths(current: Session, added: { string }): Runtime.Result<Session, ImportError.Error>
+		local paths = table.clone(current.paths)
+		for _, path in added do
+			if not table.find(paths, path) then
+				paths[#paths + 1] = path
+			end
+		end
+		return route(current, paths)
+	end
+
+	function import.open(options: OpenOptions?)
+		local wanted = options or {}
+		local current = session()
+		if current then
+			if wanted.paths then
+				local routed = withPaths(current, wanted.paths)
+				if routed.ok then put(routed.value) else shell.report(ImportError.message(routed.error)) end
+			else
+				import.addFiles()
+			end
+			return
+		end
+		drafts = {}
+		local fresh: Session = {
+			stage = "choosing",
+			rows = {},
+			folder = wanted.folder or "",
+			paths = {},
+			material = wanted.material,
+		}
+		if wanted.paths and #wanted.paths > 0 then
+			local routed = route(fresh, table.clone(wanted.paths))
+			if not routed.ok then
+				shell.report(ImportError.message(routed.error))
+				return
+			end
+			fresh = routed.value
+		else
+			local chosen = host.choose((pluginKinds()))
+			if not chosen.ok then
+				shell.report(Transport.message(chosen.error))
+				return
+			end
+		end
+		put(fresh)
+		shell.show()
+	end
+
+	function import.addFiles()
+		local current = session()
+		if not current or current.stage ~= "open" then
+			return
+		end
+		local chosen = host.choose((pluginKinds()))
+		if not chosen.ok then
+			shell.report(Transport.message(chosen.error))
+			return
+		end
+		local next = ImportState.copySession(current)
+		next.stage = "adding"
+		put(next)
+	end
+
+	function import.select(id: string)
+		local current = session()
+		if current and current.selected ~= id then
+			if current.selected then
+				readFields(current.selected)
+			end
+			local next = ImportState.copySession(current)
+			next.selected = id
+			put(next)
+		end
+	end
+
+	local function changeRow(id: string, change: (row: Row) -> Row)
+		local current = session()
+		if not current then
+			return
+		end
+		local rows = table.clone(current.rows)
+		for index, row in rows do
+			if row.id == id then
+				rows[index] = change(row)
+			end
+		end
+		local next = ImportState.copySession(current)
+		next.rows = rows
+		put(next)
+	end
+
+	function import.setIncluded(id: string, include: boolean)
+		changeRow(id, function(row)
+			local next = ImportState.copyRow(row)
+			next.include = include
+			return next
+		end)
+	end
+
+	function import.setChoice(id: string, field: string, value: unknown)
+		changeRow(id, function(current)
+			local row = ImportState.copyRow(current)
+			local choices = row.choices
+			if choices.kind == "Model" then
+				local next = ImportChoices.withOption(choices.model, field, value)
+				row.choices = ImportChoices.model(next)
+				row.state = ImportReport.model(jobs.poll(next, row.id))
+			else
+				row.choices = ImportChoices.asset(ImportChoices.withAsset(choices.asset, field, value))
+			end
+			return row
+		end)
+	end
+
+	function import.canMaterial(row: Row): boolean
+		return ImportWorkflow.onlyImages(row)
+	end
+
+	function import.setAsMaterial(id: string, asMaterial: boolean)
+		changeRow(id, function(current)
+			local row = ImportState.copyRow(current)
+			stop(row)
+			row.asMaterial = asMaterial
+			local choices = row.choices
+			if choices.kind == "Asset" then
+				local next = ImportChoices.copyAsset(choices.asset)
+				next.maps = nil
+				next.name = nil
+				row.choices = ImportChoices.asset(next)
+			end
+			return start(row)
+		end)
+	end
+
+	function import.text(id: string, field: ImportDraft.Field): string?
+		return draft(id, field)
+	end
+
+	function import.rowReady(row: Row): boolean
+		local stage = ImportReport.stage(row.state)
+		if row.kind == "unsupported" then
+			return false
+		end
+		if stage ~= "ready" then
+			return false
+		end
+		local choices, state = row.choices, row.state
+		if row.asMaterial then
+			local maps = if choices.kind == "Asset" then choices.asset.maps else nil
+			return maps ~= nil and maps.color ~= nil
+		end
+		if state.kind == "Batch" then
+			local batch = state.batch
+			for _, item in (if batch.stage == "ready" then batch.items else {}) do
+				if type(item) == "table" and item.ok == true then
+					return true
+				end
+			end
+			return false
+		end
+		return true
+	end
+
+	function import.summary(): (number, boolean)
+		local current = session()
+		local count, ready = 0, true
+		for _, row in (if current then current.rows else {}) do
+			if row.include and row.kind ~= "unsupported" then
+				count += 1
+				ready = ready and import.rowReady(row)
+			end
+		end
+		return count, ready and count > 0
+	end
+
+
+	local function tuning(row: Row, fields: { TuningField }): { [string]: number }
+		local numbers: { [string]: number } = {}
+		local choices = row.choices
+		local chosen = if choices.kind == "Asset" then choices.asset.tuning or {} else {}
+		for _, field in fields do
+			local typed = tonumber(draft(row.id, ImportDraft.tuning(field.id)) or "")
+			numbers[field.id] = typed or chosen[field.id] or field.default
+		end
+		return numbers
+	end
+
+	local function typedOptions(id: string, options: ImportHost.Options): ImportHost.Options
+		local fit, weld = draft(id, ImportDraft.fit), draft(id, ImportDraft.weld)
+		if fit ~= nil and tonumber(fit) ~= options.fit then
+			options = ImportChoices.withOption(options, "fit", tonumber(fit))
+		end
+		if weld ~= nil and tonumber(weld) ~= options.weld then
+			options = ImportChoices.withOption(options, "weld", tonumber(weld))
+		end
+		return options
+	end
+
+	local function commitRow(row: Row, tuningFields: { TuningField }): Runtime.Result<string?, ImportError.Error>
+		local choices = row.choices
+		if row.kind == "model" and choices.kind == "Model" then
+			local options = typedOptions(row.id, choices.model)
+			try document.command({
+				command = "importModel", key = row.id, options = options,
+				background = true, surface = DocumentView.placement(), snap = shell.snapMove(),
+			}) |> Result.mapError(ImportError.document)
+			return Result.ok(nil)
+		elseif row.kind == "instances" then
+			try host.insertFile(row.files[1].path) |> Result.mapError(ImportError.host)
+			return Result.ok(nil)
+		elseif row.kind == "plugin" then
+			local found = row.plugin
+			if not found then
+				return Result.err({ kind = "MissingPlugin" })
+			end
+			try found.apply(row.files[1].path)
+			return Result.ok(nil)
+		end
+
+		if choices.kind ~= "Asset" then return Result.err({ kind = "InvalidChoice" }) end
+		local assetChoice = choices.asset
+		local state = row.state
+		local batch = if state.kind == "Batch" and state.batch.stage == "ready" then state.batch else nil
+		local destination = AssetCommit.destination(draft(row.id, ImportDraft.folder) or assetChoice.folder or "")
+		local conflict = AssetCommit.conflict(assetChoice.conflict)
+		local decision: AssetCommit.Decision
+		if row.asMaterial then
+			decision = {
+				kind = "Material",
+				batch = row.id,
+				destination = destination,
+				conflict = conflict,
+				name = draft(row.id, ImportDraft.materialName) or assetChoice.name or (if batch then batch.name else nil) or "Material",
+				base = assetChoice.base or (if batch then batch.base else nil) or "Plastic",
+				maps = assetChoice.maps,
+				tuning = tuning(row, tuningFields),
+			}
+		else
+			local names: { [string]: string } = {}
+			for _, item in (if batch then batch.items else {}) do
+				if type(item) == "table" and type(item.index) == "number" then
+					local text = draft(row.id, ImportDraft.fileName(item.index))
+					if text and text ~= "" then names[tostring(item.index)] = text end
+				end
+			end
+			decision = {
+				kind = "Files", batch = row.id, destination = destination, conflict = conflict, names = names,
+			}
+		end
+		local answer = try AssetCommit.apply(assets, decision) |> Result.mapError(ImportError.assetCommit)
+		return Result.ok(answer.path)
+	end
+
+	function import.commit(tuningFields: { TuningField })
+		local current = session()
+		if not current then
+			return
+		end
+		local _, ready = import.summary()
+		if not ready then
+			return
+		end
+		if current.selected then
+			readFields(current.selected)
+		end
+		local left: { Row } = {}
+		local landed: string? = nil
+		for _, row in current.rows do
+			if row.include and row.kind ~= "unsupported" then
+				local written = commitRow(row, tuningFields)
+				if written.ok then
+					stop(row)
+					landed = landed or written.value
+				else
+					local copy = ImportState.copyRow(row)
+					copy.failed = written.error
+					left[#left + 1] = copy
+					shell.report(ImportError.message(written.error))
+				end
+			else
+				stop(row)
+			end
+		end
+		if #left == 0 then
+			shell.dismiss()
+			if landed then
+				shell.landed(landed)
+			end
+			return
+		end
+		local next = ImportState.copySession(current)
+		next.rows = left
+		next.selected = left[1].id
+		put(next)
+	end
+
+	function import.poll()
+		local current = session()
+		if not current then
+			return
+		end
+		if current.stage == "choosing" or current.stage == "adding" then
+			local read = host.chosen()
+			if not read.ok then shell.report(Transport.message(read.error)) end
+			local answer: ImportHost.Chosen = if read.ok then read.value else { stage = "idle" }
+			if answer.stage == "chosen" then
+				local routed = withPaths(current, answer.paths)
+				if routed.ok then
+					if #routed.value.rows == 0 then shell.dismiss() else put(routed.value) end
+					return
+				end
+				shell.report(ImportError.message(routed.error))
+			end
+			if answer.stage ~= "choosing" then
+				if #current.rows == 0 then
+					shell.dismiss()
+				else
+					local next = ImportState.copySession(current)
+					next.stage = "open"
+					put(next)
+				end
+			end
+			return
+		end
+		if current.selected then
+			readFields(current.selected)
+		end
+		local changed = false
+		local rows = table.clone(current.rows)
+		for index, row in rows do
+			local stage = ImportReport.stage(row.state)
+			local watch = stage == "reading" or (row.kind == "model" and row.id == current.selected)
+			if not watch then
+				continue
+			end
+			local reported: ImportReport.Report?
+			local choices = row.choices
+			if choices.kind == "Model" then
+				local options = typedOptions(row.id, choices.model)
+				if options ~= choices.model then
+					local copy = ImportState.copyRow(row)
+					copy.choices = ImportChoices.model(options)
+					rows[index] = copy
+					row = copy
+					changed = true
+				end
+				reported = ImportReport.model(jobs.poll(options, row.id))
+			elseif row.kind == "material" or row.kind == "assets" then
+				reported = ImportReport.batch(assets.state(row.id))
+			end
+			if reported and not ImportReport.same(row.state, reported) then
+				local copy = ImportState.copyRow(row)
+				copy.state = reported
+				if row.asMaterial and reported.kind == "Batch" and reported.batch.stage == "ready" and choices.kind == "Asset" then
+					local batch = reported.batch
+					local next = ImportChoices.copyAsset(choices.asset)
+					if next.maps == nil then
+						next.maps = batch.maps or {}
+						next.name = batch.name
+						next.base = next.base or batch.base
+						copy.choices = ImportChoices.asset(next)
+					end
+				end
+				rows[index] = copy
+				changed = true
+			end
+		end
+		if changed then
+			local next = ImportState.copySession(current)
+			next.rows = rows
+			put(next)
+		end
+	end
+
+	function import.reading(): boolean
+		local current = session()
+		for _, row in (if current then current.rows else {}) do
+			if ImportReport.stage(row.state) == "reading" then
+				return true
+			end
+		end
+		return false
+	end
+
+	function import.closed()
+		if not session() then return end
+		local closed = jobs.close(nil)
+		if not closed.ok then shell.report(ImportError.message(closed.error)) end
+		local assetsClosed = assets.close(nil)
+		if not assetsClosed.ok then shell.report(Transport.message(assetsClosed.error)) end
+		drafts = {}
+		sessionState.clear()
+	end
+
+	import.state = sessionState.reader
+	return table.freeze(import)
+end
+
+
+return table.freeze(ImportWorkflow)

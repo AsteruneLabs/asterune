@@ -1,0 +1,584 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local SetupIsland = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local CoreUI = require("@asterune/ui")
+local Live = require("@studio-internal/features/live/Live")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = UI.tr
+
+local h = Astrux.h
+local t = UI.tokens
+
+local PlayStage = {}
+
+export type Props = Live.Stage & { read key: string? }
+export type OverlayProps = { read model: Live.Model, read live: Live.Service }
+
+export type EdgeProps = { read key: string?, read status: Live.Status }
+export type StartingProps = { read key: string?, read ready: boolean }
+export type ToastProps = StartingProps & { read captured: boolean }
+export type StatusProps = EdgeProps & { read label: string, read compact: boolean, read LayoutOrder: number? }
+export type TransportProps = OverlayProps & { read key: string?, read onHint: CoreUI.Report }
+
+PlayStage.VIEW = "EnginePlayView"
+
+local BAR = 36
+local PAD = 8
+local SEAM = 14
+local PILL = 22
+local PILL_WIDTH = 80
+local DOT = 6
+local TRANSPORT = 30
+local BUTTON = 24
+local SPEED_WIDTH = 40
+local TOAST_SECONDS = 3.5
+local MEDIUM = 660
+local NARROW = 460
+
+PlayStage.BAR = BAR
+
+type Look = { ink: Color, fill: Color }
+
+local function look(status: string): Look
+	if status == "paused" then
+		return { ink = t.color.warning, fill = t.color.warningSoft }
+	elseif status == "playing" then
+		return { ink = t.color.success, fill = t.color.successSoft }
+	end
+	return { ink = t.color.textMuted, fill = t.color.well }
+end
+
+local function seam(key: string, order: number?): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = "PlaySeam",
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(t.size.hairline, SEAM),
+		BackgroundColor = t.color.border,
+		BackgroundTransparency = 0,
+	})
+end
+
+local HeldEdge = Astrux.view<<EdgeProps>>("PlayStage.HeldEdge", function(props: EdgeProps)
+	if props.status ~= "paused" then
+		return Astrux.createFragment({})
+	end
+	local colour = look(props.status).ink
+	return UI.Frame({
+		Name = "PlayHeld",
+		Size = UDim2.new(1, 0, 1, -BAR),
+		BackgroundTransparency = 1,
+		CatchesPointer = false,
+		ZIndex = 1,
+		children = {
+			UI.stroke({ key = "edge", color = colour, opacity = 0.85, thickness = 1.5, align = "inside" }),
+			UI.Frame({
+				key = "shade",
+				Name = "PlayHeldShade",
+				Size = UDim2.fromScale(1, 1),
+				CatchesPointer = false,
+				BackgroundColor = t.color.black,
+				BackgroundTransparency = 0,
+				children = {
+					UI.gradient({
+						key = "shade",
+						direction = Vector2.new(0, 1),
+						stops = {
+							{ At = 0, Color = t.color.black, Opacity = 0.22 },
+							{ At = 0.12, Color = t.color.black, Opacity = 0 },
+							{ At = 0.88, Color = t.color.black, Opacity = 0 },
+							{ At = 1, Color = t.color.black, Opacity = 0.28 },
+						},
+					}),
+				},
+			}),
+		},
+	})
+end)
+
+local Starting = Astrux.view<<StartingProps>>("PlayStage.Starting", function(props: StartingProps)
+	if props.ready then
+		return Astrux.createFragment({})
+	end
+	return UI.Frame({
+		Name = "PlayStarting",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, -BAR / 2),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 24),
+		CatchesPointer = false,
+		ZIndex = 5,
+		children = {
+			UI.stack({ gap = t.space.sm, align = "center" }),
+			UI.Spinner({ key = "spinner", size = 14 }),
+			UI.Text({
+				key = "text",
+				Name = "PlayStartingText",
+				Text = tr("playtest.live.starting"),
+				TextSize = t.type.caption,
+				FontWeight = t.font.medium,
+				TextColor = t.color.textMuted,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end)
+
+local FocusToast = Astrux.component<<ToastProps>>("PlayStage.FocusToast", function(self)
+	local shownState = self.state(true)
+	local ref = Astrux.ref<<GuiObject>>()
+	self.watch(function(props: ToastProps)
+		return if not props.ready then "waiting" elseif props.captured then "captured" else "released"
+	end, function(mode, scope)
+		shownState.set(true)
+		if mode == "waiting" then
+			return
+		end
+		local toast = ref.current
+		if toast then
+			UI.Motion.from(toast, { Opacity = 0 }, { Opacity = 1 }, UI.Motion.preset.responsive)
+		end
+		scope:delay(TOAST_SECONDS, function()
+			local current = ref.current
+			if current then
+				UI.Motion.to(current, { Opacity = 0 }, UI.Motion.preset.gentle)
+			end
+			scope:delay(0.4, function()
+				shownState.set(false)
+			end)
+		end)
+	end)
+
+	return function(props: ToastProps)
+		local shown = shownState.get()
+		if not shown or not props.ready then
+			return Astrux.createFragment({})
+		end
+		return UI.Glass({
+			Name = "PlayFocusHint",
+			AnchorPoint = Vector2.new(0.5, 1),
+			Position = UDim2.new(0.5, 0, 1, -(BAR + t.space.md)),
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 28),
+			CornerRadius = t.radius.pill,
+			CatchesPointer = false,
+			ZIndex = 30,
+			[Astrux.Ref] = ref,
+			children = {
+				UI.stack({ gap = t.space.xs + 2, align = "center" }),
+				UI.inset({ x = t.space.md }),
+				UI.Icon({
+					key = "icon",
+					name = if props.captured then "keyboard" else "class/cursor-click",
+					color = if props.captured then t.color.accent else t.color.icon,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				UI.Text({
+					key = "text",
+					Name = "PlayFocusText",
+					Text = if props.captured then tr("playtest.live.release_hint") else tr("playtest.live.focus_hint"),
+					TextSize = t.type.caption,
+					FontWeight = t.font.medium,
+					TextColor = t.color.textSoft,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+end)
+
+local Status = Astrux.component<<StatusProps>>("PlayStage.Status", function(self)
+	local pillRef = Astrux.ref<<GuiObject>>()
+	local dotRef = Astrux.ref<<GuiObject>>()
+	self.watch(function(props: StatusProps)
+		return props.status
+	end, function(status)
+		local colours = look(status)
+		local pill, dot = pillRef.current, dotRef.current
+		if pill then
+			UI.Motion.to(pill, { BackgroundColor = colours.fill }, UI.Motion.preset.quick)
+		end
+		if dot then
+			UI.Motion.to(dot, { BackgroundColor = colours.ink }, UI.Motion.preset.quick)
+		end
+	end)
+
+	return function(props: StatusProps)
+		local colours = look(props.status)
+		local children: { Astrux.Element? } = {
+			UI.stack({ gap = t.space.xs + 2, align = "center", justify = if props.compact then "center" else "start" }),
+			UI.Frame({
+				key = "dot",
+				Name = "PlayStatusDot",
+				Size = UDim2.fromOffset(DOT, DOT),
+				BackgroundColor = colours.ink,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.pill,
+				[Astrux.Ref] = dotRef,
+				children = {
+					UI.shadow({ key = "halo", color = colours.ink, opacity = 0.6, blur = 6, cast = Vector2.zero }),
+				},
+			}),
+		}
+		if not props.compact then
+			children[#children + 1] = UI.inset({ left = t.space.sm + 1 })
+			children[#children + 1] = UI.Text({
+				key = "label",
+				Name = "PlayStatusLabel",
+				Text = props.label,
+				TextSize = t.type.caption,
+				FontWeight = t.font.semibold,
+				TextColor = colours.ink,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			})
+		end
+		return UI.Frame({
+			key = "status",
+			Name = "PlayStatus",
+			LayoutOrder = props.LayoutOrder,
+			Size = UDim2.fromOffset(if props.compact then PILL else PILL_WIDTH, PILL),
+			BackgroundColor = colours.fill,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.pill,
+			[Astrux.Ref] = pillRef,
+			children = { children },
+		})
+	end
+end)
+
+local function speedLabel(speed: number): string
+	return string.format("%g×", speed)
+end
+
+local function zone(key: string, order: number, justify: string, gap: number, cells: { Astrux.Element? }): Astrux.Element
+	local children: { Astrux.Element? } = { UI.stack({ gap = gap, align = "center", justify = justify }) }
+	for index = 1, table.maxn(cells) do
+		local cell = cells[index]
+		if cell then
+			children[#children + 1] = cell
+		end
+	end
+	return UI.Frame({
+		key = key,
+		Name = "PlayZone",
+		LayoutOrder = order,
+		Grow = 1,
+		ClipsDescendants = true,
+		Size = UDim2.new(0, 0, 1, 0),
+		children = { children },
+	})
+end
+
+type Fold = "wide" | "medium" | "narrow"
+
+local function foldFor(width: number): Fold
+	if width <= 0 or width >= MEDIUM then
+		return "wide"
+	elseif width >= NARROW then
+		return "medium"
+	end
+	return "narrow"
+end
+
+local TransportBar = Astrux.component<<TransportProps>>("PlayStage.TransportBar", function(self)
+	local barRef = Astrux.ref<<GuiObject>>()
+	local sizeOfBarRef = Measure.size(self, barRef)
+
+	return function(props: TransportProps)
+		local model, live, report = props.model, props.live, props.onHint
+		local fold = foldFor(sizeOfBarRef().X)
+		local wide = fold == "wide"
+		local clock = model.clock
+		local status, label = live.status()
+		local inspected = model.inspected == true and clock ~= nil
+		local paused = clock ~= nil and clock.paused == true
+		local speed = if clock then clock.speed else 1
+		local realTime = math.abs(speed - 1) < 1e-3
+		local many = #model.views > 1
+		local shownView = live.shownView()
+
+		local state = zone("state", 1, "start", t.space.xs, {
+			Status({ key = "status", status = status, label = label, compact = fold == "narrow", LayoutOrder = 1 }),
+			seam("seam-state", 2),
+			if many
+				then UI.ToolButton({
+					key = "client",
+					Name = "PlayClient",
+					LayoutOrder = 3,
+					tone = "choice",
+					icon = "class/monitor",
+					label = if wide then (shownView and shownView.label or "") else nil,
+					chevron = true,
+					hint = { label = tr("playtest.live.client"), detail = tr("playtest.live.client_detail") },
+					onHint = report,
+					onActivated = live.openViewMenu,
+				})
+				else nil,
+			if wide and shownView and shownView.ready
+				then UI.Text({
+					key = "fps",
+					Name = "PlayFps",
+					LayoutOrder = 4,
+					Text = string.format("%d fps", math.floor(live.fps() + 0.5)),
+					TextSize = t.type.micro,
+					FontMono = true,
+					FontWeight = t.font.medium,
+					TextColor = t.color.textSubtle,
+					TextXAlignment = Enum.TextXAlignment.Left,
+					Size = UDim2.new(0, 44, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				})
+				else nil,
+			if fold ~= "narrow"
+				then UI.ToolButton({
+					key = "keys",
+					Name = "PlayKeys",
+					LayoutOrder = 5,
+					tone = "readout",
+					icon = if model.captured then "keyboard" else "class/cursor-click",
+					glyphColor = if model.captured then t.color.accent else nil,
+					hint = {
+						label = tr("playtest.live.keyboard"),
+						detail = if model.captured
+							then tr("playtest.live.release_hint")
+							else tr("playtest.live.focus_hint"),
+						shortcut = if model.captured then "Shift+Esc" else nil,
+					},
+					onHint = report,
+				})
+				else nil,
+		})
+
+		local transport = UI.Frame({
+			key = "transport",
+			Name = "PlayTransport",
+			LayoutOrder = 2,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, TRANSPORT),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.pill,
+			children = {
+				UI.stack({ gap = 2, align = "center" }),
+				UI.inset({ x = 3 }),
+				UI.stroke({ key = "rim", color = t.color.border, thickness = t.size.hairline, align = "inside" }),
+				UI.ToolButton({
+					key = "pause",
+					Name = "PlayPause",
+					LayoutOrder = 1,
+					icon = if paused then "play" else "pause",
+					kind = if paused and inspected then "primary" else nil,
+					size = BUTTON,
+					CornerRadius = t.radius.pill,
+					disabled = not inspected,
+					hint = {
+						label = if paused then tr("playtest.live.resume") else tr("playtest.live.pause"),
+						detail = if not inspected
+							then tr("playtest.live.not_inspected")
+							elseif paused then tr("playtest.live.resume_detail")
+							else tr("playtest.live.pause_detail"),
+						shortcut = "F6",
+					},
+					onHint = report,
+					onActivated = live.togglePause,
+				}),
+				UI.ToolButton({
+					key = "step",
+					Name = "PlayStep",
+					LayoutOrder = 2,
+					icon = "step-forward",
+					size = BUTTON,
+					CornerRadius = t.radius.pill,
+					disabled = not inspected,
+					hint = {
+						label = tr("playtest.live.step"),
+						detail = if inspected then tr("playtest.live.step_detail") else tr("playtest.live.not_inspected"),
+						shortcut = "F10",
+					},
+					onHint = report,
+					onActivated = function()
+						live.step(1)
+					end,
+				}),
+				seam("seam", 3),
+				UI.ToolButton({
+					key = "speed",
+					Name = "PlaySpeed",
+					LayoutOrder = 4,
+					tone = if realTime then "choice" else "warning",
+					label = speedLabel(speed),
+					mono = true,
+					size = BUTTON,
+					width = SPEED_WIDTH,
+					CornerRadius = t.radius.pill,
+					active = not realTime,
+					disabled = not inspected,
+					hint = {
+						label = tr("playtest.live.speed"),
+						detail = if inspected then tr("playtest.live.speed_detail") else tr("playtest.live.not_inspected"),
+					},
+					onHint = report,
+					onActivated = live.openSpeedMenu,
+				}),
+			},
+		})
+
+		local actions = zone("actions", 3, "end", t.space.xs, {
+			UI.ToolButton({
+				key = "inspect",
+				Name = "PlayInspect",
+				LayoutOrder = 1,
+				tone = "mode",
+				icon = "tree",
+				label = if wide then tr("playtest.live.panel") else nil,
+				active = model.panel == true,
+				disabled = not inspected,
+				hint = {
+					label = tr("playtest.live.panel"),
+					detail = if inspected then tr("playtest.live.panel_detail") else tr("playtest.live.not_inspected"),
+				},
+				onHint = report,
+				onActivated = live.toggleMode,
+			}),
+			seam("seam-actions", 2),
+			UI.ToolButton({
+				key = "stop",
+				Name = "PlayStop",
+				LayoutOrder = 3,
+				icon = "stop",
+				label = if wide then tr("common.actions.stop") else nil,
+				glyphColor = t.color.danger,
+				hint = { label = tr("common.actions.stop_playtest"), shortcut = "Shift+F5" },
+				onHint = report,
+				onActivated = live.stop,
+			}),
+		})
+
+		return UI.Frame({
+			Name = "PlayBar",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = UDim2.new(1, 0, 0, BAR),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			ZIndex = 40,
+			[Astrux.Ref] = barRef,
+			children = {
+				UI.Frame({
+					key = "rule",
+					Name = "PlayBarRule",
+					Size = UDim2.new(1, 0, 0, t.size.hairline),
+					BackgroundColor = t.color.border,
+					BackgroundTransparency = 0,
+					ZIndex = 41,
+				}),
+				UI.Frame({
+					key = "row",
+					Name = "PlayBarRow",
+					Size = UDim2.fromScale(1, 1),
+					ZIndex = 40,
+					children = {
+						UI.stack({ gap = t.space.sm, align = "center" }),
+						UI.inset({ x = PAD }),
+						state,
+						transport,
+						actions,
+					},
+				}),
+			},
+		})
+	end
+end)
+
+PlayStage.Overlay = Astrux.component<<OverlayProps>>("PlayStage.Overlay", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local readHintState, report = CoreUI.tooltipTracking(self, hostRef)
+
+	return function(props: OverlayProps)
+		local model = props.model
+		local hintState = readHintState()
+		local status = props.live.status()
+		local shownView = props.live.shownView()
+		local ready = shownView ~= nil and shownView.ready == true
+		return UI.Frame({
+			Name = "PlayOverlay",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			CatchesPointer = false,
+			[Astrux.Ref] = hostRef,
+			children = {
+				HeldEdge({ key = "held", status = status }),
+				Starting({ key = "starting", ready = ready }),
+				FocusToast({ key = "toast", captured = model.captured == true, ready = ready }),
+				TransportBar({ key = "bar", model = model, live = props.live, onHint = report }),
+				UI.Tooltip({ key = "hint", Name = "PlayHint", state = hintState, ZIndex = 60 }),
+			},
+		})
+	end
+end)
+
+local function drawOverlay(source: Props, model: Live.Model?): Astrux.Element
+	return PlayStage.Overlay({
+		model = model or source.live.model(),
+		live = source.live,
+	})
+end
+
+local Body = SetupIsland.define<<Props, Live.Model>>("PlayStage.Body")
+
+PlayStage.PlayStage = Astrux.component<<Props>>("PlayStage.PlayStage", function(self)
+	local viewRef = Astrux.ref<<ImageLabel>>()
+	self.watch(function(props: Props)
+		return props.label
+	end, function()
+		local view = viewRef.current
+		if view then
+			UI.Motion.from(view, { Opacity = 0 }, { Opacity = 1 }, UI.Motion.preset.expressive)
+		end
+	end)
+
+	return function(props: Props)
+		return UI.Frame({
+			Name = "PlayStage",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.black,
+			BackgroundTransparency = 0,
+			ZIndex = 20,
+			children = {
+				h("ImageLabel", {
+					key = "view",
+					Name = PlayStage.VIEW,
+					Size = UDim2.new(1, 0, 1, -BAR),
+					BackgroundColor = t.color.black,
+					BackgroundTransparency = 0,
+					Image = props.content,
+					ScaleType = Enum.ScaleType.Stretch,
+					Active = true,
+					ZIndex = 2,
+					[Astrux.Ref] = viewRef,
+				}),
+				Body({
+					Name = "PlayOverlayHost",
+					rootName = "PlayOverlayRoot",
+					attach = props.controller.attach,
+					source = props,
+					render = drawOverlay,
+					redraw = false,
+					ZIndex = 3,
+					CatchesPointer = false,
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(PlayStage)

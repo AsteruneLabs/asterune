@@ -1,0 +1,338 @@
+--!strict
+local R = require("@asterune/runtime")
+local Signal, Scope, Future, Result, Schema, Store, Layer = R.Signal, R.Scope, R.Future, R.Result, R.Schema, R.Store, R.Layer
+
+do
+	local signal: R.Signal<number> = Signal.new("test")
+	local seen: { number } = {}
+	local second: R.Connection
+	signal:Connect(function(value: number)
+		table.insert(seen, value)
+		second:Disconnect()
+		signal:Once(function()
+			table.insert(seen, 99)
+		end)
+	end)
+	second = signal:Connect(function()
+		error("removed listener fired")
+	end)
+	signal:Fire(1)
+	assert(#seen == 1 and seen[1] == 1)
+	signal:Fire(2)
+	assert(#seen == 3 and seen[3] == 99)
+
+	local once: R.Signal<> = Signal.new()
+	local calls = 0
+	once:Once(function()
+		calls += 1
+		once:Fire()
+	end)
+	once:Fire()
+	assert(calls == 1)
+
+	local isolated: R.Signal<> = Signal.new("expected listener failure")
+	isolated:Connect(function()
+		error("expected")
+	end)
+	local afterError = 0
+	local handle = isolated:Connect(function()
+		afterError += 1
+	end)
+	isolated:Fire()
+	assert(afterError == 1)
+	isolated:Destroy()
+	assert(not handle.Connected)
+end
+
+do
+	local order: { number } = {}
+	local scope = Scope.new("spec")
+	scope:add(function()
+		table.insert(order, 1)
+	end)
+	scope:add(function()
+		error("expected disposal failure")
+	end)
+	scope:add(function()
+		table.insert(order, 2)
+	end)
+	local child = scope:child("child")
+	local worked = false
+	child:defer(function()
+		worked = true
+	end)
+	assert(scope:live() == 4, `live {scope:live()}`)
+	scope:close()
+	scope:close()
+	assert(child.closed() and not worked and order[1] == 2 and order[2] == 1)
+	scope:add(function()
+		table.insert(order, 3)
+	end)
+	assert(order[3] == 3)
+
+	local parent = Scope.new()
+	local early = parent:child()
+	early:close()
+	assert(parent:live() == 0, "a child that closes first leaves its parent")
+
+	local released: { string } = {}
+	local acquiring = Scope.new()
+	local made = acquiring:acquire(function(): string
+		return "rows"
+	end, function(rows: string)
+		table.insert(released, rows)
+	end)
+	assert(made == "rows" and #released == 0)
+	acquiring:close()
+	assert(released[1] == "rows")
+
+	local instance = Instance.new("Folder", world)
+	instance.Name = "ScopedFolder"
+	local owning = Scope.new()
+	owning:add(instance)
+	owning:close()
+	assert(world:FindFirstChild("ScopedFolder") == nil)
+	local removed = Instance.new("Folder", world)
+	local removal = Scope.new()
+	removal:add(removed)
+	removed:Destroy()
+	removal:close()
+
+	local queued: (() -> ())? = nil
+	local nativeLike: R.Signal<> = Signal.new()
+	local guarded = Scope.new()
+	local lateCalls = 0
+	guarded:connect(nativeLike, function()
+		lateCalls += 1
+	end)
+	nativeLike:Connect(function()
+		queued = function() end
+	end)
+	guarded:close()
+	nativeLike:Fire()
+	assert(lateCalls == 0 and queued ~= nil, "a closed scope's listener hears nothing")
+end
+
+do
+	assert(Result.unwrapOr(Result.ok(nil), 1) == nil)
+	assert(Result.unwrapOr(Result.err("bad"), false) == false)
+	local doubled = Result.map(Result.ok(2), function(x: number): number
+		return x * 2
+	end)
+	assert(doubled.ok and doubled.value == 4)
+	local named = Result.mapError(Result.err(2), tostring)
+	assert(not named.ok and named.error == "2")
+	local chained = Result.andThen(Result.ok(3), function(x: number): R.Result<string, string>
+		return Result.ok(tostring(x))
+	end)
+	assert(chained.ok and chained.value == "3")
+	local matched = Result.match(Result.err("no"), function(): string
+		return "ok"
+	end, function(reason: string): string
+		return reason
+	end)
+	assert(matched == "no")
+	local raised = Result.try(function(): number
+		error("boom", 0)
+	end)
+	assert(not raised.ok and raised.error == "boom")
+	assert(table.isfrozen(Result.ok(1)), "results are frozen")
+	assert(R.unit == Result.unit)
+end
+
+do
+	type Row = { name: string, count: number }
+	local row = Schema.map2(
+		Schema.field("name", Schema.string()),
+		Schema.field("count", Schema.optional(Schema.number(), 0)),
+		function(name: string, count: number?): Row
+			return { name = name, count = count or 0 }
+		end
+	)
+	local parsed = row.decode({ name = "ok" })
+	assert(parsed.ok and parsed.value.count == 0)
+	local wrong = row.decode({ name = 4 })
+	assert(not wrong.ok and wrong.error.path == "$.name", "the failure says where")
+	assert(not Schema.number().decode(0 / 0).ok)
+	assert(not Schema.array(Schema.string()).decode({ [2] = "hole" }).ok)
+	local tags = Schema.dictionary(Schema.boolean()).decode({ a = true, b = false })
+	assert(tags.ok and tags.value.b == false)
+	local positive = Schema.refine(Schema.number(), function(n: number): boolean
+		return n > 0
+	end, "expected a positive number")
+	assert(not positive.decode(-1).ok and positive.decode(2).ok)
+	assert(Schema.literal("on").decode("on").ok and not Schema.literal("on").decode("off").ok)
+end
+
+do
+	type State = { a: number, b: boolean }
+	local store = Store.create({ a = 1, b = false } :: State)
+	local updates = 0
+	local disconnect = store.subscribe(function()
+		updates += 1
+	end)
+	store.batch(function()
+		store.update(function(state: State): State
+			return { a = 2, b = state.b }
+		end)
+		store.update(function(state: State): State
+			return { a = 3, b = state.b }
+		end)
+	end)
+	assert(updates == 1 and store.get().a == 3)
+	disconnect()
+	store.set({ a = 3, b = true })
+	assert(updates == 1)
+	store.destroy()
+end
+
+do
+	local token = R.CancellationToken.new()
+	local linked = R.CancellationToken.new(token)
+	token:cancel("parent stopped")
+	assert(linked.cancelled() and linked.reason() == "parent stopped")
+	local heard: unknown = nil
+	linked:onCancel(function(reason: unknown)
+		heard = reason
+	end)
+	assert(heard == "parent stopped", "a late listener hears at once")
+end
+
+do
+	type Config = { greeting: string }
+	type Greeter = { greet: (name: string) -> string }
+	local built: { string } = {}
+	local config = Layer.succeed("config", { greeting = "hello" } :: Config)
+	local greeter = Layer.make("greeter", function(deps: Config, scope: R.Scope): R.Built<Greeter>
+		table.insert(built, "greeter")
+		scope:add(function()
+			table.insert(built, "greeter closed")
+		end)
+		return {
+			service = {
+				greet = function(name: string): string
+					return `{deps.greeting} {name}`
+				end,
+			},
+		}
+	end)
+	local app = Layer.compose(config, greeter)
+	local root = Scope.new("root")
+	local started = Layer.launch(app, nil, root)
+	assert(started.ok and started.value.greet("Ada") == "hello Ada")
+	root:close()
+	assert(built[1] == "greeter" and built[2] == "greeter closed")
+
+	local both = Layer.zipWith(config, Layer.project(greeter, function(deps: Config): Config
+		return deps
+	end), function(c: Config, g: Greeter): string
+		return g.greet(c.greeting)
+	end)
+	local zipped = Layer.launch(Layer.compose(config, both), nil, Scope.new())
+	assert(zipped.ok and zipped.value == "hello hello")
+
+	local releasedOnFailure = false
+	local broken = Layer.make("broken", function(_: unknown, scope: R.Scope): R.Built<string>
+		scope:add(function()
+			releasedOnFailure = true
+		end)
+		error("cannot build")
+	end)
+	local ok, problem = pcall(Layer.launch, broken, nil, Scope.new())
+	assert(not ok and string.find(tostring(problem), "broken failed to build", 1, true), tostring(problem))
+	assert(releasedOnFailure, "a failed build closes what it acquired")
+
+	local refusing = Layer.make("refusing", function(_: unknown, _: R.Scope): R.Built<number>
+		return {
+			service = 1,
+			start = function(): R.Result<R.Unit, R.StartError>
+				return Result.err(Layer.startError("refusing", "no host"))
+			end,
+		}
+	end)
+	local refused = Layer.launch(refusing, nil, Scope.new())
+	assert(not refused.ok and refused.error.layer == "refusing" and refused.error.message == "no host")
+end
+
+do
+	local ok = pcall(function()
+		R.absurd(nil :: never)
+	end)
+	assert(not ok)
+end
+
+_G.runtimeAsyncComplete = false
+task.spawn(function()
+	local a = Future.new(function(): number
+		task.wait(0.03)
+		return 2
+	end)
+	local b = Future.new(function(): number
+		return 3
+	end)
+	local all = Future.all({ a, b }):observe()
+	assert(all.ok and all.value[1] == 2 and all.value[2] == 3)
+	local doubled = a:andThen(function(x: number): number
+		return x * 2
+	end):observe()
+	assert(doubled.ok and doubled.value == 4)
+	local recovered = Future.rejected("bad"):catch(function(): number
+		return 5
+	end):observe()
+	assert(recovered.ok and recovered.value == 5)
+	local attempts = 0
+	local retried = Future.retry(function(): number
+		attempts += 1
+		if attempts < 2 then
+			error("retry")
+		end
+		return 7
+	end, 2):observe()
+	assert(retried.ok and retried.value == 7)
+	local ended = false
+	local finished = b:finally(function()
+		ended = true
+	end):observe()
+	assert(finished.ok and finished.value == 3 and ended)
+	local slow = Future.new(function(): number
+		task.wait(10)
+		return 1
+	end)
+	local limited = slow:timeout(0.02):observe()
+	assert(not limited.ok and limited.error.kind == "Cancelled")
+	assert(slow:peek() == nil, "a timeout cancels its own future, not the one it waits on")
+	slow:cancel()
+	local cancel = R.CancellationToken.new()
+	local cancellable = Future.new(function(): number
+		task.wait(10)
+		return 1
+	end, cancel)
+	cancel:cancel("stopped")
+	local outcome = cancellable:observe()
+	assert(not outcome.ok and outcome.error.kind == "Cancelled")
+	local failing = Future.new(function(): number
+		error("broke", 0)
+	end):observe()
+	assert(not failing.ok and failing.error.kind == "Failed")
+
+	local waiting: R.Signal<number, nil, number> = Signal.new()
+	task.defer(function()
+		waiting:Fire(1, nil, 3)
+	end)
+	local values = table.pack(waiting:Wait())
+	assert(values.n == 3 and values[1] == 1 and values[2] == nil and values[3] == 3)
+
+	local owner = Scope.new()
+	local ticks = 0
+	owner:spawn(function()
+		task.wait(0.02)
+		ticks += 1
+	end)
+	owner:delay(0.02, function()
+		ticks += 1
+	end)
+	owner:close()
+	task.wait(0.05)
+	assert(ticks == 0)
+	_G.runtimeAsyncComplete = true
+end)

@@ -1,0 +1,140 @@
+--!strict
+
+local Signal = {}
+
+export type Connection = {
+	read Connected: boolean,
+	read Disconnect: (self: Connection) -> (),
+}
+
+export type Signal<T...> = {
+	read Connect: (self: Signal<T...>, listener: (T...) -> ()) -> Connection,
+	read Once: (self: Signal<T...>, listener: (T...) -> ()) -> Connection,
+	read Fire: (self: Signal<T...>, T...) -> (),
+	read Wait: (self: Signal<T...>) -> T...,
+	read Count: (self: Signal<T...>) -> number,
+	read Destroy: (self: Signal<T...>) -> (),
+}
+
+type Listener<T...> = {
+	Connected: boolean,
+	listener: ((T...) -> ())?,
+	Disconnect: (self: Listener<T...>) -> (),
+}
+
+function Signal.new<T...>(name: string?): Signal<T...>
+	local label = name or "Signal"
+	local listeners: { Listener<T...> } = {}
+	local live = 0
+	local gone = 0
+	local firing = 0
+	local waiting: { thread } = {}
+	local closed = false
+
+	local function compact()
+		local kept: { Listener<T...> } = table.create(live)
+		for _, entry in listeners do
+			if entry.Connected then
+				kept[#kept + 1] = entry
+			end
+		end
+		listeners = kept
+		gone = 0
+	end
+
+	local function disconnect(self: Listener<T...>)
+		if not self.Connected then
+			return
+		end
+		self.Connected = false
+		self.listener = nil
+		live -= 1
+		gone += 1
+		if firing == 0 and gone > 8 and gone > live then
+			compact()
+		end
+	end
+
+	local function connect(_: Signal<T...>, listener: (T...) -> ()): Connection
+		assert(not closed, `{label} is destroyed; nothing can listen to it`)
+		local entry: Listener<T...> = { Connected = true, listener = listener, Disconnect = disconnect }
+		listeners[#listeners + 1] = entry
+		live += 1
+		return entry
+	end
+
+	local function once(self: Signal<T...>, listener: (T...) -> ()): Connection
+		local connection: Connection
+		connection = self:Connect(function(...: T...)
+			connection:Disconnect()
+			listener(...)
+		end)
+		return connection
+	end
+
+	local function fire(_: Signal<T...>, ...: T...)
+		if closed then
+			return
+		end
+		local heard = listeners
+		local count = #heard
+		firing += 1
+		for index = 1, count do
+			local entry = heard[index]
+			local listener = entry.listener
+			if entry.Connected and listener then
+				local ok, problem = pcall(listener, ...)
+				if not ok then
+					warn(`{label} listener failed: {problem}`)
+				end
+			end
+		end
+		firing -= 1
+		if firing == 0 and gone > 8 and gone > live then
+			compact()
+		end
+	end
+
+	local function wait(self: Signal<T...>): T...
+		assert(not closed, `{label} is destroyed; nothing can wait on it`)
+		local thread = coroutine.running()
+		table.insert(waiting, thread)
+		self:Once(function(...: T...)
+			local index = table.find(waiting, thread)
+			if index then
+				table.remove(waiting, index)
+			end
+			task.spawn(thread, ...)
+		end)
+		return coroutine.yield()
+	end
+
+	local function count(_: Signal<T...>): number
+		return live
+	end
+
+	local function destroy(_: Signal<T...>)
+		if closed then
+			return
+		end
+		closed = true
+		for _, entry in table.clone(listeners) do
+			entry:Disconnect()
+		end
+		for _, thread in table.clone(waiting) do
+			task.cancel(thread)
+		end
+		table.clear(waiting)
+	end
+
+	return table.freeze({
+		Connect = connect,
+		Once = once,
+		Fire = fire,
+		Wait = wait,
+		Count = count,
+		Destroy = destroy,
+	})
+end
+
+return table.freeze(Signal)

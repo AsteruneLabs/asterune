@@ -1,0 +1,120 @@
+--!strict
+
+local EditorCommands = require("./EditorCommands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Language = require("@studio-internal/shell/Language")
+local EditorBuffer = require("./EditorBuffer")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorViewport = require("./EditorViewport")
+
+type Session = EditorSessions.Session
+
+local EditorFolding = {}
+
+export type Service = {
+	read refresh: (Session) -> (),
+	read fold: (Session) -> (),
+	read unfold: (Session) -> (),
+}
+
+function EditorFolding.create(
+	viewport: EditorViewport.Service,
+	language: Language.Analysis,
+	analysis: EditorLanguage.Service,
+	commands: EditorCommands.Registry
+): Service
+	local redraw = viewport.redraw
+
+	local function refreshFolds(session: Session)
+		if not EditorSessions.hasLanguage(session) then
+			return
+		end
+		local version = session.buffer.version
+		local check = session.viewport.foldCheck
+		if check and check.version == version then
+			return
+		end
+		session.viewport.foldCheck = { kind = "pending", version = version }
+		analysis.sync(session)
+		task.spawn(function()
+			local answer = language.folds(session.id, function()
+				return session.lifetime == "open" and session.buffer.version == version
+			end)
+			if session.lifetime == "closed" or session.buffer.version ~= version then
+				return
+			end
+			session.viewport.foldCheck = { kind = "settled", version = version }
+			if answer.kind ~= "done" then
+				return
+			end
+			local foldable: { [number]: number } = {}
+			for _, fold in answer.value do
+				foldable[fold.start] = fold.endLine
+			end
+			session.viewport.foldable = foldable
+			for start, stop in session.viewport.folded do
+				if foldable[start] == nil then
+					session.viewport.folded[start] = nil
+					session.viewport.rows = nil
+				elseif foldable[start] ~= stop then
+					session.viewport.folded[start] = foldable[start]
+					session.viewport.rows = nil
+				end
+			end
+			viewport.mark(session.tab)
+		end)
+	end
+
+	local function toggleFold(session: Session, line: number)
+		refreshFolds(session)
+		if session.viewport.folded[line] then
+			session.viewport.folded[line] = nil
+		elseif session.viewport.foldable[line] then
+			session.viewport.folded[line] = session.viewport.foldable[line]
+			local caret = EditorBuffer.primary(session.buffer)
+			if caret.line > line and caret.line <= session.viewport.foldable[line] then
+				EditorBuffer.placeCaret(session.buffer, line, #session.buffer.lines[line] + 1)
+			end
+		end
+		session.viewport.rows = nil
+		redraw()
+	end
+
+	local function enclosingFold(session: Session, line: number): number?
+		refreshFolds(session)
+		local best: number? = nil
+		for start, stop in session.viewport.foldable do
+			if start <= line and stop >= line and (not best or start > best) then
+				best = start
+			end
+		end
+		return best
+	end
+
+	local function fold(session: Session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local start = if session.viewport.foldable[caret.line] then caret.line else enclosingFold(session, caret.line)
+		if start and not session.viewport.folded[start] then
+			toggleFold(session, start)
+		end
+	end
+	local function unfold(session: Session)
+		local caret = EditorBuffer.primary(session.buffer)
+		if session.viewport.folded[caret.line] then
+			toggleFold(session, caret.line)
+		end
+	end
+
+	commands.registerAt({
+		id = "toggleFoldAt", title = I18n.mark("editor.labels.fold"), icon = "chevron", run = toggleFold,
+	})
+
+	return table.freeze({
+		refresh = refreshFolds,
+		fold = fold,
+		unfold = unfold,
+	})
+end
+
+return table.freeze(EditorFolding)

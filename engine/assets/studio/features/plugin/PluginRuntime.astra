@@ -1,0 +1,278 @@
+--!strict
+
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Transport = require("@studio-internal/host/Transport")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local SelectionHost = require("@studio-internal/host/generated/SelectionHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local PluginError = require("./PluginError")
+local PluginState = require("./PluginState")
+local PluginJobs = require("./PluginJobs")
+local PluginWorkTasks = require("./PluginWorkTasks")
+local PluginDiagnostics = require("./PluginDiagnostics")
+local PluginExecution = require("./PluginExecution")
+local PluginTestDriver = require("./PluginTestDriver")
+local TestProtocol = require("@studio-internal/plugins/PluginTestProtocol")
+local PluginDock = require("./PluginDock")
+local PluginTools = require("./PluginTools")
+local PluginToolCard = require("./PluginToolCard")
+local PluginGizmos = require("./PluginGizmos")
+local Island = require("@studio-internal/ui/Island")
+local PluginPanelModel = require("./PluginPanelModel")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Ribbon = require("@studio-internal/ui/Ribbon")
+local GenerationContext = require("@studio-internal/plugins/PluginGenerationContext")
+local Registrations = require("@studio-internal/plugins/PluginRegistrationTypes")
+local Commands = require("@studio-internal/shell/Commands")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local PluginPanels = require("./PluginPanels")
+local Runtime = require("@asterune/runtime")
+local OutputHost = require("@studio-internal/host/generated/OutputHost")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local PluginFrame = require("./PluginFrame")
+local PluginLifecycle = require("./PluginLifecycle")
+local PluginInteraction = require("./PluginInteraction")
+local PluginPresentation = require("./PluginPresentation")
+local PluginDocumentEvents = require("./PluginDocumentEvents")
+local PluginCommands = require("./PluginCommands")
+local PluginInvocation = require("./PluginInvocation")
+local PluginSurfaces = require("./PluginSurfaces")
+local PluginIntegration = require("./PluginIntegration")
+
+local PluginRuntime = {}
+
+type Generation = PluginExecution.Generation
+type HitTarget = PluginSurfaces.HitTarget
+type ImporterMatch = PluginIntegration.ImporterMatch
+type Property = PluginIntegration.Property
+type PropertyEditorMatch = PluginIntegration.PropertyEditorMatch
+
+export type Shell = {
+	read viewportRect: () -> DocumentView.Rect,
+	read snapStep: () -> number,
+	read playing: () -> boolean,
+	read settingsOpen: () -> boolean,
+	read openSettings: () -> (),
+	read revisionChanged: (revision: number) -> (),
+	read held: { read ctrl: boolean, read shift: boolean, read alt: boolean },
+	read screen: Instance,
+	read layout: {
+		read close: (panel: string) -> (),
+		read isOpen: (panel: string) -> boolean,
+		read refresh: () -> (),
+		read reveal: (panel: string) -> (),
+		read toggle: (panel: string) -> (),
+	},
+	read say: (OutputHost.Message) -> (),
+	read scriptEditorOpen: () -> boolean,
+	read tasks: PluginWorkTasks.Requires,
+	read terrain: {
+		read armed: () -> boolean,
+		read putDown: () -> (),
+	},
+	read notify: (Inbox.Spec) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read host: PluginsHost.Client,
+	read region: Invalidate.Region,
+	read document: DocumentHost.Client,
+	read selection: {
+		read state: {
+			read ids: () -> { InstanceId.InstanceId },
+			read count: () -> number,
+		},
+		read set: ({ InstanceId.InstanceId }) -> Runtime.Result<Runtime.Unit, SelectionHost.Failure>,
+	},
+	read commands: Commands.Registry,
+}
+
+export type Service = PluginPanelModel.Controller & PluginDock.Controller & PluginGizmos.Controller & {
+	read tick: () -> (),
+	read revision: () -> number,
+	read openSource: (string, number?) -> boolean,
+	read working: () -> boolean,
+	read escape: () -> boolean,
+	read onShortcut: (string) -> boolean,
+	read toolPressed: (number, number) -> boolean,
+	read toolMoved: (number, number) -> boolean,
+	read toolReleased: () -> boolean,
+	read toolKey: (PluginTools.Key) -> boolean,
+	read putDownTool: () -> (),
+	read activeTool: () -> PluginToolCard.Tool?,
+	read gizmoIsland: Island.Feed<PluginGizmos.Frame?>,
+	read dragging: () -> boolean,
+	read session: () -> PluginsHost.OpenSession?,
+	read ribbonTabs: () -> { string },
+	read ribbonGroups: (string) -> { Ribbon.Group },
+	read exporters: () -> { PluginIntegration.ExporterMatch },
+	read exportEntries: (PluginCommands.ContextSource) -> { MenuEntry.Entry },
+	read contextItems: ("explorer" | "viewport", HitTarget?) -> { MenuEntry.Entry },
+	read openers: () -> { Registrations.Opener },
+	read hitAt: (number, number) -> HitTarget?,
+	read importers: () -> { ImporterMatch },
+	read importerFor: (string) -> ImporterMatch?,
+	read importPath: (Generation, Registrations.Importer, string) -> PluginError.Outcome<Runtime.Unit>,
+	read propertyEditor: (Property, string, boolean) -> PropertyEditorMatch?,
+}
+
+function PluginRuntime.create(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell, host, commands = deps.shell, deps.host, deps.commands
+	local state = PluginState.create(deps.region)
+	local function warnStudio(message: string)
+		shell.say({ text = message, severity = "warning", source = "Plugins" })
+	end
+	local function reportHostFailure<C>(failure: Transport.Failure<C>)
+		warnStudio(Transport.message(failure))
+	end
+	local function report(problem: PluginError.Error)
+		warnStudio(PluginError.message(problem))
+	end
+
+
+	local published = 0
+	local frame = PluginFrame.create({
+		revisionChanged = function(revision: number)
+			published = revision
+			shell.revisionChanged(revision)
+		end,
+		warn = warnStudio,
+	})
+	local defer, changed = frame.defer, frame.changed
+	local diagnostics = PluginDiagnostics.create({
+		output = function(source: string, severity: PluginDiagnostics.Severity, text: string)
+			defer(function()
+				shell.say({ text = text, severity = severity, source = source })
+			end)
+		end,
+		changed = changed,
+	})
+	local function notify(owner: { read name: string, read icon: string? }, message: string, tone: GenerationContext.Notification, action: GenerationContext.NotificationAction?)
+		shell.notify({
+			name = "PluginNotice",
+			source = { kind = "plugin", label = owner.name, icon = Kit.icon(owner.icon) },
+			tone = tone,
+			text = message,
+			actions = if action
+				then { { label = action.label, run = action.run, primary = true, name = "PluginNoticeAction" } }
+				else nil,
+		})
+	end
+
+	local studio: GenerationContext.Studio
+	local tests: PluginTestDriver.Driver
+	local reloading: (string) -> boolean
+	local drop: (Generation) -> ()
+	local panels = PluginPanels.create({
+		layout = shell.layout, defer = defer, report = warnStudio, now = os.clock,
+		reloading = function(id: string): boolean return reloading(id) end,
+	}, scope)
+	local lifecycle = PluginLifecycle.create({
+		host = host, state = state, panels = panels, diagnostics = diagnostics,
+		commands = commands, changed = changed, defer = defer,
+		revision = frame.revision,
+		studio = function(): GenerationContext.Studio return studio end,
+		submit = function(owner: Generation, request: TestProtocol.Request): unknown return tests.submit(owner, request) end,
+		seedTests = function(plan: PluginsHost.TestPlan?) tests.seed(plan) end,
+		notify = notify, toast = shell.notify, say = shell.say, report = report,
+		drop = function(owner: Generation) drop(owner) end,
+	}, scope)
+	reloading = lifecycle.reloading
+
+	local document = PluginDocumentEvents.create({
+		host = host, running = lifecycle.running, ids = deps.selection.state.ids, report = reportHostFailure,
+	}, scope)
+	local interaction = PluginInteraction.create({
+		running = lifecycle.running, ordered = lifecycle.ordered, commands = commands,
+		changed = changed, cancelSession = document.cancelSession, shell = shell,
+	}, scope)
+	drop = function(owner: Generation)
+		interaction.gizmos.drop(owner)
+		interaction.tools.drop(owner)
+	end
+	local invocation = PluginInvocation.create({
+		commands = commands, running = lifecycle.running, playing = shell.playing,
+		count = deps.selection.state.count, facts = document.selectionFacts, isA = document.isA,
+		frame = frame.serial, say = shell.say,
+	})
+	local integration = PluginIntegration.create({
+		host = host, running = lifecycle.running, ordered = lifecycle.ordered, isA = document.isA,
+		available = invocation.available, contextFor = invocation.contextFor,
+		notify = notify, report = reportHostFailure, say = shell.say,
+	})
+	local surfaces = PluginSurfaces.create({
+		running = lifecycle.running, ordered = lifecycle.ordered, registry = commands,
+		runRegistered = invocation.runRegistered, exportEntries = integration.exportEntries,
+		isToolActive = interaction.isToolActive, toolCommands = interaction.toolCommands,
+	})
+
+	local work = PluginWorkTasks.create(shell.tasks, scope)
+	studio = table.freeze({
+		viewportRect = shell.viewportRect, snapStep = shell.snapStep, registerCommand = invocation.registered.register,
+		openPanel = panels.open, closePanel = panels.close, togglePanel = panels.toggle, isPanelOpen = panels.isOpen,
+		activateTool = interaction.activateTool, deactivateTool = interaction.deactivateTool,
+		isToolActive = interaction.isToolActive, refreshCursor = interaction.tools.refreshCursor,
+		jobStarted = work.jobStarted, jobChanged = work.jobChanged, jobEnded = work.jobEnded, jobCount = work.jobCount,
+		notify = notify,
+	})
+
+	local jobs = PluginJobs.create({
+		host = host, state = state, installed = lifecycle.installed,
+		say = function(message: string, severity: "info" | "error")
+			shell.say({ text = message, severity = severity, source = "Plugins" })
+		end,
+	}, scope)
+	local presentation = PluginPresentation.create({
+		host = host, state = state, packages = lifecycle.packages, jobs = jobs, commands = commands,
+		running = lifecycle.running, phase = lifecycle.phase, reload = lifecycle.reload, reloadAll = lifecycle.reloadAll,
+		refresh = lifecycle.refresh, retry = lifecycle.retry, notify = notify, say = shell.say,
+		openSettings = shell.openSettings, settingsOpen = shell.settingsOpen,
+	}, scope)
+	tests = PluginTestDriver.create({
+		host = host, document = deps.document, select = deps.selection.set, rect = shell.viewportRect,
+		find = function(id: string): PluginTestDriver.Testable? return lifecycle.running()[id] end,
+		status = presentation.status, tools = interaction.tools, toolCommands = interaction.toolCommands,
+		commands = invocation.registered, available = invocation.available, context = invocation.contextFor,
+		menu = function(target: "explorer" | "viewport"): { unknown } return surfaces.contextItems(target, nil) end,
+		panels = panels, reset = interaction.reset, report = reportHostFailure,
+	})
+
+
+	local tick: PluginFrame.Tick = table.freeze({
+		jobs = work.tick, tests = tests.tick, draw = interaction.draw,
+		syncPanels = lifecycle.syncPanels, panels = panels.tick,
+		diagnostics = function()
+			for _, owner in lifecycle.running() do
+				if owner then owner.diagnostics.tick() end
+			end
+		end,
+	})
+
+	local service = table.freeze({
+		state = state.reader, catalog = presentation.catalog, actions = presentation.actions,
+		status = presentation.status, stale = lifecycle.stale, diagnostics = presentation.diagnostics,
+		logs = diagnostics.logs, clashes = surfaces.clashes, registered = presentation.registered,
+		settingsView = presentation.settingsView, icon = Kit.icon,
+		dockBody = presentation.dockBody, pluginName = presentation.pluginName,
+		openSource = presentation.openSource, tick = function() frame.tick(tick) end, session = document.session,
+		revision = function(): number return published end,
+		working = function(): boolean return work.jobCount() > 0 end,
+		escape = interaction.escape, putDownTool = interaction.putDownTool, activeTool = interaction.tools.active,
+		toolPressed = interaction.tools.pointerDown, toolMoved = interaction.tools.pointerMove,
+		toolReleased = interaction.tools.pointerUp, toolKey = interaction.tools.key,
+		gizmoIsland = interaction.gizmos.island, dragging = interaction.gizmos.dragging,
+		handlePress = interaction.gizmos.handlePress, handleMove = interaction.gizmos.handleMove,
+		handleRelease = interaction.gizmos.handleRelease,
+		contextItems = surfaces.contextItems, openers = surfaces.openers, hitAt = surfaces.hitAt, onShortcut = surfaces.onShortcut,
+		ribbonTabs = surfaces.ribbonTabs, ribbonGroups = surfaces.ribbonGroups,
+		importers = integration.importers, importerFor = integration.importerFor, importPath = integration.importPath,
+		exporters = integration.exporters, exportEntries = integration.exportEntries,
+		propertyEditor = integration.propertyEditor,
+	})
+	return table.freeze({ service = service, start = lifecycle.start })
+end
+
+return table.freeze(PluginRuntime)

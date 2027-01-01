@@ -1,0 +1,524 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateHistoryHost = require("@studio-internal/host/generated/CollaborateHistoryHost")
+local Transport = require("@studio-internal/host/Transport")
+local Collaborate = require("./Collaborate")
+
+local Layer = Runtime.Layer
+local mark, tr = I18n.mark, I18n.tr
+
+local CollaborateHistory = {}
+
+export type HistoryView = CollaborateHistoryHost.HistoryView
+export type Row = CollaborateHistoryHost.Row
+export type VersionRow = CollaborateHistoryHost.VersionRow
+export type VersionView = CollaborateHistoryHost.VersionView
+export type TreeRow = CollaborateHistoryHost.TreeRow
+export type FieldBlame = CollaborateHistoryHost.FieldBlame
+
+export type Entry =
+	{ read kind: "burst", read seq: number, read row: Row }
+	| { read kind: "version", read seq: number, read version: VersionRow }
+
+export type LineMark = { read text: string, read colour: Color }
+
+export type Who = "everyone" | "me" | "object"
+
+export type CollaboratePort = {
+	read state: () -> Collaborate.State?,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read show: (place: string, person: number?) -> (),
+}
+
+export type Shell = {
+	read me: () -> number?,
+	read selected: () -> number?,
+	read select: (ids: { number }) -> (),
+	read inspect: (subject: string) -> (),
+	read script: () -> number?,
+	read say: (Notice.Notice) -> (),
+	read redraw: () -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+}
+
+export type Requires = {
+	read host: CollaborateHistoryHost.Client,
+	read collaborate: CollaboratePort,
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read clock: (() -> number)?,
+}
+
+export type Service = {
+	read tick: (delta: number?) -> (),
+	read state: () -> HistoryView,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read entries: () -> { Entry },
+	read watch: () -> (),
+	read older: () -> (),
+	read who: () -> Who,
+	read setWho: (who: Who) -> (),
+	read draft: () -> string,
+	read setDraft: (text: string) -> (),
+	read saveVersion: (name: string) -> boolean,
+	read highlight: (row: Row) -> (),
+	read showVersion: (seq: number) -> (),
+	read openPanel: () -> (),
+	read menu: (entries: { MenuEntry.Entry }, anchor: Instance?) -> (),
+	read version: (seq: number) -> VersionView?,
+	read versionName: (seq: number) -> string,
+	read restore: (seq: number, records: { string }?, what: string?) -> (),
+	read restoreTo: (seq: number) -> (),
+	read undoBurst: (row: Row) -> (),
+	read preview: (seq: number?) -> (),
+	read previewing: () -> number?,
+	read previewFetching: () -> number?,
+	read blame: (instance: number) -> { FieldBlame }?,
+	read showsLines: (script: number) -> boolean,
+	read toggleLines: (script: number?) -> (),
+	read lines: (script: number) -> { [number]: LineMark }?,
+}
+
+local ASK_EVERY = 0.1
+local LINES_EVERY = 0.5
+
+local EMPTY: HistoryView = table.freeze({
+	rows = {},
+	versions = {},
+	more = false,
+	asking = false,
+	filter = {},
+	pasts = {},
+})
+
+local function colourOf(hex: string): Color
+	local ok, colour = pcall(Color.fromHex, hex)
+	return if ok then colour else Color.fromRGB(120, 120, 130)
+end
+
+function CollaborateHistory.initials(name: string): string
+	local out = ""
+	for word in string.gmatch(name, "%S+") do
+		out ..= string.upper(string.sub(word, 1, 1))
+		if #out == 2 then
+			break
+		end
+	end
+	return if out == "" then "?" else out
+end
+
+function CollaborateHistory.entries(view: HistoryView): { Entry }
+	local out: { Entry } = {}
+	for _, row in view.rows do
+		table.insert(out, { kind = "burst", seq = row.lastSeq, row = row })
+	end
+	local oldest = if view.more and #view.rows > 0 then view.rows[#view.rows].firstSeq else -math.huge
+	for _, version in view.versions do
+		if version.seq >= oldest then
+			table.insert(out, { kind = "version", seq = version.seq, version = version })
+		end
+	end
+	local rank = { version = 2, burst = 1 }
+	table.sort(out, function(a: Entry, b: Entry): boolean
+		if a.seq ~= b.seq then
+			return a.seq > b.seq
+		end
+		return rank[a.kind] > rank[b.kind]
+	end)
+	return out
+end
+
+function CollaborateHistory.summary(row: Row): string
+	local parts: { string } = {}
+	for index, label in row.labels do
+		if index > 3 then
+			table.insert(parts, "…")
+			break
+		end
+		local text = if label.label == "" then tr("collaborate.history.edit") else label.label
+		table.insert(parts, if label.count > 1 then `{text} ×{label.count}` else text)
+	end
+	return table.concat(parts, ", ")
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local host, shell = deps.host, deps.shell
+	local clock: () -> number = deps.clock or os.clock
+	local view: HistoryView = EMPTY
+	local entryCache: { Entry } = {}
+	local dirty, askedAt = true, -math.huge
+	local watchedAt = -math.huge
+	local listeners: { () -> () } = {}
+	local who: Who = "everyone"
+	local versionDraft = ""
+	local shownLines: { [number]: boolean } = {}
+	local lineCache: { [number]: { [number]: LineMark } } = {}
+	local linesAt = -math.huge
+	local wasLive = false
+	local pendingUndo: Row? = nil
+	local pendingPreview: number? = nil
+
+	local function changed()
+		deps.region.mark()
+		for _, listener in listeners do
+			listener()
+		end
+	end
+
+	local function live(): boolean
+		local state = deps.collaborate.state()
+		return state ~= nil and state.live ~= nil
+	end
+
+	local function myAccount(): number?
+		local mine = shell.me()
+		if mine then
+			return mine
+		end
+		local state = deps.collaborate.state()
+		local open = if state then state.live else nil
+		if not state or not open then
+			return nil
+		end
+		local url = string.gsub(open.server, "/+$", "")
+		for _, server in state.servers do
+			if string.gsub(server.url, "/+$", "") == url and server.account then
+				return server.account.id
+			end
+		end
+		return nil
+	end
+
+	local function failed<T>(result: Runtime.Result<T, CollaborateHistoryHost.Failure>): boolean
+		if result.ok then
+			return false
+		end
+		shell.say(Notice.make(Transport.message(result.error), "warning"))
+		return true
+	end
+
+	host.onChanged(scope, function()
+		dirty = true
+	end)
+	deps.collaborate.subscribe(scope, function()
+		dirty = true
+	end)
+
+	local function readLines(script: number)
+		local answer = host.lines(script)
+		if not answer.ok then
+			lineCache[script] = nil
+			return
+		end
+		local marks: { [number]: LineMark } = {}
+		for _, line in answer.value do
+			if line.account then
+				marks[line.line] = { text = CollaborateHistory.initials(line.name), colour = colourOf(line.colour) }
+			end
+		end
+		lineCache[script] = marks
+	end
+
+	local function undoNow(row: Row): boolean
+		local label = tr("collaborate.history.undid", { name = row.name })
+		local answer = host.revert(row.firstSeq, row.lastSeq, label)
+		if not answer.ok then
+			pendingUndo = nil
+			local _ = failed(answer)
+			return true
+		end
+		local done = answer.value
+		if done.state == "fetching" then
+			return false
+		end
+		pendingUndo = nil
+		if done.objects + done.others == 0 then
+			shell.say(Notice.make(tr("collaborate.history.nothing_to_undo"), "info"))
+		elseif #done.kept > 0 then
+			shell.say(Notice.make(tr("collaborate.history.undid_kept", { name = row.name, kept = table.concat(done.kept, ", ") }), "info"))
+		else
+			shell.say(Notice.make(label, "info"))
+		end
+		return true
+	end
+
+	local function previewNow(seq: number): boolean
+		local answer = host.preview(seq)
+		if not answer.ok then
+			pendingPreview = nil
+			local _ = failed(answer)
+			return true
+		end
+		if answer.value.state == "fetching" then
+			return false
+		end
+		pendingPreview = nil
+		return true
+	end
+
+	local function ask(now: number)
+		local isLive = live()
+		if isLive ~= wasLive then
+			wasLive = isLive
+			dirty = true
+		end
+		if dirty and now - askedAt >= ASK_EVERY then
+			dirty, askedAt = false, now
+			if not isLive then
+				if view ~= EMPTY then
+					view, entryCache = EMPTY, {}
+					changed()
+				end
+			else
+				local undo, previewed = pendingUndo, pendingPreview
+				if undo then
+					local _ = undoNow(undo)
+				end
+				if previewed then
+					local _ = previewNow(previewed)
+				end
+				local answer = host.state()
+				if answer.ok then
+					view = answer.value
+					entryCache = CollaborateHistory.entries(view)
+					if #view.rows == 0 and not view.asking and now - watchedAt < 2 then
+						local _ = host.ask(false)
+					end
+					changed()
+				end
+			end
+		end
+		if isLive and next(shownLines) and now - linesAt >= LINES_EVERY then
+			linesAt = now
+			for script in shownLines do
+				readLines(script)
+			end
+			shell.redraw()
+		end
+	end
+
+	local service: Service
+	service = table.freeze({
+		tick = function(_: number?)
+			ask(clock())
+		end,
+		state = function(): HistoryView
+			return view
+		end,
+		subscribe = function(listenScope: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			listenScope:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		entries = function(): { Entry }
+			return entryCache
+		end,
+		watch = function()
+			local now = clock()
+			local first = now - watchedAt > 2
+			watchedAt = now
+			if first and live() and #view.rows == 0 and not view.asking then
+				local _ = host.ask(false)
+			end
+		end,
+		older = function()
+			local _ = failed(host.ask(true))
+		end,
+		who = function(): Who
+			return who
+		end,
+		setWho = function(next: Who)
+			local account, instance = nil, nil
+			if next == "me" then
+				account = myAccount()
+				if not account then
+					shell.say(Notice.make(tr("collaborate.errors.try_again"), "info"))
+					return
+				end
+			elseif next == "object" then
+				instance = shell.selected()
+				if not instance then
+					shell.say(Notice.make(tr("collaborate.history.select_first"), "info"))
+					return
+				end
+			end
+			if failed(host.filter(account, instance)) then
+				return
+			end
+			who = next
+			changed()
+		end,
+		draft = function(): string
+			return versionDraft
+		end,
+		setDraft = function(text: string)
+			versionDraft = text
+		end,
+		saveVersion = function(name: string): boolean
+			local trimmed = string.gsub(string.gsub(name, "^%s+", ""), "%s+$", "")
+			if trimmed == "" then
+				return false
+			end
+			if failed(host.saveVersion(trimmed)) then
+				return false
+			end
+			versionDraft = ""
+			shell.say(Notice.make(tr("collaborate.history.saved", { name = trimmed }), "info"))
+			changed()
+			return true
+		end,
+		highlight = function(row: Row)
+			if #row.instances > 0 then
+				shell.select(row.instances)
+			end
+		end,
+		showVersion = function(seq: number)
+			shell.inspect(`version:{seq}`)
+		end,
+		openPanel = function()
+			deps.collaborate.show("history", nil)
+		end,
+		menu = function(entries: { MenuEntry.Entry }, anchor: Instance?)
+			shell.showMenu(entries, anchor)
+		end,
+		version = function(seq: number): VersionView?
+			local answer = host.version(seq)
+			return if answer.ok then answer.value else nil
+		end,
+		versionName = function(seq: number): string
+			for _, version in view.versions do
+				if version.seq == seq then
+					return version.name
+				end
+			end
+			return tr("collaborate.history.after_entry", { seq = seq })
+		end,
+		restore = function(seq: number, records: { string }?, what: string?)
+			local name = service.versionName(seq)
+			local label = if what
+				then tr("collaborate.history.restored_one", { what = what, name = name })
+				else tr("collaborate.history.restored", { name = name })
+			local answer = host.restore(seq, records, label)
+			if failed(answer) or not answer.ok then
+				return
+			end
+			local done = answer.value
+			if done.objects + done.others == 0 then
+				shell.say(Notice.make(tr("collaborate.history.nothing_to_restore"), "info"))
+			else
+				shell.say(Notice.make(label, "info"))
+			end
+		end,
+		restoreTo = function(seq: number)
+			service.restore(seq, nil, nil)
+		end,
+		undoBurst = function(row: Row)
+			pendingUndo = row
+			if not undoNow(row) then
+				changed()
+			end
+		end,
+		preview = function(seq: number?)
+			if seq == nil then
+				pendingPreview = nil
+				local _ = failed(host.preview(nil))
+			else
+				pendingPreview = seq
+				local _ = previewNow(seq)
+			end
+			dirty = true
+			changed()
+		end,
+		previewing = function(): number?
+			return view.previewing
+		end,
+		previewFetching = function(): number?
+			return pendingPreview
+		end,
+		blame = function(instance: number): { FieldBlame }?
+			local answer = host.blame(instance)
+			return if answer.ok then answer.value else nil
+		end,
+		showsLines = function(script: number): boolean
+			return shownLines[script] == true
+		end,
+		toggleLines = function(script: number?)
+			local id = script or shell.script()
+			if not id then
+				return
+			end
+			if shownLines[id] then
+				shownLines[id] = nil
+				lineCache[id] = nil
+			else
+				shownLines[id] = true
+				readLines(id)
+			end
+			shell.redraw()
+			changed()
+		end,
+		lines = function(script: number): { [number]: LineMark }?
+			return if shownLines[script] then lineCache[script] else nil
+		end,
+	})
+
+	local function whenLive(): Commands.Availability
+		if live() then
+			return Commands.ready
+		end
+		return Commands.blocked(mark("collaborate.errors.not_shared"))
+	end
+	deps.commands.register(scope, {
+		id = "collaborate.history",
+		title = mark("collaborate.history.history"),
+		icon = "class/clock-counter-clockwise",
+		available = whenLive,
+		run = function()
+			deps.collaborate.show("history", nil)
+		end,
+	}, Commands.nothing)
+	deps.commands.register(scope, {
+		id = "collaborate.saveVersion",
+		title = mark("collaborate.history.save_version"),
+		icon = "flag",
+		available = whenLive,
+		run = function()
+			deps.collaborate.show("history", nil)
+		end,
+	}, Commands.nothing)
+	deps.commands.register(scope, {
+		id = "collaborate.blameLines",
+		title = mark("collaborate.history.blame_lines"),
+		icon = "people",
+		available = function(): Commands.Availability
+			if not live() then
+				return Commands.blocked(mark("collaborate.errors.not_shared"))
+			end
+			if not shell.script() then
+				return Commands.blocked(mark("collaborate.history.no_script"))
+			end
+			return Commands.ready
+		end,
+		run = function()
+			service.toggleLines(nil)
+		end,
+	}, Commands.nothing)
+	return service
+end
+
+CollaborateHistory.layer = Layer.make("collaborateHistory", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(CollaborateHistory)

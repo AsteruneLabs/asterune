@@ -1,0 +1,719 @@
+--!strict
+
+-- Generated from crates/studio/src/host/debugger.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Manages Astra breakpoints and inspects or steps through playtest processes.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "unreadable" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", unreadable = "unreadable", failed = "failed" })
+
+-- Conditions under which script errors pause execution.
+export type ExceptionMode = "never" | "uncaught" | "all"
+
+-- Going on, stepping, or stopping.
+export type Control = "continue" | "stepOver" | "stepInto" | "stepOut" | "pause"
+
+-- The debugger as the panel shows it.
+export type DebugState = {
+	read revision: number,
+	-- Runs start under the debugger.
+	read enabled: boolean,
+	-- A run can be stopped: a web page's shares Studio's only thread.
+	read canPause: boolean,
+	read exceptions: ExceptionMode,
+	read watches: { string },
+	read breakpoints: { BreakpointRow },
+	read running: boolean,
+	read debugging: boolean,
+	read processes: { string },
+	read paused: { Paused },
+	-- Processes asked to pause that have not yet.
+	read pausing: { string },
+	read native: NativeDebug?,
+}
+
+-- A breakpoint, where it is and when it stops.
+export type BreakpointRow = {
+	-- The script's unique id (it survives renames and saves).
+	read uid: string,
+	-- Studio's id for the script (none while it is not in the place).
+	read id: number?,
+	read script: string?,
+	read class: string?,
+	read path: string?,
+	read line: number,
+	-- Executable line where the process installed the breakpoint.
+	read landed: number?,
+	read condition: string?,
+	read hitCount: number?,
+	read log: string?,
+	read enabled: boolean,
+}
+
+-- A process stopped, and where.
+export type Paused = {
+	read process: string,
+	read reason: Reason,
+	read message: string?,
+	-- Studio's id for the script it stopped in.
+	read id: number?,
+	read line: number?,
+	read frames: { Frame },
+}
+
+-- Why a process stopped.
+export type Reason = "breakpoint" | "step" | "pause" | "exception" | "other"
+
+-- One frame of a paused process's stack.
+export type Frame = {
+	read index: number,
+	read name: string,
+	read kind: FrameKind,
+	read line: number,
+	read chunk: string?,
+	-- Studio's id for the frame's script, when it is one of the place's.
+	read id: number?,
+	read scriptName: string?,
+	read class: string?,
+}
+
+-- Code executing in this stack frame.
+export type FrameKind = "lua" | "c" | "rust" | "native"
+
+-- Rust debugging availability and instructions for installing gdb if needed.
+export type NativeDebug = {
+	read available: boolean,
+	read supported: boolean,
+	read install: string?,
+}
+
+export type Poll = {
+	read revision: number,
+	read events: { DebugEvent },
+}
+
+-- Process events since the last poll that require a UI update.
+export type DebugEvent =
+	{ read event: "paused", read paused: Paused }
+	| { read event: "continued", read process: string }
+
+-- A frame's scope (locals, upvalues, globals): its variables are read by
+-- `reference`.
+export type Scope = {
+	read name: string,
+	read reference: number,
+	read count: number,
+}
+
+-- A variable, as the debugger words its value.
+export type Variable = {
+	read name: string,
+	read type: string,
+	read value: string,
+	-- Non-zero when it opens onto more (a table, an Instance).
+	read reference: number,
+}
+
+-- An expression's value.
+export type Shown = {
+	read type: string,
+	read value: string,
+	read reference: number,
+}
+
+export type Client = {
+	-- The debugger as the panel shows it.
+	read state: () -> Runtime.Result<DebugState, Failure>,
+	-- Returns process activity since the previous poll.
+	read poll: () -> Runtime.Result<Poll, Failure>,
+	-- Toggles a breakpoint and returns true if the breakpoint is now set.
+	read toggle: (id: number, line: number) -> Runtime.Result<boolean, Failure>,
+	-- Sets a breakpoint's condition, hit count, message and switch.
+	read set: (id: number, line: number, condition: string?, hitCount: number?, log: string?, enabled: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Removes a breakpoint (or every one of a script).
+	read remove: (id: number, line: number?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Removes every breakpoint.
+	read clear: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Turns every breakpoint on or off.
+	read enableAll: (enabled: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Moves a script's breakpoints with an edit above them.
+	read shift: (id: number, from: number, delta: number) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Conditions under which script errors pause execution.
+	read setExceptions: (mode: ExceptionMode) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Starts playtests under the debugger when enabled.
+	read setEnabled: (enabled: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The expressions watched.
+	read setWatches: (watches: { string }) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Goes on, steps or stops: whether it was asked of a process.
+	read control: (op: Control, process: string?) -> Runtime.Result<boolean, Failure>,
+	-- A paused process's stack.
+	read stack: (process: string) -> Runtime.Result<{ Frame }, Failure>,
+	-- A paused frame's scopes.
+	read scopes: (process: string, frame: number) -> Runtime.Result<{ Scope }, Failure>,
+	-- Children of an expanded scope or value.
+	read variables: (process: string, reference: number) -> Runtime.Result<{ Variable }, Failure>,
+	-- An expression's value in a paused frame.
+	read evaluate: (process: string, frame: number, expression: string) -> Runtime.Result<Shown, Failure>,
+}
+
+local DebuggerHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function boolean(value: unknown): Decoded<boolean>
+	if type(value) == "boolean" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a boolean")
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeExceptionMode: (value: unknown) -> Decoded<ExceptionMode>
+local decodeControl: (value: unknown) -> Decoded<Control>
+local decodeDebugState: (value: unknown) -> Decoded<DebugState>
+local decodeBreakpointRow: (value: unknown) -> Decoded<BreakpointRow>
+local decodePaused: (value: unknown) -> Decoded<Paused>
+local decodeReason: (value: unknown) -> Decoded<Reason>
+local decodeFrame: (value: unknown) -> Decoded<Frame>
+local decodeFrameKind: (value: unknown) -> Decoded<FrameKind>
+local decodeNativeDebug: (value: unknown) -> Decoded<NativeDebug>
+local decodePoll: (value: unknown) -> Decoded<Poll>
+local decodeDebugEvent: (value: unknown) -> Decoded<DebugEvent>
+local decodeScope: (value: unknown) -> Decoded<Scope>
+local decodeVariable: (value: unknown) -> Decoded<Variable>
+local decodeShown: (value: unknown) -> Decoded<Shown>
+
+local ExceptionModeValues: { [string]: ExceptionMode } = table.freeze({ ["never"] = "never", ["uncaught"] = "uncaught", ["all"] = "all" })
+decodeExceptionMode = function(value: unknown): Decoded<ExceptionMode>
+	local found = if type(value) == "string" then ExceptionModeValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+local ControlValues: { [string]: Control } = table.freeze({ ["continue"] = "continue", ["stepOver"] = "stepOver", ["stepInto"] = "stepInto", ["stepOut"] = "stepOut", ["pause"] = "pause" })
+decodeControl = function(value: unknown): Decoded<Control>
+	local found = if type(value) == "string" then ControlValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeDebugState = function(value: unknown): Decoded<DebugState>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	local f_enabled = value.enabled
+	if type(f_enabled) ~= "boolean" then
+		return invalid(".enabled", "expected a boolean")
+	end
+	local f_canPause = value.canPause
+	if type(f_canPause) ~= "boolean" then
+		return invalid(".canPause", "expected a boolean")
+	end
+	local f_exceptions = try within(decodeExceptionMode(value.exceptions), ".exceptions")
+	local f_watches = try within(texts(value.watches), ".watches")
+	local f_breakpoints = try within(list(value.breakpoints, decodeBreakpointRow), ".breakpoints")
+	local f_running = value.running
+	if type(f_running) ~= "boolean" then
+		return invalid(".running", "expected a boolean")
+	end
+	local f_debugging = value.debugging
+	if type(f_debugging) ~= "boolean" then
+		return invalid(".debugging", "expected a boolean")
+	end
+	local f_processes = try within(texts(value.processes), ".processes")
+	local f_paused = try within(list(value.paused, decodePaused), ".paused")
+	local f_pausing = try within(texts(value.pausing), ".pausing")
+	local f_native = if value.native == nil then nil else try within(decodeNativeDebug(value.native), ".native")
+	return Result.ok(table.freeze({ revision = f_revision, enabled = f_enabled, canPause = f_canPause, exceptions = f_exceptions, watches = f_watches, breakpoints = f_breakpoints, running = f_running, debugging = f_debugging, processes = f_processes, paused = f_paused, pausing = f_pausing, native = f_native }))
+end
+
+decodeBreakpointRow = function(value: unknown): Decoded<BreakpointRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_uid = value.uid
+	if type(f_uid) ~= "string" then
+		return invalid(".uid", "expected a string")
+	end
+	local f_id = value.id
+	if f_id ~= nil and type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_script = value.script
+	if f_script ~= nil and type(f_script) ~= "string" then
+		return invalid(".script", "expected a string")
+	end
+	local f_class = value.class
+	if f_class ~= nil and type(f_class) ~= "string" then
+		return invalid(".class", "expected a string")
+	end
+	local f_path = value.path
+	if f_path ~= nil and type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_landed = value.landed
+	if f_landed ~= nil and type(f_landed) ~= "number" then
+		return invalid(".landed", "expected a number")
+	end
+	local f_condition = value.condition
+	if f_condition ~= nil and type(f_condition) ~= "string" then
+		return invalid(".condition", "expected a string")
+	end
+	local f_hitCount = value.hitCount
+	if f_hitCount ~= nil and type(f_hitCount) ~= "number" then
+		return invalid(".hitCount", "expected a number")
+	end
+	local f_log = value.log
+	if f_log ~= nil and type(f_log) ~= "string" then
+		return invalid(".log", "expected a string")
+	end
+	local f_enabled = value.enabled
+	if type(f_enabled) ~= "boolean" then
+		return invalid(".enabled", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ uid = f_uid, id = f_id, script = f_script, class = f_class, path = f_path, line = f_line, landed = f_landed, condition = f_condition, hitCount = f_hitCount, log = f_log, enabled = f_enabled }))
+end
+
+decodePaused = function(value: unknown): Decoded<Paused>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_process = value.process
+	if type(f_process) ~= "string" then
+		return invalid(".process", "expected a string")
+	end
+	local f_reason = try within(decodeReason(value.reason), ".reason")
+	local f_message = value.message
+	if f_message ~= nil and type(f_message) ~= "string" then
+		return invalid(".message", "expected a string")
+	end
+	local f_id = value.id
+	if f_id ~= nil and type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_line = value.line
+	if f_line ~= nil and type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_frames = try within(list(value.frames, decodeFrame), ".frames")
+	return Result.ok(table.freeze({ process = f_process, reason = f_reason, message = f_message, id = f_id, line = f_line, frames = f_frames }))
+end
+
+local ReasonValues: { [string]: Reason } = table.freeze({ ["breakpoint"] = "breakpoint", ["step"] = "step", ["pause"] = "pause", ["exception"] = "exception", ["other"] = "other" })
+decodeReason = function(value: unknown): Decoded<Reason>
+	local found = if type(value) == "string" then ReasonValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeFrame = function(value: unknown): Decoded<Frame>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_kind = try within(decodeFrameKind(value.kind), ".kind")
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_chunk = value.chunk
+	if f_chunk ~= nil and type(f_chunk) ~= "string" then
+		return invalid(".chunk", "expected a string")
+	end
+	local f_id = value.id
+	if f_id ~= nil and type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_scriptName = value.scriptName
+	if f_scriptName ~= nil and type(f_scriptName) ~= "string" then
+		return invalid(".scriptName", "expected a string")
+	end
+	local f_class = value.class
+	if f_class ~= nil and type(f_class) ~= "string" then
+		return invalid(".class", "expected a string")
+	end
+	return Result.ok(table.freeze({ index = f_index, name = f_name, kind = f_kind, line = f_line, chunk = f_chunk, id = f_id, scriptName = f_scriptName, class = f_class }))
+end
+
+local FrameKindValues: { [string]: FrameKind } = table.freeze({ ["lua"] = "lua", ["c"] = "c", ["rust"] = "rust", ["native"] = "native" })
+decodeFrameKind = function(value: unknown): Decoded<FrameKind>
+	local found = if type(value) == "string" then FrameKindValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeNativeDebug = function(value: unknown): Decoded<NativeDebug>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_available = value.available
+	if type(f_available) ~= "boolean" then
+		return invalid(".available", "expected a boolean")
+	end
+	local f_supported = value.supported
+	if type(f_supported) ~= "boolean" then
+		return invalid(".supported", "expected a boolean")
+	end
+	local f_install = value.install
+	if f_install ~= nil and type(f_install) ~= "string" then
+		return invalid(".install", "expected a string")
+	end
+	return Result.ok(table.freeze({ available = f_available, supported = f_supported, install = f_install }))
+end
+
+decodePoll = function(value: unknown): Decoded<Poll>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	local f_events = try within(list(value.events, decodeDebugEvent), ".events")
+	return Result.ok(table.freeze({ revision = f_revision, events = f_events }))
+end
+
+decodeDebugEvent = function(value: unknown): Decoded<DebugEvent>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.event == "paused" then
+		local f_paused = try within(decodePaused(value.paused), ".paused")
+		return Result.ok(table.freeze({ event = "paused", paused = f_paused }))
+	elseif value.event == "continued" then
+		local f_process = value.process
+		if type(f_process) ~= "string" then
+			return invalid(".process", "expected a string")
+		end
+		return Result.ok(table.freeze({ event = "continued", process = f_process }))
+	end
+	return invalid(".event", "expected one of its kinds")
+end
+
+decodeScope = function(value: unknown): Decoded<Scope>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_reference = value.reference
+	if type(f_reference) ~= "number" then
+		return invalid(".reference", "expected a number")
+	end
+	local f_count = value.count
+	if type(f_count) ~= "number" then
+		return invalid(".count", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, reference = f_reference, count = f_count }))
+end
+
+decodeVariable = function(value: unknown): Decoded<Variable>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_type = value.type
+	if type(f_type) ~= "string" then
+		return invalid(".type", "expected a string")
+	end
+	local f_value = value.value
+	if type(f_value) ~= "string" then
+		return invalid(".value", "expected a string")
+	end
+	local f_reference = value.reference
+	if type(f_reference) ~= "number" then
+		return invalid(".reference", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, type = f_type, value = f_value, reference = f_reference }))
+end
+
+decodeShown = function(value: unknown): Decoded<Shown>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_type = value.type
+	if type(f_type) ~= "string" then
+		return invalid(".type", "expected a string")
+	end
+	local f_value = value.value
+	if type(f_value) ~= "string" then
+		return invalid(".value", "expected a string")
+	end
+	local f_reference = value.reference
+	if type(f_reference) ~= "number" then
+		return invalid(".reference", "expected a number")
+	end
+	return Result.ok(table.freeze({ type = f_type, value = f_value, reference = f_reference }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+DebuggerHost.schema = table.freeze({
+	ExceptionMode = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ExceptionMode>
+		return within(decodeExceptionMode(value), at)
+	end),
+	Control = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Control>
+		return within(decodeControl(value), at)
+	end),
+	DebugState = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DebugState>
+		return within(decodeDebugState(value), at)
+	end),
+	BreakpointRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BreakpointRow>
+		return within(decodeBreakpointRow(value), at)
+	end),
+	Paused = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Paused>
+		return within(decodePaused(value), at)
+	end),
+	Reason = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Reason>
+		return within(decodeReason(value), at)
+	end),
+	Frame = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Frame>
+		return within(decodeFrame(value), at)
+	end),
+	FrameKind = Runtime.Schema.make(function(value: unknown, at: string): Decoded<FrameKind>
+		return within(decodeFrameKind(value), at)
+	end),
+	NativeDebug = Runtime.Schema.make(function(value: unknown, at: string): Decoded<NativeDebug>
+		return within(decodeNativeDebug(value), at)
+	end),
+	Poll = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Poll>
+		return within(decodePoll(value), at)
+	end),
+	DebugEvent = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DebugEvent>
+		return within(decodeDebugEvent(value), at)
+	end),
+	Scope = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Scope>
+		return within(decodeScope(value), at)
+	end),
+	Variable = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Variable>
+		return within(decodeVariable(value), at)
+	end),
+	Shown = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Shown>
+		return within(decodeShown(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function DebuggerHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<DebugState, Failure>
+			local answer = transport.call("debugger.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<DebugState> = within(decodeDebugState(answer.value), "debugger.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		poll = function(): Runtime.Result<Poll, Failure>
+			local answer = transport.call("debugger.poll", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Poll> = within(decodePoll(answer.value), "debugger.poll")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		toggle = function(id: number, line: number): Runtime.Result<boolean, Failure>
+			local answer = transport.call("debugger.toggle", { id = id, line = line })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "debugger.toggle")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		set = function(id: number, line: number, condition: string?, hitCount: number?, log: string?, enabled: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.set", { id = id, line = line, condition = condition, hitCount = hitCount, log = log, enabled = enabled })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.set")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		remove = function(id: number, line: number?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.remove", { id = id, line = line })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.remove")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		clear = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.clear", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.clear")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		enableAll = function(enabled: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.enableAll", { enabled = enabled })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.enableAll")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		shift = function(id: number, from: number, delta: number): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.shift", { id = id, from = from, delta = delta })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.shift")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setExceptions = function(mode: ExceptionMode): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.exceptions", { mode = mode })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.exceptions")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setEnabled = function(enabled: boolean): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.enabled", { enabled = enabled })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.enabled")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setWatches = function(watches: { string }): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("debugger.watches", { watches = watches })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "debugger.watches")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		control = function(op: Control, process: string?): Runtime.Result<boolean, Failure>
+			local answer = transport.call("debugger.control", { op = op, process = process })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "debugger.control")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		stack = function(process: string): Runtime.Result<{ Frame }, Failure>
+			local answer = transport.call("debugger.stack", { process = process })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ Frame }> = within(list(answer.value, decodeFrame), "debugger.stack")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		scopes = function(process: string, frame: number): Runtime.Result<{ Scope }, Failure>
+			local answer = transport.call("debugger.scopes", { process = process, frame = frame })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ Scope }> = within(list(answer.value, decodeScope), "debugger.scopes")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		variables = function(process: string, reference: number): Runtime.Result<{ Variable }, Failure>
+			local answer = transport.call("debugger.variables", { process = process, reference = reference })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ Variable }> = within(list(answer.value, decodeVariable), "debugger.variables")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		evaluate = function(process: string, frame: number, expression: string): Runtime.Result<Shown, Failure>
+			local answer = transport.call("debugger.evaluate", { process = process, frame = frame, expression = expression })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Shown> = within(decodeShown(answer.value), "debugger.evaluate")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(DebuggerHost)

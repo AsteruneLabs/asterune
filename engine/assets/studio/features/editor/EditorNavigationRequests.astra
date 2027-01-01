@@ -1,0 +1,270 @@
+--!strict
+
+local EditorError = require("./EditorError")
+local EditorCommands = require("./EditorCommands")
+local Language = require("@studio-internal/shell/Language")
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorBuffer = require("./EditorBuffer")
+local EditorTheme = require("./EditorTheme")
+local EditorPopups = require("./EditorPopups")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorInput = require("./EditorInput")
+local EditorNavigation = require("./EditorNavigation")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorNotice = require("./EditorNotice")
+local EditorRequest = require("./EditorRequest")
+local tr = I18n.tr
+
+type Session = EditorSessions.Session
+
+local EditorNavigationRequests = {}
+
+export type Service = {
+	read goTo: (number, number) -> (),
+	read goToDefinition: (number?, number?) -> (),
+	read findReferences: () -> (),
+	read card: () -> EditorPopups.Peek?,
+	read clear: () -> (),
+	read key: (EditorInput.KeyEvent) -> boolean,
+}
+
+function EditorNavigationRequests.create(
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	guard: EditorRequest.Service,
+	shell: EditorPorts.Shell,
+	language: Language.Service,
+	analysis: EditorLanguage.Service,
+	notices: EditorNotice.Service,
+	commands: EditorCommands.Registry
+): Service
+	local current = viewport.current
+	local centre = viewport.centre
+	local pixel = viewport.pixel
+	local grid = viewport.grid
+	local redraw = viewport.redraw
+	local touch = focus.touch
+	local stillAt = guard.stillAt
+	local peek: EditorPopups.Peek? = nil
+
+	local openTarget = EditorNavigation.openTarget({
+		current = current,
+		revealInstance = shell.reveal,
+		open = shell.scripts.open,
+		openBuiltin = shell.scripts.openBuiltin,
+		openPackage = shell.scripts.openPackage,
+		arrived = function(session: Session, line: number)
+			centre(session, line)
+			focus.focus()
+			touch(session)
+		end,
+	})
+
+	local function goToPosition(session: Session, line: number, col: number?)
+		EditorBuffer.placeCaret(session.buffer, line, col or 1)
+		EditorNavigation.reveal(session, line)
+		centre(session, line)
+		focus.focus()
+		touch(session)
+	end
+
+	local function goToDefinition(line: number?, col: number?)
+		local session = current()
+		if not session or not EditorLanguage.isScript(session) then
+			return
+		end
+		analysis.sync(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local still = stillAt(session)
+		task.spawn(function()
+			local result = language.definition(session.id, line or caret.line, col or caret.col, still)
+			local targets = if result.kind == "done" then result.value else {}
+			if not still() then
+				return
+			end
+			if #targets == 0 then
+				local x, y = pixel(session, line or caret.line, col or caret.col)
+				notices.show({ text = tr("editor.labels.no_definition_found"), x = x, y = y + grid().pitch, until_ = os.clock() + 1.8 })
+				redraw()
+				return
+			end
+			focus.closePopups()
+			local reached = openTarget(targets[1])
+			if not reached.ok then
+				notices.say(session, EditorError.message(reached.error))
+			end
+		end)
+	end
+
+	local function findReferences()
+		local session = current()
+		if not session or not EditorLanguage.isScript(session) then
+			return
+		end
+		analysis.sync(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local still = stillAt(session, caret.line, caret.col)
+		task.spawn(function()
+			local result = language.references(session.id, caret.line, caret.col, still)
+			local found = if result.kind == "done" then result.value else {}
+			if not still() then
+				return
+			end
+			local x, y = pixel(session, caret.line, caret.col)
+			if #found == 0 then
+				notices.show({ text = tr("editor.labels.no_references_found"), x = x, y = y + grid().pitch, until_ = os.clock() + 1.8 })
+				redraw()
+				return
+			end
+			local groups: { [string]: { Language.Reference } } = {}
+			local order: { string } = {}
+			for _, reference in found do
+				local key = `{reference.id}`
+				if not groups[key] then
+					groups[key] = {}
+					if reference.id == session.id then
+						table.insert(order, 1, key)
+					else
+						order[#order + 1] = key
+					end
+				end
+				table.insert(groups[key], reference)
+			end
+			local rows: { EditorPopups.PeekRow } = {}
+			local selected: number? = nil
+			for _, key in order do
+				local list = groups[key]
+				rows[#rows + 1] = { kind = "script", header = list[1].script or key, count = #list }
+				for _, reference in list do
+					local text: string = reference.text or ""
+					local mark = EditorTheme.hex(
+						if reference.write or reference.declaration then EditorTheme.colors.findCurrent else EditorTheme.colors.selection
+					)
+					local rich = EditorPopups.markedLine(text, reference.column, reference.endColumn, mark)
+					rows[#rows + 1] = {
+						kind = "reference",
+						reference = reference,
+						line = reference.line,
+						rich = rich,
+						write = reference.write or reference.declaration,
+					}
+					if not selected and reference.id == session.id and reference.line == caret.line then
+						selected = #rows
+					end
+				end
+			end
+			peek = {
+				title = tr("editor.counts.references", { count = #found }),
+				rows = rows,
+				selected = selected or 2,
+				first = 1,
+				visible = 9,
+				x = math.max(x - 40, 4),
+				y = y + grid().pitch,
+				onChoose = function(index: number)
+					commands.runAt(session, "peekChoose", index)
+				end,
+				onClose = function()
+					commands.runFor(session, "peekClose")
+				end,
+			}
+			redraw()
+		end)
+	end
+
+	local function choose(session: Session, index: number)
+		local row = peek and peek.rows[index]
+		if row and row.kind == "reference" then
+			local reference = row.reference
+			peek = nil
+			local reached = openTarget({
+				kind = "source",
+				readOnly = false,
+				id = reference.id,
+				line = reference.line,
+				column = reference.column,
+				endLine = reference.endLine,
+				endColumn = reference.endColumn,
+			})
+			if not reached.ok then
+				notices.say(session, EditorError.message(reached.error))
+			end
+		end
+	end
+
+	local function key(event: EditorInput.KeyEvent): boolean
+		if peek then
+			local p = peek
+			local key = event.key
+			local function step(direction: number)
+				local index = p.selected
+				repeat
+					index += direction
+				until index < 1 or index > #p.rows or p.rows[index].kind == "reference"
+				if index >= 1 and index <= #p.rows then
+					p.selected = index
+					if index < p.first then
+						p.first = index
+					elseif index >= p.first + p.visible then
+						p.first = index - p.visible + 1
+					end
+				end
+				redraw()
+			end
+			if key == "ArrowDown" then
+				step(1)
+				return true
+			elseif key == "ArrowUp" then
+				step(-1)
+				return true
+			elseif key == "Enter" then
+				local session = current()
+				return session ~= nil and commands.runAt(session, "peekChoose", p.selected, "shortcut")
+			end
+		end
+		return false
+	end
+
+	local function card(): EditorPopups.Peek?
+		return peek
+	end
+
+	local function clear()
+		peek = nil
+	end
+
+	commands.registerAt({
+		id = "goToPosition", title = I18n.mark("editor.actions.go_line"), icon = "arrow-left",
+		run = goToPosition,
+	})
+	commands.registerAt({
+		id = "peekChoose", title = I18n.mark("editor.actions.go_definition"), icon = "arrow-left",
+		run = choose,
+	})
+	commands.register({
+		id = "peekClose", title = I18n.mark("common.actions.close"), icon = "close",
+		run = function()
+			clear()
+			redraw()
+		end,
+	})
+
+	return table.freeze({
+		goTo = function(line: number, col: number)
+			local session = current()
+			if session then
+				commands.runAt(session, "goToPosition", line, "view", col)
+			end
+		end,
+		goToDefinition = goToDefinition,
+		findReferences = findReferences,
+		card = card,
+		clear = clear,
+		key = key,
+	})
+end
+
+return table.freeze(EditorNavigationRequests)

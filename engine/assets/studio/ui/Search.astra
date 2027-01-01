@@ -1,0 +1,555 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+
+local Search = {}
+
+export type Filter = { key: string, value: string, negate: boolean }
+
+export type Term = { text: string, phrase: boolean }
+
+export type Query = {
+	raw: string,
+	terms: { Term },
+	excluded: { string },
+	filters: { Filter },
+	pending: string?,
+	empty: boolean,
+}
+
+export type Hit = { score: number, field: number, positions: { number } }
+
+local BONUS_BOUNDARY = 8
+local BONUS_START = 10
+local BONUS_CAMEL = 7
+local BONUS_RUN = 5
+local GAP_OPEN = 3
+local GAP_EXTEND = 1
+local EXACT = 100
+local PREFIX = 40
+local CONTIGUOUS = 24
+
+local function trim(text: string): string
+	return string.match(text, "^%s*(.-)%s*$") or ""
+end
+
+Search.trim = trim
+
+function Search.parse(text: string?, keys: { [string]: string }?): Query
+	local raw = trim(text or "")
+	local query: Query = {
+		raw = raw,
+		terms = {},
+		excluded = {},
+		filters = {},
+		pending = nil,
+		empty = true,
+	}
+	local index = 1
+	local length = #raw
+	while index <= length do
+		local from = string.find(raw, "%S", index)
+		if not from then
+			break
+		end
+		local negate = false
+		local at = from
+		if string.sub(raw, at, at) == "-" and at < length and string.find(string.sub(raw, at + 1, at + 1), "%S") then
+			negate = true
+			at += 1
+		end
+		local token: string
+		local phrase = false
+		local stop: number
+		if string.sub(raw, at, at) == '"' then
+			local close = string.find(raw, '"', at + 1, true)
+			token = string.sub(raw, at + 1, (close or length + 1) - 1)
+			phrase = true
+			stop = (close or length) + 1
+		else
+			local finish = (string.find(raw, "%s", at) or length + 1) - 1
+			token = string.sub(raw, at, finish)
+			stop = finish + 1
+			local key, rest = string.match(token, "^([%a_]+):(.*)$")
+			local named = if key and keys then keys[string.lower(key)] else nil
+			if named and key and rest then
+				local value = rest
+				if string.sub(value, 1, 1) == '"' then
+					local open = at + #key + 1
+					local close = string.find(raw, '"', open + 1, true)
+					value = string.sub(raw, open + 1, (close or length + 1) - 1)
+					stop = (close or length) + 1
+				end
+				if value == "" then
+					query.pending = named
+				else
+					table.insert(query.filters, { key = named, value = string.lower(value), negate = negate })
+					query.empty = false
+				end
+				index = stop
+				continue
+			end
+		end
+		index = stop
+		token = string.lower(token)
+		if token == "" then
+			continue
+		end
+		query.empty = false
+		if negate then
+			table.insert(query.excluded, token)
+		else
+			table.insert(query.terms, { text = token, phrase = phrase })
+		end
+	end
+	return query
+end
+
+function Search.filter(query: Query, key: string): ({ string }, { string })
+	local wanted: { string } = {}
+	local unwanted: { string } = {}
+	for _, filter in query.filters do
+		if filter.key == key then
+			table.insert(if filter.negate then unwanted else wanted, filter.value)
+		end
+	end
+	return wanted, unwanted
+end
+
+function Search.hasFilter(query: Query, key: string): boolean
+	for _, filter in query.filters do
+		if filter.key == key then
+			return true
+		end
+	end
+	return false
+end
+
+local function quoted(value: string): string
+	return if string.find(value, "%s") then `"{value}"` else value
+end
+
+function Search.token(key: string, value: string): string
+	return `{key}:{quoted(value)}`
+end
+
+function Search.holds(text: string, token: string): boolean
+	local lower = string.lower(token)
+	for word in string.gmatch(text, "%S+") do
+		if string.lower(word) == lower then
+			return true
+		end
+	end
+	return false
+end
+
+function Search.toggle(text: string, token: string): string
+	local lower = string.lower(token)
+	local kept: { string } = {}
+	local found = false
+	for word in string.gmatch(text, "%S+") do
+		if string.lower(word) == lower then
+			found = true
+		else
+			kept[#kept + 1] = word
+		end
+	end
+	if not found then
+		kept[#kept + 1] = token
+	end
+	return table.concat(kept, " ")
+end
+
+function Search.strip(text: string, keys: { [string]: string }): string
+	local kept: { string } = {}
+	for word in string.gmatch(text, "%S+") do
+		local key = string.match(word, "^%-?([%a_]+):")
+		if not (key and keys[string.lower(key)]) then
+			kept[#kept + 1] = word
+		end
+	end
+	return table.concat(kept, " ")
+end
+
+function Search.words(query: Query): string
+	local parts: { string } = {}
+	for _, term in query.terms do
+		parts[#parts + 1] = term.text
+	end
+	return table.concat(parts, " ")
+end
+
+local function isUpper(byte: number): boolean
+	return byte >= 65 and byte <= 90
+end
+
+local function isLower(byte: number): boolean
+	return byte >= 97 and byte <= 122
+end
+
+local function isDigit(byte: number): boolean
+	return byte >= 48 and byte <= 57
+end
+
+local function isWordByte(byte: number): boolean
+	return isUpper(byte) or isLower(byte) or isDigit(byte) or byte >= 128
+end
+
+local function boundary(text: string, index: number): number
+	if index == 1 then
+		return BONUS_START
+	end
+	local byte = string.byte(text, index) or 0
+	local before = string.byte(text, index - 1) or 0
+	if not isWordByte(before) then
+		return BONUS_BOUNDARY
+	end
+	if isUpper(byte) and isLower(before) then
+		return BONUS_CAMEL
+	end
+	if isDigit(byte) and not isDigit(before) then
+		return BONUS_CAMEL
+	end
+	return 0
+end
+
+local function scorePositions(text: string, positions: { number }): number
+	local score = 0
+	local previous = 0
+	for step, index in positions do
+		score += 1 + boundary(text, index)
+		if step > 1 then
+			if index == previous + 1 then
+				score += BONUS_RUN
+			else
+				score -= GAP_OPEN + math.min(index - previous - 2, 6) * GAP_EXTEND
+			end
+		end
+		previous = index
+	end
+	return score
+end
+
+local function plainPositions(from: number, count: number): { number }
+	local positions: { number } = table.create(count, 0)
+	for offset = 0, count - 1 do
+		positions[offset + 1] = from + offset
+	end
+	return positions
+end
+
+function Search.score(needle: string, text: string, phrase: boolean?): (number?, { number }?)
+	if needle == "" then
+		return 0, {}
+	end
+	local lower = string.lower(text)
+	local count = #needle
+	if count > #lower then
+		return nil, nil
+	end
+	local best: number? = nil
+	local bestAt = 0
+	local search = 1
+	while true do
+		local at = string.find(lower, needle, search, true)
+		if not at then
+			break
+		end
+		local value = boundary(text, at) * 2
+		if best == nil or value > best then
+			best = value
+			bestAt = at
+		end
+		if at == 1 or value >= BONUS_BOUNDARY * 2 then
+			break
+		end
+		search = at + 1
+	end
+	if best then
+		local positions = plainPositions(bestAt, count)
+		local score = scorePositions(text, positions) + CONTIGUOUS + best
+		if count == #lower then
+			score += EXACT
+		elseif bestAt == 1 then
+			score += PREFIX
+		end
+		return score - #lower * 0.05, positions
+	end
+	if phrase or string.find(needle, "[\128-\255%s]") then
+		return nil, nil
+	end
+	local positions: { number } = table.create(count, 0)
+	local at = 0
+	for step = 1, count do
+		local found = string.find(lower, string.sub(needle, step, step), at + 1, true)
+		if not found then
+			return nil, nil
+		end
+		positions[step] = found
+		at = found
+	end
+	local finish = positions[count]
+	local cursor = finish
+	for step = count, 1, -1 do
+		local char = string.byte(needle, step)
+		while cursor > 0 and string.byte(lower, cursor) ~= char do
+			cursor -= 1
+		end
+		positions[step] = cursor
+		cursor -= 1
+	end
+	for step = 1, count do
+		local here = positions[step]
+		if boundary(text, here) > 0 then
+			continue
+		end
+		local limit = if step < count then positions[step + 1] - 1 else #lower
+		local char = string.byte(needle, step)
+		for probe = here + 1, limit do
+			if string.byte(lower, probe) == char and boundary(text, probe) > 0 then
+				positions[step] = probe
+				break
+			end
+		end
+	end
+	return scorePositions(text, positions) - #lower * 0.05, positions
+end
+
+local function containsAny(texts: { string }, needle: string): boolean
+	for _, text in texts do
+		if string.find(string.lower(text), needle, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+function Search.match(query: Query, fields: { string }, weights: { number }?): (number?, { [number]: { number } }?)
+	for _, word in query.excluded do
+		if containsAny(fields, word) then
+			return nil, nil
+		end
+	end
+	local total = 0
+	local marks: { [number]: { number } } = {}
+	for _, term in query.terms do
+		local best: number? = nil
+		local bestField = 0
+		local bestPositions: { number }? = nil
+		for index, field in fields do
+			if field == "" then
+				continue
+			end
+			local score, positions = Search.score(term.text, field, term.phrase or index > 1)
+			if score then
+				local weight = if weights then (weights[index] or 0.35) elseif index == 1 then 1 else 0.35
+				local weighted = score * weight
+				if best == nil or weighted > best then
+					best = weighted
+					bestField = index
+					bestPositions = positions
+				end
+			end
+		end
+		if best == nil then
+			return nil, nil
+		end
+		total += best
+		local into = marks[bestField]
+		if not into then
+			into = {}
+			marks[bestField] = into
+		end
+		for _, position in bestPositions or {} do
+			table.insert(into, position)
+		end
+	end
+	for _, positions in marks do
+		table.sort(positions)
+	end
+	return total, marks
+end
+
+function Search.writes(query: Query, fields: { string }): boolean
+	for _, term in query.terms do
+		if not containsAny(fields, term.text) then
+			return false
+		end
+	end
+	return true
+end
+
+function Search.contains(query: Query, text: string): boolean
+	local lower = string.lower(text)
+	for _, word in query.excluded do
+		if string.find(lower, word, 1, true) then
+			return false
+		end
+	end
+	for _, term in query.terms do
+		if not string.find(lower, term.text, 1, true) then
+			return false
+		end
+	end
+	return true
+end
+
+function Search.fits(value: string, text: string?, exact: boolean?): boolean
+	if not text then
+		return false
+	end
+	local lower = string.lower(text)
+	return if exact then lower == value else string.find(lower, value, 1, true) ~= nil
+end
+
+function Search.passes(query: Query, key: string, test: (string) -> boolean, any: boolean?): boolean
+	local wanted, unwanted = Search.filter(query, key)
+	for _, value in unwanted do
+		if test(value) then
+			return false
+		end
+	end
+	if #wanted == 0 then
+		return true
+	end
+	for _, value in wanted do
+		local fits = test(value)
+		if any and fits then
+			return true
+		end
+		if not any and not fits then
+			return false
+		end
+	end
+	return not any
+end
+
+local ESCAPES: { [string]: string } = {
+	["&"] = "&amp;",
+	["<"] = "&lt;",
+	[">"] = "&gt;",
+	['"'] = "&quot;",
+	["'"] = "&apos;",
+}
+
+function Search.escape(text: string): string
+	return (string.gsub(text, "[&<>\"']", ESCAPES))
+end
+
+local function hex(color: Color): string
+	return string.format(
+		"#%02X%02X%02X",
+		math.floor(color.R * 255 + 0.5),
+		math.floor(color.G * 255 + 0.5),
+		math.floor(color.B * 255 + 0.5)
+	)
+end
+
+function Search.markup(text: string, positions: { number }?, color: Color, bold: boolean?): string
+	if not positions or #positions == 0 then
+		return Search.escape(text)
+	end
+	local lit: { [number]: boolean } = {}
+	for _, position in positions do
+		lit[position] = true
+	end
+	local open = `<font color="{hex(color)}">{if bold == false then "" else "<b>"}`
+	local close = `{if bold == false then "" else "</b>"}</font>`
+	local out: { string } = {}
+	local on = false
+	local index = 1
+	local length = #text
+	while index <= length do
+		local byte = string.byte(text, index) or 0
+		local width = if byte >= 240 then 4 elseif byte >= 224 then 3 elseif byte >= 192 then 2 else 1
+		local glyph = string.sub(text, index, index + width - 1)
+		local hit = false
+		for offset = 0, width - 1 do
+			if lit[index + offset] then
+				hit = true
+				break
+			end
+		end
+		if hit ~= on then
+			out[#out + 1] = if hit then open else close
+			on = hit
+		end
+		out[#out + 1] = ESCAPES[glyph] or glyph
+		index += width
+	end
+	if on then
+		out[#out + 1] = close
+	end
+	return table.concat(out)
+end
+
+function Search.spans(query: Query, text: string): { number }
+	local lower = string.lower(text)
+	local positions: { number } = {}
+	for _, term in query.terms do
+		local from = 1
+		while true do
+			local at = string.find(lower, term.text, from, true)
+			if not at then
+				break
+			end
+			for offset = 0, #term.text - 1 do
+				positions[#positions + 1] = at + offset
+			end
+			from = at + math.max(#term.text, 1)
+		end
+	end
+	table.sort(positions)
+	return positions
+end
+
+export type Ranked<T> = { item: T, score: number, marks: { [number]: { number } } }
+
+function Search.rank<T>(items: { T }, query: Query, fields: (T) -> { string }, limit: number?): ({ Ranked<T> }, number)
+	local ranked: { Ranked<T> } = {}
+	for index, item in items do
+		if #query.terms == 0 and #query.excluded == 0 then
+			ranked[#ranked + 1] = { item = item, score = -index, marks = {} }
+			continue
+		end
+		local score, marks = Search.match(query, fields(item))
+		if score then
+			ranked[#ranked + 1] = { item = item, score = score, marks = marks or {} }
+		end
+	end
+	local total = #ranked
+	if #query.terms > 0 then
+		table.sort(ranked, function(a, b)
+			return a.score > b.score
+		end)
+	end
+	if limit and #ranked > limit then
+		local kept: { Ranked<T> } = {}
+		table.move(ranked, 1, limit, 1, kept)
+		ranked = kept
+	end
+	return ranked, total
+end
+
+function Search.countText(count: number, kind: string?, more: boolean?): string
+	if more then
+		if kind == "line" then
+			return I18n.tr("shell.messages.count_lines", { count = count })
+		elseif kind == "script" then
+			return I18n.tr("shell.messages.count_scripts", { count = count })
+		elseif kind == "result" then
+			return I18n.tr("shell.messages.count_results", { count = count })
+		end
+		return I18n.tr("shell.messages.count_matches", { count = count })
+	end
+	if kind == "line" then
+		return I18n.tr("shell.counts.lines", { count = count })
+	elseif kind == "script" then
+		return I18n.tr("shell.counts.scripts", { count = count })
+	elseif kind == "result" then
+		return I18n.tr("shell.counts.results", { count = count })
+	end
+	return I18n.tr("shell.counts.matches", { count = count })
+end
+
+return Search

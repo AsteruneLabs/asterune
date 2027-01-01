@@ -1,0 +1,341 @@
+--!strict
+
+local Animation = require("@studio-internal/features/animation/Animation")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+type Wire = { [string]: unknown }
+
+local function key(keyframe: number, time: number, pose: number): Wire
+	return {
+		pose = pose,
+		keyframe = keyframe,
+		time = time,
+		weight = 1,
+		maskWeight = 1,
+		easingStyle = 0,
+		easingStyleName = "Linear",
+		easingDirection = 1,
+		easingDirectionName = "Out",
+		position = { 0, 0, 0 },
+		rotation = { 0, 0, 0 },
+	}
+end
+
+local function track(name: string, muted: boolean, keys: { Wire }): Wire
+	return { name = name, parent = "", depth = 0, part = 40, inRig = true, mirror = "", muted = muted, locked = false, keys = keys }
+end
+
+local function clip(bound: boolean, muted: boolean): Wire
+	local tools: Wire = {
+		ik = false, ikLength = 2, maxIkLength = 4, onion = 0, onionStep = 1, maxOnion = 3, paths = false,
+		templates = { { name = "Body" } },
+	}
+	local wire: Wire = {
+		bound = bound,
+		sequences = { { id = 5, name = "Wave", keyframes = 2, looped = false, priority = 2, priorityName = "Action", length = 1, times = { 0, 1 }, events = { 30 }, folder = "" } },
+		rigs = { { id = 40, name = "Dummy", root = "HumanoidRootPart", joints = 6, tracks = { "RightArm" } } },
+		tools = tools,
+		easingStyles = { { name = "Linear", value = 0 }, { name = "Cubic", value = 3 } },
+		easingDirections = { { name = "In", value = 0 }, { name = "Out", value = 1 } },
+		priorities = { { name = "Core", value = 0 }, { name = "Action", value = 2 } },
+	}
+	if bound then
+		wire.sequence = 5
+		wire.name = "Wave"
+		wire.length = 1
+		wire.looped = false
+		wire.priority = 2
+		wire.rig = { model = 40, name = "Dummy", root = "HumanoidRootPart", joints = 6 }
+		wire.tracks = { track("RightArm", muted, { key(11, 0, 101), key(12, 1, 102) }) }
+		wire.markers = { { id = 11, name = "", time = 0, poses = 1 }, { id = 12, name = "", time = 1, poses = 1 } }
+		wire.events = { { id = 30, name = "Step", value = "", time = 0.5, keyframe = 13 } }
+		wire.plays = { { graph = 7, graphName = "Locomotion", layer = "Base", state = "Wave" } }
+	end
+	return wire
+end
+
+type Scripted = {
+	bound: boolean,
+	muted: boolean,
+	commands: { Wire },
+	poses: number,
+	bridge: { read call: (method: string, payload: unknown) -> (boolean, unknown), read poll: () -> { unknown } },
+}
+
+local function scripted(bound: boolean): Scripted
+	local host: Scripted
+	local answers: { [string]: (payload: Wire) -> (boolean, unknown) } = {
+		["animation.state"] = function()
+			return true, clip(host.bound, host.muted)
+		end,
+		["animation.bind"] = function()
+			return true, clip(host.bound, host.muted)
+		end,
+		["animation.sequenceOf"] = function()
+			return true, nil
+		end,
+		["animation.pose"] = function()
+			host.poses += 1
+			return true, { posed = 1 }
+		end,
+		["animation.command"] = function(payload)
+			local command = payload.command
+			assert(type(command) == "table", "a command is sent")
+			table.insert(host.commands, command)
+			if command.name == "mute" then
+				host.muted = command.value == true
+			end
+			return true, { kind = "done" }
+		end,
+	}
+	host = {
+		bound = bound,
+		muted = false,
+		commands = {},
+		poses = 0,
+		bridge = {
+			call = function(method: string, payload: unknown): (boolean, unknown)
+				local answer = answers[method]
+				assert(answer, `the scripted host has no {method}`)
+				return answer(if type(payload) == "table" then payload else {})
+			end,
+			poll = function(): { unknown }
+				return {}
+			end,
+		},
+	}
+	return host
+end
+
+type Launched = {
+	scope: Runtime.Scope,
+	commands: Commands.Registry,
+	service: Animation.Service,
+	menus: { { MenuEntry.Entry } },
+	dialogs: { string },
+	revealed: { { read graph: number, read layer: string?, read state: string? } },
+}
+
+local function launch(host: Scripted): Launched
+	local scope = Runtime.Scope.new("animation feature")
+	local commands = Commands.registry()
+	local launched: Launched
+	local region = table.freeze({
+		name = "animation",
+		mark = function() end,
+		subscribe = function() end,
+	})
+	local deps: Animation.Requires = {
+		host = AnimationHost.client(Transport.over(host.bridge)),
+		commands = commands,
+		region = region,
+		timeRegion = region,
+		shellRegion = region,
+		shell = {
+			revision = function() end,
+			moveSnap = function(): number return 0 end,
+			notify = function() end,
+			held = { ctrl = false, shift = false, alt = false },
+			layout = {
+				showing = function(): boolean return true end,
+				reveal = function() end,
+				ensure = function() end,
+				isOpen = function(): boolean return true end,
+			},
+			select = function() end,
+			openDialog = function(name: string)
+				table.insert(launched.dialogs, name)
+			end,
+			showMenu = function(entries: { MenuEntry.Entry })
+				table.insert(launched.menus, entries)
+			end,
+			animgraph = {
+				drives = function(): boolean return false end,
+				stopPreview = function(): boolean return true end,
+				reveal = function(graph: number, layer: string?, state: string?)
+					table.insert(launched.revealed, { graph = graph, layer = layer, state = state })
+				end,
+				showing = function(): boolean return false end,
+				playPause = function() end,
+			},
+		},
+	}
+	launched = { scope = scope, commands = commands, service = Animation.layer.build(deps, scope).service, menus = {}, dialogs = {}, revealed = {} }
+	launched.service.refresh()
+	return launched
+end
+
+local function find(entries: { MenuEntry.Entry }, key: string): MenuEntry.Entry?
+	for _, entry in entries do
+		if entry.id == key then
+			return entry
+		end
+	end
+	return nil
+end
+
+local function shown(launched: Launched, key: string): MenuEntry.Entry
+	local entries = launched.menus[#launched.menus]
+	assert(entries, "a menu was shown")
+	local entry = find(entries, key)
+	assert(entry, `the menu has a {key} row`)
+	return entry
+end
+
+local function click(entry: MenuEntry.Entry)
+	local run = entry.run
+	assert(run, `{entry.id} runs something`)
+	run()
+end
+
+local function last(host: Scripted): Wire
+	local command = host.commands[#host.commands]
+	assert(command, "a command was sent")
+	return command
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["without a bound clip the clip's tools are greyed and send nothing"] = function()
+	local host = scripted(false)
+	local s = launch(host)
+	s.service.panel.moreMenu(nil)
+	local reverse = shown(s, "reverse")
+	assert(reverse.disabled == true, "nothing to reverse")
+	click(reverse)
+	assert(#host.commands == 0, "nothing was sent")
+	s.scope:close()
+end
+
+cases["muting a limb holds it and poses the rig again"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.trackContext("RightArm", Vector2.zero)
+	local mute = shown(s, "mute")
+	assert(mute.checked ~= true and mute.command and mute.command.id == "animation.hold", "a hold, not yet on")
+	local posed = host.poses
+	click(mute)
+	local command = last(host)
+	assert(command.name == "mute" and command.track == "RightArm" and command.value == true, "that limb is muted")
+	assert(host.poses > posed, "and the rig is posed again")
+	s.service.refresh()
+	s.service.panel.trackContext("RightArm", Vector2.zero)
+	assert(shown(s, "mute").checked == true, "the row now says it is muted")
+	s.scope:close()
+end
+
+cases["shifting from the ruler moves keys by one frame at the clip's rate"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.commands.run("animation.rate", "test", 30)
+	s.service.panel.rulerContext(0.5, Vector2.zero)
+	click(shown(s, "unshift"))
+	local command = last(host)
+	local delta = command.delta
+	assert(command.name == "shift" and type(delta) == "number" and math.abs(delta + 1 / 30) < 1e-9, `shifted by {delta}`)
+	s.scope:close()
+end
+
+cases["keying an empty lane goes there and keys that limb"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.laneContext({ time = 0.5, track = "RightArm" }, Vector2.zero)
+	assert(shown(s, "paste").disabled == true, "nothing copied, nothing to paste")
+	click(shown(s, "key"))
+	local command = last(host)
+	assert(command.name == "capture" and command.track == "RightArm", "that limb is keyed")
+	assert(command.time == 0.5 and s.service.state.time() == 0.5, "at the lane's time, where the playhead goes")
+	s.scope:close()
+end
+
+cases["the more menu toggles motion paths and pose-dependent rows wait for them"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.moreMenu(nil)
+	assert(shown(s, "path-curve").disabled == true, "no paths shown, nothing to make a curve from")
+	click(shown(s, "paths"))
+	local command = last(host)
+	assert(command.name == "paths" and command.shown == true, "shown, as it was hidden")
+	s.scope:close()
+end
+
+cases["easing applies to the selected keys by name"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.easingMenu(nil)
+	assert(shown(s, "easing-Cubic In").disabled == true, "no keys selected, nothing to ease")
+	s.service.panel.select(12)
+	s.service.panel.easingMenu(nil)
+	assert(shown(s, "easing-Linear").checked == true, "the key's own easing is checked")
+	click(shown(s, "easing-Cubic In"))
+	local command = last(host)
+	local poses = command.poses
+	assert(command.name == "easing" and command.style == 3 and command.direction == 0, "the style and direction by value")
+	assert(type(poses) == "table" and poses[1] == 102 and #poses == 1, "on the selected key's pose")
+	s.scope:close()
+end
+
+cases["an event's rows edit, find and remove that event"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.eventContext({ time = 0.5, event = 30 }, Vector2.zero)
+	click(shown(s, "gotoEvent"))
+	assert(math.abs(s.service.state.time() - 0.5) < 1e-6, "the playhead goes to the event")
+	click(shown(s, "removeEvent"))
+	local command = last(host)
+	local ids = command.ids
+	assert(command.name == "removeEvents" and type(ids) == "table" and ids[1] == 30, "that event is removed")
+	s.scope:close()
+end
+
+cases["a clip's plays open the graph state that plays it"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.playsMenu(nil)
+	click(shown(s, "play:1"))
+	local revealed = s.revealed[1]
+	assert(revealed and revealed.graph == 7 and revealed.layer == "Base" and revealed.state == "Wave", "the Graph view shows it")
+	s.scope:close()
+end
+
+cases["renaming a clip and a key opens their dialogs"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	s.service.panel.clipMenu(nil)
+	click(shown(s, "rename"))
+	assert(s.dialogs[1] == "renameAnimation", "the clip's dialog")
+	assert(not s.commands.run("animation.renameKey", "test", nil), "no key selected, no key to name")
+	s.service.panel.select(11)
+	assert(s.commands.run("animation.renameKey", "test", nil), "one key selected")
+	assert(s.dialogs[2] == "renameKeyframe", "the key's dialog")
+	s.scope:close()
+end
+
+cases["a target of the wrong kind is refused, not sent"] = function()
+	local host = scripted(true)
+	local s = launch(host)
+	assert(not s.commands.run("animation.edit", "test", { name = "explode" }), "not a clip edit")
+	assert(not s.commands.run("animation.easing", "test", { style = "Cubic" }), "an easing needs a direction")
+	assert(not s.commands.run("animation.keyAt", "test", 0.5), "a key needs a time and a limb")
+	assert(#host.commands == 0, "nothing was sent")
+	s.scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`animation feature: {#names} cases passed`)

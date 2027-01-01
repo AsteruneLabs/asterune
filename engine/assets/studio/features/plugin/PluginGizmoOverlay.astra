@@ -1,0 +1,271 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Island = require("@studio-internal/ui/Island")
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local Draw = require("@studio-internal/plugins/PluginDraw")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Gizmos = require("./PluginGizmos")
+
+local PluginGizmoOverlay = {}
+
+export type Entry = {
+	read owner: Sandbox.Runtime,
+	read id: string,
+	read visible: (() -> boolean)?,
+	read draw: (...unknown) -> (),
+}
+
+export type Requires = {
+	read view: {
+		read project: ({ { number } }) -> { { number }? },
+		read ray: (number, number) -> DocumentView.Ray?,
+		read state: () -> DocumentView.State,
+	},
+	read held: { read shift: boolean, read ctrl: boolean },
+}
+
+export type Service = {
+	read island: Island.Feed<Gizmos.Frame?>,
+	read draw: ({ Entry }) -> (),
+	read handlePress: (string) -> (),
+	read handleMove: (number, number) -> (),
+	read handleRelease: () -> (),
+	read dragging: () -> boolean,
+	read cancel: () -> boolean,
+	read drop: (Sandbox.Runtime) -> (),
+}
+
+type Handle = {
+	read owner: Sandbox.Runtime,
+	read world: Vector3,
+	read spec: Draw.Handle,
+}
+
+type Drag = {
+	read key: string,
+	read handle: Handle,
+	read forward: Vector3,
+	last: Vector3,
+}
+
+type Recorded = {
+	read entry: Entry,
+	read recording: Draw.Recording,
+	read first: number,
+}
+
+local function vector(point: { number }): Vector3
+	return Vector3.new(point[1], point[2], point[3])
+end
+
+local function round(value: number): number
+	return math.floor(value * 2 + 0.5) / 2
+end
+
+function PluginGizmoOverlay.create(deps: Requires): Service
+	local island = Island.feed<<Gizmos.Frame?>>()
+	local drag: Drag? = nil
+	local handles: { [string]: Handle? } = {}
+	local drawn: string? = nil
+	local generation = 0
+
+	local function publish(shapes: { Gizmos.Shape }, signature: string)
+		local active = if drag then drag.key else nil
+		local key = `{signature}|{active or ""}`
+		local mounted = island.generation()
+		if drawn == key and generation == mounted then
+			return
+		end
+		generation = mounted
+		drawn = key
+		island.draw(table.freeze({ shapes = table.freeze(shapes), active = active }))
+	end
+
+	local function draw(entries: { Entry })
+		if #entries == 0 then
+			if drawn ~= nil then
+				island.draw(nil)
+				drawn = nil
+			end
+			table.clear(handles)
+			return
+		end
+
+		local points: { { number } } = {}
+		local recorded: { Recorded } = {}
+		for _, entry in entries do
+			local visible = entry.visible
+			if visible then
+				local ok, answer = Sandbox.call(entry.owner, visible)
+				if not ok or answer ~= true then
+					continue
+				end
+			end
+			local recorder, recording = Draw.recorder()
+			local ok = Sandbox.call(entry.owner, entry.draw, recorder)
+			if ok then
+				local first = #points
+				for _, point in recording.points do
+					points[#points + 1] = point
+				end
+				recorded[#recorded + 1] = { entry = entry, recording = recording, first = first }
+			end
+		end
+
+		local projected: { { number }? } = if #points > 0 then deps.view.project(points) else {}
+		local shapes: { Gizmos.Shape } = {}
+		local words: { string } = {}
+		local targets: { [string]: Handle? } = {}
+		for _, source in recorded do
+			local entry = source.entry
+			words[#words + 1] = tostring(entry.owner)
+			for _, shape in source.recording.shapes do
+				local appearance = shape.appearance
+				local color, alpha = appearance.color, appearance.transparency
+				local size, thickness = appearance.size, appearance.thickness
+				words[#words + 1] = `{shape.kind}:{color}:{thickness}:{alpha}:{size}`
+				if shape.kind == "line" then
+					for index = 1, #appearance.points - 1 do
+						local a = projected[source.first + appearance.points[index]]
+						local b = projected[source.first + appearance.points[index + 1]]
+						if a and b then
+							shapes[#shapes + 1] = {
+								kind = "segment", color = color, transparency = alpha, thickness = thickness,
+								a = Vector2.new(a[1], a[2]), b = Vector2.new(b[1], b[2]),
+							}
+							words[#words + 1] = `{round(a[1])},{round(a[2])},{round(b[1])},{round(b[2])}`
+						end
+					end
+					continue
+				end
+				local at = projected[source.first + appearance.points[1]]
+				if not at then
+					continue
+				end
+				local x, y = at[1], at[2]
+				words[#words + 1] = `{round(x)},{round(y)}`
+				if shape.kind == "point" then
+					shapes[#shapes + 1] = {
+						kind = "point", x = x, y = y, size = size, color = color, transparency = alpha,
+					}
+				elseif shape.kind == "label" then
+					shapes[#shapes + 1] = {
+						kind = "label", x = x, y = y, text = shape.text, color = color, transparency = alpha,
+					}
+					words[#words + 1] = shape.text
+				elseif shape.kind == "handle" then
+					local key = `{entry.owner.id}/{entry.id}/{shape.id}`
+					shapes[#shapes + 1] = {
+						kind = "handle", key = key, x = x, y = y, size = size, color = color, transparency = alpha,
+					}
+					targets[key] = {
+						owner = entry.owner, world = vector(source.recording.points[appearance.points[1]]), spec = shape.handle,
+					}
+					words[#words + 1] = key
+				else
+					Runtime.absurd(shape)
+				end
+			end
+		end
+		handles = targets
+		publish(shapes, table.concat(words, ";"))
+	end
+
+	local function handleEvent(start: Vector3, position: Vector3): Draw.HandleEvent
+		return table.freeze({
+			position = position, start = start, delta = position - start,
+			shift = deps.held.shift, ctrl = deps.held.ctrl,
+		})
+	end
+
+	local function press(key: string)
+		local handle = handles[key]
+		if not handle then
+			return
+		end
+		local view = deps.view.state()
+		local camera = Vector3.new(view.camera.x, view.camera.y, view.camera.z)
+		local focus = Vector3.new(view.focus.x, view.focus.y, view.focus.z)
+		local forward = focus - camera
+		drag = {
+			key = key, handle = handle, last = handle.world,
+			forward = if forward.Magnitude > 1e-6 then forward.Unit else Vector3.new(0, 0, -1),
+		}
+		local callback = handle.spec.onPress
+		if callback then
+			local event = handleEvent(handle.world, handle.world)
+			Sandbox.call(handle.owner, function()
+				callback(event)
+			end)
+		end
+	end
+
+	local function move(x: number, y: number)
+		local current = drag
+		if not current then
+			return
+		end
+		local ray = deps.view.ray(x, y)
+		if not ray then
+			return
+		end
+		local handle = current.handle
+		local spec = handle.spec
+		local position = Draw.constrain(handle.world, spec.axis, spec.plane, current.forward, vector(ray.origin), vector(ray.direction))
+		if position then
+			current.last = position
+			local callback = spec.onDrag
+			if callback then
+				local event = handleEvent(handle.world, position)
+				Sandbox.call(handle.owner, function()
+					callback(event)
+				end)
+			end
+		end
+	end
+
+	local function release()
+		local current = drag
+		if not current then
+			return
+		end
+		local callback = current.handle.spec.onRelease
+		if callback then
+			local event = handleEvent(current.handle.world, current.last)
+			Sandbox.call(current.handle.owner, function()
+				callback(event)
+			end)
+		end
+		drag = nil
+	end
+
+	return table.freeze({
+		island = island,
+		draw = draw,
+		handlePress = press,
+		handleMove = move,
+		handleRelease = release,
+		dragging = function(): boolean
+			return drag ~= nil
+		end,
+		cancel = function(): boolean
+			local current = drag
+			drag = nil
+			return current ~= nil
+		end,
+		drop = function(owner: Sandbox.Runtime)
+			local current = drag
+			if current and current.handle.owner == owner then
+				drag = nil
+			end
+			for key, handle in handles do
+				if handle and handle.owner == owner then
+					handles[key] = nil
+				end
+			end
+		end,
+	})
+end
+
+return table.freeze(PluginGizmoOverlay)

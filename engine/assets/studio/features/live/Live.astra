@@ -1,0 +1,346 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local LiveHost = require("@studio-internal/host/generated/LiveHost")
+local LivePlayback = require("./LivePlayback")
+local LiveTypes = require("./LiveTypes")
+local LiveWorld = require("./LiveWorld")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local Layer = Runtime.Layer
+
+local Live = {}
+
+export type Shell = LiveTypes.Shell
+export type Requires = LiveTypes.Requires
+export type Mode = LiveTypes.Mode
+export type Clock = LiveTypes.Clock
+export type View = LiveTypes.View
+export type Found = LiveTypes.Found
+export type Row = LiveTypes.Row
+export type Status = LiveTypes.Status
+export type Island = LiveTypes.Island
+export type Stage = LiveTypes.Stage
+export type Reader = LiveTypes.Reader
+export type Service = LiveTypes.Service
+export type Model = LiveTypes.Model
+
+local POLL = 1 / 15
+local LIVE_RATE = 4
+
+local IDLE: LiveHost.State = table.freeze({ running = false, inspected = false, main = nil, processes = table.freeze({}) })
+local NO_VIEWS: LiveHost.Views = table.freeze({ views = table.freeze({}), shown = nil })
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host = deps.shell, deps.host
+	local stageIsland: Island = IslandUI.feed<<Model>>()
+	local explorerIsland: Island = IslandUI.feed<<Model>>()
+	local propertiesIsland: Island = IslandUI.feed<<Model>>()
+	local service: Service
+
+	local model: LiveTypes.Draft = {
+		running = false,
+		inspected = false,
+		clock = nil,
+		views = {},
+		shown = nil,
+		captured = false,
+		panel = false,
+		tree = {},
+		open = {},
+		selected = nil,
+		subject = nil,
+		path = nil,
+		groups = {},
+		gone = false,
+		query = "",
+		found = {},
+		foundMore = false,
+		frame = nil,
+		problem = nil,
+	}
+	local function snapshot(): Model
+		return table.freeze(table.clone(model))
+	end
+	local store = Runtime.Store.create(snapshot())
+	scope:add(store.destroy)
+	local reader: Reader = table.freeze({
+		get = store.get,
+		subscribe = function(viewScope: Runtime.Scope, listener: (Model) -> ())
+			viewScope:add(store.subscribe(listener))
+		end,
+	})
+
+	local mode: Mode = table.freeze({ wanted = true, active = false, available = false })
+	local stage: Stage? = nil
+	local function setMode(next: { wanted: boolean, active: boolean, available: boolean })
+		if next.wanted ~= mode.wanted or next.active ~= mode.active or next.available ~= mode.available then
+			mode = table.freeze(next)
+			deps.region.mark()
+		end
+	end
+	local function setPlayView(next: Stage?)
+		if next ~= stage then
+			stage = next
+			deps.region.mark()
+		end
+	end
+
+	local polledAt = -math.huge
+	local mirrorKey: string? = nil
+	local panelShown = false
+	local asked: { process: string?, identity: string?, rate: number }? = nil
+	local panelIdentity: string? = nil
+	local panelGeneration: number? = nil
+
+	local watching: string? = nil
+
+	local playback: LivePlayback.Playback
+
+	local stageShown: string? = nil
+	local function stageKey(): string
+		local clock = model.clock
+		local view = playback.shownView()
+		local labels = table.create(#model.views)
+		for index, entry in model.views do
+			labels[index] = entry.label
+		end
+		return table.concat({
+			if model.inspected then "i" else "-",
+			if clock then (if clock.paused then "p" else "r") else "-",
+			if clock then tostring(clock.speed) else "1",
+			if model.captured then "k" else "-",
+			if model.panel then "l" else "-",
+			if view and view.ready then "d" else "-",
+			if view then tostring(math.floor(view.fps + 0.5)) else "0",
+			model.shown or "",
+			table.concat(labels, ","),
+		}, "|")
+	end
+
+	local function redraw()
+		local current = snapshot()
+		store.set(current)
+		local key = stageKey()
+		if stageIsland.mounted() and key ~= stageShown then
+			stageShown = key
+			stageIsland.draw(current)
+		end
+		explorerIsland.draw(current)
+		propertiesIsland.draw(current)
+	end
+
+	local function say(problem: string?)
+		if problem then
+			shell.output.say({ source = "Play", severity = "warning", text = problem })
+		end
+	end
+
+	local context: LiveTypes.Context = table.freeze({
+		shell = shell,
+		host = host,
+		model = model,
+		redraw = redraw,
+		process = function(): string?
+			return model.shown or (model.clock and model.clock.label) or nil
+		end,
+		say = say,
+		poke = function() polledAt = -math.huge end,
+	})
+	local world = LiveWorld.create(context)
+	local function forgetPanel()
+		world.forget()
+		mirrorKey = nil
+	end
+	playback = LivePlayback.create(context, {
+		forgetPanel = forgetPanel,
+		setPlayView = setPlayView,
+		stage = function(label: string, content: string): Stage
+			return { label = label, content = content, controller = stageIsland, live = service }
+		end,
+	})
+
+	local function showing(): boolean
+		return mode.active and (shell.layout.showing("Explorer") or shell.layout.showing("Properties"))
+	end
+
+	local function refreshPanel()
+		if showing() then
+			world.refresh()
+		end
+	end
+
+	local function syncMode()
+		local available = model.running and model.inspected
+		setMode({ wanted = mode.wanted, active = available and mode.wanted, available = available })
+	end
+
+	local function chooseMode(on: boolean)
+		setMode({ wanted = on, active = mode.active, available = mode.available })
+		syncMode()
+		polledAt = -math.huge
+	end
+
+	local function ended()
+		asked = nil
+		panelIdentity = nil
+		panelGeneration = nil
+		model.running = false
+		model.inspected = false
+		model.clock = nil
+		model.views = {}
+		model.shown = nil
+		model.captured = false
+		model.panel = false
+		forgetPanel()
+		setPlayView(nil)
+		setMode({ wanted = mode.wanted, active = false, available = false })
+		redraw()
+	end
+
+	local function tick(_delta: number?)
+		if not shell.running() then
+			if model.running then
+				ended()
+			end
+			return
+		end
+		local now = deps.now()
+		if now - polledAt < POLL then
+			return
+		end
+		polledAt = now
+		local viewsRead = host.views()
+		local views = if viewsRead.ok then viewsRead.value else NO_VIEWS
+		local stateRead = host.state(views.shown)
+		local answer = if stateRead.ok then stateRead.value else IDLE
+		local clock: Clock? = nil
+		local wanted = views.shown or answer.main
+		for _, entry in answer.processes do
+			if entry.label == wanted then
+				clock = entry
+			end
+		end
+		local viewsChanged = not Runtime.Equal.deep(views.views, model.views) or views.shown ~= model.shown
+		local appeared = #views.views > 0 and #model.views == 0
+		local generation = if clock then clock.generation else nil
+		local identity = if wanted then `{wanted}#{generation or "?"}` else nil
+		if identity ~= panelIdentity then
+			if panelIdentity ~= nil then
+				forgetPanel()
+			end
+			panelIdentity = identity
+		end
+		panelGeneration = generation
+		model.running = true
+		model.inspected = answer.inspected
+		syncMode()
+		model.views = views.views
+		model.shown = views.shown
+		local changed = viewsChanged or not Runtime.Equal.deep(clock, model.clock)
+		model.clock = clock
+		if viewsChanged then
+			local props = playback.viewProps()
+			local current = stage
+			if (props == nil) ~= (current == nil)
+				or (props and current and (props.content ~= current.content or props.label ~= current.label))
+			then
+				setPlayView(props)
+			end
+		end
+		if appeared then
+			shell.scripts.focusWorld()
+		end
+		local key = if clock and clock.mirrorRevision then `{clock.label}:{clock.mirrorRevision}` else nil
+		local shown = showing()
+		if key ~= mirrorKey or (shown and not panelShown) then
+			mirrorKey = key
+			refreshPanel()
+			changed = true
+		end
+		panelShown = shown
+		if model.panel ~= shown then
+			model.panel = shown
+			changed = true
+		end
+		local target = context.process()
+		local rate = if shown and model.inspected then LIVE_RATE else 0
+		if model.inspected and target and (asked == nil or asked.process ~= target or asked.identity ~= identity or asked.rate ~= rate) then
+			if asked and asked.process and asked.process ~= target and asked.rate > 0 then
+				local _ = host.command({ op = "live", rate = 0 }, asked.process)
+			end
+			asked = { process = target, identity = identity, rate = rate }
+			local following = host.command({ op = "live", rate = rate }, target)
+			say(if following.ok then nil else Transport.message(following.error))
+		end
+		local selected = if shown and model.inspected then model.selected else nil
+		local watchKey = if target then `{target}#{identity or "?"}#{selected or "-"}` else nil
+		if model.inspected and target and watchKey ~= watching then
+			watching = watchKey
+			local _ = host.command({ op = "watch", id = selected }, target)
+		end
+		if changed then
+			redraw()
+		end
+	end
+
+	service = table.freeze({
+		state = reader,
+		stageIsland = stageIsland,
+		explorerIsland = explorerIsland,
+		propertiesIsland = propertiesIsland,
+		model = reader.get,
+		paused = playback.paused,
+		inspected = playback.inspected,
+		pause = playback.pause,
+		stop = playback.stop,
+		resume = playback.resume,
+		togglePause = playback.togglePause,
+		step = playback.step,
+		setSpeed = playback.setSpeed,
+		openSpeedMenu = playback.openSpeedMenu,
+		openViewMenu = playback.openViewMenu,
+		showView = playback.showView,
+		setCaptured = playback.setCaptured,
+		viewProps = playback.viewProps,
+		mode = function(): Mode return mode end,
+		playView = function(): Stage? return stage end,
+		setMode = chooseMode,
+		select = world.select,
+		toggle = world.toggle,
+		collapseAll = world.collapseAll,
+		setQuery = world.setQuery,
+		setProperty = function(name: string, value: unknown)
+			world.setProperty(name, value, panelGeneration)
+		end,
+		refresh = playback.refresh,
+		unloadScene = playback.unloadScene,
+		reloadScene = playback.reloadScene,
+		solo = playback.solo,
+		scrubCamera = playback.scrubCamera,
+		toggleMode = function()
+			if model.panel then
+				chooseMode(false)
+				return
+			end
+			chooseMode(true)
+			if not shell.layout.showing("Explorer") then
+				shell.layout.reveal("Explorer")
+			end
+			refreshPanel()
+			redraw()
+		end,
+		tick = tick,
+		shownView = playback.shownView,
+		fps = playback.fps,
+		status = playback.status,
+	})
+	return service
+end
+
+Live.layer = Layer.make("live", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Live)

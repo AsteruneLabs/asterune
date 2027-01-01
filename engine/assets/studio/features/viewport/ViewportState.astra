@@ -1,0 +1,170 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Marquee = require("./Marquee")
+local ViewportGizmo = require("./ViewportGizmo")
+
+local ViewportState = {}
+
+export type Camera = {
+	read occupied: boolean,
+	read opening: boolean,
+	read rect: DocumentView.Rect,
+	read speed: number,
+	read boost: number,
+	read grid: boolean,
+	read markers: boolean,
+	read guis: boolean,
+	read orthographic: boolean,
+	read view: string?,
+}
+
+export type Tool = {
+	read name: string,
+	read localAxes: boolean,
+}
+
+export type Snapshot = {
+	read camera: Camera,
+	read playerView: boolean,
+	read tool: Tool,
+	read gizmo: ViewportGizmo.Drawn,
+	read marquee: Marquee.Box?,
+}
+
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+}
+
+export type Regions = {
+	read shell: Invalidate.Region,
+	read camera: Invalidate.Region,
+	read gizmo: Invalidate.Region,
+}
+
+export type State = {
+	read reader: Reader,
+	read syncCamera: (DocumentView.State) -> (),
+	read setView: (string?) -> (),
+	read setProjection: (boolean) -> (),
+	read setSpeed: (number) -> (),
+	read setPlayerView: (boolean) -> (),
+	read setTool: (string) -> (),
+	read setLocalAxes: (boolean) -> (),
+	read showGizmo: (DocumentView.Gizmo?) -> (),
+	read dragGizmo: (string?, string?) -> (),
+	read setGizmoReadout: (string?) -> (),
+	read setMarquee: (Marquee.Box?) -> (),
+}
+
+function ViewportState.create(regions: Regions): State
+	local camera: Camera = table.freeze({
+		opening = true,
+		occupied = false, rect = table.freeze({ x = 0, y = 0, width = 0, height = 0 }),
+		speed = 0, boost = 1, grid = true, markers = true, guis = true,
+		orthographic = false, view = nil,
+	})
+	local tool: Tool = table.freeze({ name = "Move", localAxes = false })
+	local gizmo: ViewportGizmo.Drawn = table.freeze({})
+	local marquee: Marquee.Box? = nil
+	local playerView = false
+
+	local function snapshot(): Snapshot
+		return table.freeze({ camera = camera, tool = tool, gizmo = gizmo, marquee = marquee, playerView = playerView })
+	end
+	local current = snapshot()
+
+	local function publish(region: Invalidate.Region)
+		current = snapshot()
+		region.mark()
+	end
+
+	local function cameraControls(view: string?, orthographic: boolean, speed: number, region: Invalidate.Region)
+		camera = table.freeze({
+			occupied = camera.occupied, opening = camera.opening, rect = camera.rect, speed = speed, boost = camera.boost,
+			grid = camera.grid, markers = camera.markers, guis = camera.guis,
+			orthographic = orthographic, view = view,
+		})
+		publish(region)
+	end
+
+	local function drag(handle: string?, readout: string?)
+		if gizmo.activeHandle ~= handle or gizmo.readout ~= readout then
+			gizmo = table.freeze({ gizmo = gizmo.gizmo, activeHandle = handle, readout = readout })
+			publish(regions.gizmo)
+		end
+	end
+
+	return table.freeze({
+		reader = table.freeze({
+			get = function() return current end,
+			subscribe = regions.shell.subscribe,
+		}),
+		syncCamera = function(host: DocumentView.State)
+			local rect = camera.rect
+			local moved = host.x ~= rect.x or host.y ~= rect.y or host.width ~= rect.width or host.height ~= rect.height
+			local speed = math.round(host.speed * 10) / 10
+			local boost = host.speedMultiplier or 1
+			local speedChanged = speed ~= camera.speed or boost ~= camera.boost
+			local surfaceChanged = moved or host.occupied ~= camera.occupied or host.opening ~= camera.opening
+				or host.orthographic ~= camera.orthographic
+				or host.grid ~= camera.grid or host.markers ~= camera.markers or host.guis ~= camera.guis
+				or host.view ~= camera.view
+			if not surfaceChanged and not speedChanged then
+				return
+			end
+			camera = table.freeze({
+				rect = if moved then table.freeze({ x = host.x, y = host.y, width = host.width, height = host.height }) else rect,
+				occupied = host.occupied, opening = host.opening, speed = speed, boost = boost,
+				grid = host.grid, markers = host.markers, guis = host.guis,
+				view = host.view, orthographic = host.orthographic,
+			})
+			publish(if surfaceChanged then regions.shell else regions.camera)
+		end,
+		setView = function(view: string?)
+			if camera.view ~= view then cameraControls(view, camera.orthographic, camera.speed, regions.shell) end
+		end,
+		setProjection = function(orthographic: boolean)
+			if camera.orthographic ~= orthographic then cameraControls(camera.view, orthographic, camera.speed, regions.shell) end
+		end,
+		setSpeed = function(speed: number)
+			if camera.speed ~= speed then cameraControls(camera.view, camera.orthographic, speed, regions.camera) end
+		end,
+		setPlayerView = function(show: boolean)
+			if playerView ~= show then
+				playerView = show
+				publish(regions.shell)
+			end
+		end,
+		setTool = function(name: string)
+			if tool.name ~= name then
+				tool = table.freeze({ name = name, localAxes = tool.localAxes })
+				drag(nil, nil)
+				publish(regions.shell)
+			end
+		end,
+		setLocalAxes = function(on: boolean)
+			if tool.localAxes ~= on then
+				tool = table.freeze({ name = tool.name, localAxes = on })
+				publish(regions.shell)
+			end
+		end,
+		showGizmo = function(model: DocumentView.Gizmo?)
+			gizmo = table.freeze({ gizmo = model, activeHandle = gizmo.activeHandle, readout = gizmo.readout })
+			publish(regions.gizmo)
+		end,
+		dragGizmo = drag,
+		setGizmoReadout = function(readout: string?) drag(gizmo.activeHandle, readout) end,
+		setMarquee = function(box: Marquee.Box?)
+			if marquee ~= box then
+				marquee = box
+				publish(regions.shell)
+			end
+		end,
+	})
+end
+
+return table.freeze(ViewportState)

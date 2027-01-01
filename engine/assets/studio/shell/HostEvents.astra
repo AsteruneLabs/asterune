@@ -1,0 +1,143 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local StudioRoot = require("./StudioRoot")
+local StudioEventsHost = require("@studio-internal/host/generated/StudioEventsHost")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+
+local HostEvents = {}
+
+export type Presentation = {
+	read document: (event: StudioEventsHost.DocumentChanged, transformOnly: boolean, contentChanged: boolean) -> (),
+	read loading: (ProjectHost.Load?) -> (),
+	read initialLoad: ProjectHost.Load?,
+	read fileHover: (boolean) -> (),
+}
+
+local LOADING_SAMPLE = 0.1
+
+function HostEvents.connect(root: StudioRoot.Root, view: Presentation)
+	local scope = root.scope
+	local events = StudioEventsHost.client(root.transport)
+	local project = ProjectHost.client(root.transport)
+
+	local lastDirty: boolean? = nil
+	local lastRevision: string? = nil
+	local lastLoadingSample = 0
+	local lastLoading = view.initialLoad
+
+	events.onRunCommand(scope, root.tools.runForAgent)
+	events.onPlayFocus(scope, function(event)
+		root.live.setCaptured(event.captured)
+	end)
+	root.onDocument(scope, function(event)
+		local sameDirty = lastDirty == event.dirty
+		lastDirty = event.dirty
+		local onlyTheirs = event.transformOnly or event.propertiesOnly
+		if onlyTheirs and sameDirty and not root.modelling.entered() then
+			view.document(event, true, false)
+			return
+		end
+		local changed = not event.selectionOnly or event.revision ~= lastRevision
+		lastRevision = event.revision
+		view.document(event, false, changed)
+		if event.codeDropped or #root.selection.state.snapshot().ids > 0 then
+			root.code.clearSelection()
+		end
+		if event.game and not event.selectionOnly then
+			root.scenes.refreshScenes()
+		end
+	end)
+	events.onAssets(scope, root.assets.changed)
+	events.onFileHover(scope, function(event)
+		view.fileHover(event.over)
+	end)
+	events.onFilesDropped(scope, function(event)
+		view.fileHover(false)
+		if #event.paths > 0 then
+			root.import.open({ paths = event.paths })
+		end
+	end)
+	events.onImported(scope, function(event)
+		if #event.ids > 0 then
+			root.explorer.reveal(event.ids)
+		end
+	end)
+	project.onSceneOpened(scope, function(event)
+		root.properties.cancelPick()
+		root.scenes.arrivedAtScene(event.from, event.key, event.name, event.title)
+		lastLoading = nil
+		view.loading(nil)
+	end)
+	project.onLoading(scope, function(event)
+		if event.state == "done" or event.state == "failed" or event.state == "cancelled" then
+			lastLoadingSample = 0
+			lastLoading = nil
+			view.loading(nil)
+			return
+		end
+		local now = os.clock()
+		if not lastLoading or lastLoading.state ~= event.state or now - lastLoadingSample >= LOADING_SAMPLE then
+			lastLoadingSample = now
+			lastLoading = event
+			view.loading(event)
+		end
+	end)
+	events.onKey(scope, root.shortcuts.onKey)
+	events.onPointer(scope, function(event)
+		root.editor.pointerDown(event.x, event.y)
+	end)
+	events.onEntityPicked(scope, function(event)
+		root.invalidate.region("shell").mark()
+		root.foliage.onPicked(event.entity)
+	end)
+	events.onReferencePick(scope, root.properties.onReferencePick)
+	events.onContextMenu(scope, function(event)
+		root.menus.openViewportMenu(event.x, event.y, event.hit)
+	end)
+	events.onScriptsChanged(scope, function(event)
+		root.tabs.reloadChanged(event.replace)
+	end)
+	events.onProcess(scope, root.playtest.onProcess)
+	events.onDevices(scope, root.devices.onHost)
+	events.onCloseRequested(scope, function()
+		root.session.requestClose("exit")
+	end)
+	events.onRecovery(scope, root.session.onRecovery)
+	events.onCodeRecovered(scope, function(event)
+		root.tabs.recoverFile(event.id, event.text)
+	end)
+	events.onDiskChanged(scope, root.session.onDiskChanged)
+	events.onMenu(scope, function(event)
+		root.nativeMenu.choose(event.id)
+	end)
+	events.onTakeover(scope, root.session.onTakeover)
+	events.onProjectChosen(scope, root.projects.chosen)
+	events.onTests(scope, function()
+		root.code.refreshTests()
+	end)
+	events.onCode(scope, function()
+		root.code.refresh()
+		root.editor.languageChanged()
+	end)
+	events.onAssetsLanded(scope, function(event)
+		root.assets.landed(event.path)
+	end)
+	events.onToast(scope, function(event)
+		if event.text or event.title then
+			root.inbox.post({
+				key = event.key,
+				source = event.source or { kind = "studio" },
+				tone = event.tone,
+				title = event.title,
+				text = event.text,
+			})
+		end
+	end)
+end
+
+function HostEvents.kept<T>(before: T?, sent: T?): T?
+	return if Runtime.Equal.deep(before, sent) then before else sent
+end
+
+return table.freeze(HostEvents)

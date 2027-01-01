@@ -1,0 +1,206 @@
+--!strict
+
+local CommentOverlay = require("./CommentOverlay")
+local PeopleOverlay = require("./PeopleOverlay")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local DocumentState = require("@studio-internal/shell/DocumentState")
+local Properties = require("@studio-internal/features/properties/Properties")
+local SelectionPresentation = require("@studio-internal/shell/SelectionPresentation")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local Edit = require("@studio-internal/features/edit/Edit")
+local Plugin = require("@studio-internal/features/plugin/Plugin")
+local PluginGizmos = require("@studio-internal/features/plugin/PluginGizmos")
+local PluginToolCard = require("@studio-internal/features/plugin/PluginToolCard")
+local Viewport = require("./Viewport")
+local ViewportHost = require("./ViewportHost")
+local ViewportGizmo = require("./ViewportGizmo")
+local ViewportOverlay = require("./ViewportOverlay")
+local AxisWidget = require("./AxisWidget")
+local MeshStatsOverlay = require("./MeshStatsOverlay")
+local SelectionHud = require("./SelectionHud")
+local RigPreview = require("./RigPreview")
+local PlayStage = require("./PlayStage")
+local Marquee = require("./Marquee")
+local LoadingOverlay = require("./LoadingOverlay")
+local I18n = require("@studio-internal/i18n/I18n")
+
+local ViewportProps = {}
+
+export type State = {
+	read loading: LoadingOverlay.Load?,
+	read placeholder: string?,
+	read play: PlayStage.Props?,
+	read pluginsRevision: number,
+}
+
+export type Shell = {
+	read document: DocumentState.Slice,
+	read selectionView: SelectionPresentation.Reader,
+	read state: () -> State,
+	read viewport: Viewport.Service,
+	read gestures: { read pressed: (number, number) -> (), read moved: (number, number) -> (), read released: () -> () },
+	read animation: { read autoKey: () -> () },
+	read preferences: { read state: PreferencesState.Reader },
+	read plugins: Plugin.Service,
+	read terrain: { read model: () -> { read armed: boolean } },
+	read edit: Edit.Service,
+	read properties: { read state: Properties.Reader, read cancelPick: () -> boolean },
+	read scenes: { read cancelLoad: () -> () },
+	read packages: { read sceneBar: () -> ViewportOverlay.PackageProps? },
+	read modeBar: () -> (ViewportOverlay.ModeChip?, { ViewportOverlay.ShelfTool }?),
+	read modeToggle: () -> boolean,
+	read modeElement: (index: number) -> (),
+	read runShelf: (key: string) -> (),
+	read talk: CommentOverlay.Actions,
+	read people: PeopleOverlay.Actions,
+}
+
+export type Props = {
+	read occupied: boolean?, read opening: boolean?, read placeholder: string?,
+	read onPress: (number, number) -> (), read onMove: (number, number) -> (), read onRelease: () -> (),
+	read onTab: () -> boolean,
+	read marquee: Marquee.Box?, read controller: Viewport.Controller, read hudActions: SelectionHud.Actions,
+	read onStopFollowing: () -> (),
+	read talk: CommentOverlay.Actions,
+	read people: PeopleOverlay.Actions,
+	read rigActions: RigPreview.Actions,
+	read onAssetDrop: (DragDrop.Payload) -> (), read onInsertDrop: (ViewportHost.Insert) -> (),
+	read gizmo: ViewportGizmo.Drawn,
+	read pluginGizmos: PluginGizmos.Props,
+	read pluginTool: PluginToolCard.Props?,
+	read bars: ViewportOverlay.BarsProps, read speed: ViewportOverlay.SpeedIslandProps,
+	read axes: AxisWidget.IslandProps,
+	read meshStats: MeshStatsOverlay.IslandProps,
+	read referencePick: ViewportOverlay.PickProps?,
+	read packageScene: ViewportOverlay.PackageProps?,
+	read play: PlayStage.Props?, read loading: LoadingOverlay.Props?,
+}
+
+local PLACEHOLDERS: { [string]: string } = {
+	document = I18n.mark("shell.labels.no_document_open"),
+	preview = I18n.mark("shell.labels.studio_shell_preview"),
+}
+
+function ViewportProps.create(shell: Shell): { read build: () -> Props }
+	local gestures = shell.gestures
+	local viewport = shell.viewport
+
+	local function releaseAndKey()
+		gestures.released()
+		shell.animation.autoKey()
+	end
+
+	local toolActions: ViewportOverlay.ToolProps = {
+		onTool = viewport.setTool,
+		onToggleAxes = viewport.toggleAxes,
+		onSnapMenu = viewport.openSnapMenu,
+		onModeToggle = shell.modeToggle,
+		onModeElement = shell.modeElement,
+		onShelf = shell.runShelf,
+	}
+
+	local viewActions: ViewportOverlay.ViewProps = {
+		onViewModeMenu = viewport.openViewModeMenu,
+		onShowMenu = viewport.openShowMenu,
+		onCameraMenu = viewport.openCameraMenu,
+		onEnvironmentMenu = viewport.openEnvironmentMenu,
+		onFrameSelection = viewport.frameSelection,
+		onFrameAll = viewport.frameAll,
+	}
+
+	local function build(): Props
+		local snapshot = viewport.state.get()
+		local cameraState = snapshot.camera
+		local tool = snapshot.tool
+		local gizmo = snapshot.gizmo
+
+		local tools = table.clone(toolActions)
+		local pluginTool = shell.plugins.activeTool()
+		tools.tool = if pluginTool then "Plugin" elseif shell.terrain.model().armed then "Terrain" else tool.name
+		tools.localAxes = tool.localAxes
+		local preferences = shell.preferences.state.get()
+		tools.snap = PreferencesState.snapFor(preferences.snaps, tool.name)
+		tools.surfaceSnap = preferences.surfaceSnap
+		tools.mode, tools.shelf = shell.modeBar()
+
+		local view = table.clone(viewActions)
+		view.playerView = snapshot.playerView
+		view.view = cameraState.view
+		view.orthographic = cameraState.orthographic
+		view.viewMode = preferences.renderView
+		view.studioLight = viewport.look().studio
+		view.selection = #shell.selectionView.selected() > 0
+
+		local pick = shell.properties.state.get().referencePick
+		local document = shell.document.reader.get()
+		local state = shell.state()
+		local loading = state.loading
+		return {
+			occupied = cameraState.occupied,
+			opening = cameraState.opening,
+			placeholder = if state.placeholder
+				then I18n.tr(PLACEHOLDERS[state.placeholder] or state.placeholder)
+				else nil,
+			onPress = gestures.pressed,
+			onMove = function(x: number, y: number)
+				viewport.pointerMoved(x, y)
+				gestures.moved(x, y)
+			end,
+			onRelease = releaseAndKey,
+			onTab = shell.modeToggle,
+			marquee = snapshot.marquee,
+			controller = viewport.islands,
+			onStopFollowing = viewport.stopFollowing,
+			talk = shell.talk,
+			people = shell.people,
+			hudActions = viewport.hudActions,
+			rigActions = viewport.rigActions,
+			onAssetDrop = function(payload: DragDrop.Payload)
+				shell.viewport.dropAsset(payload)
+			end,
+			onInsertDrop = function(entry: ViewportHost.Insert)
+				if entry.gui and shell.edit.dropGuiEntry(entry) then
+					return
+				end
+				shell.edit.insertEntryInto(entry, nil)
+			end,
+			gizmo = gizmo,
+			pluginGizmos = { island = shell.plugins.gizmoIsland, controller = shell.plugins },
+			pluginTool = if pluginTool
+				then { tool = pluginTool, controller = shell.plugins, revision = state.pluginsRevision }
+				else nil,
+			meshStats = { key = "mesh-stats", controller = viewport.islands, onLodMenu = viewport.openLodMenu },
+			axes = {
+				key = "axes",
+				controller = viewport.islands,
+				onView = viewport.setView,
+				onOrbit = viewport.orbit,
+			},
+			bars = { tools = tools, view = view },
+			speed = {
+				controller = viewport.islands,
+				speed = cameraState.speed,
+				boost = cameraState.boost,
+				onResetSpeed = viewport.resetSpeed,
+			},
+			referencePick = if pick
+				then {
+					pick = pick,
+					onCancel = function() shell.properties.cancelPick() end,
+				}
+				else nil,
+			packageScene = shell.packages.sceneBar(),
+			play = state.play,
+			loading = if loading
+				then {
+					load = loading,
+					onCancel = if loading.key ~= document.place then shell.scenes.cancelLoad else nil,
+				}
+				else nil,
+		}
+	end
+
+	return { build = build }
+end
+
+return table.freeze(ViewportProps)

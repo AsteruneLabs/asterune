@@ -1,0 +1,252 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Notice = require("@studio-internal/shell/Notice")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local CollaboratePresenceHost = require("@studio-internal/host/generated/CollaboratePresenceHost")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local CollaboratePresence = require("@studio-internal/features/collaborate/CollaboratePresence")
+local PeopleOverlay = require("@studio-internal/features/viewport/PeopleOverlay")
+local Island = require("@studio-internal/ui/Island")
+
+local Result = Runtime.Result
+
+local now = 1000
+local pointerMoved = 999
+local function clock(): number
+	return now
+end
+
+type Camera = DocumentView.Camera
+local camera: Camera = {
+	eye = { 0, 0, 0 },
+	focus = { 0, 0, -10 },
+	right = { 1, 0, 0 },
+	up = { 0, 1, 0 },
+	forward = { 0, 0, -1 },
+	fieldOfView = 70,
+	orthographic = false,
+	distance = 10,
+	size = { 800, 600 },
+}
+local navigating = false
+local drawnPeople: { { DocumentView.PersonMark } } = {}
+local looked = 0
+
+local function setEye(eye: { number }, focus: { number })
+	local forward = { focus[1] - eye[1], focus[2] - eye[2], focus[3] - eye[3] }
+	local length = math.sqrt(forward[1] ^ 2 + forward[2] ^ 2 + forward[3] ^ 2)
+	camera = {
+		eye = eye,
+		focus = focus,
+		right = camera.right,
+		up = camera.up,
+		forward = { forward[1] / length, forward[2] / length, forward[3] / length },
+		fieldOfView = camera.fieldOfView,
+		orthographic = false,
+		distance = length,
+		size = camera.size,
+	}
+end
+
+local view: CollaboratePresence.View = {
+	state = function()
+		return { occupied = true, x = 0, y = 0, width = 800, height = 600, navigating = navigating }
+	end,
+	camera = function(): Camera?
+		return camera
+	end,
+	ray = function(_x: number, _y: number): DocumentView.Ray?
+		return { origin = camera.eye, direction = { 0, 0, -1 } }
+	end,
+	raycast = function(origin: { number }, _direction: { number }, _ignore: { number }?, _terrain: boolean?): DocumentView.RayHit?
+		return { point = { origin[1], origin[2], origin[3] - 5 }, normal = { 0, 0, 1 }, distance = 5, terrain = false }
+	end,
+	project = function(points: { { number } }): { { number }? }
+		local out: { { number }? } = {}
+		for index, point in points do
+			out[index] = { 400 + point[1], 300 - point[2] }
+		end
+		return out
+	end,
+	lookAt = function(eye: { number }, focus: { number }, _now: boolean)
+		looked += 1
+		setEye(eye, focus)
+	end,
+	setPeople = function(people: { DocumentView.PersonMark })
+		table.insert(drawnPeople, people)
+	end,
+}
+
+local presented: { { camera: CollaboratePresenceHost.CameraPose?, pointer: CollaboratePresenceHost.PointerAt?, away: boolean, follow: number?, spotlight: boolean, caret: CollaboratePresenceHost.CaretAt? } } = {}
+local people: { CollaboratePresenceHost.Person } = {}
+local changedHandler: ((Runtime.Unit) -> ())? = nil
+
+type Change = { idle: number?, away: boolean?, spotlight: boolean? }
+
+local function person(id: number, name: string, change: Change?): CollaboratePresenceHost.Person
+	local given: Change = change or {}
+	return {
+		id = id,
+		account = id,
+		name = name,
+		initials = string.sub(name, 1, 2),
+		colour = { 229, 72, 77 },
+		scene = "Lobby",
+		here = true,
+		camera = { position = { 10, 0, 0 }, rotation = { 0, 0, 0, 1 }, fieldOfView = 60 },
+		pointer = { point = { 3, 1, -4 }, normal = { 0, 1, 0 } },
+		selection = { 41, 42 },
+		selectionTotal = 2,
+		dragging = {},
+		caret = { script = 7, anchor = 4, head = 9 },
+		spotlight = given.spotlight == true,
+		away = given.away == true,
+		idle = given.idle or 0.5,
+	}
+end
+
+local host: CollaboratePresenceHost.Client = {
+	present = function(camera: CollaboratePresenceHost.CameraPose?, pointer: CollaboratePresenceHost.PointerAt?, _tool: string?, _subject: string?, caret: CollaboratePresenceHost.CaretAt?, away: boolean, _bubble: string?, _activity: string?, follow: number?, spotlight: boolean)
+		table.insert(presented, { camera = camera, pointer = pointer, away = away, follow = follow, spotlight = spotlight, caret = caret })
+		return Result.ok(Runtime.unit)
+	end,
+	people = function()
+		return Result.ok({ me = 1, people = people })
+	end,
+	onChanged = function(_scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+		changedHandler = handler
+	end,
+}
+
+local function heard()
+	local handler = changedHandler
+	assert(handler, "the presence host can say it changed")
+	handler(Runtime.unit)
+end
+
+local liveState: CollaborateHost.CollaborateState = {
+	revision = 1,
+	servers = {},
+	busy = {},
+	canShare = false,
+	live = {
+		server = "http://collaborate",
+		project = "castle",
+		status = "live",
+		waiting = 0,
+		people = {},
+		clashes = {},
+		refused = {},
+	},
+}
+local flags: (() -> Collaborate.PresenceFlags)? = nil
+local collaborate: CollaboratePresence.CollaboratePort = {
+	state = function(): Collaborate.State?
+		return liveState
+	end,
+	subscribe = function(_scope: Runtime.Scope, _listener: () -> ()) end,
+	bindPresence = function(given: () -> Collaborate.PresenceFlags)
+		flags = given
+	end,
+	show = function(_tab: string, _person: number?) end,
+}
+
+local carets: { [number]: { CollaboratePresence.OtherCaret } } = {}
+local opened: { string } = {}
+local said: { string } = {}
+local stored: CollaboratePresence.Privacy? = nil
+local overlay: PeopleOverlay.Controller = { people = Island.feed<<PeopleOverlay.Drawn?>>() }
+
+local scope = Runtime.Scope.new("collaborate presence spec")
+local commands = Commands.registry()
+local service = CollaboratePresence.layer.build({
+	host = host,
+	collaborate = collaborate,
+	commands = commands,
+	region = { name = "spec", mark = function() end, subscribe = function(_s: Runtime.Scope, _l: () -> ()) end },
+	clock = clock,
+	view = view,
+	store = {
+		read = function(): unknown
+			return nil
+		end,
+		write = function(value: CollaboratePresence.Privacy)
+			stored = value
+		end,
+	},
+	shell = {
+		pointer = function(): (number?, number?, number?)
+			return 400, 300, pointerMoved
+		end,
+		tool = function(): string?
+			return "move"
+		end,
+		subject = function(): string?
+			return nil
+		end,
+		sceneKey = function(): string?
+			return "Lobby"
+		end,
+		openScene = function(key: string)
+			table.insert(opened, `place:{key}`)
+		end,
+		openScript = function(id: number)
+			table.insert(opened, `script:{id}`)
+		end,
+		caret = function(): (number?, number?, number?)
+			return 7, 2, 2
+		end,
+		setCarets = function(byScript: { [number]: { CollaboratePresence.OtherCaret } })
+			carets = byScript
+		end,
+		windowFocused = function(): boolean
+			return true
+		end,
+		overlay = overlay,
+		say = function(notice: Notice.Notice)
+			table.insert(said, notice.text)
+		end,
+	},
+}, scope).service
+
+local function tick(seconds: number?)
+	now += seconds or 0.1
+	service.tick(0.1)
+end
+
+
+local count = 8
+local function everyone(frame: number): { CollaboratePresenceHost.Person }
+	local out: { CollaboratePresenceHost.Person } = {}
+	for index = 1, count do
+		local mark = person(index + 1, `Person{index}`)
+		local wobble = math.sin(frame * 0.1 + index)
+		mark.pointer = { point = { index + wobble, 1, -4 }, normal = { 0, 1, 0 } }
+		mark.camera = { position = { 10 + wobble, index, 0 }, rotation = { 0, 0, 0, 1 }, fieldOfView = 60 }
+		mark.selection = { 40 + index, 140 + index, 240 + index }
+		mark.selectionTotal = 3
+		mark.caret = { script = 7, anchor = index, head = index + frame % 5 }
+		out[index] = mark
+	end
+	return out
+end
+
+tick()
+local samples: { number } = {}
+for frame = 1, 600 do
+	people = everyone(frame)
+	local started = os.clock()
+	heard()
+	tick()
+	table.insert(samples, (os.clock() - started) * 1000)
+end
+assert(#drawnPeople > 400 and #drawnPeople[#drawnPeople] == count, "everyone drawn as they move")
+table.sort(samples)
+local median = samples[#samples // 2]
+local high = samples[math.floor(#samples * 0.95)]
+print(`COLLABORATE_BENCH presence.8_people median_ms={string.format("%.3f", median)} p95_ms={string.format("%.3f", high)} gate=0.3 {if median <= 0.3 then "ok" else "OVER"}`)
+scope:close()
+print("collaborate presence bench: 1 cases passed")

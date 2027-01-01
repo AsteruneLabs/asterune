@@ -1,0 +1,132 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DevicesHost = require("@studio-internal/host/generated/DevicesHost")
+local DevicesState = require("./DevicesState")
+local I18n = require("@studio-internal/i18n/I18n")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local tr = I18n.tr
+
+local DevicesRunning = {}
+
+export type RunError = { read kind: "NoDevice" } | { read kind: "Host", read cause: DevicesHost.Failure }
+
+export type Running = {
+	read run: (id: string?) -> (),
+	read stop: () -> (),
+	read screenshot: (id: string) -> (),
+}
+
+export type Ports = {
+	read emulation: () -> string,
+	read running: () -> boolean,
+	read building: () -> boolean,
+	read setRunning: (boolean) -> (),
+	read playtest: {
+		read emulate: (shape: string) -> (),
+		read start: () -> (),
+		read stop: () -> (),
+		read launchTools: () -> DevicesHost.DevToolsPatch,
+	},
+	read connected: () -> { DevicesHost.DeviceView },
+	read show: () -> (),
+}
+
+local function emulated(target: string?): string?
+	return if target and string.sub(target, 1, 8) == "emulate:" then string.sub(target, 9) else nil
+end
+
+local function maybeTarget(target: unknown): Runtime.Result<string?, Runtime.Unit>
+	if target == nil or type(target) == "string" then
+		return Runtime.Result.ok(target)
+	end
+	return Runtime.Result.err(Runtime.Result.unit)
+end
+
+function DevicesRunning.create(context: DevicesState.Context, ports: Ports, registry: Commands.Registry, scope: Runtime.Scope): Running
+	local host, model, say = context.host, context.model, context.say
+
+	local function run(id: string?): Runtime.Result<Runtime.Unit, RunError>
+		local device = id or model.selected
+		local shape = emulated(device)
+		if shape then
+			if (ports.emulation() or "none") ~= shape then
+				ports.playtest.emulate(shape)
+			end
+			ports.playtest.start()
+			context.redraw()
+			return Runtime.Result.ok(Runtime.Result.unit)
+		end
+		if not device then
+			local list = ports.connected()
+			device = if list[1] then list[1].id else nil
+		end
+		if not device then
+			return Runtime.Result.err({ kind = "NoDevice" })
+		end
+		model.busy = "run"
+		context.redraw()
+		local answer = host.run(device, model.orientation, model.debug, ports.playtest.launchTools())
+		model.busy = nil
+		model.selected = device
+		if not answer.ok then
+			return Runtime.Result.err({ kind = "Host", cause = answer.error })
+		end
+		ports.setRunning(true)
+		model.history[device] = nil
+		context.adopt(Runtime.Result.ok(answer.value.state))
+		return Runtime.Result.ok(Runtime.Result.unit)
+	end
+
+	registry.register(scope, {
+		id = "devices.run",
+		title = I18n.mark("common.actions.run_device"),
+		run = function(ctx: Commands.Context<string?>)
+			local answer = run(ctx.target)
+			if answer.ok then
+				return
+			end
+			local failure = answer.error
+			if failure.kind == "NoDevice" then
+				say(tr("devices.messages.connect_device_pair_settings_devices_connect_phone"), "warning")
+				ports.show()
+			elseif failure.kind == "Host" then
+				say(Transport.message(failure.cause), "danger")
+			else
+				Runtime.absurd(failure)
+			end
+			context.redraw()
+		end,
+	}, maybeTarget)
+
+	return table.freeze({
+		run = function(id: string?)
+			registry.run("devices.run", "view", id)
+		end,
+		stop = function()
+			if emulated(model.selected) then
+				if ports.running() or ports.building() then
+					ports.playtest.stop()
+				end
+				context.redraw()
+				return
+			end
+			local answer = host.stop()
+			ports.setRunning(false)
+			context.adopt(answer)
+		end,
+		screenshot = function(id: string)
+			local answer = host.screenshot(id)
+			if not answer.ok then
+				say(Transport.message(answer.error), "warning")
+			else
+				say(tr("devices.labels.receiving_screenshot"), "info")
+			end
+			context.redraw()
+		end,
+	})
+end
+
+return table.freeze(DevicesRunning)

@@ -1,0 +1,149 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local HomeCommands = require("./HomeCommands")
+local HomeError = require("./HomeError")
+local HomeNotices = require("./HomeNotices")
+local HomeState = require("./HomeState")
+local Transport = require("@studio-internal/host/Transport")
+
+export type Requires = {
+	read host: HomeHost.Client,
+	read state: HomeState.Slice,
+	read commands: Commands.Registry,
+	read notices: HomeNotices.Service,
+}
+
+export type Service = {
+	read open: (HomeHost.Path, string) -> (),
+	read openPath: (string) -> (),
+}
+
+local HomeLeaving = {}
+local Result = Runtime.Result
+local couldNotOpen = HomeError.host(I18n.mark("home.errors.could_not_open"))
+
+HomeLeaving.layer = Runtime.Layer.make("home.leaving", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state, host = deps.state, deps.host
+
+	local function open(answer: HomeHost.Path, name: string)
+		if state.reader.isOpening() then
+			return
+		end
+		state.setLeaving(table.freeze({ kind = "opening", path = answer.path, name = name }))
+		state.setDialog(nil)
+		state.setCreate(table.freeze({ kind = "closed" }))
+	end
+
+	local function openPath(path: string, name: string): HomeError.Attempt<Runtime.Unit>
+		local check = try host.sdk(path) |> Result.mapError(couldNotOpen)
+		if check.kind == "older" then
+			state.setUpgrade(table.freeze({
+				path = path, name = name, from = check.from, to = check.to, steps = check.steps,
+				rust = check.rust, committed = check.committed, backupPath = check.backup,
+				backup = not check.committed, busy = false,
+			}))
+			return Result.ok(Runtime.unit)
+		elseif check.kind == "newer" then
+			deps.notices.warning(I18n.mark("home.errors.sdk_newer"), { name = name, sdk = check.needs })
+			return Result.ok(Runtime.unit)
+		elseif check.kind == "tooOld" then
+			deps.notices.warning(I18n.mark("home.errors.sdk_too_old"), { name = name, sdk = check.from, oldest = check.oldest })
+			return Result.ok(Runtime.unit)
+		end
+		local answer = try host.open(path) |> Result.mapError(couldNotOpen)
+		open(answer, name)
+		return Result.ok(Runtime.unit)
+	end
+
+	local function nameOf(path: string): string
+		return string.match(path, "[^/\\]+$") or path
+	end
+
+	local function upgrading(busy: boolean, backup: boolean?, problem: string?)
+		local current = state.reader.get().upgrade
+		if current then
+			state.setUpgrade(table.freeze({
+				path = current.path, name = current.name, from = current.from, to = current.to,
+				steps = current.steps, rust = current.rust, committed = current.committed,
+				backupPath = current.backupPath, backup = if backup == nil then current.backup else backup,
+				busy = busy, problem = problem,
+			}))
+		end
+	end
+
+	local function confirmUpgrade()
+		local current = state.reader.get().upgrade
+		if not current or current.busy then
+			return
+		end
+		upgrading(true)
+		local answer = host.upgrade(current.path, current.backup)
+		if not answer.ok then
+			upgrading(false, nil, Transport.message(answer.error))
+		end
+	end
+
+	host.onUpgrade(scope, function(event: HomeHost.Upgraded)
+		local current = state.reader.get().upgrade
+		if event.problem then
+			upgrading(false, nil, event.problem)
+			return
+		end
+		state.setUpgrade(nil)
+		local name = if current then current.name else nameOf(event.path)
+		local answer = host.open(event.path)
+		if answer.ok then
+			open(answer.value, name)
+		else
+			deps.notices.failure(couldNotOpen(answer.error))
+		end
+	end)
+
+	local function openRecent(project: HomeHost.RecentProject)
+		if not project.available then
+			deps.notices.failure({ kind = "projectMissing", name = project.name, path = project.path })
+			return
+		end
+		openPath(project.path, project.name) |> HomeNotices.report(deps.notices.failure)
+	end
+
+	host.onFolder(scope, function(event: HomeHost.Folder)
+		local path = event.path
+		if event.purpose == "open" and path and not state.reader.isOpening() then
+			openPath(path, nameOf(path)) |> HomeNotices.report(deps.notices.failure)
+		end
+	end)
+
+	local register = HomeCommands.inScope(scope, deps.commands, state.reader)
+	register("home.openRecent", I18n.mark("common.actions.open"), HomeCommands.project(state.reader), openRecent)
+	register("home.open", I18n.mark("home.actions.open_project"), Commands.nothing, function()
+		host.chooseFolder("open", nil) |> Result.mapError(couldNotOpen) |> HomeNotices.report(deps.notices.failure)
+	end)
+	register("home.upgrade.confirm", I18n.mark("home.upgrade.upgrade"), Commands.nothing, confirmUpgrade)
+	register("home.upgrade.backup", I18n.mark("home.upgrade.backup"), Commands.nothing, function()
+		local current = state.reader.get().upgrade
+		if current and not current.busy then
+			upgrading(false, not current.backup, current.problem)
+		end
+	end)
+	register("home.upgrade.dismiss", I18n.mark("common.actions.cancel"), Commands.nothing, function()
+		local current = state.reader.get().upgrade
+		if current and not current.busy then
+			state.setUpgrade(nil)
+		end
+	end)
+	return {
+		service = table.freeze({
+			open = open,
+			openPath = function(path: string)
+				openPath(path, nameOf(path)) |> HomeNotices.report(deps.notices.failure)
+			end,
+		}),
+	}
+end)
+
+return table.freeze(HomeLeaving)

@@ -1,0 +1,154 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Runtime = require("@asterune/runtime")
+local KeyBindings = require("@studio-internal/catalogs/KeyBindings")
+local I18n = require("@studio-internal/i18n/I18n")
+local SettingsState = require("./SettingsState")
+
+local tr = I18n.tr
+local SettingsShortcuts = {}
+
+export type Requires = {
+	read sheet: SettingsState.Slice,
+	read commands: Commands.Registry,
+	read bindings: () -> unknown,
+	read storeBindings: (unknown) -> (),
+	read showing: () -> boolean,
+	read notify: (string, string?, { label: string, run: () -> () }?) -> (),
+	read dismissNotice: () -> (),
+}
+
+export type Service = {
+	read record: (KeyBindings.Scope, string) -> (),
+	read resetKey: (KeyBindings.Scope, string) -> (),
+	read clearKey: (KeyBindings.Scope, string) -> (),
+	read resetKeys: () -> (),
+	read onKey: ({ [string]: unknown }) -> boolean,
+}
+
+local function binding(raw: unknown): Runtime.Result<SettingsState.Recording, Runtime.Unit>
+	if type(raw) == "table" then
+		local scope, id = raw.scope, raw.id
+		if (scope == "studio" or scope == "editor") and type(id) == "string" then
+			return Runtime.Result.ok({ scope = scope, id = id })
+		end
+	end
+	return Runtime.Result.err(Runtime.Result.unit)
+end
+
+function SettingsShortcuts.create(deps: Requires, lifetime: Runtime.Scope): Service
+	local sheet = deps.sheet
+	local bindings = deps.bindings
+	local storeBindings = deps.storeBindings
+
+	local function record(scope: KeyBindings.Scope, id: string)
+		local current = sheet.reader.get().recording
+		sheet.record(if current and current.scope == scope and current.id == id then nil else { scope = scope, id = id })
+	end
+
+	local function assigned(result: KeyBindings.Assigned, done: string?)
+		if result.problem then
+			deps.notify(result.problem, "warning")
+			return
+		end
+		local before = bindings()
+		storeBindings(result.stored)
+		local took = result.took
+		if took then
+			deps.notify(tr("settings.general.shortcut_reassigned_command_previous_command_now_unbound", { command = took.label }), "warning", {
+				label = tr("common.actions.undo"),
+				run = function()
+					storeBindings(before)
+					deps.dismissNotice()
+				end,
+			})
+		elseif done then
+			deps.notify(done, "success")
+		end
+	end
+
+	local function resetKey(scope: KeyBindings.Scope, id: string)
+		assigned(KeyBindings.reset(bindings(), scope, id))
+	end
+
+	local function clearKey(scope: KeyBindings.Scope, id: string)
+		assigned(KeyBindings.clear(bindings(), scope, id))
+	end
+
+	local function resetKeys()
+		local before = bindings()
+		local count = KeyBindings.changes(before)
+		if count == 0 then
+			deps.notify(tr("settings.general.all_shortcuts_match_defaults"))
+			return
+		end
+		storeBindings({})
+		deps.notify(tr("settings.general.shortcuts_reset_defaults_count", { count = count }), "success", {
+			label = tr("common.actions.undo"),
+			run = function()
+				storeBindings(before)
+				deps.dismissNotice()
+			end,
+		})
+	end
+
+	local function onKey(event: { [string]: unknown }): boolean
+		local recording = sheet.reader.get().recording
+		if not recording or not deps.showing() then
+			return false
+		end
+		local key = event.key
+		if type(key) ~= "string" or KeyBindings.MODIFIERS[key] then
+			return true
+		end
+		sheet.record(nil)
+		if key == "Escape" then
+			return true
+		end
+		assigned(KeyBindings.assign(bindings(), recording.scope, recording.id, KeyBindings.combo({
+			key = key,
+			ctrl = event.ctrl == true,
+			shift = event.shift == true,
+			alt = event.alt == true,
+			meta = event.meta == true,
+		})))
+		return true
+	end
+
+	local registry = deps.commands
+	local function available(): Commands.Availability
+		return if deps.showing() then Commands.ready else Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+	end
+
+	local function register(id: string, title: string, icon: string, run: (KeyBindings.Scope, string) -> ()): (KeyBindings.Scope, string) -> ()
+		registry.register(lifetime, {
+			id = id, title = title, icon = icon,
+			available = available,
+			run = function(ctx: Commands.Context<SettingsState.Recording>)
+				run(ctx.target.scope, ctx.target.id)
+			end,
+		}, binding)
+		return function(scope: KeyBindings.Scope, key: string)
+			registry.run(id, "view", { scope = scope, id = key })
+		end
+	end
+
+	registry.register(lifetime, {
+		id = "settings.resetShortcuts",
+		title = I18n.mark("common.actions.reset"),
+		icon = "reset",
+		available = available,
+		run = resetKeys,
+	}, Commands.nothing)
+
+	return table.freeze({
+		record = register("settings.recordShortcut", I18n.mark("settings.shortcuts.press_keys_esc_cancels"), "edit", record),
+		resetKey = register("settings.resetShortcut", I18n.mark("common.actions.reset"), "reset", resetKey),
+		clearKey = register("settings.clearShortcut", I18n.mark("common.actions.clear"), "close", clearKey),
+		resetKeys = function() registry.run("settings.resetShortcuts", "view", nil) end,
+		onKey = onKey,
+	})
+end
+
+return table.freeze(SettingsShortcuts)

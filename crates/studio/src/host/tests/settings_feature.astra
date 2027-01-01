@@ -1,0 +1,256 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local Settings = require("@studio-internal/features/settings/Settings")
+local SettingsError = require("@studio-internal/features/settings/SettingsError")
+local SettingsResets = require("@studio-internal/features/settings/SettingsResets")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local Autosave = require("@studio-internal/features/settings/SettingsAutosave")
+local PreferenceState = require("@studio-internal/features/preferences/PreferenceState")
+local Updates = require("@studio-internal/features/updates/Updates")
+
+local Result = Runtime.Result
+local scope = Runtime.Scope.new("settings spec")
+local registry = Commands.registry()
+local region = Invalidate.coordinator().region("settings")
+local preferenceRegions = Invalidate.coordinator()
+local preferences = PreferencesState.create({
+	shell = preferenceRegions.region("shell"),
+	settings = preferenceRegions.region("settings"),
+	output = preferenceRegions.region("output"),
+})
+local now = 0
+local function clock(): number return now end
+local function nothing() end
+
+local function unavailable(): Runtime.Err<SettingsHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+
+local function agentUnavailable(): Runtime.Err<AgentsHost.Failure>
+	return Result.err({ kind = "Unavailable" })
+end
+
+local applications = 0
+local host: SettingsHost.Client = table.freeze({
+	state = unavailable,
+	descriptors = unavailable,
+	write = unavailable,
+	openLogs = unavailable,
+	setProject = unavailable,
+	setCapabilities = unavailable,
+	setTrusted = unavailable,
+	setApplication = function(_: string?, _: string?, _: string?, version: string?)
+		assert(version == "1.4.2")
+		applications += 1
+		return unavailable()
+	end,
+	setRuntime = unavailable,
+	setSetting = unavailable,
+	chooseIcon = unavailable,
+	iconChosen = unavailable,
+	setServerProfiles = unavailable,
+	setVr = unavailable,
+	shader = unavailable,
+	package = unavailable,
+	telemetry = unavailable,
+	revealReports = unavailable,
+	command = unavailable,
+	resetTelemetry = unavailable,
+})
+
+local agents: AgentsHost.Client = table.freeze({
+	status = agentUnavailable,
+	activity = agentUnavailable,
+	steps = agentUnavailable,
+	publishCommands = agentUnavailable,
+	commandRan = agentUnavailable,
+	inspected = agentUnavailable,
+	enable = agentUnavailable,
+	install = agentUnavailable,
+})
+
+local store: { dialog: string } = { dialog = "settings" }
+local problem: unknown = nil
+local layouts = 0
+local shell: Settings.Shell = {
+	agents = agents,
+	listAssets = function() return nil end,
+	screen = Instance.new("Frame"),
+	layer = "dialogs",
+	dialog = function() return store.dialog end,
+	busy = function() return false end,
+	publishProjectTitle = nothing,
+	devices = { model = function() return {} end, setNetwork = nothing },
+	devicesService = function()
+		return {
+			pair = nothing, cancelPairing = nothing, test = nothing, forget = nothing,
+			setUpUsb = nothing, setNetwork = nothing, setOrientation = nothing, setDebug = nothing,
+		}
+	end,
+	dialogs = { open = nothing, close = nothing },
+	layout = { reset = function() layouts += 1 end },
+	preferences = {
+		state = preferences.reader,
+		followSystem = nothing, descriptors = function() return {} end,
+		write = unavailable, writeValue = unavailable,
+		adopt = nothing, refuse = function(message) problem = message end,
+	},
+	search = { restore = nothing },
+	session = { snapshotInBackground = nothing, unsaved = function() return false end },
+	relocalize = nothing,
+}
+local function session<T>(): Pickers.Session<T>
+	return { choose = function(_: T) end, try = function(_: T?) end, close = nothing }
+end
+local pickers: Pickers.Service = {
+	reference = function() return session() end,
+	material = function() return session() end,
+	insert = function() return session() end,
+}
+local updates: Updates.Service = {
+	status = function() return nil end,
+	subscribe = function(_: Runtime.Scope, _: (Updates.Status) -> ()) end,
+	tick = nothing,
+	check = function() return nil end,
+	download = function() return nil end,
+	restart = function() return nil end,
+	keepRunning = nothing,
+	rollBack = function() return nil end,
+	whatsNew = function() return nil end,
+	seenWhatsNew = nothing,
+}
+local service = Settings.layer.build({
+	shell = shell,
+	host = host,
+	updates = updates,
+	now = clock,
+	commands = registry,
+	region = region,
+	pickers = pickers,
+	relabelWindow = function(project: boolean)
+		store.dialog = if project then "projectSettings" else "settings"
+	end,
+}, scope).service
+local listenerScope = Runtime.Scope.new("settings reader")
+local heard = 0
+service.state.subscribe(listenerScope, function() heard += 1 end)
+service.open()
+assert(type(problem) == "string", "the view can report a host refusal at refresh")
+service.setPage("shortcuts")
+service.record("studio", "closeTab")
+assert(service.state.get().recording ~= nil)
+service.setQuery("grid")
+service.switchWindow("project")
+assert(service.state.get().page == "app" and service.state.get().query == "grid")
+assert(service.state.get().recording == nil, "switching windows cancels shortcut recording")
+service.switchWindow("studio")
+assert(service.state.get().page == "shortcuts", "windows remember their own page")
+service.setPage("general")
+assert(service.state.get().query == nil, "opening a page clears search")
+assert(heard > 0, "the reader publishes changes")
+listenerScope:close()
+local before = heard
+service.setQuery("snap")
+assert(heard == before, "listeners go away with their scope")
+
+service.setApplication({ version = "1.4.2" })
+local notice = service.state.get().notice
+assert(applications == 1 and notice and notice.tone == "danger", "editing presents a typed refusal")
+now += 7
+service.tick()
+assert(service.state.get().notice == nil, "a notice without an action expires")
+assert(registry.run("settings.resetLayout", "test", nil))
+assert(layouts == 1, "the command dispatches through the feature")
+store.dialog = ""
+assert(not registry.run("settings.resetLayout", "test", nil))
+scope:close()
+assert(not registry.has("settings.resetLayout"), "settings commands go away with the layer")
+
+local resetScope = Runtime.Scope.new("preference reset spec")
+local value = 2
+local refuse = true
+local feedback: string? = nil
+local undo: (() -> ())? = nil
+SettingsResets.register(resetScope, {
+	registry = registry,
+	showing = function() return true end,
+	defaultOf = function(_, name) return if name == "speed" then 1 else nil end,
+	current = function() return value end,
+	write = function(_, _, next)
+		if refuse then return Result.err(SettingsError.host({ kind = "Unavailable" })) end
+		assert(type(next) == "number")
+		value = next
+		return Result.ok(Result.unit)
+	end,
+	notify = function(_, tone, action)
+		feedback = tone
+		undo = if action then action.run else nil
+	end,
+	dismiss = function() feedback = nil end,
+})
+local speedKey = { scope = "studio", name = "speed" }
+assert(not registry.run("settings.resetPreference", "test", { scope = "studio", name = "missing" }))
+assert(registry.run("settings.resetPreference", "test", speedKey))
+assert(value == 2 and feedback == "danger", "a refused reset leaves the value alone")
+local batch = { keys = { speedKey }, label = "Studio" }
+assert(registry.run("settings.resetPreferences", "test", batch))
+assert(value == 2 and feedback == "danger" and undo == nil, "a refused batch creates no undo")
+refuse = false
+assert(registry.run("settings.resetPreferences", "test", batch))
+assert(value == 1 and feedback == "success")
+local restore = assert(undo)
+restore()
+assert(value == 2 and feedback == nil)
+resetScope:close()
+assert(not registry.has("settings.resetPreference"))
+
+local speed: SettingsHost.Descriptor = {
+	scope = "studio",
+	key = { kind = "number", name = "camera.speed" },
+	stored = { kind = "number", default = 6.72, min = 0.14, max = 1146.88, step = 1 },
+}
+local edit = PreferenceState.edit(speed, "studio", "camera.speed", 8)
+assert(edit.ok and edit.value.kind == "number" and edit.value.value == 8)
+local wrong = PreferenceState.edit(speed, "studio", "camera.speed", false)
+assert(not wrong.ok and wrong.error.kind == "WrongValueKind")
+local missing = PreferenceState.edit(speed, "client", "camera.speed", 8)
+assert(not missing.ok and missing.error.kind == "UnknownPreference")
+
+local enabled, unsaved, playing = true, true, false
+local saves = 0
+local recovery = Autosave.create({
+	now = clock,
+	enabled = function() return enabled end,
+	minutes = function() return 1 end,
+	unsaved = function() return unsaved end,
+	playing = function() return playing end,
+	save = function() saves += 1 end,
+})
+recovery.tick()
+now += 59
+recovery.tick()
+assert(saves == 0)
+playing = true
+now += 1
+recovery.tick()
+assert(saves == 0, "autosave waits for playtest")
+playing = false
+recovery.tick()
+assert(saves == 1 and recovery.lastSaved() == now)
+unsaved = false
+recovery.tick()
+now += 60
+unsaved = true
+recovery.tick()
+assert(saves == 1, "clean time does not count towards the next recovery copy")
+enabled = false
+now += 60
+recovery.tick()
+assert(saves == 1)
+print("settings cases passed")

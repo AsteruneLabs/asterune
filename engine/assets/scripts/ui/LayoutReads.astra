@@ -1,0 +1,125 @@
+--!strict
+
+local Time = game:GetService("Time")
+
+local Runtime = require("@asterune/runtime")
+
+local LayoutReads = {}
+
+export type Read = () -> (() -> ())?
+
+export type Drive = {
+	read read: () -> (),
+	read settle: (redraw: (() -> ())?) -> (),
+}
+
+type Reader = { read: Read, gone: boolean }
+
+local SETTLE_PASSES = 4
+
+local readers: { Reader } = {}
+local mounted: { Reader } = {}
+local swept = false
+local settling = false
+local driven = 0
+local listening: Runtime.Scope? = nil
+
+local function act(reading: { Reader }): boolean
+	local changes: { { read reader: Reader, read change: () -> () } } = {}
+	for index = 1, #reading do
+		local reader = reading[index]
+		if not reader.gone then
+			local ok, change = pcall(reader.read)
+			if not ok then
+				warn(`A layout read failed: {change}`)
+			elseif change then
+				changes[#changes + 1] = { reader = reader, change = change }
+			end
+		end
+	end
+	for _, pending in changes do
+		if not pending.reader.gone then
+			local ok, problem = pcall(pending.change)
+			if not ok then
+				warn(`A layout read's change failed: {problem}`)
+			end
+		end
+	end
+	return #changes > 0
+end
+
+local function run()
+	act(readers)
+	if swept then
+		swept = false
+		local kept: { Reader } = {}
+		for _, reader in readers do
+			if not reader.gone then
+				kept[#kept + 1] = reader
+			end
+		end
+		readers = kept
+	end
+end
+
+local function settle(redraw: (() -> ())?)
+	for _ = 1, SETTLE_PASSES do
+		if #mounted == 0 then
+			break
+		end
+		settling = true
+		local changed = act(mounted)
+		settling = false
+		if not changed then
+			break
+		end
+		if redraw then
+			redraw()
+		end
+	end
+	mounted = {}
+end
+
+function LayoutReads.settling(): boolean
+	return settling
+end
+
+local function listen()
+	if driven == 0 and listening == nil then
+		local scope = Runtime.Scope.new("LayoutReads")
+		scope:connect(Time.Render, function()
+			run()
+			settle()
+		end)
+		listening = scope
+	end
+end
+
+function LayoutReads.watch(scope: Runtime.Scope, read: Read)
+	local reader: Reader = { read = read, gone = false }
+	readers[#readers + 1] = reader
+	mounted[#mounted + 1] = reader
+	listen()
+	scope:add(function()
+		reader.gone = true
+		swept = true
+	end)
+end
+
+local DRIVE: Drive = table.freeze({ read = run, settle = settle })
+
+function LayoutReads.drive(scope: Runtime.Scope): Drive
+	driven += 1
+	local current = listening
+	if current then
+		listening = nil
+		current:close()
+	end
+	scope:add(function()
+		driven -= 1
+		listen()
+	end)
+	return DRIVE
+end
+
+return table.freeze(LayoutReads)

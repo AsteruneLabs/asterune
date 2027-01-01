@@ -1,0 +1,807 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local GeometryHost = require("@studio-internal/host/generated/GeometryHost")
+local UI = require("@studio-internal/ui/StudioUI")
+local Parts = require("@studio-internal/ui/InspectorParts")
+local Tools = require("./ModelingTools")
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+
+local PAD = Parts.PAD
+local CAPTION = Parts.CAPTION
+local GAP = Parts.GAP
+local CONTROL = Parts.CONTROL
+local ROW = Parts.ROW
+local TILE = Parts.TILE
+local APPLY = Parts.APPLY
+local MODES = Parts.MODES
+
+local HERO = 60
+local STATS = 46
+local CARD_PAD = 10
+local CARD_HEAD = 20
+local CARD_ABOUT = 34
+local ACTION = 30
+local COMBINE_TILE = 64
+
+local countText = Parts.countText
+local plural = Parts.plural
+local caption = Parts.caption
+local gutter = Parts.gutter
+local note = Parts.note
+local glyphWell = Parts.glyphWell
+
+local ModelingPanel = {}
+
+export type Props = {
+	read description: GeometryHost.Description?,
+	read mode: string?,
+	read picked: number?,
+	read tools: Tools.Values?,
+	read armed: { [string]: string }?,
+	read onCombine: (DocumentHost.BooleanName) -> (),
+	read onSeparate: () -> (),
+	read onMakeEditable: () -> (),
+	read onMode: (string) -> (),
+	read onSelectAll: () -> (),
+	read onSelectNone: () -> (),
+	read onSelectInvert: () -> (),
+	read onSelectSharp: () -> (),
+	read onSelectOpen: () -> (),
+	read onArm: (string, string) -> (),
+	read onApply: (string) -> (),
+	read onTool: (Tools.ValueKey, number) -> (),
+	read onMove: (number, number) -> (),
+	read onFill: () -> (),
+	read onWeld: () -> (),
+	read onSmooth: () -> (),
+	read onFlat: () -> (),
+	read onSmoothingAngle: (number) -> (),
+	read onProject: () -> (),
+	read onClean: () -> (),
+}
+
+type HeroProps = {
+	read icon: string, read lit: boolean?, read title: string, read detail: string,
+	read badgeWidth: number?, read badge: Astrux.Element?,
+}
+type SelectionProps = {
+	read mode: string, read picked: number, read closed: boolean?,
+	read onSelectAll: () -> (), read onSelectNone: () -> (), read onSelectInvert: () -> (),
+	read onSelectSharp: () -> (), read onSelectOpen: () -> (),
+}
+type Action = {
+	read Name: string, read label: string, read icon: string?, read tone: string?,
+	read run: (() -> ())?, read disabled: boolean?, read hint: CoreUI.TooltipHint?,
+}
+
+local function hero(order: number, props: HeroProps): Astrux.Element
+	local children: { Astrux.Element } = {
+		glyphWell("well", props.icon, props.lit == true),
+		UI.Text({
+			key = "title",
+			Name = "SubjectTitle",
+			Text = props.title,
+			TextSize = t.type.bodyStrong,
+			FontWeight = t.font.semibold,
+			Position = UDim2.fromOffset(48, 11),
+			Size = UDim2.new(1, -48 - (props.badgeWidth or 0), 0, 18),
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}),
+		UI.Text({
+			key = "detail",
+			Name = "SubjectDetail",
+			Text = props.detail,
+			TextSize = t.type.caption,
+			TextColor = t.color.textMuted,
+			Position = UDim2.fromOffset(48, 31),
+			Size = UDim2.new(1, -48, 0, 16),
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}),
+	}
+	if props.badge then
+		children[#children + 1] = UI.Frame({
+			key = "badge",
+			Name = "SubjectBadge",
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, 0, 0, 10),
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 20),
+			children = { UI.stack({ gap = 4, justify = "end" }), props.badge },
+		})
+	end
+	local frame = gutter("ModelSubject", order, HERO, {
+		UI.Frame({
+			key = "body",
+			Name = "SubjectBody",
+			Size = UDim2.fromScale(1, 1),
+			children = { children },
+		}),
+	})
+	return frame
+end
+
+local function statStrip(order: number, cells: { { string } }): Astrux.Element
+	local row: { Astrux.Element } = { UI.stack({ gap = 0, align = "center" }) }
+	for index, cell in cells do
+		if index > 1 then
+			row[#row + 1] = Parts.seam(`seam-{index}`, index * 2 - 1)
+		end
+		row[#row + 1] = Parts.stat(`stat-{index}`, index * 2, cell[1], cell[2])
+	end
+	return gutter("MeshStats", order, STATS, {
+		UI.Well({
+			key = "strip",
+			Name = "StatStrip",
+			Size = UDim2.new(1, 0, 0, STATS - 6),
+			CornerRadius = t.radius.soft,
+			children = { row },
+		}),
+	})
+end
+
+local function combineTiles(order: number, props: Props, canCombine: boolean, report: CoreUI.Report): Astrux.Element
+	local entries: { { read name: string, read label: string, read icon: string, read op: DocumentHost.BooleanName, read detail: string } } = {
+		{ name = "UnionParts", label = tr("common.labels.union"), icon = "class/unite", op = "Union", detail = tr("modeling.labels.combine_selected_objects") },
+		{ name = "SubtractParts", label = tr("common.labels.subtract"), icon = "class/subtract", op = "Subtract", detail = tr("modeling.labels.subtract_first_object") },
+		{ name = "IntersectParts", label = tr("common.labels.intersect"), icon = "class/intersect", op = "Intersect", detail = tr("modeling.labels.keep_overlapping_volume") },
+	}
+	local row: { Astrux.Element } = { UI.stack({ gap = GAP, align = "center" }) }
+	for index, entry in entries do
+		row[#row + 1] = Parts.ActionButton({
+			key = entry.name,
+			Name = entry.name,
+			order = index,
+			Size = UDim2.new(1 / 3, -GAP * 2 / 3, 0, COMBINE_TILE),
+			label = entry.label,
+			icon = entry.icon,
+			stacked = true,
+			tone = if index == 1 and canCombine then "primary" else nil,
+			disabled = not canCombine,
+			run = function()
+				props.onCombine(entry.op)
+			end,
+			report = report,
+			hint = { label = entry.label, detail = entry.detail },
+		})
+	end
+	return gutter("CombineRow", order, COMBINE_TILE, row)
+end
+
+local function selectionBar(order: number, props: SelectionProps): Astrux.Element
+	local mode = props.mode or "Face"
+	local picked = props.picked or 0
+	local noun = Tools.noun(mode)
+	local text = if picked == 0
+		then (if noun == "vertex"
+			then tr("modeling.actions.select_vertex_ctrl_add")
+			elseif noun == "edge" then tr("modeling.actions.select_edge_ctrl_add")
+			else tr("modeling.actions.select_face_ctrl_add"))
+		else tr("modeling.messages.things_selected", { things = plural(picked, noun) })
+	local items: { UI.BarItem } = {
+		{
+			id = "state",
+			kind = "readout",
+			name = "PickedText",
+			strong = picked > 0,
+			priority = 90,
+			label = text,
+			color = if picked > 0 then t.color.accentText else nil,
+		},
+	}
+	local function action(name: string, group: string, icon: string, run: () -> (), hint: CoreUI.TooltipHint, disabled: boolean?)
+		items[#items + 1] = {
+			id = name,
+			name = name,
+			zone = "end",
+			group = group,
+			icon = icon,
+			disabled = disabled,
+			hint = hint,
+			onActivated = run,
+		}
+	end
+	action("SelectAll", "select", "select-all", props.onSelectAll, { label = tr("common.actions.select_all"), shortcut = "Ctrl+A" })
+	action("SelectInvert", "select", "class/selection-foreground", props.onSelectInvert, { label = tr("modeling.labels.invert_selection") })
+	action("SelectNone", "select", "close", props.onSelectNone, { label = tr("modeling.actions.clear_selection") }, picked == 0)
+	action("SelectSharp", "edges", "mesh", props.onSelectSharp, { label = tr("modeling.actions.select_sharp_edges"), detail = tr("modeling.labels.over_20") })
+	action("SelectOpen", "edges", "class/circle-dashed", props.onSelectOpen, {
+		label = tr("modeling.actions.select_open_edges"),
+		detail = if props.closed then tr("modeling.labels.no_open_edges") else tr("modeling.actions.select_hole_boundaries"),
+	}, props.closed == true)
+	return UI.PanelBar({ key = "SelectionBar", Name = "SelectionBar", role = "context", bare = true, LayoutOrder = order, items = items })
+end
+
+local function toolGrid(order: number, props: Props, tool: Tools.Tool, report: CoreUI.Report): (Astrux.Element, number)
+	local list = Tools.list(props.mode or "Face")
+	local columns = if #list <= 4 then #list else 3
+	local rows = math.ceil(#list / columns)
+	local lines: { Astrux.Element } = { UI.stack({ flow = "column", gap = GAP }) }
+	for line = 1, rows do
+		local tiles: { Astrux.Element } = { UI.stack({ gap = GAP, align = "center" }) }
+		for column = 1, columns do
+			local index = (line - 1) * columns + column
+			local entry = list[index]
+			if not entry then
+				break
+			end
+			tiles[#tiles + 1] = Parts.ToolTile({
+				key = entry.id,
+				id = entry.id,
+				label = entry.label,
+				icon = entry.icon,
+				order = column,
+				fraction = 1 / columns,
+				shave = GAP * (columns - 1) / columns,
+				armed = entry.id == tool.id,
+				danger = entry.danger,
+				report = report,
+				hint = { label = entry.label, detail = entry.short },
+				onArm = function()
+					props.onArm(props.mode or "Face", entry.id)
+				end,
+			})
+		end
+		lines[#lines + 1] = UI.Frame({
+			key = `line-{line}`,
+			Name = "ToolLine",
+			Size = UDim2.new(1, 0, 0, TILE),
+			LayoutOrder = line,
+			children = { tiles },
+		})
+	end
+	local height = rows * TILE + (rows - 1) * GAP
+	return gutter("ToolGrid", order, height, lines), height
+end
+
+local function optionsCard(order: number, props: Props, tool: Tools.Tool): (Astrux.Element, number)
+	local tools: Tools.Values = props.tools or {}
+	local mode = props.mode or "Face"
+	local picked = props.picked or 0
+	local text, ready = Tools.apply(tool, mode, picked)
+	local rows: { Astrux.Element } = { UI.stack({ flow = "column", gap = 0 }) }
+	local inner = 0
+	local function add(element: Astrux.Element, cost: number)
+		rows[#rows + 1] = element
+		inner += cost
+	end
+
+	add(
+		UI.Frame({
+			key = "head",
+			Name = "OptionsHead",
+			Size = UDim2.new(1, 0, 0, CARD_HEAD),
+			LayoutOrder = 1,
+			children = {
+				UI.stack({ gap = 8, align = "center" }),
+				UI.Icon({
+					key = "glyph",
+					Name = "OptionsGlyph",
+					name = tool.icon,
+					color = if tool.danger then t.color.danger else t.color.accentText,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				UI.Text({
+					key = "name",
+					Name = "OptionsTitle",
+					Text = tool.label,
+					TextSize = t.type.body,
+					FontWeight = t.font.semibold,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		}),
+		CARD_HEAD
+	)
+	add(
+		UI.Text({
+			key = "about",
+			Name = "OptionsAbout",
+			Text = tool.about,
+			TextSize = t.type.caption,
+			TextColor = t.color.textMuted,
+			TextWrapped = true,
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, CARD_ABOUT),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+		CARD_ABOUT
+	)
+
+	local index = 2
+	for _, param in tool.params or {} do
+		index += 1
+		add(
+			Parts.paramRow(
+				`param-{param.key}`,
+				index,
+				param.label,
+				Parts.Stepper({
+					key = "stepper",
+					order = 2,
+					box = param.box,
+					value = tools[param.key] or 0,
+					unit = param.unit,
+					step = param.step,
+					min = param.min,
+					max = param.max,
+					whole = param.whole,
+					width = 150,
+					onValue = function(value: number)
+						props.onTool(param.key, value)
+					end,
+				})
+			),
+			ROW
+		)
+	end
+	if tool.axes then
+		index += 1
+		local move: { number } = tools.move or { 0, 0, 0 }
+		local fields: { Astrux.Element } = { UI.stack({ gap = 4, align = "center" }) }
+		for axis, letter in { "X", "Y", "Z" } do
+			fields[#fields + 1] = Parts.AxisField({
+				key = `axis-{axis}`,
+				letter = letter,
+				order = axis,
+				value = move[axis] or 0,
+				onValue = function(value: number)
+					props.onMove(axis, value)
+				end,
+			})
+		end
+		add(
+			UI.Frame({
+				key = "axes",
+				Name = "MoveRow",
+				Size = UDim2.new(1, 0, 0, ROW),
+				LayoutOrder = index,
+				children = { fields },
+			}),
+			ROW
+		)
+	end
+
+	add(
+		UI.Frame({
+			key = "applyGap",
+			Name = "ApplyGap",
+			Size = UDim2.new(1, 0, 0, 6),
+			LayoutOrder = 90,
+		}),
+		6
+	)
+	add(
+		UI.Button({
+			key = "apply",
+			Name = tool.button,
+			Text = text,
+			TextSize = t.type.caption,
+			kind = if not ready then "secondary" elseif tool.danger then "danger" else "primary",
+			disabled = not ready,
+			LayoutOrder = 91,
+			Size = UDim2.new(1, 0, 0, APPLY),
+			onActivated = function()
+				props.onApply(tool.id)
+			end,
+		}),
+		APPLY
+	)
+
+	local height = inner + CARD_PAD * 2
+	return gutter("ToolOptions", order, height, {
+		UI.Frame({
+			key = "card",
+			Name = "OptionsCard",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0.35,
+			CornerRadius = t.radius.soft,
+			children = {
+				UI.stroke({
+					key = "edge",
+					color = if tool.danger then t.color.danger else t.color.border,
+					opacity = if tool.danger then 0.35 else 0.7,
+					thickness = t.size.hairline,
+					align = "inside",
+				}),
+				UI.Frame({
+					key = "body",
+					Name = "OptionsBody",
+					Position = UDim2.fromOffset(CARD_PAD, CARD_PAD),
+					Size = UDim2.new(1, -CARD_PAD * 2, 1, -CARD_PAD * 2),
+					children = { rows },
+				}),
+			},
+		}),
+	}),
+		height
+end
+
+local function actionPair(key: string, order: number, entries: { Action }, report: CoreUI.Report): Astrux.Element
+	local row: { Astrux.Element } = { UI.stack({ gap = GAP, align = "center" }) }
+	for index, entry in entries do
+		row[#row + 1] = Parts.ActionButton({
+			key = entry.Name,
+			Name = entry.Name,
+			order = index,
+			fraction = 1 / #entries,
+			shave = GAP * (#entries - 1) / #entries,
+			height = ACTION,
+			label = entry.label,
+			icon = entry.icon,
+			tone = entry.tone,
+			disabled = entry.disabled,
+			run = entry.run,
+			report = report,
+			hint = entry.hint,
+		})
+	end
+	return gutter(key, order, ACTION, row)
+end
+
+local function spacer(key: string, order: number, height: number): Astrux.Element
+	return UI.Frame({
+		key = key,
+		Name = "Spacer",
+		Size = UDim2.new(1, 0, 0, height),
+		LayoutOrder = order,
+	})
+end
+
+function ModelingPanel.rows(props: Props, report: CoreUI.Report): ({ Astrux.Element }?, number)
+	local description: GeometryHost.Description = props.description or { state = "none", objects = 0 }
+	local mode: string = props.mode or "Face"
+	local picked: number = props.picked or 0
+	local parts: number = description.objects or 0
+	local tools: Tools.Values = props.tools or {}
+	local canCombine = parts >= 2
+
+	local rows: { Astrux.Element } = { UI.stack({ flow = "column", gap = 0 }) }
+	local height = 0
+	local order = 0
+	local function push(element: Astrux.Element, cost: number)
+		order += 1
+		rows[#rows + 1] = element
+		height += cost
+	end
+	local function nextOrder(): number
+		return order + 1
+	end
+
+	if description.state == "none" then
+		return nil, 0
+	end
+
+	if description.state == "convertible" then
+		push(
+			hero(nextOrder(), {
+				icon = if parts > 1 then "group" else "class/cube",
+				title = if parts > 1 then tr("modeling.messages.objects", { parts = parts }) else tr("modeling.labels.solid_object"),
+				detail = if canCombine then tr("modeling.labels.ready_combine") else tr("modeling.labels.requires_mesh_conversion"),
+			}),
+			HERO
+		)
+		if canCombine then
+			push(caption("combine", tr("modeling.labels.combine"), tr("modeling.messages.subtract_removes_volume_first_object"), nextOrder()), CAPTION)
+			push(combineTiles(nextOrder(), props, true, report), COMBINE_TILE)
+			push(spacer("combineGap", nextOrder(), 6), 6)
+			push(
+				note(
+					"CombineNote",
+					tr("modeling.messages.combined_objects_keep_operands_separation"),
+					nextOrder(),
+					34
+				),
+				34 + 4
+			)
+		end
+		push(caption("edit", tr("modeling.actions.edit_shape"), nil, nextOrder()), CAPTION)
+		push(
+			note(
+				"EditNote",
+				tr("modeling.messages.convert_mesh_face_extrusion_edge_beveling_splitting"),
+				nextOrder(),
+				48
+			),
+			48
+		)
+		push(
+			gutter("MakeEditableRow", nextOrder(), APPLY + 4, {
+				if canCombine
+					then Parts.ActionButton({
+						key = "make",
+						Name = "MakeEditable",
+						label = tr("modeling.messages.make_objects_editable", { parts = parts }),
+						icon = "edit",
+						height = APPLY,
+						run = props.onMakeEditable,
+					})
+					else UI.Button({
+						key = "make",
+						Name = "MakeEditable",
+						Text = tr("common.labels.make_editable"),
+						TextSize = t.type.caption,
+						kind = "primary",
+						Size = UDim2.new(1, 0, 0, APPLY),
+						onActivated = props.onMakeEditable,
+					}),
+			}),
+			APPLY + 4
+		)
+	else
+		local closed = description.closed ~= false
+		local extent: { number } = description.extent or { 0, 0, 0 }
+		push(
+			hero(nextOrder(), {
+				icon = "mesh",
+				lit = true,
+				title = tr("modeling.labels.editable_mesh"),
+				detail = tr("modeling.messages.x_y_z_metres", {
+					x = UI.I18n.decimal(extent[1], 3),
+					y = UI.I18n.decimal(extent[2], 3),
+					z = UI.I18n.decimal(extent[3], 3),
+				}),
+				badgeWidth = 84,
+				badge = Parts.Badge({
+					key = "surface",
+					Name = if closed then "SurfaceClosed" else "SurfaceOpen",
+					label = if closed then tr("modeling.labels.closed") else tr("common.labels.open"),
+					look = if closed then "success" else "warning",
+					report = report,
+					hint = if closed
+						then { label = tr("modeling.labels.closed"), detail = tr("modeling.labels.watertight") }
+						else { label = tr("modeling.actions.open_surface"), detail = tr("modeling.actions.select_open_edges") },
+					run = if closed then nil else props.onSelectOpen,
+				}),
+			}),
+			HERO
+		)
+		push(
+			statStrip(nextOrder(), {
+				{ countText(description.triangles or 0), tr("common.labels.triangles") },
+				{ countText(description.faces or 0), tr("modeling.labels.faces") },
+				{ countText(description.vertices or 0), tr("modeling.labels.vertices") },
+			}),
+			STATS
+		)
+		if description.canSeparate == true then
+			push(
+				gutter("OperandsRow", nextOrder(), ACTION + 6, {
+					UI.Frame({
+						key = "row",
+						Name = "Operands",
+						Size = UDim2.new(1, 0, 0, ACTION),
+						children = {
+							UI.stack({ gap = 8, align = "center" }),
+							UI.Icon({
+								key = "glyph",
+								name = "class/unite",
+								color = t.color.textMuted,
+								LayoutOrder = 1,
+								Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+							}),
+							UI.Text({
+								key = "text",
+								Name = "OperandsText",
+								Text = tr("modeling.messages.built_parts", { parts = plural(description.operands or 2, "object") }),
+								TextSize = t.type.caption,
+								TextColor = t.color.textMuted,
+								Grow = 1,
+								LayoutOrder = 2,
+								Size = UDim2.new(0, 0, 1, 0),
+								TextYAlignment = Enum.TextYAlignment.Center,
+								TextTruncate = Enum.TextTruncate.AtEnd,
+							}),
+							Parts.ActionButton({
+								key = "separate",
+								Name = "SeparateParts",
+								order = 3,
+								Size = UDim2.fromOffset(100, ACTION - 4),
+								label = tr("common.labels.separate"),
+								icon = "class/arrows-left-right",
+								run = props.onSeparate,
+								report = report,
+								hint = { label = tr("common.labels.separate"), detail = tr("modeling.labels.restore_original_objects") },
+							}),
+						},
+					}),
+				}),
+				ACTION + 6
+			)
+		end
+		if canCombine then
+			push(
+				caption(
+					"combine",
+					tr("modeling.labels.combine"),
+					tr("modeling.messages.objects_subtract_removes_volume_first_object", { parts = parts }),
+					nextOrder()
+				),
+				CAPTION
+			)
+			push(combineTiles(nextOrder(), props, true, report), COMBINE_TILE)
+		end
+
+		push(caption("select", tr("common.actions.select"), nil, nextOrder()), CAPTION)
+		push(Parts.modeSwitch(nextOrder(), mode, props.onMode, report), MODES)
+		push(
+			selectionBar(nextOrder(), {
+				mode = mode,
+				picked = picked,
+				closed = closed,
+				onSelectAll = props.onSelectAll,
+				onSelectInvert = props.onSelectInvert,
+				onSelectNone = props.onSelectNone,
+				onSelectSharp = props.onSelectSharp,
+				onSelectOpen = props.onSelectOpen,
+			}),
+			m.bar
+		)
+
+		local tool = Tools.armed(mode, props.armed)
+		push(caption("tools", tr("common.labels.tools"), nil, nextOrder()), CAPTION)
+		local grid, gridHeight = toolGrid(nextOrder(), props, tool, report)
+		push(grid, gridHeight)
+		push(spacer("toolGap", nextOrder(), GAP + 2), GAP + 2)
+		local card, cardHeight = optionsCard(nextOrder(), props, tool)
+		push(card, cardHeight)
+
+		local target = if mode == "Face" and picked > 0 then plural(picked, "face") else tr("modeling.labels.whole_mesh")
+		push(caption("surface", tr("common.labels.surface"), target, nextOrder()), CAPTION)
+		push(
+			actionPair("ShadeRow", nextOrder(), {
+				{
+					Name = "ShadeSmooth",
+					label = tr("common.labels.smooth"),
+					icon = "class/drop",
+					run = props.onSmooth,
+					hint = { label = tr("modeling.labels.shade_smooth"), detail = tr("modeling.labels.smooth_below_crease_angle") },
+				},
+				{
+					Name = "ShadeFlat",
+					label = tr("modeling.labels.flat"),
+					icon = "class/polygon",
+					run = props.onFlat,
+					hint = { label = tr("modeling.labels.shade_flat"), detail = tr("modeling.labels.use_flat_face_shading") },
+				},
+			}, report),
+			ACTION
+		)
+		push(spacer("shadeGap", nextOrder(), 4), 4)
+		push(
+			gutter("CreaseRow", nextOrder(), ROW, {
+				Parts.paramRow(
+					"crease",
+					1,
+					tr("modeling.labels.crease_above"),
+					Parts.Stepper({
+						key = "stepper",
+						order = 2,
+						box = "angleBox",
+						value = description.smoothingAngle or 30,
+						unit = "°",
+						step = 5,
+						min = 0,
+						max = 180,
+						width = 150,
+						onValue = props.onSmoothingAngle,
+					})
+				),
+			}),
+			ROW
+		)
+		push(
+			gutter("TextureRow", nextOrder(), ROW, {
+				Parts.paramRow(
+					"texture",
+					1,
+					tr("modeling.labels.texture_scale"),
+					Parts.Stepper({
+						key = "stepper",
+						order = 2,
+						box = "uvBox",
+						value = tools.uvScale or 1,
+						unit = tr("common.labels.metres"),
+						step = 0.5,
+						min = 0.1,
+						width = 150,
+						onValue = function(value: number)
+							props.onTool("uvScale", value)
+						end,
+					})
+				),
+			}),
+			ROW
+		)
+		push(spacer("cleanGap", nextOrder(), 6), 6)
+		push(
+			actionPair("RepairRow", nextOrder(), {
+				{
+					Name = "FillHoles",
+					label = tr("modeling.labels.fill_holes"),
+					icon = "class/cube",
+					tone = if closed then nil else "warning",
+					disabled = closed,
+					run = props.onFill,
+					hint = {
+						label = tr("modeling.labels.fill_holes"),
+						detail = if closed then tr("modeling.labels.no_open_boundaries") else tr("modeling.labels.cap_open_boundaries"),
+					},
+				},
+				{
+					Name = "ProjectUVs",
+					label = tr("modeling.labels.re_texture"),
+					icon = "class/checkerboard",
+					run = props.onProject,
+					hint = { label = tr("modeling.labels.re_texture"), detail = tr("modeling.actions.apply_box_projected_uvs") },
+				},
+			}, report),
+			ACTION
+		)
+		push(spacer("repairGap", nextOrder(), GAP), GAP)
+		push(
+			actionPair("TidyRow", nextOrder(), {
+				{
+					Name = "WeldVertices",
+					label = tr("modeling.labels.weld"),
+					icon = "magnet",
+					run = props.onWeld,
+					hint = { label = tr("modeling.labels.weld"), detail = tr("modeling.messages.merge_vertices_within_3_mm") },
+				},
+				{
+					Name = "CleanMesh",
+					label = tr("modeling.labels.clean_up"),
+					icon = "broom",
+					run = props.onClean,
+					hint = { label = tr("modeling.labels.clean_up"), detail = tr("modeling.actions.remove_unused_vertices") },
+				},
+			}, report),
+			ACTION
+		)
+	end
+
+	push(spacer("tail", nextOrder(), t.space.lg), t.space.lg)
+	return rows, height
+end
+
+local function quiet() end
+
+function ModelingPanel.height(props: Props): number
+	local _, height = ModelingPanel.rows(props, quiet)
+	return height
+end
+
+ModelingPanel.Section = Astrux.component<<Props>>("ModelingPanel.Section", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local readHint, report = CoreUI.tooltipTracking(self, rootRef)
+
+	return function(props: Props)
+		local rows, height = ModelingPanel.rows(props, report)
+		return UI.Frame({
+			key = "modeling",
+			Name = "ModelingPanel",
+			Size = UDim2.new(1, 0, 0, height),
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.Frame({
+					key = "list",
+					Name = "Modeling",
+					Size = UDim2.fromScale(1, 1),
+					children = { rows or {} },
+				}),
+				UI.Tooltip({ key = "tooltip", state = readHint() }),
+			},
+		})
+	end
+end)
+
+return table.freeze(ModelingPanel)

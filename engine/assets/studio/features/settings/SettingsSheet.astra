@@ -1,0 +1,631 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local SettingsState = require("./SettingsState")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local SettingsSheet = {}
+
+local RAIL = 232
+local RAIL_ROW = 28
+local RAIL_HEADING = 16
+local PAGE_GLYPH = 40
+local PAD = 28
+local ISLAND = 8
+
+local SHEET_REST = UDim2.fromScale(0.5, 0.5)
+local SHEET_ENTER = UDim2.new(0.5, 0, 0.5, 10)
+
+export type RailPage = {
+	id: string,
+	label: string,
+	icon: string,
+	group: string,
+	groupLabel: string?,
+	badge: string?,
+	badgeTone: UI.BadgeTone?,
+	matches: number?,
+}
+
+export type Window = { id: string, label: string, icon: string, matches: number? }
+export type Crumb = { label: string, run: () -> () }
+export type Header = {
+	title: string?, caption: string?, icon: string?, actions: { Astrux.Element? }?,
+	status: string?, statusTone: UI.BadgeTone?, crumb: Crumb?,
+}
+export type Provided = { header: Header, body: { Astrux.Element? }, key: string? }
+export type Notice = SettingsState.Notice
+export type RailProps = {
+	key: string?, localeRevision: number?, accent: Color?,
+	pages: { RailPage }?, page: string?, query: string?, onPage: (string) -> (),
+	filtered: boolean?,
+}
+export type Props = RailProps & {
+	Name: string?, ZIndex: number?, title: string?, width: number, height: number,
+	count: string?, header: Header?, body: { Astrux.Element? }?, bodyKey: string?,
+	view: Astrux.Element?, footer: Astrux.Element?, railFooter: Astrux.Element?,
+	notice: Notice?, onNotice: (() -> ())?,
+	windows: { Window }?, window: string?, onWindow: ((string) -> ())?,
+	search: boolean?, searchPlaceholder: string?, onQuery: ((string) -> ())?, onBody: ((ScrollingFrame?) -> ())?,
+	onDismiss: () -> (),
+}
+
+local function rail(props: RailProps): { Astrux.Element? }
+	local items: { Astrux.Element? } = {
+		UI.stack({ flow = "column", gap = 2, align = "stretch" }),
+		UI.inset({ x = 12, top = 4, bottom = 12 }),
+	}
+	local order = 0
+	local searching = not props.filtered and props.query ~= nil and props.query ~= ""
+	local group: string? = nil
+	for _, page: RailPage in props.pages or {} do
+		if page.group ~= group and page.groupLabel then
+			order += 1
+			local top = if group == nil then 2 else 12
+			items[#items + 1] = UI.Frame({
+				key = `heading-{page.group}`,
+				Name = `RailGroup_{page.group}`,
+				LayoutOrder = order,
+				Size = UDim2.new(1, 0, 0, top + RAIL_HEADING + 4),
+				children = {
+					UI.inset({ top = top, bottom = 4 }),
+					UI.RailHeading({ key = "heading", label = page.groupLabel }),
+				},
+			})
+		elseif group ~= nil and page.group ~= group then
+			order += 1
+			items[#items + 1] = UI.Frame({
+				key = `split-{page.id}`,
+				Name = "RailSplit",
+				LayoutOrder = order,
+				Size = UDim2.new(1, 0, 0, 13),
+				children = {
+					UI.Divider({
+						key = "seam",
+						Layout = Enum.Layout.Free,
+						Position = UDim2.new(0, 10, 0.5, 0),
+						Size = UDim2.new(1, -20, 0, 1),
+					}),
+				},
+			})
+		end
+		group = page.group
+		order += 1
+		local matches = if searching then page.matches or 0 else nil
+		items[#items + 1] = UI.RailItem({
+			key = page.id,
+			id = page.id,
+			label = page.label,
+			icon = page.icon,
+			selected = not searching and page.id == props.page,
+			dim = searching and matches == 0,
+			badge = if matches then (if matches > 0 then UI.I18n.number(matches, 0) else nil) else page.badge,
+			badgeTone = if matches then "brand" else page.badgeTone,
+			height = RAIL_ROW,
+			LayoutOrder = order,
+			onActivated = function()
+				props.onPage(page.id)
+			end,
+		})
+	end
+	return items
+end
+
+local Rail = Astrux.component<<RailProps>>("SettingsSheet.Rail", function()
+	return function(props)
+		return UI.ScrollArea({
+			Name = "SettingsPages",
+			LayoutOrder = 3,
+			Grow = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			ground = UI.studio.ground,
+			children = { rail(props) },
+		})
+	end
+end, { equal = Runtime.Equal.deep })
+
+local SWITCH_H = 34
+
+local function windowItems(windows: { Window }, window: string?): { UI.TabItem }
+	local items: { UI.TabItem } = {}
+	for _, entry in windows do
+		local count = entry.matches
+		items[#items + 1] = {
+			id = entry.id,
+			name = `Window_{entry.id}`,
+			label = entry.label,
+			icon = entry.icon,
+			badge = if count and count > 0 and entry.id ~= window then UI.I18n.number(count, 0) else nil,
+		}
+	end
+	return items
+end
+
+local function statusPill(label: string, tone: UI.BadgeTone?): Astrux.Element
+	local color = if tone == "success" then t.color.success
+		elseif tone == "warning" then t.color.warning
+		elseif tone == "error" or tone == "danger" then t.color.danger
+		elseif tone == "brand" or tone == "info" then t.color.accentText
+		else t.color.textSubtle
+	return UI.Frame({
+		key = "status",
+		Name = "PageStatus",
+		LayoutOrder = 2,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 22),
+		BackgroundColor = UI.colors.mix(t.color.surface, color, 0.14),
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.pill,
+		children = {
+			UI.stack({ gap = 6, align = "center" }),
+			UI.inset({ left = 8, right = 10 }),
+			UI.Frame({
+				key = "dot",
+				LayoutOrder = 1,
+				Size = UDim2.fromOffset(6, 6),
+				BackgroundColor = color,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.pill,
+			}),
+			UI.Text({
+				key = "label",
+				Name = "PageStatusText",
+				LayoutOrder = 2,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				Text = label,
+				TextSize = t.type.caption,
+				FontWeight = t.font.medium,
+				TextColor = if tone == nil or tone == "neutral" then t.color.textMuted else color,
+			}),
+		},
+	})
+end
+
+local function header(props: Props): Astrux.Element
+	local head: Header = props.header or {}
+	local trailing: { Astrux.Element? } = { UI.stack({ gap = 4, align = "center", justify = "end" }) }
+	for index, element in head.actions or {} do
+		trailing[#trailing + 1] = UI.Frame({
+			key = `action-{index}`,
+			LayoutOrder = index,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			children = { UI.stack({ gap = 0, align = "center" }), element },
+		})
+	end
+	trailing[#trailing + 1] = UI.IconButton({
+		key = "close",
+		Name = "SettingsClose",
+		label = tr("common.actions.close"),
+		LayoutOrder = 99,
+		icon = "close",
+		kind = "ghost",
+		Size = UDim2.fromOffset(t.size.md, t.size.md),
+		onActivated = props.onDismiss,
+	})
+	local caption = head.caption
+	local crumb = head.crumb
+	return UI.Frame({
+		key = "header",
+		Name = "PageHeading",
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		children = {
+			UI.stack({ gap = 14, align = "center" }),
+			UI.inset({ left = PAD, right = 16, top = 20, bottom = 16 }),
+			if head.icon
+				then UI.Frame({
+					key = "glyph",
+					Name = "PageGlyph",
+					LayoutOrder = 1,
+					Size = UDim2.fromOffset(PAGE_GLYPH, PAGE_GLYPH),
+					BackgroundColor = t.color.accentSoft,
+					BackgroundTransparency = 0,
+					CornerRadius = t.radius.panel,
+					children = {
+						UI.Icon({
+							key = "icon",
+							name = head.icon,
+							color = t.color.accentText,
+							AnchorPoint = Vector2.new(0.5, 0.5),
+							Position = UDim2.fromScale(0.5, 0.5),
+							Size = UDim2.fromOffset(20, 20),
+						}),
+					},
+				})
+				else nil,
+			UI.Frame({
+				key = "words",
+				LayoutOrder = 2,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				children = {
+					UI.stack({ flow = "column", gap = 2, align = "stretch" }),
+					if crumb
+						then UI.Frame({
+							key = "crumb",
+							LayoutOrder = 0,
+							Size = UDim2.new(1, 0, 0, 20),
+							children = {
+								UI.stack({ gap = 0, align = "center" }),
+								UI.Pressable({
+									key = "back",
+									Name = "PageCrumb",
+									AccessibleName = crumb.label,
+									AutomaticSize = Enum.AutomaticSize.X,
+									Size = UDim2.fromOffset(0, 20),
+									CornerRadius = t.radius.soft,
+									onActivated = function() crumb.run() end,
+									children = {
+										UI.stack({ gap = 2, align = "center" }),
+										UI.inset({ right = 4 }),
+										UI.Icon({
+											key = "icon",
+											LayoutOrder = 1,
+											name = "chevron-left",
+											color = t.color.accentText,
+											Size = UDim2.fromOffset(12, 12),
+										}),
+										UI.Text({
+											key = "label",
+											LayoutOrder = 2,
+											AutomaticSize = Enum.AutomaticSize.X,
+											Size = UDim2.new(0, 0, 1, 0),
+											Text = crumb.label,
+											TextSize = t.type.caption,
+											FontWeight = t.font.medium,
+											TextColor = t.color.accentText,
+											CatchesPointer = false,
+										}),
+									},
+								}),
+							},
+						})
+						else nil,
+					UI.Frame({
+						key = "titleLine",
+						LayoutOrder = 1,
+						Size = UDim2.new(1, 0, 0, 26),
+						children = {
+							UI.stack({ gap = 10, align = "center" }),
+							UI.Text({
+								key = "title",
+								Name = "PageTitle",
+								LayoutOrder = 1,
+								AutomaticSize = Enum.AutomaticSize.X,
+								Size = UDim2.new(0, 0, 1, 0),
+								Text = head.title or "",
+								TextSize = t.type.title,
+								FontWeight = t.font.semibold,
+								TextTruncate = Enum.TextTruncate.AtEnd,
+							}),
+							if head.status then statusPill(head.status, head.statusTone) else nil,
+						},
+					}),
+					if caption
+						then UI.Text({
+							key = "caption",
+							Name = "PageCaption",
+							LayoutOrder = 2,
+							Size = UDim2.new(1, 0, 0, 0),
+							AutomaticSize = Enum.AutomaticSize.Y,
+							Text = caption,
+							TextSize = t.type.caption + 1,
+							TextColor = t.color.textSubtle,
+							TextWrapped = true,
+							TextXAlignment = Enum.TextXAlignment.Left,
+							TextYAlignment = Enum.TextYAlignment.Top,
+						})
+						else nil,
+				},
+			}),
+			UI.Frame({
+				key = "trailing",
+				LayoutOrder = 3,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 32),
+				children = { trailing },
+			}),
+		},
+	})
+end
+
+local function noticeBar(props: Props): Astrux.Element?
+	local notice = props.notice
+	if not notice then
+		return nil
+	end
+	return UI.Frame({
+		key = "notice",
+		Name = "SettingsNotice",
+		LayoutOrder = 4,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		children = {
+			UI.inset({ x = PAD - 8, bottom = 12, top = 2 }),
+			UI.InfoBar({
+				key = "bar",
+				Name = "SettingsNoticeBar",
+				severity = if notice.tone == "danger" then "error" else notice.tone or "info",
+				message = notice.text,
+				action = if notice.action
+					then { label = notice.action.label, onActivated = notice.action.run }
+					else nil,
+				onDismiss = props.onNotice,
+			}),
+		},
+	})
+end
+
+local Sheet = Astrux.component<<Props>>("SettingsSheet.Sheet", function(self)
+	local sheetRef = Astrux.ref<<Frame>>()
+	local pageRef = Astrux.ref<<Frame>>()
+	self.watch(function() return sheetRef.current end, function(sheet, scope)
+		if sheet then
+			UI.Motion.from(sheet, { Position = SHEET_ENTER, Opacity = 0 },
+				{ Position = SHEET_REST, Opacity = 1 }, UI.Motion.preset.responsive)
+			scope:add(function() UI.Motion.stop(sheet) end)
+		end
+	end)
+	self.watch(function(props) return props.bodyKey end, function()
+		local page = pageRef.current
+		if page then
+			UI.Motion.from(page, { Position = UDim2.fromOffset(8, 0), Opacity = 0 },
+				{ Position = UDim2.fromOffset(0, 0), Opacity = 1 }, UI.Motion.preset.quick)
+		end
+	end)
+
+	return function(props)
+		local body: { Astrux.Element? } = {
+			UI.stack({ flow = "column", gap = 22, align = "stretch" }),
+			UI.inset({ x = PAD, top = 0, bottom = 32 }),
+		}
+		for index, element in props.body or {} do
+			body[#body + 1] = element
+			local _ = index
+		end
+
+		return UI.Panel({
+			Name = "SettingsSheet",
+			FocusScope = Enum.FocusScope.Trap,
+			AccessibleName = props.title or tr("common.labels.settings"),
+			[Astrux.Event.KeyDown] = function(code: Enum.KeyCode): boolean
+				if code == Enum.KeyCode.Escape then
+					props.onDismiss()
+					return true
+				end
+				return false
+			end,
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = SHEET_REST,
+			Size = UDim2.fromOffset(props.width, props.height),
+			BackgroundColor = UI.studio.ground,
+			CornerRadius = t.radius.dialog,
+			ClipsDescendants = true,
+			elevation = "floating",
+			[Astrux.Ref] = sheetRef,
+			children = {
+				UI.menuDecor()[1],
+				UI.menuDecor()[2],
+				UI.stack({ flow = "row", gap = 0, align = "stretch" }),
+				UI.Frame({
+					key = "rail",
+					Name = "SettingsRail",
+					FocusScope = Enum.FocusScope.Region,
+					AccessibleName = tr("settings.general.pages"),
+					LayoutOrder = 1,
+					Size = UDim2.new(0, RAIL, 1, 0),
+					children = {
+						UI.stack({ flow = "column", gap = 12, align = "stretch" }),
+						UI.inset({ top = 20 }),
+						if props.windows
+							then UI.Frame({
+								key = "switch",
+								Name = "SettingsWindowRow",
+								LayoutOrder = 1,
+								Size = UDim2.new(1, 0, 0, SWITCH_H),
+								children = {
+									UI.inset({ x = 12 }),
+									UI.Segmented({
+										key = "switch",
+										Name = "WindowSwitch",
+										fill = true,
+										height = SWITCH_H,
+										items = windowItems(props.windows, props.window),
+										value = props.window,
+										onChange = props.onWindow,
+									}),
+								},
+							})
+							else UI.Frame({
+								key = "title",
+								Name = "SettingsTitleRow",
+								LayoutOrder = 1,
+								Size = UDim2.new(1, 0, 0, 22),
+								children = {
+									UI.stack({ gap = 8, align = "center" }),
+									UI.inset({ x = 22 }),
+									UI.Text({
+										key = "text",
+										Name = "SettingsTitle",
+										LayoutOrder = 1,
+										Grow = 1,
+										Size = UDim2.new(0, 0, 1, 0),
+										Text = props.title or tr("common.labels.settings"),
+										TextSize = t.type.subtitle,
+										FontWeight = t.font.semibold,
+									}),
+								},
+							}),
+						if props.search == false then nil else UI.Frame({
+							key = "search",
+							LayoutOrder = 2,
+							Size = UDim2.new(1, 0, 0, UI.metrics.search.height),
+							children = {
+								UI.inset({ x = 12 }),
+								UI.SearchField({
+									key = "field",
+									Name = "SettingsSearch",
+									boxName = "SettingsSearchBox",
+									value = props.query or "",
+									placeholder = props.searchPlaceholder or tr("settings.general.search_settings"),
+									Size = UDim2.fromScale(1, 1),
+									count = props.count,
+									onChange = props.onQuery,
+									onSubmit = props.onQuery,
+									onClear = function()
+										if props.onQuery then props.onQuery("") end
+									end,
+								}),
+							},
+						}),
+						Rail({
+							key = "pages",
+							localeRevision = UI.I18n.revision(),
+							accent = t.color.accent,
+							pages = props.pages,
+							page = props.page,
+							query = props.query,
+							filtered = props.filtered,
+							onPage = props.onPage,
+						}),
+						if props.railFooter
+							then UI.Frame({
+								key = "railFooter",
+								Name = "SettingsRailFooter",
+								LayoutOrder = 4,
+								Size = UDim2.new(1, 0, 0, 0),
+								AutomaticSize = Enum.AutomaticSize.Y,
+								children = {
+									UI.inset({ x = 12, bottom = 14 }),
+									props.railFooter,
+								},
+							})
+							else nil,
+					},
+				}),
+				UI.Frame({
+					key = "island",
+					Name = "SettingsIsland",
+					LayoutOrder = 3,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					children = {
+						UI.inset({ top = ISLAND, right = ISLAND, bottom = ISLAND }),
+						UI.Frame({
+							key = "page",
+							Name = "SettingsPage",
+							FocusScope = Enum.FocusScope.Region,
+							Size = UDim2.fromScale(1, 1),
+							BackgroundColor = t.color.surface,
+							BackgroundTransparency = 0,
+							CornerRadius = t.radius.sheet,
+							ClipsDescendants = true,
+							children = {
+								UI.cardDecor()[1],
+								UI.cardDecor()[2],
+								UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+								header(props),
+								if props.view
+									then UI.Frame({
+										key = props.bodyKey or "view",
+										Name = "SettingsView",
+										LayoutOrder = 2,
+										Grow = 1,
+										Size = UDim2.new(1, 0, 0, 0),
+										children = { props.view },
+									})
+									else UI.ScrollArea({
+									key = props.bodyKey or "body",
+									Name = "SettingsBody",
+									[Astrux.Ref] = props.onBody,
+									LayoutOrder = 2,
+									Grow = 1,
+									Size = UDim2.new(1, 0, 0, 0),
+									ground = t.color.surface,
+										children = {
+										UI.Frame({
+											key = "rows",
+											Name = "SettingsRows",
+											Size = UDim2.new(1, 0, 0, 0),
+											AutomaticSize = Enum.AutomaticSize.Y,
+											[Astrux.Ref] = pageRef,
+											children = { body },
+										}),
+									},
+									}),
+								noticeBar(props),
+								if props.footer
+									then UI.Frame({
+										key = "footer",
+										Name = "SettingsFooter",
+										LayoutOrder = 5,
+										Size = UDim2.new(1, 0, 0, 60),
+										children = {
+											UI.Divider({
+												key = "seam",
+												Position = UDim2.fromOffset(0, 0),
+												Size = UDim2.new(1, 0, 0, 1),
+											}),
+											UI.Frame({
+												key = "bar",
+												Size = UDim2.fromScale(1, 1),
+												children = {
+													UI.stack({ gap = 8, align = "center" }),
+													UI.inset({ left = PAD - 8, right = 16 }),
+													props.footer,
+												},
+											}),
+										},
+									})
+									else nil,
+							},
+						}),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+export type ScrimProps = { read key: string? }
+
+local Scrim = Astrux.component<<ScrimProps>>("SettingsSheet.Scrim", function(self)
+	local scrimRef = Astrux.ref<<Frame>>()
+	self.watch(function() return scrimRef.current end, function(scrim, scope)
+		if scrim then
+			UI.Motion.from(scrim, { BackgroundTransparency = 1 },
+				{ BackgroundTransparency = 0.5 }, UI.Motion.preset.responsive)
+			scope:add(function() UI.Motion.stop(scrim) end)
+		end
+	end)
+
+	return function(_props)
+		return UI.Scrim({
+			Name = "SettingsScrim",
+			BackgroundTransparency = 0.5,
+			[Astrux.Ref] = scrimRef,
+		})
+	end
+end)
+
+SettingsSheet.SettingsSheet = Astrux.view<<Props>>("SettingsSheet.SettingsSheet", function(props)
+	return UI.Frame({
+		Name = props.Name or "StudioSettings",
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = props.ZIndex,
+		children = {
+			Scrim({ key = "scrim" }),
+			Sheet(props),
+		},
+	})
+end)
+
+return table.freeze(SettingsSheet)

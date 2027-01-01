@@ -1,0 +1,144 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local KeyBindings = require("@studio-internal/catalogs/KeyBindings")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local Preferences = require("../preferences/Preferences")
+local Commands = require("@studio-internal/shell/Commands")
+local Runtime = require("@asterune/runtime")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local Specs = require("./SettingsSpecs")
+local SettingsCommands = require("./SettingsCommands")
+local SettingsError = require("./SettingsError")
+local SettingsResets = require("./SettingsResets")
+
+local tr = I18n.tr
+
+local SettingsStudio = {}
+
+export type Ports = {
+	read registry: Commands.Registry,
+	read showing: () -> boolean,
+	read notify: (text: string, tone: string?) -> (),
+	read dismiss: () -> (),
+	read preferences: {
+		read state: PreferencesState.Reader,
+		read write: (SettingsHost.Edit) -> Runtime.Result<Runtime.Unit, Preferences.Failure>,
+		read writeValue: (Specs.Scope, string, unknown) -> Runtime.Result<Runtime.Unit, Preferences.Failure>,
+	},
+	read layout: { read reset: () -> () },
+	read search: { read restore: (unknown) -> () },
+}
+
+export type Studio = {
+	read values: () -> { [string]: unknown },
+	read write: (SettingsHost.Edit) -> (),
+	read writeValue: (Specs.Scope, string, unknown) -> (),
+	read reset: (Specs.Scope, string) -> (),
+	read resetMany: ({ { string } }, string) -> (),
+	read bindings: () -> unknown,
+	read storeBindings: (unknown) -> (),
+	read resetLayout: () -> (),
+	read resetStudio: () -> (),
+	read forgetSearches: () -> (),
+}
+
+function SettingsStudio.create(ports: Ports, scope: Runtime.Scope): Studio
+	local preferences = ports.preferences
+
+	local function values(): { [string]: unknown }
+		local all = preferences.state.get().settings
+		return if all then all.studio else {}
+	end
+
+	local function write(edit: SettingsHost.Edit)
+		local answer = preferences.write(edit)
+		if not answer.ok then ports.notify(Preferences.message(answer.error), "danger") end
+	end
+
+	local function writeValue(scopeName: Specs.Scope, name: string, value: unknown)
+		local answer = preferences.writeValue(scopeName, name, value)
+		if not answer.ok then ports.notify(Preferences.message(answer.error), "danger") end
+	end
+
+	local function defaultOf(scopeName: Specs.Scope, name: string): unknown
+		local all = preferences.state.get().settings
+		local defaults = if not all then nil elseif scopeName == "client" then all.clientDefaults else all.studioDefaults
+		return if type(defaults) == "table" then defaults[name] else nil
+	end
+
+	local resets = SettingsResets.register(scope, {
+		registry = ports.registry,
+		showing = ports.showing,
+		defaultOf = defaultOf,
+		current = function(scopeName, name)
+			local all = preferences.state.get().settings
+			local current = if not all then nil elseif scopeName == "client" then all.client else all.studio
+			return if current then current[name] else nil
+		end,
+		write = function(scopeName, name, value)
+			return preferences.writeValue(scopeName, name, value) |> Runtime.Result.mapError(SettingsError.preference)
+		end,
+		notify = ports.notify,
+		dismiss = ports.dismiss,
+	})
+
+	local function bindings(): unknown
+		return values()["keys.bindings"]
+	end
+
+	local function storeBindings(next: unknown)
+		write({ kind = "object", key = "keys.bindings", value = next })
+	end
+
+	local function resetLayout()
+		ports.layout.reset()
+		ports.notify(tr("settings.general.default_panel_layout_restored"), "success")
+	end
+
+	local function forgetSearches()
+		ports.search.restore({ items = {} })
+		write({ kind = "object", key = "search.recent", value = { items = {} } })
+		ports.notify(tr("settings.general.search_history_cleared"), "success")
+	end
+
+	local function resetStudio()
+		local defaults = (preferences.state.get().settings or {}).studioDefaults or {}
+		local names: { { string } } = {}
+		for name, value in defaults do
+			if value ~= nil and type(value) ~= "table" and name ~= "mcp.enabled" then
+				names[#names + 1] = { "studio", name }
+			end
+		end
+		local before = bindings()
+		resets.many(names, "Studio")
+		if KeyBindings.changes(before) > 0 then
+			storeBindings({})
+		end
+	end
+
+	SettingsCommands.register(scope, ports.registry, ports.showing, {
+		resetLayout = resetLayout,
+		resetStudio = resetStudio,
+		forgetSearches = forgetSearches,
+	})
+
+	local function run(id: string): () -> ()
+		return function() ports.registry.run(id, "view", nil) end
+	end
+
+	return table.freeze({
+		values = values,
+		write = write,
+		writeValue = writeValue,
+		reset = resets.one,
+		resetMany = resets.many,
+		bindings = bindings,
+		storeBindings = storeBindings,
+		resetLayout = run(SettingsCommands.resetLayout),
+		resetStudio = run(SettingsCommands.resetStudio),
+		forgetSearches = run(SettingsCommands.forgetSearches),
+	})
+end
+
+return table.freeze(SettingsStudio)

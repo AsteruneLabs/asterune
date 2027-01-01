@@ -1,0 +1,237 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+
+local Runtime = require("@asterune/runtime")
+local t = UI.tokens
+
+local DragDrop = {}
+
+export type Payload = {
+	read kind: string,
+	read name: string,
+	read id: number?,
+	read class: string?,
+	read contentId: string?,
+	read assetKind: string?,
+	read lutStrip: boolean?,
+	read builtinKind: string?,
+	read icon: string?,
+	read tint: Color?,
+}
+
+export type Look = "idle" | "eligible" | "over"
+
+type Element = UI.Element
+
+type Target = {
+	host: GuiObject,
+	accepts: (Payload) -> boolean,
+	drop: (Payload) -> (),
+	hint: ((Payload) -> string?)?,
+}
+
+
+type Drag =
+	{ read kind: "Idle", read at: Vector2 }
+	| { read kind: "Carrying", read payload: Payload, read at: Vector2 }
+
+local drag: Drag = table.freeze({ kind = "Idle", at = Vector2.zero })
+local changed: Runtime.Signal<Drag> = Runtime.Signal.new("Studio drag")
+local targets: { [number]: Target } = {}
+local nextTarget = 0
+
+local function replace(next: Drag)
+	drag = table.freeze(next)
+	changed:Fire(drag)
+end
+
+local function inside(host: GuiObject, at: Vector2): boolean
+	local ok, origin, size = pcall(function(): (Vector2, Vector2)
+		return host.AbsolutePosition, host.AbsoluteSize
+	end)
+	if not ok or not origin or not size or size.X <= 0 then
+		return false
+	end
+	return at.X >= origin.X and at.X <= origin.X + size.X and at.Y >= origin.Y and at.Y <= origin.Y + size.Y
+end
+
+local function under(): (Target?, boolean)
+	local current = drag
+	if current.kind == "Idle" then
+		return nil, false
+	end
+	for _, target in targets do
+		if target.host.Parent ~= nil and inside(target.host, current.at) then
+			return target, target.accepts(current.payload)
+		end
+	end
+	return nil, false
+end
+
+function DragDrop.carried(): Payload?
+	return if drag.kind == "Carrying" then drag.payload else nil
+end
+
+function DragDrop.subjectOf(payload: Payload): string?
+	if payload.kind == "instance" and payload.id then
+		return `instance:{payload.id}`
+	end
+	return payload.contentId
+end
+
+function DragDrop.hint(): string?
+	local current = drag
+	if current.kind == "Idle" then
+		return nil
+	end
+	local target, takes = under()
+	local hint = if target and takes then target.hint else nil
+	return if hint then hint(current.payload) else nil
+end
+
+function DragDrop.pointer(): Vector2
+	return drag.at
+end
+
+function DragDrop.begin(payload: Payload, x: number, y: number)
+	replace({ kind = "Carrying", payload = payload, at = Vector2.new(x, y) })
+end
+
+function DragDrop.move(x: number, y: number)
+	local current = drag
+	if current.kind == "Carrying" then
+		local at = Vector2.new(x, y)
+		if at ~= current.at then
+			replace({ kind = "Carrying", payload = current.payload, at = at })
+		end
+	end
+end
+
+function DragDrop.finish(): boolean
+	local current = drag
+	if current.kind == "Idle" then
+		return false
+	end
+	local target, takes = under()
+	replace({ kind = "Idle", at = current.at })
+	if target and takes then
+		target.drop(current.payload)
+		return true
+	end
+	return false
+end
+
+function DragDrop.cancel()
+	if drag.kind == "Carrying" then
+		replace({ kind = "Idle", at = drag.at })
+	end
+end
+
+function DragDrop.overTarget(): boolean
+	local target = under()
+	return target ~= nil
+end
+
+function DragDrop.registerTarget(
+	scope: Runtime.Scope,
+	host: GuiObject,
+	accepts: (Payload) -> boolean,
+	drop: (Payload) -> (),
+	onLook: ((Look) -> ())?,
+	hint: ((Payload) -> string?)?
+)
+	nextTarget += 1
+	local key = nextTarget
+	targets[key] = { host = host, accepts = accepts, drop = drop, hint = hint }
+	scope:add(function()
+		targets[key] = nil
+	end)
+	if onLook then
+		local function paint(current: Drag)
+			local look: Look = "idle"
+			if current.kind == "Carrying" and accepts(current.payload) then
+				look = if inside(host, current.at) then "over" else "eligible"
+			end
+			onLook(look)
+		end
+		scope:connect(changed, paint)
+		paint(drag)
+	end
+end
+
+export type Props = { read key: string?, read ZIndex: number? }
+
+DragDrop.Layer = Astrux.component<<Props>>("DragLayer", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local current = self.state<<Drag>>(drag)
+	self.scope:connect(changed, current.set)
+
+	return function(props: Props)
+		local snapshot = current.get()
+		local payload = if snapshot.kind == "Carrying" then snapshot.payload else nil
+		local pointer = if snapshot.kind == "Carrying" then snapshot.at else Vector2.zero
+		local root = rootRef.current
+		local children: { Element } = {}
+		if payload and root then
+			local origin: Vector2 = root.AbsolutePosition
+			local _, takes = under()
+			local said = DragDrop.hint()
+			children[1] = UI.Frame({
+				key = "ghost",
+				Name = "DragGhost",
+				Position = UDim2.fromOffset(pointer.X - origin.X + 14, pointer.Y - origin.Y + 10),
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, 26),
+				BackgroundColor = t.color.surfaceRaised,
+				BackgroundTransparency = 0,
+				CornerRadius = t.radius.tight,
+				CatchesPointer = false,
+				children = {
+					UI.shadow({ key = "lift", elevation = "floating" }),
+					UI.stroke({
+						key = "edge",
+						color = if takes then t.color.accent else t.color.border,
+						opacity = 0.8,
+						thickness = t.size.hairline,
+						align = "inside",
+					}),
+					UI.stack({ gap = 6, align = "center" }),
+					UI.inset({ x = 8 }),
+					if payload.icon
+						then UI.Icon({
+							key = "glyph",
+							name = payload.icon,
+							color = payload.tint or t.color.textMuted,
+							LayoutOrder = 1,
+							Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+						})
+						else nil,
+					UI.Text({
+						key = "label",
+						Name = "DragGhostLabel",
+						Text = if said then `{payload.name}  ·  {said}` else payload.name,
+						TextSize = t.type.caption,
+						FontWeight = t.font.medium,
+						TextColor = t.color.text,
+						LayoutOrder = 2,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+				},
+			})
+		end
+		return UI.Frame({
+			Name = "DragLayer",
+			Size = UDim2.fromScale(1, 1),
+			ZIndex = props.ZIndex or 90,
+			CatchesPointer = false,
+			[Astrux.Ref] = rootRef,
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(DragDrop)

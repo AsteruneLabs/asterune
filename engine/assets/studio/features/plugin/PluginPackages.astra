@@ -1,0 +1,135 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local PluginError = require("./PluginError")
+local PluginState = require("./PluginState")
+
+local PluginPackages = {}
+local Result = Runtime.Result
+
+export type Create = {
+	read name: string,
+	read publisher: string?,
+	read document: PluginsHost.Access?,
+	read scripts: boolean?,
+	read files: boolean?,
+	read assets: PluginsHost.Access?,
+	read location: PluginsHost.Location?,
+}
+
+export type CatalogChange =
+	{ read kind: "refresh" }
+	| { read kind: "retry", read id: string }
+	| { read kind: "restart", read id: string }
+
+export type Requires = {
+	read host: {
+		read list: () -> Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+		read setEnabled: (string, boolean) -> Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+		read approve: (string) -> Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+		read uninstall: (string) -> Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+		read reveal: (string) -> Runtime.Result<Runtime.Unit, PluginsHost.Failure>,
+		read validate: (string) -> Runtime.Result<PluginsHost.Validation, PluginsHost.Failure>,
+		read updateTypes: (string) -> Runtime.Result<Runtime.Unit, PluginsHost.Failure>,
+		read create: (string, string?, PluginsHost.Access?, boolean?, boolean?, PluginsHost.Access?, PluginsHost.Location?) -> Runtime.Result<PluginsHost.Created, PluginsHost.Failure>,
+		read applyUpdate: (number) -> Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+		read rollback: (string) -> Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+		read link: (string) -> Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+	},
+	read state: PluginState.Slice,
+	read catalogChanged: (CatalogChange) -> (),
+}
+
+export type Service = {
+	read refresh: () -> PluginError.Outcome<Runtime.Unit>,
+	read setEnabled: (key: string, enabled: boolean) -> PluginError.Outcome<Runtime.Unit>,
+	read approve: (key: string) -> PluginError.Outcome<Runtime.Unit>,
+	read uninstall: (key: string) -> PluginError.Outcome<Runtime.Unit>,
+	read reveal: (path: string) -> PluginError.Outcome<Runtime.Unit>,
+	read validate: (id: string, key: string) -> (),
+	read updateTypes: (key: string) -> PluginError.Outcome<Runtime.Unit>,
+	read create: (Create) -> PluginError.Outcome<PluginsHost.Created>,
+	read applyUpdate: (id: string) -> PluginError.Outcome<PluginsHost.UpdatePreview>,
+	read rollback: (key: string) -> PluginError.Outcome<Runtime.Unit>,
+	read link: (path: string) -> PluginError.Outcome<Runtime.Unit>,
+}
+
+function PluginPackages.create(deps: Requires): Service
+	local host = deps.host
+	local state = deps.state
+	local reader = state.reader
+
+	local function refresh(): PluginError.Outcome<Runtime.Unit>
+		local catalog = try host.list() |> Result.mapError(PluginError.host)
+		state.replaceCatalog(catalog)
+		return Result.ok(Result.unit)
+	end
+
+	local function idFor(key: string): string?
+		local entry = reader.entry(key)
+		return if entry then entry.id else nil
+	end
+
+	local function accept(
+		answer: Runtime.Result<PluginsHost.Catalog, PluginsHost.Failure>,
+		change: CatalogChange?
+	): PluginError.Outcome<Runtime.Unit>
+		local catalog = try answer |> Result.mapError(PluginError.host)
+		state.replaceCatalog(catalog)
+		deps.catalogChanged(change or { kind = "refresh" })
+		return Result.ok(Result.unit)
+	end
+
+	return table.freeze({
+		refresh = refresh,
+		setEnabled = function(key: string, enabled: boolean): PluginError.Outcome<Runtime.Unit>
+			local id = idFor(key)
+			return accept(host.setEnabled(key, enabled), if id then { kind = "retry", id = id } else nil)
+		end,
+		approve = function(key: string): PluginError.Outcome<Runtime.Unit>
+			local id = idFor(key)
+			return accept(host.approve(key), if id then { kind = "retry", id = id } else nil)
+		end,
+		uninstall = function(key: string): PluginError.Outcome<Runtime.Unit>
+			return accept(host.uninstall(key))
+		end,
+		reveal = function(path: string): PluginError.Outcome<Runtime.Unit>
+			return host.reveal(path) |> Result.mapError(PluginError.host)
+		end,
+		validate = function(id: string, key: string)
+			local answer = host.validate(key)
+			state.setValidation(id, if answer.ok
+				then table.freeze({ kind = "complete", report = answer.value })
+				else table.freeze({ kind = "failed", error = PluginError.host(answer.error) }))
+		end,
+		updateTypes = function(key: string): PluginError.Outcome<Runtime.Unit>
+			return host.updateTypes(key) |> Result.mapError(PluginError.host)
+		end,
+		create = function(options: Create): PluginError.Outcome<PluginsHost.Created>
+			return host.create(
+				options.name, options.publisher, options.document, options.scripts,
+				options.files, options.assets, options.location
+			) |> Result.mapError(PluginError.host)
+		end,
+		applyUpdate = function(id: string): PluginError.Outcome<PluginsHost.UpdatePreview>
+			local preview = reader.get().previews[id]
+			if not preview then
+				return Result.err(PluginError.missingPreview())
+			end
+			local answer = host.applyUpdate(preview.preview)
+			state.setPreview(id, nil)
+			try accept(answer, { kind = "restart", id = id })
+			return Result.ok(preview)
+		end,
+		rollback = function(key: string): PluginError.Outcome<Runtime.Unit>
+			local id = idFor(key)
+			return accept(host.rollback(key), if id then { kind = "restart", id = id } else nil)
+		end,
+		link = function(path: string): PluginError.Outcome<Runtime.Unit>
+			return accept(host.link(path))
+		end,
+	})
+end
+
+return table.freeze(PluginPackages)

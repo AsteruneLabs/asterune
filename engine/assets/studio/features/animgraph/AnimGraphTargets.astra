@@ -1,0 +1,122 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraphState = require("./AnimGraphState")
+
+local Schema = Runtime.Schema
+local Result = Runtime.Result
+
+local AnimGraphTargets = {}
+
+export type ClipUse =
+	{ read kind: "state", read state: string }
+	| { read kind: "newState", read at: { number }? }
+	| { read kind: "addPoint" }
+	| { read kind: "point", read index: number }
+	| { read kind: "library" }
+
+export type ClipSource = { read kind: "graph", read name: string } | { read kind: "stock", read id: string }
+
+export type UseClip = { read clip: ClipSource, read use: ClipUse }
+
+export type AddState = { read motion: AnimGraphHost.Motion, read at: { number }?, read name: string }
+
+export type Wire = { read from: string?, read to: string }
+
+export type Move = { read index: number, read to: number }
+
+export type Rename = AnimGraphState.Rename
+
+function AnimGraphTargets.stockName(id: string): string
+	local out = ""
+	for word in string.gmatch(id, "[^%-]+") do
+		out ..= string.upper(string.sub(word, 1, 1)) .. string.sub(word, 2)
+	end
+	return out
+end
+
+local function invalid<T>(at: string, message: string): Runtime.Decoded<T>
+	return Result.err({ path = at, message = message })
+end
+
+local function record(value: unknown, at: string): Runtime.Decoded<{ [unknown]: unknown }>
+	if type(value) ~= "table" then
+		return invalid(at, "expected a table")
+	end
+	return Result.ok(value)
+end
+
+local text = Schema.string()
+local whole = Schema.refine(Schema.number(), function(n: number): boolean
+	return n >= 1 and n % 1 == 0
+end, "expected a whole number from one")
+local point = Schema.optional(Schema.array(Schema.number(), 2))
+
+local clipUse: Runtime.Schema<ClipUse> = Schema.make(function(value: unknown, at: string): Runtime.Decoded<ClipUse>
+	local fields = try record(value, at)
+	local kind = fields.kind
+	if kind == "state" then
+		return Result.ok({ kind = "state", state = try text.decode(fields.state, `{at}.state`) })
+	elseif kind == "newState" then
+		return Result.ok({ kind = "newState", at = try point.decode(fields.at, `{at}.at`) })
+	elseif kind == "addPoint" then
+		return Result.ok({ kind = "addPoint" })
+	elseif kind == "point" then
+		return Result.ok({ kind = "point", index = try whole.decode(fields.index, `{at}.index`) })
+	elseif kind == "library" then
+		return Result.ok({ kind = "library" })
+	end
+	return invalid(`{at}.kind`, "expected one of its kinds")
+end)
+
+local clipSource: Runtime.Schema<ClipSource> = Schema.make(function(value: unknown, at: string): Runtime.Decoded<ClipSource>
+	local fields = try record(value, at)
+	if fields.kind == "graph" then
+		return Result.ok({ kind = "graph", name = try text.decode(fields.name, `{at}.name`) })
+	elseif fields.kind == "stock" then
+		return Result.ok({ kind = "stock", id = try text.decode(fields.id, `{at}.id`) })
+	end
+	return invalid(`{at}.kind`, "expected one of its kinds")
+end)
+
+AnimGraphTargets.useClip = Schema.map2(Schema.field("clip", clipSource), Schema.field("use", clipUse), function(clip: ClipSource, use: ClipUse): UseClip
+	return table.freeze({ clip = clip, use = use })
+end)
+
+AnimGraphTargets.addState = Schema.map3(
+	Schema.field("motion", AnimGraphHost.schema.Motion),
+	Schema.field("at", point),
+	Schema.field("name", text),
+	function(motion: AnimGraphHost.Motion, at: { number }?, name: string): AddState
+		return table.freeze({ motion = motion, at = at, name = name })
+	end
+)
+
+AnimGraphTargets.wire = Schema.map2(Schema.field("from", Schema.optional(text)), Schema.field("to", text), function(from: string?, to: string): Wire
+	return table.freeze({ from = from, to = to })
+end)
+
+AnimGraphTargets.move = Schema.map2(Schema.field("index", whole), Schema.field("to", whole), function(index: number, to: number): Move
+	return table.freeze({ index = index, to = to })
+end)
+
+local RENAMED: { [string]: "graph" | "state" | "parameter" | "layer" | "mask" } =
+	table.freeze({ graph = "graph", state = "state", parameter = "parameter", layer = "layer", mask = "mask" })
+
+local renamedKind = Schema.make(function(value: unknown, at: string): Runtime.Decoded<"graph" | "state" | "parameter" | "layer" | "mask">
+	local kind = if type(value) == "string" then RENAMED[value] else nil
+	if kind then
+		return Result.ok(kind)
+	end
+	return invalid(at, "expected what can be renamed")
+end)
+
+AnimGraphTargets.rename = Schema.map2(Schema.field("kind", renamedKind), Schema.field("name", text), function(kind: "graph" | "state" | "parameter" | "layer" | "mask", name: string): Rename
+	return table.freeze({ kind = kind, name = name })
+end)
+
+AnimGraphTargets.name = text
+AnimGraphTargets.id = Schema.number()
+
+return table.freeze(AnimGraphTargets)

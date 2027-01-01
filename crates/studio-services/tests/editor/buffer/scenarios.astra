@@ -1,0 +1,201 @@
+local B = EditorBuffer
+local failures = {}
+
+local function parse(marked: string)
+	local lines = string.split(marked, "\n")
+	local carets = {}
+	local clean = {}
+	local anchor = nil
+	for lineIndex, text in lines do
+		local out = {}
+		local col = 1
+		local index = 1
+		while index <= #text do
+			local ch = string.sub(text, index, index)
+			if ch == "|" then
+				table.insert(carets, { line = lineIndex, col = col, aline = lineIndex, acol = col })
+			elseif ch == "[" then
+				anchor = { lineIndex, col }
+			elseif ch == "]" then
+				local a = anchor or { lineIndex, col }
+				table.insert(carets, { line = lineIndex, col = col, aline = a[1], acol = a[2] })
+				anchor = nil
+			else
+				table.insert(out, ch)
+				col += 1
+			end
+			index += 1
+		end
+		clean[lineIndex] = table.concat(out)
+	end
+	return table.concat(clean, "\n"), carets
+end
+
+local function render(buffer)
+	local lines = table.clone(buffer.lines)
+	local marks = {}
+	for _, caret in buffer.carets do
+		if caret.line ~= caret.aline or caret.col ~= caret.acol then
+			local range = B.range(caret)
+			table.insert(marks, { range.fromLine, range.fromCol, "[" })
+			table.insert(marks, { range.toLine, range.toCol, "]" })
+		else
+			table.insert(marks, { caret.line, caret.col, "|" })
+		end
+	end
+	table.sort(marks, function(a, b)
+		if a[1] ~= b[1] then
+			return a[1] > b[1]
+		end
+		return a[2] > b[2]
+	end)
+	for _, mark in marks do
+		local text = lines[mark[1]]
+		lines[mark[1]] = string.sub(text, 1, mark[2] - 1) .. mark[3] .. string.sub(text, mark[2])
+	end
+	return table.concat(lines, "\n")
+end
+
+local function make(marked: string, options)
+	local text, carets = parse(marked)
+	local buffer = B.new(text, options)
+	if #carets > 0 then
+		buffer.carets = carets
+	end
+	return buffer
+end
+
+local function case(name: string, given: string, act, expect: string, options)
+	if FILTER and not string.find(name, FILTER, 1, true) then
+		return
+	end
+	local buffer = make(given, options)
+	local ok, err = pcall(act, buffer)
+	if not ok then
+		table.insert(failures, `{name}: raised {err}`)
+		return
+	end
+	local got = render(buffer)
+	if got ~= expect then
+		table.insert(failures, `{name}:\n  expected {string.format("%q", expect)}\n  got      {string.format("%q", got)}`)
+	end
+end
+
+case("typing inserts text at the caret", "ab|c", function(b) B.type(b, "X") end, "abX|c")
+case("typing replaces selected text", "a[bc]d", function(b) B.type(b, "X") end, "aX|d")
+case("types at every caret", "|a\n|b", function(b) B.type(b, "-") end, "-|a\n-|b")
+case("auto-closes a bracket", "f|", function(b) B.type(b, "(") end, "f(|)")
+case("typing skips an existing closing bracket", "f(|)", function(b) B.type(b, ")") end, "f()|")
+case("word prefix suppresses bracket pairing", "|x", function(b) B.type(b, "(") end, "(|x")
+case("apostrophe after a word skips quote pairing", "don|", function(b) B.type(b, "'") end, "don'|")
+case("wraps a selection in quotes", "[word]", function(b) B.type(b, '"') end, '"[word]"')
+case("types a newline", "a|b", function(b) B.type(b, "\n") end, "a\n|b")
+
+case("backspace removes the preceding character", "ab|c", function(b) B.backspace(b) end, "a|c")
+case("backspace joins lines", "a\n|b", function(b) B.backspace(b) end, "a|b")
+case("backspace deletes an empty pair", "(|)", function(b) B.backspace(b) end, "|")
+case("backspace by word", "local value|", function(b) B.backspace(b, true) end, "local |")
+case("backspace deletes the selection", "a[bc]d", function(b) B.backspace(b) end, "a|d")
+case("backspace removes spaces to the previous tab stop", "      |x", function(b) B.backspace(b) end, "    |x", { tabSize = 4, insertSpaces = true, autoClose = true, autoEnd = true })
+case("delete removes the next character", "a|bc", function(b) B.delete(b) end, "a|c")
+case("delete joins lines", "a|\nb", function(b) B.delete(b) end, "a|b")
+case("delete by word", "|local value", function(b) B.delete(b, true) end, "| value")
+case("backspace applies to every caret", "a|b\nc|d", function(b) B.backspace(b) end, "|b\n|d")
+
+case("newline preserves indentation", "\tlocal x = 1|", function(b) B.newline(b) end, "\tlocal x = 1\n\t|")
+case("indents and closes a function", "local function f()|", function(b) B.newline(b) end, "local function f()\n\t|\nend")
+case("newline indents and closes an if block", "\tif x then|", function(b) B.newline(b) end, "\tif x then\n\t\t|\n\tend")
+case("newline skips an existing end token", "if x then|\n\tprint(1)\nend", function(b) B.newline(b) end, "if x then\n\t|\n\tprint(1)\nend")
+case("newline expands a table literal", "local t = {|}", function(b) B.newline(b) end, "local t = {\n\t|\n}")
+case("closes repeat with until", "repeat|", function(b) B.newline(b) end, "repeat\n\t|\nuntil")
+case("indents after an open call", "print(|", function(b) B.newline(b) end, "print(\n\t|")
+case("newline trims spaces after the caret", "a = 1| b", function(b) B.newline(b) end, "a = 1\n|b")
+
+case("tab inserts a literal tab without a selection", "a|b", function(b) B.indent(b) end, "a\t|b")
+case("tab indents selected lines", "[a\nb]", function(b) B.indent(b) end, "[\ta\n\tb]")
+case("shift-tab outdents", "\t\t|a", function(b) B.outdent(b) end, "\t|a")
+case("comments lines at the shared indent", "\t[a\n\t\tb]", function(b) B.toggleComment(b) end, "\t-- [a\n\t-- \tb]")
+case("toggle removes the current line comment", "-- |a\n-- b", function(b) B.toggleComment(b) end, "|a\n-- b")
+
+case("moves a line down", "|a\nb\nc", function(b) B.moveLines(b, 1) end, "b\n|a\nc")
+case("moves a line up", "a\n|b", function(b) B.moveLines(b, -1) end, "|b\na")
+case("copies a line down", "|a\nb", function(b) B.copyLines(b, 1) end, "a\n|a\nb")
+case("deletes a line", "a\n|b\nc", function(b) B.deleteLines(b) end, "a\n|c")
+case("deletes the last line", "a\n|b", function(b) B.deleteLines(b) end, "|a")
+case("inserts a line below", "if x th|en", function(b) B.insertLine(b, false) end, "if x then\n\t|")
+case("inserts a line above", "\ta|b", function(b) B.insertLine(b, true) end, "\t|\n\tab")
+
+case("paste inserts text at the caret", "a|b", function(b) B.paste(b, "XY") end, "aXY|b")
+case("paste distributes lines across carets", "|a\n|b", function(b) B.paste(b, "1\n2") end, "1|a\n2|b")
+case("whole-line paste inserts above the current line", "a\nb|c", function(b) B.paste(b, "line\n", true) end, "a\nline\nb|c")
+case("cut defaults to the current line", "a\n|b\nc", function(b)
+	local text, whole = B.cut(b)
+	assert(text == "b\n" and whole, text)
+end, "a\n|c")
+
+case("undo restores text and carets", "ab|c", function(b)
+	B.type(b, "X")
+	B.undo(b)
+end, "ab|c")
+case("undo groups consecutive keystrokes", "|", function(b)
+	B.type(b, "a")
+	B.type(b, "b")
+	B.type(b, "c")
+	B.undo(b)
+end, "|")
+case("redo restores undone text", "|", function(b)
+	B.type(b, "a")
+	B.undo(b)
+	B.redo(b)
+end, "a|")
+case("undo restores a deleted line", "a\n|b\nc", function(b)
+	B.deleteLines(b)
+	B.undo(b)
+end, "a\n|b\nc")
+
+case("moves by word", "local |value = 1", function(b) B.move(b, "word", 1) end, "local value| = 1")
+case("moves back by word", "local value| = 1", function(b) B.move(b, "word", -1) end, "local |value = 1")
+case("selection extends by one character", "a|bc", function(b) B.move(b, "char", 1, true) end, "a[b]c")
+case("collapses a selection leftward", "a[bc]", function(b) B.move(b, "char", -1) end, "a|bc")
+case("home moves to the first nonspace character", "\t\tab|c", function(b) B.move(b, "home", -1) end, "\t\t|abc")
+case("home at the first nonspace moves to column one", "\t\t|abc", function(b) B.move(b, "home", -1) end, "|\t\tabc")
+case("vertical movement restores the column after a short line", "abcdef|\nab\nabcdefgh", function(b)
+	B.move(b, "line", 1)
+	B.move(b, "line", 1)
+end, "abcdef\nab\nabcdef|gh")
+case("end moves to the line boundary", "|abc", function(b) B.move(b, "end", 1) end, "abc|")
+
+case("select word", "local va|lue = 1", function(b) B.selectWord(b) end, "local [value] = 1")
+case("next occurrence wraps to the first match", "x = x + |x", function(b)
+	B.addNextOccurrence(b)
+	B.addNextOccurrence(b)
+end, "[x] = x + [x]")
+case("all occurrences", "a b a c |a", function(b) B.selectAllOccurrences(b) end, "[a] b [a] c [a]")
+case("add caret below preserves the column", "a|bc\ndef", function(b) B.addCaretVertical(b, 1) end, "a|bc\nd|ef")
+case("select line", "a|b\nc", function(b) B.selectLine(b) end, "[ab\n]c")
+case("escape preserves only the primary caret", "|a\n|b", function(b) B.collapse(b) end, "a\n|b")
+case("overlapping carets merge", "a|b|c", function(b) B.move(b, "char", -1) B.move(b, "char", -1) end, "|abc")
+
+case("batch rename preserves caret position", "local |count = count + 1", function(b)
+	B.applyEdits(b, {
+		{ fromLine = 1, fromCol = 7, toLine = 1, toCol = 12, text = "total" },
+		{ fromLine = 1, fromCol = 15, toLine = 1, toCol = 20, text = "total" },
+	})
+end, "local |total = total + 1")
+
+do
+	local cells = B.visualColumn("\tab", 3, 4)
+	if cells ~= 5 then
+		table.insert(failures, `visual column with a tab: {cells}`)
+	end
+	local col = B.columnAt("\tab", 5, 4)
+	if col ~= 3 then
+		table.insert(failures, `column at a visual column: {col}`)
+	end
+	local wide = B.visualColumn("é|", 3, 4)
+	if wide ~= 1 then
+		table.insert(failures, `a two-byte character is one cell: {wide}`)
+	end
+end
+
+return failures

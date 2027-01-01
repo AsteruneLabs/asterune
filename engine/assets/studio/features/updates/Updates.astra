@@ -1,0 +1,149 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+local UpdatesHost = require("@studio-internal/host/generated/UpdatesHost")
+
+local Updates = {}
+
+export type Status = UpdatesHost.Status
+export type Phase = UpdatesHost.UpdatePhase
+export type WhatsNew = UpdatesHost.WhatsNew
+
+export type Requires = {
+	read host: UpdatesHost.Client,
+	read now: () -> number,
+	read close: () -> (),
+}
+
+export type Service = {
+	read status: () -> Status?,
+	read subscribe: (scope: Runtime.Scope, listener: (Status) -> ()) -> (),
+	read tick: () -> (),
+	read check: () -> string?,
+	read download: () -> string?,
+	read restart: () -> string?,
+	read keepRunning: () -> (),
+	read rollBack: () -> string?,
+	read whatsNew: () -> WhatsNew?,
+	read seenWhatsNew: () -> (),
+}
+
+local REST = 30
+local BUSY = 1
+local FOLLOW = 10
+
+function Updates.busy(status: Status?): boolean
+	if not status then
+		return false
+	end
+	local kind = status.phase.kind
+	return status.busy or kind == "checking" or kind == "downloading"
+end
+
+function Updates.managed(status: Status): boolean
+	return status.decidedBy ~= "settings"
+end
+
+function Updates.mayCheck(status: Status): boolean
+	return not (status.mode == "off" and status.decidedBy == "machine")
+end
+
+function Updates.offered(status: Status?): string?
+	if not status then
+		return nil
+	end
+	local phase = status.phase
+	if phase.kind == "available" then
+		return phase.version
+	elseif phase.kind == "yanked" then
+		return phase.offer
+	end
+	return nil
+end
+
+function Updates.create(deps: Requires, scope: Runtime.Scope): Service
+	local store = Runtime.Store.create<<Status?>>(nil)
+	scope:add(store.destroy)
+	local asked = -math.huge
+	local followUntil = -math.huge
+	local restarting = false
+	local whatsNew: WhatsNew? = nil
+	local whatsNewRead = false
+
+	local function refresh()
+		asked = deps.now()
+		local answer = deps.host.status()
+		if answer.ok and not Runtime.Equal.deep(answer.value, store.get()) then
+			store.set(answer.value)
+		end
+	end
+
+	local function failure(answer: Runtime.Result<Runtime.Unit, UpdatesHost.Failure>): string?
+		followUntil = deps.now() + FOLLOW
+		refresh()
+		return if answer.ok then nil else Transport.message(answer.error)
+	end
+
+	return table.freeze({
+		status = function(): Status?
+			if store.get() == nil then
+				refresh()
+			end
+			return store.get()
+		end,
+		subscribe = function(own: Runtime.Scope, listener: (Status) -> ())
+			own:add(store.subscribe(function(status: Status?)
+				if status then
+					listener(status)
+				end
+			end))
+		end,
+		tick = function()
+			local hurried = Updates.busy(store.get()) or deps.now() < followUntil
+			local every = if hurried then BUSY else REST
+			if deps.now() - asked >= every then
+				refresh()
+			end
+		end,
+		check = function(): string?
+			return failure(deps.host.check())
+		end,
+		download = function(): string?
+			return failure(deps.host.download())
+		end,
+		restart = function(): string?
+			local answer = deps.host.restart(true)
+			if not answer.ok then
+				return Transport.message(answer.error)
+			end
+			restarting = true
+			deps.close()
+			return nil
+		end,
+		keepRunning = function()
+			if restarting then
+				restarting = false
+				local _ = deps.host.restart(false)
+			end
+		end,
+		rollBack = function(): string?
+			return failure(deps.host.rollBack())
+		end,
+		whatsNew = function(): WhatsNew?
+			if not whatsNewRead then
+				whatsNewRead = true
+				local answer = deps.host.whatsNew()
+				whatsNew = if answer.ok then answer.value else nil
+			end
+			return whatsNew
+		end,
+		seenWhatsNew = function()
+			whatsNew = nil
+			whatsNewRead = true
+			local _ = deps.host.seenWhatsNew()
+		end,
+	})
+end
+
+return table.freeze(Updates)

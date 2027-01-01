@@ -1,0 +1,407 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local SetupIsland = require("@studio-internal/ui/Island")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local CoreUI = require("@asterune/ui")
+local Live = require("./Live")
+local LiveMovement = require("./LiveMovement")
+local LiveCamera = require("./LiveCamera")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local ExplorerModeSwitch = require("@studio-internal/features/explorer/ExplorerModeSwitch")
+local PropertyRows = require("@studio-internal/features/properties/PropertyRows")
+local PropertyMetrics = require("@studio-internal/features/properties/PropertyMetrics")
+local PropertiesHeader = require("@studio-internal/features/properties/PropertiesHeader")
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+local TOP = UI.metrics.tabStrip
+
+local LiveViews = {}
+
+export type Props = { read key: string?, read controller: Live.Island, read live: Live.Service }
+export type WorldProps = { read model: Live.Model, read live: Live.Service }
+type TreeRow = {
+	read id: number, read name: string, read class: string, read depth: number,
+	read icon: string, read tint: Color?, read expanded: boolean?, read rowName: string, read twistyName: string,
+}
+
+local MODE = ExplorerModeSwitch.HEIGHT
+local SCENE_ROW = 26
+local CONTROL = 26
+local SIDE = 6
+
+local glyphs: { [string]: string } = {}
+local tints: { [string]: Color | false } = {}
+
+local function glyph(class: string): string
+	local found = glyphs[class]
+	if found == nil then
+		found = InsertCatalog.glyph(class, "box")
+		glyphs[class] = found
+	end
+	return found
+end
+
+local function tint(class: string): Color?
+	local found = tints[class]
+	if found == nil then
+		found = InsertCatalog.tint(class) or false
+		tints[class] = found
+	end
+	return if typeof(found) == "Color" then found else nil
+end
+
+local LiveExplorer = Astrux.component<<WorldProps>>("LiveViews.LiveExplorer", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local readHint, report = CoreUI.tooltipTracking(self, rootRef)
+
+	return function(props: WorldProps)
+		local model, live = props.model, props.live
+		local searching = (model.query or "") ~= ""
+		local rows: { TreeRow } = {}
+		local anyOpen = false
+		local function add(id: number, name: string, class: string, depth: number, expanded: boolean?)
+			rows[#rows + 1] = {
+				id = id,
+				name = name,
+				class = class,
+				depth = depth,
+				icon = glyph(class),
+				tint = tint(class),
+				expanded = expanded,
+				rowName = `LiveRow_{id}`,
+				twistyName = `LiveTwisty_{id}`,
+			}
+			anyOpen = anyOpen or expanded == true
+		end
+		if searching then
+			for _, node in model.found do
+				add(node.id, node.name, node.class, 0)
+			end
+		else
+			for _, node in model.tree do
+				add(node.id, node.name, node.class, node.depth, node.expanded)
+			end
+		end
+		local selected: { [number]: boolean } = {}
+		if model.selected then
+			selected[model.selected] = true
+		end
+		local scenes = if model.clock then model.clock.scenes else {}
+		local sceneRows: { Astrux.Element } = {
+			UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+		}
+		for index, scene in scenes do
+			local detail = tr("playtest.live.scene_detail", {
+				state = scene.state, count = scene.instances,
+				ms = math.floor((scene.loadSeconds or 0) * 1000 + 0.5),
+			})
+			sceneRows[#sceneRows + 1] = UI.Frame({
+				key = `scene-{scene.handle}`,
+				Name = `LiveScene_{scene.handle}`,
+				LayoutOrder = index,
+				Size = UDim2.new(1, 0, 0, SCENE_ROW),
+				children = {
+					UI.stack({ gap = t.space.xxs, align = "center" }),
+					UI.inset({ left = SIDE, right = SIDE }),
+					UI.Icon({
+						key = "glyph", Name = "SceneGlyph", LayoutOrder = 1,
+						name = if scene.main then "flag" else "layers",
+						color = if scene.state == "Failed" then t.color.danger else t.color.icon,
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+					}),
+					UI.Text({
+						key = "name", Name = "SceneKey", LayoutOrder = 2, Grow = 1,
+						Text = scene.key,
+						TextSize = t.type.body - 1, TextColor = t.color.textSoft,
+						Size = UDim2.new(0, 0, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd,
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+					UI.Text({
+						key = "aside", Name = "SceneAside", LayoutOrder = 3,
+						Text = if scene.state == "Loaded"
+							then tr("playtest.live.scene_instances", { count = scene.instances })
+							else scene.state,
+						TextSize = t.type.micro,
+						TextColor = if scene.state == "Failed" then t.color.danger else t.color.textSubtle,
+						AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+					UI.ToolButton({
+						key = "reload", Name = `LiveSceneReload_{scene.handle}`, LayoutOrder = 4,
+						icon = "reset", size = CONTROL,
+						onActivated = function() live.reloadScene(scene.handle) end,
+						onHint = report, hint = { label = tr("playtest.live.reload_scene"), detail = detail },
+					}),
+					if scene.main
+						then nil
+						else UI.ToolButton({
+							key = "unload", Name = `LiveSceneUnload_{scene.handle}`, LayoutOrder = 5,
+							icon = "close", size = CONTROL,
+							onActivated = function() live.unloadScene(scene.handle) end,
+							onHint = report, hint = { label = tr("playtest.live.unload_scene") },
+						}),
+				},
+			})
+		end
+		local scenesHeight = #scenes * SCENE_ROW
+		local treeTop = TOP + MODE + m.bar + scenesHeight
+		local hint = readHint()
+		local barItems: { UI.BarItem } = {
+			{
+				id = "search",
+				kind = "search",
+				name = "LiveSearch",
+				search = { value = model.query, placeholder = tr("playtest.live.search"), onChange = live.setQuery },
+			},
+			{
+				id = "refresh",
+				name = "LiveRefresh",
+				zone = "end",
+				icon = "class/arrows-clockwise",
+				hint = { label = tr("playtest.live.refresh"), detail = tr("playtest.live.refresh_detail") },
+				onActivated = live.refresh,
+			},
+		}
+		if anyOpen then
+			barItems[#barItems + 1] = {
+				id = "collapse",
+				name = "LiveCollapse",
+				zone = "end",
+				icon = "collapse",
+				hint = { label = tr("shell.actions.collapse_all") },
+				onActivated = live.collapseAll,
+			}
+		end
+		return UI.Frame({
+			Name = "LiveTree",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.Tooltip({ key = "tooltip", Name = "LiveHint", state = hint, ZIndex = 80 }),
+				ExplorerModeSwitch.ModeSwitch({
+					key = "mode",
+					live = true,
+					available = true,
+					onHint = report,
+					onChange = live.setMode,
+				}),
+				UI.PanelBar({
+					key = "bar",
+					Name = "LiveSearchRow",
+					Position = UDim2.fromOffset(0, TOP + MODE),
+					items = barItems,
+				}),
+				if #scenes > 0
+					then UI.Frame({
+						key = "scenes",
+						Name = "LiveScenes",
+						Position = UDim2.fromOffset(0, TOP + MODE + m.bar),
+						Size = UDim2.new(1, 0, 0, scenesHeight),
+						children = sceneRows,
+					})
+					else nil,
+				UI.TreeView({
+					key = "rows",
+					label = tr("playtest.live.panel"),
+					rows = rows,
+					selected = selected,
+					onSelect = function(id: number)
+						live.select(id)
+					end,
+					onActivate = function(id: number)
+						live.toggle(id)
+					end,
+					onToggle = function(id: number)
+						live.toggle(id)
+					end,
+					Position = UDim2.fromOffset(0, treeTop),
+					Size = UDim2.new(1, 0, 1, -treeTop),
+				}),
+			},
+		})
+	end
+end)
+
+
+local LiveProperties = Astrux.component<<WorldProps>>("LiveViews.LiveProperties", function(self)
+	local openState = self.state<<{ [string]: boolean }>>({})
+	local frameState = self.state("world")
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local sizeOfRootRef = Measure.size(self, rootRef)
+
+	return function(props: WorldProps)
+		local model, live = props.model, props.live
+		local closed: { [string]: boolean } = {}
+		local open = openState.get()
+		local frame = frameState.get()
+		local subject = model.subject
+		local top = TOP
+		local children: { Astrux.Element } = {}
+		if not model.selected then
+			children[#children + 1] = EmptyState.EmptyState({
+				key = "empty",
+				Name = "LivePropertiesEmpty",
+				Position = UDim2.fromOffset(0, top),
+				Size = UDim2.new(1, 0, 1, -top),
+				icon = "sliders",
+				title = tr("playtest.live.choose"),
+				text = tr("playtest.live.choose_detail"),
+			})
+		else
+			top += PropertyMetrics.IDENTITY
+			local class = if subject then subject.class else ""
+			children[#children + 1] = PropertiesHeader.identity({
+				count = 1,
+				name = if subject then subject.name else nil,
+				class = if class == "" then tr("playtest.live.panel") else `{class} · {tr("playtest.live.panel")}`,
+				icon = glyph(class),
+				iconTint = tint(class),
+			})
+			local context = {
+				onChange = live.setProperty,
+				className = if subject then subject.class else nil,
+				live = true,
+				width = sizeOfRootRef().X,
+			}
+			local rows: { Astrux.Element } = {
+				UI.stack({ flow = "column", align = "stretch" }),
+			}
+			local height = 0
+			if model.path then
+				height += 24
+				rows[#rows + 1] = UI.Frame({
+					key = "path",
+					LayoutOrder = 0,
+					Size = UDim2.new(1, 0, 0, 24),
+					children = {
+						UI.Text({
+							key = "text",
+							Name = "LivePath",
+							Text = model.path,
+							TextSize = t.type.caption,
+							TextColor = t.color.textSubtle,
+							TextTruncate = Enum.TextTruncate.AtEnd,
+							Position = UDim2.fromOffset(t.space.md, 0),
+							Size = UDim2.new(1, -t.space.md * 2, 1, 0),
+							TextYAlignment = Enum.TextYAlignment.Center,
+						}),
+					},
+				})
+			end
+			if model.gone then
+				local text = tr("playtest.live.gone")
+				rows[#rows + 1] = PropertyRows.callout("gone", text, "warning", 300)
+				height += PropertyRows.calloutHeight(text, 300)
+			end
+			for index, group in model.groups do
+				local name: string = group.label or group.name or ""
+				local closed = open[name] == false or (open[name] == nil and group.collapsed == true)
+				rows[#rows + 1] = PropertyRows.header(`group-{index}`, name, not closed, #rows + 1, function()
+					local next = table.clone(open)
+					next[name] = closed
+					openState.set(next)
+				end)
+				height += PropertyMetrics.HEADER
+				if not closed then
+					if group.frames then
+						rows[#rows + 1] = PropertyRows.frameToggle(`frames-{index}`, frame, frameState.set, #rows + 1)
+						height += PropertyRows.FRAMES
+					end
+					for row, entry in group.properties or {} do
+						if entry.frame and entry.frame ~= frame then
+							continue
+						end
+						rows[#rows + 1] = PropertyRows.property(`row-{index}-{row}`, entry, context, #rows + 1)
+						height += PropertyRows.height(entry, context)
+					end
+				end
+			end
+			local movement = if model.clock then model.clock.movement else nil
+			if movement and movement.id == model.selected then
+				local shut = open.Movement == false
+				local debugRows, debugHeight = LiveMovement.rows(movement, not shut, function()
+					local next = table.clone(open)
+					next.Movement = shut
+					openState.set(next)
+				end)
+				rows[#rows + 1] = UI.Column({
+					key = "movement", LayoutOrder = #rows + 1, Size = UDim2.new(1, 0, 0, debugHeight), align = "stretch",
+					children = { debugRows },
+				})
+				height += debugHeight
+			end
+			local camera = if model.clock then model.clock.camera else nil
+			if camera and LiveCamera.shows(camera, model.selected) then
+				local shut = open.CameraDebugger == false
+				local cameraRows, cameraHeight = LiveCamera.rows(camera, not shut, function()
+					local next = table.clone(open)
+					next.CameraDebugger = shut
+					openState.set(next)
+				end, { solo = live.solo, scrub = live.scrubCamera, paused = live.paused() })
+				rows[#rows + 1] = UI.Column({
+					key = "camera", LayoutOrder = #rows + 1, Size = UDim2.new(1, 0, 0, cameraHeight), align = "stretch",
+					children = { cameraRows },
+				})
+				height += cameraHeight
+			end
+			children[#children + 1] = UI.ScrollArea({
+				key = "properties",
+				Name = "LiveProperties",
+				Position = UDim2.fromOffset(0, top),
+				Size = UDim2.new(1, 0, 1, -top),
+				CanvasSize = UDim2.new(1, 0, 0, height + t.space.md),
+				children = { rows },
+			})
+		end
+		return UI.Frame({
+			Name = "LivePropertiesPanel",
+			[Astrux.Ref] = rootRef,
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			children = { children },
+		})
+	end
+end)
+
+local function drawExplorer(source: Props, model: Live.Model?): Astrux.Element
+	return LiveExplorer({ model = model or source.live.model(), live = source.live })
+end
+
+local function drawProperties(source: Props, model: Live.Model?): Astrux.Element
+	return LiveProperties({ model = model or source.live.model(), live = source.live })
+end
+
+local PanelIsland = SetupIsland.define<<Props, Live.Model>>("LiveViews.Body")
+
+LiveViews.ExplorerIsland = Astrux.view<<Props>>("LiveViews.ExplorerIsland", function(props: Props)
+	return PanelIsland({
+		Name = "LiveExplorerHost",
+		rootName = "LiveExplorerRoot",
+		attach = props.controller.attach,
+		source = props,
+		render = drawExplorer,
+		redraw = false,
+	})
+end)
+
+LiveViews.PropertiesIsland = Astrux.view<<Props>>("LiveViews.PropertiesIsland", function(props: Props)
+	return PanelIsland({
+		Name = "LivePropertiesHost",
+		rootName = "LivePropertiesRoot",
+		attach = props.controller.attach,
+		source = props,
+		render = drawProperties,
+		redraw = false,
+	})
+end)
+
+return table.freeze(LiveViews)

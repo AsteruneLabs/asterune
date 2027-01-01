@@ -1,0 +1,466 @@
+--!strict
+
+local SessionHost = require("@studio-internal/host/generated/SessionHost")
+local Tasks = require("@studio-internal/features/tasks/Tasks")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local TasksRunning = require("@studio-internal/features/tasks/TasksRunning")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local SessionDialogs = {}
+
+export type UnsavedChangesProps = {
+	read reason: string?, read items: { string }?, read problem: string?, read running: number?,
+	read waiting: boolean?, read precious: boolean?, read tasks: Tasks.Service?,
+	read onSave: () -> (), read onDiscard: () -> (), read onFinish: () -> (),
+	read onQuitNow: () -> (), read onDismiss: () -> (),
+}
+
+export type UnsavedTabProps = {
+	read name: string?, read onSave: () -> (), read onDiscard: () -> (), read onDismiss: () -> (),
+}
+
+export type RecoveryProps = {
+	read offer: SessionHost.RecoveryOffer,
+	read onRestore: () -> (), read onDiscard: () -> (),
+}
+
+export type DiskProps = {
+	read files: { string }?, read choices: { [string]: SessionHost.PullChoice }?,
+	read onToggle: (string) -> (), read onApply: () -> (), read onTakeTheirs: () -> (), read onKeep: () -> (),
+}
+
+export type ConflictProps = {
+	read key: string, read order: number, read file: string, read choice: string?, read onToggle: () -> (),
+}
+
+export type VersionsProps = {
+	read versions: { SessionHost.Version }?, read chosen: string?, read dirty: boolean?, read problem: string?,
+	read onChoose: (string) -> (), read onRestore: () -> (), read onDismiss: () -> (),
+}
+
+export type VersionProps = {
+	read key: string, read order: number, read version: SessionHost.Version, read chosen: boolean,
+	read onChoose: () -> (),
+}
+
+local MAX_LINES = 6
+local LINE = 24
+local VERSION_ROW = 44
+local MAX_VERSIONS = 7
+
+local function line(index: number, text: string, icon: string, name: string?): Astrux.Element
+	return UI.Frame({
+		key = `line-{index}`,
+		Name = name or `SessionLine_{index}`,
+		LayoutOrder = index,
+		Size = UDim2.new(1, 0, 0, LINE),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.inset({ x = t.space.md }),
+			UI.Icon({
+				key = "glyph",
+				name = icon,
+				color = t.color.icon,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			}),
+			UI.Text({
+				key = "text",
+				Text = text,
+				TextSize = t.type.body,
+				TextColor = t.color.text,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local function list(key: string, items: { string }, icon: string): Astrux.Element
+	local shown = math.min(#items, MAX_LINES)
+	local rows: { Astrux.Element? } = {
+		UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+		UI.inset({ y = t.space.xs }),
+	}
+	for index = 1, shown do
+		rows[#rows + 1] = line(index, items[index], icon)
+	end
+	if #items > shown then
+		rows[#rows + 1] = line(shown + 1, tr("session.labels.and_count_more", { count = #items - shown }), "menu")
+	end
+	local height = (shown + (if #items > shown then 1 else 0)) * LINE + t.space.xs * 2
+	return UI.Frame({
+		key = key,
+		Name = "SessionList",
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, height),
+		BackgroundColor = UI.cardColor(),
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.soft,
+		children = { rows },
+	})
+end
+
+local function problemText(problem: string?): Astrux.Element?
+	if not problem or problem == "" then
+		return nil
+	end
+	return UI.Text({
+		key = "problem",
+		Name = "SessionProblem",
+		LayoutOrder = 2,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Text = problem,
+		TextSize = t.type.body,
+		TextColor = t.color.danger,
+		TextWrapped = true,
+	})
+end
+
+local function column(children: { Astrux.Element? }): { Astrux.Element? }
+	local out: { Astrux.Element? } = {
+		UI.stack({ flow = "column", gap = t.space.md, align = "stretch" }),
+		UI.inset({ top = t.space.md }),
+	}
+	for _, child in children do
+		if child then
+			out[#out + 1] = child
+		end
+	end
+	return {
+		UI.Frame({
+			key = "body",
+			Name = "SessionBody",
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			children = { out },
+		}),
+	}
+end
+
+SessionDialogs.UnsavedChanges = Astrux.view<<UnsavedChangesProps>>("SessionDialogs.UnsavedChanges", function(props: UnsavedChangesProps)
+	local takeover = props.reason == "takeover"
+	local items: { string } = props.items or {}
+	local running: number = props.running or 0
+	local running_ = if running > 0 and props.tasks
+		then TasksRunning.TasksRunning({ LayoutOrder = 3, tasks = props.tasks })
+		else nil
+	if props.waiting then
+		local actions: { UI.DialogAction } = {}
+		if not props.precious then
+			actions[#actions + 1] =
+				{ label = tr("tasks.close.quit_now"), name = "SessionQuitNow", kind = "danger", onActivated = props.onQuitNow }
+		end
+		actions[#actions + 1] = { label = tr("tasks.close.keep_open"), name = "SessionCancel", onActivated = props.onDismiss }
+		return UI.Dialog({
+			Name = "UnsavedChangesDialog",
+			title = tr("tasks.close.finishing_title"),
+			body = if props.precious
+				then tr("tasks.close.waiting_for_save")
+				else tr("tasks.close.waiting_body"),
+			actions = actions,
+			children = { column({ running_, problemText(props.problem) }) },
+		})
+	end
+	if #items == 0 and running > 0 then
+		return UI.Dialog({
+			Name = "UnsavedChangesDialog",
+			title = tr("tasks.close.still_running_title"),
+			body = tr("tasks.close.still_running_body", { count = running }),
+			actions = {
+				{ label = tr("tasks.close.finish_then_quit"), name = "SessionFinish", kind = "primary", onActivated = props.onFinish },
+				{ label = tr("tasks.close.quit_now"), name = "SessionQuitNow", onActivated = props.onQuitNow },
+				{ label = tr("common.actions.cancel"), name = "SessionCancel", onActivated = props.onDismiss },
+			},
+			children = { column({ running_, problemText(props.problem) }) },
+		})
+	end
+	return UI.Dialog({
+		Name = "UnsavedChangesDialog",
+		title = if takeover
+			then tr("session.labels.project_wanted_elsewhere")
+			elseif props.reason == "switch" then tr("session.labels.save_before_leaving")
+			else tr("session.labels.save_before_closing"),
+		body = if takeover
+			then tr("session.messages.takeover_unsaved_count", { count = #items })
+			elseif running > 0 then tr("tasks.close.unsaved_and_running", { count = #items, running = running })
+			else tr("session.messages.unsaved_count_lost", { count = #items }),
+		actions = {
+			{ label = tr("common.actions.save"), name = "SessionSave", kind = "primary", onActivated = props.onSave },
+			{ label = tr("session.actions.dont_save"), name = "SessionDiscard", onActivated = props.onDiscard },
+			{ label = tr("common.actions.cancel"), name = "SessionCancel", onActivated = props.onDismiss },
+		},
+		children = {
+			column({
+			if #items > 0 then list("items", items, "save") else nil,
+			problemText(props.problem),
+			running_,
+		}),
+		},
+	})
+end)
+
+SessionDialogs.UnsavedTab = Astrux.view<<UnsavedTabProps>>("SessionDialogs.UnsavedTab", function(props: UnsavedTabProps)
+	local name: string = props.name or ""
+	return UI.Dialog({
+		Name = "UnsavedTabDialog",
+		title = tr("document.actions.save_changes_name", { name = name }),
+		body = tr("session.messages.tab_edits_not_in_place"),
+		actions = {
+			{ label = tr("common.actions.save"), name = "TabSave", kind = "primary", onActivated = props.onSave },
+			{ label = tr("session.actions.dont_save"), name = "TabDiscard", onActivated = props.onDiscard },
+			{ label = tr("common.actions.cancel"), name = "TabCancel", onActivated = props.onDismiss },
+		},
+	})
+end)
+
+SessionDialogs.Recovery = Astrux.view<<RecoveryProps>>("SessionDialogs.Recovery", function(props: RecoveryProps)
+	local offer = props.offer
+	local when = UI.I18n.ago(offer.ago)
+	local at = if type(offer.savedAt) == "number" then UI.I18n.dateTime(offer.savedAt) else nil
+	local facts: { string } = {
+		tr("session.labels.copy_from_when", { when = when, at = at or "" }),
+	}
+	if (offer.scripts or 0) > 0 then
+		table.insert(facts, tr("session.labels.open_scripts_count", { count = offer.scripts }))
+	end
+	return UI.Dialog({
+		Name = "RecoveryDialog",
+		title = tr("session.labels.recover_unsaved_changes"),
+		body = tr("session.messages.recovery_offer_name", { name = offer.name or "" }),
+		actions = {
+			{ label = tr("session.actions.restore"), name = "RecoveryRestore", kind = "primary", onActivated = props.onRestore },
+			{ label = tr("session.actions.discard_copy"), name = "RecoveryDiscard", onActivated = props.onDiscard },
+		},
+		children = { column({ list("facts", facts, "clock") }) },
+	})
+end)
+
+local ConflictRow = Astrux.view<<ConflictProps>>("SessionDialogs.ConflictRow", function(props: ConflictProps)
+	local theirs: boolean = props.choice == "theirs"
+	return UI.Pressable({
+		Name = `DiskFile_{props.order}`,
+		LayoutOrder = props.order,
+		Size = UDim2.new(1, 0, 0, LINE),
+		CornerRadius = t.radius.tight,
+		onActivated = props.onToggle,
+		paint = function(pointer)
+			local hot = pointer.hovered or pointer.pressed
+			return {
+				BackgroundColor = if hot then t.color.surfaceHover else t.color.well,
+				BackgroundTransparency = if hot then 0 else 1,
+			}
+		end,
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.inset({ x = t.space.md }),
+			UI.Icon({
+				key = "glyph",
+				name = "code",
+				color = t.color.icon,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			}),
+			UI.Text({
+				key = "file",
+				Text = props.file,
+				TextSize = t.type.body,
+				TextColor = t.color.text,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+			UI.Text({
+				key = "choice",
+				Name = `DiskChoice_{props.order}`,
+				Text = if theirs then tr("session.actions.take_theirs") else tr("session.actions.keep_mine"),
+				TextSize = t.type.caption,
+				TextColor = if theirs then t.color.accentText else t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end)
+
+SessionDialogs.DiskChanged = Astrux.view<<DiskProps>>("SessionDialogs.DiskChanged", function(props: DiskProps)
+	local files: { string } = props.files or {}
+	local choices: { [string]: SessionHost.PullChoice } = props.choices or {}
+	local rows: { Astrux.Element? } = {
+		UI.stack({ flow = "column", gap = 0, align = "stretch" }),
+		UI.inset({ y = t.space.xs }),
+	}
+	for index, file in files do
+		rows[#rows + 1] = ConflictRow({
+			key = file,
+			order = index,
+			file = file,
+			choice = choices[file] or "mine",
+			onToggle = function()
+				local onToggle = props.onToggle
+				onToggle(file)
+			end,
+		})
+	end
+	return UI.Dialog({
+		Name = "DiskChangedDialog",
+		title = tr("session.labels.changed_on_disk"),
+		body = tr("session.messages.disk_conflict_count", { count = #files }),
+		actions = {
+			{ label = tr("session.actions.apply"), name = "DiskApply", kind = "primary", onActivated = props.onApply },
+			{ label = tr("session.actions.use_all_disk"), name = "DiskReload", onActivated = props.onTakeTheirs },
+			{ label = tr("session.actions.keep_all"), name = "DiskKeep", onActivated = props.onKeep },
+		},
+		children = {
+			column({
+			UI.Frame({
+				key = "files",
+				Name = "DiskFiles",
+				Size = UDim2.new(1, 0, 0, math.min(#files, MAX_LINES) * LINE + 2 * t.space.xs),
+				BackgroundColor = t.color.well,
+				CornerRadius = t.radius.tight,
+				children = { rows },
+			}),
+		}),
+		},
+	})
+end)
+
+local VersionRow = Astrux.view<<VersionProps>>("SessionDialogs.VersionRow", function(props: VersionProps)
+	local version = props.version
+	local chosen: boolean = props.chosen == true
+	local when = UI.I18n.dateTime(version.savedAt) or version.id
+	local detail = `{UI.I18n.ago(version.ago)} · {tr("session.labels.files_count", { count = #(version.files or {}) })}`
+	if version.reason == "restore" then
+		detail ..= ` · {tr("session.labels.before_restore")}`
+	elseif version.reason == "command" then
+		detail ..= ` · {tr("session.labels.before_command")}`
+	end
+	return UI.Pressable({
+		Name = `Version_{version.id}`,
+		LayoutOrder = props.order,
+		Size = UDim2.new(1, 0, 0, VERSION_ROW),
+		CornerRadius = t.radius.tight,
+		onActivated = props.onChoose,
+		paint = function(pointer)
+			local hot = pointer.hovered or pointer.pressed
+			return {
+				BackgroundColor = if chosen then t.color.accentSoft elseif hot then t.color.surfaceHover else t.color.well,
+				BackgroundTransparency = if chosen or hot then 0 else 1,
+			}
+		end,
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.inset({ x = t.space.md }),
+			UI.Icon({
+				key = "glyph",
+				name = if chosen then "check" else "clock",
+				color = if chosen then t.color.accentText else t.color.icon,
+				Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+			}),
+			UI.Frame({
+				key = "texts",
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				children = {
+					UI.stack({ flow = "column", gap = 0, align = "stretch", justify = "center" }),
+					UI.Text({
+						key = "when",
+						LayoutOrder = 1,
+						Text = when,
+						TextSize = t.type.body,
+						TextColor = t.color.text,
+						Size = UDim2.new(1, 0, 0, 18),
+						TextTruncate = Enum.TextTruncate.AtEnd,
+					}),
+					UI.Text({
+						key = "detail",
+						LayoutOrder = 2,
+						Text = detail,
+						TextSize = t.type.caption,
+						TextColor = t.color.textSubtle,
+						Size = UDim2.new(1, 0, 0, 16),
+						TextTruncate = Enum.TextTruncate.AtEnd,
+					}),
+				},
+			}),
+		},
+	})
+end)
+
+SessionDialogs.VersionHistory = Astrux.view<<VersionsProps>>("SessionDialogs.VersionHistory", function(props: VersionsProps)
+	local versions: { SessionHost.Version } = props.versions or {}
+	local rows: { Astrux.Element? } = {
+		UI.stack({ flow = "column", gap = t.space.xxs, align = "stretch" }),
+	}
+	for index, version in ipairs(versions) do
+		rows[#rows + 1] = VersionRow({
+			key = version.id,
+			version = version,
+			order = index,
+			chosen = version.id == props.chosen,
+			onChoose = function()
+				local onChoose = props.onChoose
+				onChoose(version.id)
+			end,
+		})
+	end
+	local content: { Astrux.Element? } = {}
+	if #versions == 0 then
+		content[1] = UI.Frame({
+			key = "empty",
+			Name = "VersionsEmpty",
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 132),
+			children = {
+				UI.emptyState({
+					icon = "clock",
+					title = tr("session.labels.no_versions"),
+					text = tr("session.messages.no_versions_hint"),
+					density = "compact",
+				}),
+			},
+		})
+	else
+		local function height(count: number): number
+			return count * VERSION_ROW + (count - 1) * t.space.xxs
+		end
+		content[1] = UI.ScrollArea({
+			key = "versions",
+			Name = "VersionList",
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, height(math.min(#versions, MAX_VERSIONS))),
+			CanvasSize = UDim2.new(1, 0, 0, height(#versions)),
+			ground = t.color.surfaceRaised,
+			children = { rows },
+		})
+	end
+	content[2] = problemText(props.problem)
+	return UI.Dialog({
+		Name = "VersionHistoryDialog",
+		width = 480,
+		title = tr("session.labels.version_history"),
+		body = if props.dirty
+			then tr("session.messages.restore_replaces_unsaved")
+			else tr("session.messages.restore_replaces"),
+		actions = {
+			{
+				label = tr("session.actions.restore"),
+				name = "VersionRestore",
+				kind = "primary",
+				disabled = props.chosen == nil,
+				onActivated = props.onRestore,
+			},
+			{ label = tr("common.actions.cancel"), name = "VersionCancel", onActivated = props.onDismiss },
+		},
+		children = { column(content) },
+	})
+end)
+
+return table.freeze(SessionDialogs)

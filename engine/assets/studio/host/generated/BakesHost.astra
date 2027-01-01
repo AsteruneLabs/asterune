@@ -1,0 +1,423 @@
+--!strict
+
+-- Generated from crates/studio/src/host/bakes.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Bakes mesh detail and material textures in background tasks.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "missing" | "unreadable" | "refused" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", missing = "missing", unreadable = "unreadable", refused = "refused", failed = "failed" })
+
+export type BakeKind = "Maps" | "Material"
+
+-- Partial update. Omitted fields retain their current values.
+export type BakeChanges = {
+	read width: number?,
+	read height: number?,
+	read padding: number?,
+	read maps: { string }?,
+	read distance: number?,
+	read samples: number?,
+	read occlusionDistance: number?,
+	read apply: boolean?,
+	read farLevel: number?,
+	-- Instance paths of its sources.
+	read low: string?,
+	read high: string?,
+	read target: string?,
+}
+
+export type BakeView = {
+	-- Bake asset ID, such as `asset://Bakes/Rock.bake`.
+	read path: string,
+	read name: string,
+	-- maps or material.
+	read kind: string,
+	read low: string?,
+	read high: string?,
+	read target: string?,
+	-- The maps it makes, and every map it could.
+	read maps: { string },
+	read choices: { string },
+	read width: number,
+	read height: number,
+	read padding: number,
+	read distance: number?,
+	read samples: number?,
+	read occlusionDistance: number?,
+	-- Applies the baked maps to the low-resolution target object.
+	read apply: boolean,
+	-- A material bake: the level of detail it is worn from as a far look
+	-- (0: in place of the material).
+	read farLevel: number?,
+	read outputs: { BakeOutput },
+	-- True if the sources have changed or the bake has never run.
+	read stale: boolean,
+	read running: boolean,
+	-- Why it cannot run now (a source is gone).
+	read problem: string?,
+}
+
+export type BakeOutput = {
+	read map: string,
+	-- Content ID.
+	read file: string,
+}
+
+export type Started = {
+	read task: number,
+}
+
+export type Client = {
+	-- Every bake in the project.
+	read list: () -> Runtime.Result<{ BakeView }, Failure>,
+	-- One bake (its content id).
+	read view: (path: string) -> Runtime.Result<BakeView, Failure>,
+	-- Moves on whenever a bake is made, changed or run.
+	read revision: () -> Runtime.Result<number, Failure>,
+	-- A bake of maps from `high` onto `low` (one undo step), run at once unless `run` is false.
+	read newMaps: (low: number, high: number?, name: string?, run: boolean?) -> Runtime.Result<BakeView, Failure>,
+	-- A bake of an Object's material into plain maps (one undo step), run at once unless `run` is false.
+	read newMaterial: (id: number, name: string?, run: boolean?) -> Runtime.Result<BakeView, Failure>,
+	-- A bake from the selection, run at once: Maps from the more detailed of two Objects onto the other, or one Object's Material.
+	read fromSelection: (kind: BakeKind) -> Runtime.Result<BakeView, Failure>,
+	-- Changes a bake's settings (one undo step).
+	read set: (path: string, changes: BakeChanges) -> Runtime.Result<BakeView, Failure>,
+	-- Runs a bake as a background task: its task.
+	read run: (path: string) -> Runtime.Result<Started, Failure>,
+}
+
+local BakesHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function number(value: unknown): Decoded<number>
+	if type(value) == "number" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a number")
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeBakeKind: (value: unknown) -> Decoded<BakeKind>
+local decodeBakeChanges: (value: unknown) -> Decoded<BakeChanges>
+local decodeBakeView: (value: unknown) -> Decoded<BakeView>
+local decodeBakeOutput: (value: unknown) -> Decoded<BakeOutput>
+local decodeStarted: (value: unknown) -> Decoded<Started>
+
+local BakeKindValues: { [string]: BakeKind } = table.freeze({ ["Maps"] = "Maps", ["Material"] = "Material" })
+decodeBakeKind = function(value: unknown): Decoded<BakeKind>
+	local found = if type(value) == "string" then BakeKindValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeBakeChanges = function(value: unknown): Decoded<BakeChanges>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_width = value.width
+	if f_width ~= nil and type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if f_height ~= nil and type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_padding = value.padding
+	if f_padding ~= nil and type(f_padding) ~= "number" then
+		return invalid(".padding", "expected a number")
+	end
+	local f_maps = if value.maps == nil then nil else try within(texts(value.maps), ".maps")
+	local f_distance = value.distance
+	if f_distance ~= nil and type(f_distance) ~= "number" then
+		return invalid(".distance", "expected a number")
+	end
+	local f_samples = value.samples
+	if f_samples ~= nil and type(f_samples) ~= "number" then
+		return invalid(".samples", "expected a number")
+	end
+	local f_occlusionDistance = value.occlusionDistance
+	if f_occlusionDistance ~= nil and type(f_occlusionDistance) ~= "number" then
+		return invalid(".occlusionDistance", "expected a number")
+	end
+	local f_apply = value.apply
+	if f_apply ~= nil and type(f_apply) ~= "boolean" then
+		return invalid(".apply", "expected a boolean")
+	end
+	local f_farLevel = value.farLevel
+	if f_farLevel ~= nil and type(f_farLevel) ~= "number" then
+		return invalid(".farLevel", "expected a number")
+	end
+	local f_low = value.low
+	if f_low ~= nil and type(f_low) ~= "string" then
+		return invalid(".low", "expected a string")
+	end
+	local f_high = value.high
+	if f_high ~= nil and type(f_high) ~= "string" then
+		return invalid(".high", "expected a string")
+	end
+	local f_target = value.target
+	if f_target ~= nil and type(f_target) ~= "string" then
+		return invalid(".target", "expected a string")
+	end
+	return Result.ok(table.freeze({ width = f_width, height = f_height, padding = f_padding, maps = f_maps, distance = f_distance, samples = f_samples, occlusionDistance = f_occlusionDistance, apply = f_apply, farLevel = f_farLevel, low = f_low, high = f_high, target = f_target }))
+end
+
+decodeBakeView = function(value: unknown): Decoded<BakeView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_low = value.low
+	if f_low ~= nil and type(f_low) ~= "string" then
+		return invalid(".low", "expected a string")
+	end
+	local f_high = value.high
+	if f_high ~= nil and type(f_high) ~= "string" then
+		return invalid(".high", "expected a string")
+	end
+	local f_target = value.target
+	if f_target ~= nil and type(f_target) ~= "string" then
+		return invalid(".target", "expected a string")
+	end
+	local f_maps = try within(texts(value.maps), ".maps")
+	local f_choices = try within(texts(value.choices), ".choices")
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_padding = value.padding
+	if type(f_padding) ~= "number" then
+		return invalid(".padding", "expected a number")
+	end
+	local f_distance = value.distance
+	if f_distance ~= nil and type(f_distance) ~= "number" then
+		return invalid(".distance", "expected a number")
+	end
+	local f_samples = value.samples
+	if f_samples ~= nil and type(f_samples) ~= "number" then
+		return invalid(".samples", "expected a number")
+	end
+	local f_occlusionDistance = value.occlusionDistance
+	if f_occlusionDistance ~= nil and type(f_occlusionDistance) ~= "number" then
+		return invalid(".occlusionDistance", "expected a number")
+	end
+	local f_apply = value.apply
+	if type(f_apply) ~= "boolean" then
+		return invalid(".apply", "expected a boolean")
+	end
+	local f_farLevel = value.farLevel
+	if f_farLevel ~= nil and type(f_farLevel) ~= "number" then
+		return invalid(".farLevel", "expected a number")
+	end
+	local f_outputs = try within(list(value.outputs, decodeBakeOutput), ".outputs")
+	local f_stale = value.stale
+	if type(f_stale) ~= "boolean" then
+		return invalid(".stale", "expected a boolean")
+	end
+	local f_running = value.running
+	if type(f_running) ~= "boolean" then
+		return invalid(".running", "expected a boolean")
+	end
+	local f_problem = value.problem
+	if f_problem ~= nil and type(f_problem) ~= "string" then
+		return invalid(".problem", "expected a string")
+	end
+	return Result.ok(table.freeze({ path = f_path, name = f_name, kind = f_kind, low = f_low, high = f_high, target = f_target, maps = f_maps, choices = f_choices, width = f_width, height = f_height, padding = f_padding, distance = f_distance, samples = f_samples, occlusionDistance = f_occlusionDistance, apply = f_apply, farLevel = f_farLevel, outputs = f_outputs, stale = f_stale, running = f_running, problem = f_problem }))
+end
+
+decodeBakeOutput = function(value: unknown): Decoded<BakeOutput>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_map = value.map
+	if type(f_map) ~= "string" then
+		return invalid(".map", "expected a string")
+	end
+	local f_file = value.file
+	if type(f_file) ~= "string" then
+		return invalid(".file", "expected a string")
+	end
+	return Result.ok(table.freeze({ map = f_map, file = f_file }))
+end
+
+decodeStarted = function(value: unknown): Decoded<Started>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_task = value.task
+	if type(f_task) ~= "number" then
+		return invalid(".task", "expected a number")
+	end
+	return Result.ok(table.freeze({ task = f_task }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+BakesHost.schema = table.freeze({
+	BakeKind = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BakeKind>
+		return within(decodeBakeKind(value), at)
+	end),
+	BakeChanges = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BakeChanges>
+		return within(decodeBakeChanges(value), at)
+	end),
+	BakeView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BakeView>
+		return within(decodeBakeView(value), at)
+	end),
+	BakeOutput = Runtime.Schema.make(function(value: unknown, at: string): Decoded<BakeOutput>
+		return within(decodeBakeOutput(value), at)
+	end),
+	Started = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Started>
+		return within(decodeStarted(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function BakesHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		list = function(): Runtime.Result<{ BakeView }, Failure>
+			local answer = transport.call("bake.list", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ BakeView }> = within(list(answer.value, decodeBakeView), "bake.list")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		view = function(path: string): Runtime.Result<BakeView, Failure>
+			local answer = transport.call("bake.view", { path = path })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<BakeView> = within(decodeBakeView(answer.value), "bake.view")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		revision = function(): Runtime.Result<number, Failure>
+			local answer = transport.call("bake.revision", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<number> = within(number(answer.value), "bake.revision")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		newMaps = function(low: number, high: number?, name: string?, run: boolean?): Runtime.Result<BakeView, Failure>
+			local answer = transport.call("bake.newMaps", { low = low, high = high, name = name, run = run })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<BakeView> = within(decodeBakeView(answer.value), "bake.newMaps")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		newMaterial = function(id: number, name: string?, run: boolean?): Runtime.Result<BakeView, Failure>
+			local answer = transport.call("bake.newMaterial", { id = id, name = name, run = run })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<BakeView> = within(decodeBakeView(answer.value), "bake.newMaterial")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		fromSelection = function(kind: BakeKind): Runtime.Result<BakeView, Failure>
+			local answer = transport.call("bake.fromSelection", { kind = kind })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<BakeView> = within(decodeBakeView(answer.value), "bake.fromSelection")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		set = function(path: string, changes: BakeChanges): Runtime.Result<BakeView, Failure>
+			local answer = transport.call("bake.set", { path = path, changes = changes })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<BakeView> = within(decodeBakeView(answer.value), "bake.set")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		run = function(path: string): Runtime.Result<Started, Failure>
+			local answer = transport.call("bake.run", { path = path })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Started> = within(decodeStarted(answer.value), "bake.run")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(BakesHost)

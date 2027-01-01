@@ -1,0 +1,187 @@
+--!strict
+
+local Sandbox = require("@studio-internal/plugins/PluginSandbox")
+local I18n = require("@studio-internal/i18n/I18n")
+local PluginPanelModel = require("./PluginPanelModel")
+
+local PluginDiagnostics = {}
+local tr = I18n.tr
+
+local HISTORY_LIMIT = 50
+local PROBLEM_LIMIT = 20
+local REPEAT_WINDOW = 2
+local SLOW_CALL = 0.1
+
+export type Severity = "info" | "warning" | "error"
+export type Entry = { read severity: Severity, read text: string, read frames: { string }?, read at: number }
+export type Generation = {
+	read report: (message: string) -> (),
+	read time: (callback: (...unknown) -> ...unknown, seconds: number) -> (),
+	read tick: () -> (),
+	read snapshot: () -> PluginPanelModel.Diagnostics,
+	read clear: () -> (),
+}
+
+export type Service = {
+	read log: (id: string, severity: Severity, text: string, frames: { string }?) -> (),
+	read logs: (id: string) -> { Entry },
+	read generation: (id: string, owner: string, didFailTest: (string, { string }) -> ()) -> Generation,
+}
+
+export type Requires = {
+	read output: (source: string, severity: Severity, text: string) -> (),
+	read changed: () -> (),
+}
+
+type Stat = { label: string, calls: number, total: number, max: number, warnedAt: number? }
+type Problem = { text: string, frames: { string }, count: number, last: number }
+
+function PluginDiagnostics.create(deps: Requires): Service
+	local history: { [string]: { Entry } } = {}
+
+	local function log(id: string, severity: Severity, text: string, frames: { string }?)
+		local entries = history[id]
+		if not entries then
+			entries = {}
+			history[id] = entries
+		end
+		table.insert(entries, table.freeze({ severity = severity, text = text, frames = frames, at = os.time() }))
+		if #entries > HISTORY_LIMIT then
+			table.remove(entries, 1)
+		end
+	end
+
+	local function generation(id: string, owner: string, didFailTest: (string, { string }) -> ()): Generation
+		local problems: { [string]: Problem? } = {}
+		local stats: { [unknown]: Stat? } = setmetatable({}, { __mode = "k" })
+		local lastText: string? = nil
+		local lastPrinted = -math.huge
+		local spent, mean, peak = 0, 0, 0
+
+		local function remember(text: string, frames: { string }, at: number): number
+			local previous = problems[text]
+			if previous then
+				previous.count += 1
+				previous.frames = frames
+				previous.last = at
+				return previous.count
+			end
+
+			local size, oldestAt = 0, math.huge
+			local oldest: string? = nil
+			for key, entry in problems do
+				if entry then
+					size += 1
+					if entry.last < oldestAt then
+						oldestAt, oldest = entry.last, key
+					end
+				end
+			end
+			if size >= PROBLEM_LIMIT and oldest then
+				problems[oldest] = nil
+			end
+			problems[text] = { text = text, frames = frames, count = 1, last = at }
+			return 1
+		end
+
+		local function report(message: string)
+			local text, frames = Sandbox.describe(id, message)
+			didFailTest(text, frames)
+			local now = os.clock()
+			local count = remember(text, frames, now)
+			if lastText == text and now - lastPrinted < REPEAT_WINDOW then
+				lastPrinted = now
+				return
+			end
+			lastText, lastPrinted = text, now
+			log(id, "error", text, frames)
+			local detail = if count > 1 then `{text} ({count} times so far)` else text
+			if #frames > 0 then
+				detail ..= "\n" .. table.concat(frames, "\n")
+			end
+			deps.output(owner, "error", detail)
+			deps.changed()
+		end
+
+		local function time(callback: (...unknown) -> ...unknown, seconds: number)
+			spent += seconds
+			local stat = stats[callback]
+			if not stat then
+				local source: unknown, line: unknown = debug.info(callback, "sl")
+				local label = string.gsub(tostring(source or "?"), "^[@=]", "")
+				label = string.gsub(label, "^" .. string.gsub(id, "%p", "%%%0") .. "/", "")
+				stat = { label = `{label}:{line or 0}`, calls = 0, total = 0, max = 0 }
+				stats[callback] = stat
+			end
+			stat.calls += 1
+			stat.total += seconds
+			stat.max = math.max(stat.max, seconds)
+			local now = os.clock()
+			if seconds > SLOW_CALL and now - (stat.warnedAt or -math.huge) > 10 then
+				stat.warnedAt = now
+				local text = tr("plugins.messages.name_blocked_studio_ms_ms_use_plugin", { name = stat.label, ms = math.floor(seconds * 1000) })
+				log(id, "warning", text)
+				deps.output(owner, "warning", text)
+			end
+		end
+
+		local function snapshot(): PluginPanelModel.Diagnostics
+			local slowest: { PluginPanelModel.Timing } = {}
+			for _, stat in stats do
+				if stat then
+					slowest[#slowest + 1] = table.freeze({
+						label = stat.label, calls = stat.calls, totalMs = stat.total * 1000, maxMs = stat.max * 1000,
+					})
+				end
+			end
+			table.sort(slowest, function(a, b)
+				return a.totalMs > b.totalMs
+			end)
+			while #slowest > 5 do
+				table.remove(slowest)
+			end
+			local recent: { Problem } = {}
+			for _, problem in problems do
+				if problem then
+					recent[#recent + 1] = problem
+				end
+			end
+			table.sort(recent, function(a, b)
+				return a.last > b.last
+			end)
+			local faults: { PluginPanelModel.Log } = {}
+			for index, problem in recent do
+				faults[index] = table.freeze({ text = problem.text, frames = problem.frames, count = problem.count })
+			end
+			return table.freeze({
+				frameMs = mean, peakMs = peak,
+				slowest = table.freeze(slowest), problems = table.freeze(faults),
+			})
+		end
+
+		return table.freeze({
+			report = report,
+			time = time,
+			tick = function()
+				mean = mean * 0.9 + spent * 100
+				peak = math.max(peak * 0.995, spent * 1000)
+				spent = 0
+			end,
+			snapshot = snapshot,
+			clear = function()
+				table.clear(problems)
+				deps.changed()
+			end,
+		})
+	end
+
+	return table.freeze({
+		log = log,
+		logs = function(id: string): { Entry }
+			return table.freeze(table.clone(history[id] or {}))
+		end,
+		generation = generation,
+	})
+end
+
+return table.freeze(PluginDiagnostics)

@@ -1,0 +1,762 @@
+--!strict
+
+local RuntimeLib = require("@asterune/runtime")
+local Sandbox = require("./PluginSandbox")
+local Generation = require("./PluginGenerationContext")
+local PluginWhen = require("./PluginWhen")
+local PluginViewport = require("./PluginViewport")
+local PluginFiles = require("./PluginFiles")
+local Registrations = require("./PluginRegistrationTypes")
+
+type Runtime = Generation.Runtime
+type File = PluginFiles.File
+
+local Registration = {}
+
+local function readWhen(runtime: Sandbox.Runtime, value: unknown, call: string): PluginWhen.Rule
+	local decoded = PluginWhen.decode(runtime, value)
+	if decoded.ok then
+		return decoded.value
+	end
+	error(`{call}: {PluginWhen.message(decoded.error)}`, 4)
+end
+
+local MODIFIERS: { [string]: string } = {
+	ctrl = "Ctrl",
+	control = "Ctrl",
+	cmd = "Ctrl",
+	command = "Ctrl",
+	shift = "Shift",
+	alt = "Alt",
+	option = "Alt",
+}
+
+local NAMED_KEYS: { [string]: string } = {
+	enter = "Enter",
+	["return"] = "Enter",
+	escape = "Escape",
+	esc = "Escape",
+	space = "Space",
+	tab = "Tab",
+	backspace = "Backspace",
+	delete = "Delete",
+	del = "Delete",
+	insert = "Insert",
+	home = "Home",
+	["end"] = "End",
+	pageup = "PageUp",
+	pagedown = "PageDown",
+	up = "ArrowUp",
+	down = "ArrowDown",
+	left = "ArrowLeft",
+	right = "ArrowRight",
+	["["] = "BracketLeft",
+	["]"] = "BracketRight",
+	[","] = "Comma",
+	["."] = "Period",
+	["/"] = "Slash",
+	[";"] = "Semicolon",
+	["'"] = "Quote",
+	["-"] = "Minus",
+	["="] = "Equal",
+	["`"] = "Backquote",
+	["\\"] = "Backslash",
+}
+
+local function comboFor(shortcut: string): (string?, string?)
+	local held: { [string]: boolean } = {}
+	local key: string? = nil
+	local parts = string.split(shortcut, "+")
+	for index, raw in parts do
+		local part = string.match(raw, "^%s*(.-)%s*$") or raw
+		if part == "" and index == #parts and index > 1 then
+			part = "+"
+		end
+		local modifier = MODIFIERS[string.lower(part)]
+		if modifier and index < #parts then
+			held[modifier] = true
+			continue
+		end
+		if index ~= #parts then
+			return nil, `"{part}" is not a modifier (Ctrl, Shift, Alt)`
+		end
+		local lower = string.lower(part)
+		if #part == 1 and string.match(part, "%a") then
+			key = `Key{string.upper(part)}`
+		elseif #part == 1 and string.match(part, "%d") then
+			key = `Digit{part}`
+		elseif string.match(lower, "^f%d%d?$") then
+			key = string.upper(part)
+		elseif NAMED_KEYS[lower] then
+			key = NAMED_KEYS[lower]
+		elseif string.match(part, "^Key%u$") or string.match(part, "^Digit%d$") then
+			key = part
+		else
+			return nil, `"{part}" is not a key Studio knows`
+		end
+	end
+	if not key then
+		return nil, "a shortcut needs a key"
+	end
+	return `{if held.Ctrl then "Ctrl+" else ""}{if held.Shift then "Shift+" else ""}{if held.Alt then "Alt+" else ""}{key}`,
+		nil
+end
+
+local function fail(message: string, level: number?): never
+	error(message, (level or 2) + 1)
+end
+
+type Callback = (...unknown) -> ...unknown
+type RawSpec = { [string]: unknown }
+
+local function specTable(value: unknown, call: string): RawSpec
+	if type(value) ~= "table" then
+		return fail(`{call} takes a specification table`, 3)
+	end
+	local fields: RawSpec = {}
+	for key, field in next, value do
+		local name: unknown = key
+		if type(name) == "string" then
+			fields[name] = field
+		end
+	end
+	return fields
+end
+
+local function needText(spec: RawSpec, field: string, call: string): string
+	local value = spec[field]
+	if type(value) ~= "string" then
+		return fail(`{call}: {field} must be a string`, 3)
+	end
+	return value
+end
+
+local function textOption(spec: RawSpec, field: string, call: string): string?
+	local value = spec[field]
+	if value == nil then
+		return nil
+	end
+	return needText(spec, field, call)
+end
+
+local function needCallback(spec: RawSpec, field: string, call: string): Callback
+	local value = spec[field]
+	if type(value) ~= "function" then
+		return fail(`{call}: {field} must be a function`, 3)
+	end
+	return value
+end
+
+local function callbackOption(spec: RawSpec, field: string, call: string): Callback?
+	if spec[field] == nil then
+		return nil
+	end
+	return needCallback(spec, field, call)
+end
+
+local function itemsOf(spec: RawSpec, field: string, call: string): { unknown }
+	local value = spec[field]
+	if type(value) ~= "table" then
+		return fail(`{call}: {field} must be a table`, 3)
+	end
+	local items: { unknown } = {}
+	for index = 1, rawlen(value) do
+		items[index] = rawget(value, index)
+	end
+	return items
+end
+
+local function validId(id: string): boolean
+	return #id > 0 and #id <= 64 and string.match(id, "^[%w%-_%.]+$") ~= nil
+end
+
+local function checkId(spec: RawSpec, call: string): string
+	local id = needText(spec, "id", call)
+	if not validId(id) then
+		return fail(`{call}: invalid ID "{id}". Use letters, digits, hyphens, underscores, or dots`, 3)
+	end
+	return id
+end
+
+local function fileExtensions(spec: RawSpec, call: string): { string }
+	local extensions: { string } = {}
+	for _, extension in itemsOf(spec, "extensions", call) do
+		if type(extension) ~= "string" then
+			return fail(`{call}: extensions must be strings`, 3)
+		end
+		local clean = string.lower((string.gsub(extension, "^%.", "")))
+		if not string.match(clean, "^%w+$") then
+			return fail(`{call}: "{extension}" is not a file extension`, 3)
+		end
+		table.insert(extensions, clean)
+	end
+	if #extensions == 0 then
+		return fail(`{call} needs at least one extension`, 3)
+	end
+	return extensions
+end
+
+local function disposable(runtime: Runtime, remove: () -> ()): () -> ()
+	local done = false
+	return function()
+		if done then
+			return
+		end
+		done = true
+		remove()
+		runtime.changed()
+	end
+end
+
+function Registration.create(runtime: Runtime)
+	local studio = runtime.studio
+	local registry = runtime.registry
+	local registered = {}
+	local nextSurface = 0
+	local function wrap(fn: Callback, fallback: unknown?): Callback
+		return Sandbox.wrap(runtime, fn, fallback)
+	end
+
+	local commandHandles: { [unknown]: Registrations.Command? } = setmetatable({}, { __mode = "k" })
+	local toolHandles: { [unknown]: Registrations.Tool? } = setmetatable({}, { __mode = "k" })
+
+	local function optionalText(value: unknown): string?
+		return if type(value) == "string" then value else nil
+	end
+
+	function registered.command(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:command")
+		local id = checkId(spec, "plugin:command")
+		local title = needText(spec, "title", "plugin:command")
+		local run = needCallback(spec, "run", "plugin:command")
+		local icon = textOption(spec, "icon", "plugin:command")
+		local label = textOption(spec, "label", "plugin:command")
+		local description = textOption(spec, "description", "plugin:command")
+		local shortcut = textOption(spec, "shortcut", "plugin:command")
+		local when = readWhen(runtime, spec.when, "plugin:command")
+		if registry.commands[id] then
+			return fail(`plugin:command: command "{id}" is already registered`)
+		end
+		local combo: string? = nil
+		if shortcut then
+			local made, problem = comboFor(shortcut)
+			if not made then
+				return fail(`plugin:command: shortcut "{shortcut}": {problem}`)
+			end
+			combo = made
+		end
+		local entry: Registrations.Command = {
+			id = id,
+			title = title,
+			label = label,
+			icon = icon,
+			description = description,
+			shortcut = shortcut,
+			combo = combo,
+			when = when,
+			run = function(context: unknown)
+				Sandbox.call(runtime, run, context)
+			end,
+		}
+		registry.commands[id] = entry
+		local lifetime = runtime.scope:child(`command {id}`)
+		runtime.studio.registerCommand(runtime, lifetime, entry)
+		runtime.changed()
+		local command = {
+			id = id,
+			title = title,
+		}
+		function command.run(_: unknown)
+			run()
+		end
+		command.dispose = disposable(runtime, function()
+			if registry.commands[id] == entry then
+				registry.commands[id] = nil
+			end
+			lifetime:close()
+		end)
+		local handle = table.freeze(command)
+		commandHandles[handle] = entry
+		return handle
+	end
+
+	local function registerInline(kind: "ribbon" | "menu", commands: { Registrations.Command }): RuntimeLib.Scope
+		nextSurface += 1
+		local scope = runtime.scope:child(`{kind} {nextSurface}`)
+		for _, command in commands do
+			studio.registerCommand(runtime, scope, command)
+		end
+		return scope
+	end
+
+	function registered.ribbon(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:ribbon")
+		local groupName = needText(spec, "group", "plugin:ribbon")
+		local tab = textOption(spec, "tab", "plugin:ribbon")
+		local givenItems = itemsOf(spec, "items", "plugin:ribbon")
+		local items: { Registrations.RibbonItem } = {}
+		local inline: { Registrations.Command } = {}
+		for index, raw in givenItems do
+			if type(raw) ~= "table" then
+				return fail(`plugin:ribbon: item {index} must be a command or a button table`)
+			end
+			local tool = toolHandles[raw]
+			if tool then
+				items[#items + 1] = { kind = "tool", id = `tool-{tool.id}`, tool = tool }
+				continue
+			end
+			local entry = commandHandles[raw]
+			if entry then
+				items[#items + 1] = { kind = "command", id = entry.id, command = entry }
+				continue
+			end
+			local item = specTable(raw, "plugin:ribbon")
+			local itemLabel, run = item.label, item.run
+			if type(itemLabel) ~= "string" or type(run) ~= "function" then
+				return fail(`plugin:ribbon: item {index} needs a label and a run function`)
+			end
+			local size, active, disabled = item.size, item.active, item.disabled
+			if size ~= nil and size ~= "large" and size ~= "small" then
+				return fail(`plugin:ribbon: item {index}'s size must be "large" or "small"`)
+			end
+			local id = if type(item.id) == "string" then item.id else `{string.lower(groupName)}-{index}`
+			local check = if type(disabled) == "function" then wrap(disabled, false) else nil
+			local command: Registrations.Command = table.freeze({
+				id = `ribbon/{nextSurface + 1}/{index}/{id}`,
+				title = itemLabel,
+				icon = optionalText(item.icon),
+				description = optionalText(item.hint),
+				when = { kind = "preset", preset = "always" },
+				disabled = if check then function(): boolean return check() == true end else nil,
+				run = function()
+					Sandbox.call(runtime, run)
+				end,
+			})
+			table.insert(inline, command)
+			items[#items + 1] = {
+				kind = "button",
+				id = id,
+				command = command,
+				size = if size == "small" then "small" else "large",
+				active = if type(active) == "function" then wrap(active, false) else nil,
+			}
+		end
+		local group: Registrations.Ribbon = {
+			tab = tab or "Plugins",
+			group = groupName,
+			items = items,
+			order = #registry.ribbons + 1,
+		}
+		local scope = registerInline("ribbon", inline)
+		table.insert(registry.ribbons, group)
+		runtime.changed()
+		return table.freeze({
+			dispose = disposable(runtime, function()
+				scope:close()
+				local index = table.find(registry.ribbons, group)
+				if index then
+					table.remove(registry.ribbons, index)
+				end
+			end),
+		})
+	end
+
+	function registered.dock(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:dock")
+		local id = checkId(spec, "plugin:dock")
+		local title = needText(spec, "title", "plugin:dock")
+		local renderPanel = needCallback(spec, "render", "plugin:dock")
+		local icon = textOption(spec, "icon", "plugin:dock")
+		local requested = spec.side
+		local side: "left" | "right" | "bottom"
+		if requested == "left" or requested == "bottom" then
+			side = requested
+		elseif requested == nil or requested == "right" then
+			side = "right"
+		else
+			return fail(`plugin:dock: invalid side "{tostring(requested)}". Use "left", "right", or "bottom"`)
+		end
+		if registry.docks[id] then
+			return fail(`plugin:dock: panel "{id}" is already registered`)
+		end
+		local panel = `plugin:{runtime.id}/{id}`
+		local entry: Registrations.Dock = {
+			id = id,
+			handle = nil,
+			panel = panel,
+			title = title,
+			icon = icon,
+			side = side,
+			open = spec.open == true,
+			render = renderPanel,
+		}
+		local dock = { id = id }
+		function dock.open(_: unknown)
+			runtime.defer(function()
+				studio.openPanel(panel)
+			end)
+		end
+		function dock.close(_: unknown)
+			runtime.defer(function()
+				studio.closePanel(panel)
+			end)
+		end
+		function dock.toggle(_: unknown)
+			runtime.defer(function()
+				studio.togglePanel(panel)
+			end)
+		end
+		function dock.isOpen(_: unknown): boolean
+			return studio.isPanelOpen(panel)
+		end
+		dock.dispose = disposable(runtime, function()
+			if registry.docks[id] == entry then
+				registry.docks[id] = nil
+			end
+		end)
+		entry.handle = table.freeze(dock)
+		registry.docks[id] = entry
+		runtime.changed()
+		return dock
+	end
+
+	function registered.gizmo(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:gizmo")
+		local id = checkId(spec, "plugin:gizmo")
+		local draw = needCallback(spec, "draw", "plugin:gizmo")
+		local visible = callbackOption(spec, "visible", "plugin:gizmo")
+		if registry.gizmos[id] then
+			return fail(`plugin:gizmo: gizmo "{id}" is already registered`)
+		end
+		local entry: Registrations.Gizmo = {
+			id = id,
+			draw = function(...: unknown) draw(...) end,
+			visible = if visible then function(): boolean return visible() == true end else nil,
+			serial = 0,
+		}
+		local gizmo = {}
+		function gizmo.refresh(_: unknown)
+			entry.serial += 1
+		end
+		gizmo.dispose = disposable(runtime, function()
+			if registry.gizmos[id] == entry then
+				registry.gizmos[id] = nil
+			end
+		end)
+		registry.gizmos[id] = entry
+		runtime.changed()
+		return table.freeze(gizmo)
+	end
+
+	function registered.importer(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:importer")
+		local id = checkId(spec, "plugin:importer")
+		local label = needText(spec, "label", "plugin:importer")
+		local extensions = fileExtensions(spec, "plugin:importer")
+		local importFile = needCallback(spec, "import", "plugin:importer")
+		local icon = textOption(spec, "icon", "plugin:importer")
+		if registry.importers[id] then
+			return fail(`plugin:importer: importer "{id}" is already registered`)
+		end
+		local entry: Registrations.Importer = {
+			id = id,
+			label = label,
+			icon = icon,
+			description = optionalText(spec.description),
+			extensions = extensions,
+			import = function(file: File, context: { read position: Vector3 }) importFile(file, context) end,
+		}
+		registry.importers[id] = entry
+		runtime.changed()
+		return table.freeze({
+			dispose = disposable(runtime, function()
+				if registry.importers[id] == entry then
+					registry.importers[id] = nil
+				end
+			end),
+		})
+	end
+
+	function registered.propertyEditor(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:propertyEditor")
+		local id = checkId(spec, "plugin:propertyEditor")
+		local renderPanel = needCallback(spec, "render", "plugin:propertyEditor")
+		local match = spec.match
+		local height = spec.height
+		if height ~= nil and (type(height) ~= "number" or height < 20 or height > 400) then
+			return fail("plugin:propertyEditor: height must be between 20 and 400 pixels")
+		end
+		if registry.editors[id] then
+			return fail(`plugin:propertyEditor: editor "{id}" is already registered`)
+		end
+		local matcher: Registrations.EditorMatch | Callback
+		if type(match) == "table" then
+			local fields = specTable(match, "plugin:propertyEditor")
+			matcher = table.freeze({
+				className = textOption(fields, "className", "plugin:propertyEditor"),
+				property = textOption(fields, "property", "plugin:propertyEditor"),
+				kind = textOption(fields, "kind", "plugin:propertyEditor"),
+				attribute = textOption(fields, "attribute", "plugin:propertyEditor"),
+			})
+		elseif type(match) == "function" then
+			matcher = wrap(match, false)
+		else
+			return fail("plugin:propertyEditor needs match: { className = …, property = … } or a function")
+		end
+		local entry: Registrations.Editor = {
+			id = id,
+			height = if type(height) == "number" then height else nil,
+			render = renderPanel,
+			match = matcher,
+		}
+		registry.editors[id] = entry
+		runtime.changed()
+		return table.freeze({
+			dispose = disposable(runtime, function()
+				if registry.editors[id] == entry then
+					registry.editors[id] = nil
+				end
+			end),
+		})
+	end
+
+	function registered.tool(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:tool")
+		local id = checkId(spec, "plugin:tool")
+		local title = needText(spec, "title", "plugin:tool")
+		local icon = textOption(spec, "icon", "plugin:tool")
+		local hint = textOption(spec, "hint", "plugin:tool")
+		local shortcut = textOption(spec, "shortcut", "plugin:tool")
+		local cursor = spec.cursor
+		local engineCursor = if type(cursor) == "string" then PluginViewport.CURSORS[cursor] else nil
+		if cursor ~= nil and engineCursor == nil then
+			return fail(`plugin:tool: unsupported cursor "{tostring(cursor)}"`)
+		end
+		if registry.tools[id] then
+			return fail(`plugin:tool: tool "{id}" is already registered`)
+		end
+		local combo: string? = nil
+		if shortcut then
+			local made, problem = comboFor(shortcut)
+			if not made then
+				return fail(`plugin:tool: shortcut "{shortcut}": {problem}`)
+			end
+			combo = made
+		end
+		local entry: Registrations.Tool = {
+			id = id,
+			handle = nil,
+			title = title,
+			icon = icon,
+			hint = hint,
+			shortcut = shortcut,
+			combo = combo,
+			cursor = engineCursor or "Crosshair",
+			onActivate = callbackOption(spec, "onActivate", "plugin:tool"),
+			onDeactivate = callbackOption(spec, "onDeactivate", "plugin:tool"),
+			onHover = callbackOption(spec, "onHover", "plugin:tool"),
+			onPress = callbackOption(spec, "onPress", "plugin:tool"),
+			onDrag = callbackOption(spec, "onDrag", "plugin:tool"),
+			onRelease = callbackOption(spec, "onRelease", "plugin:tool"),
+			onCancel = callbackOption(spec, "onCancel", "plugin:tool"),
+			onKey = callbackOption(spec, "onKey", "plugin:tool"),
+			draw = callbackOption(spec, "draw", "plugin:tool"),
+			options = callbackOption(spec, "options", "plugin:tool"),
+			ignore = callbackOption(spec, "ignore", "plugin:tool"),
+			serial = 0,
+		}
+		local tool = { id = id, title = title }
+		function tool.activate(_: unknown)
+			runtime.defer(function()
+				studio.activateTool(runtime, entry)
+			end)
+		end
+		function tool.deactivate(_: unknown)
+			runtime.defer(function()
+				studio.deactivateTool(runtime, entry)
+			end)
+		end
+		function tool.toggle(_: unknown)
+			runtime.defer(function()
+				if studio.isToolActive(runtime, entry) then
+					studio.deactivateTool(runtime, entry)
+				else
+					studio.activateTool(runtime, entry)
+				end
+			end)
+		end
+		function tool.isActive(_: unknown): boolean
+			return studio.isToolActive(runtime, entry)
+		end
+		function tool.refresh(_: unknown)
+			entry.serial += 1
+		end
+		tool.dispose = disposable(runtime, function()
+			if registry.tools[id] == entry then
+				registry.tools[id] = nil
+				runtime.defer(function()
+					studio.deactivateTool(runtime, entry)
+				end)
+			end
+		end)
+		local handle = table.freeze(tool)
+		entry.handle = handle
+		toolHandles[handle] = entry
+		registry.tools[id] = entry
+		runtime.changed()
+		return handle
+	end
+
+	function registered.contextMenu(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:contextMenu")
+		local id = checkId(spec, "plugin:contextMenu")
+		local givenItems = itemsOf(spec, "items", "plugin:contextMenu")
+		local label = textOption(spec, "label", "plugin:contextMenu")
+		local icon = textOption(spec, "icon", "plugin:contextMenu")
+		local targets: { [Registrations.MenuSurface]: boolean } = {}
+		local targetList = spec.targets
+		if targetList == nil then
+			targets = { explorer = true, viewport = true }
+		elseif type(targetList) == "table" then
+			for _, target in targetList do
+				if target ~= "explorer" and target ~= "viewport" then
+					return fail(`plugin:contextMenu: unknown menu "{tostring(target)}". Use "explorer" or "viewport"`)
+				end
+				targets[target] = true
+			end
+		else
+			return fail("plugin:contextMenu: targets is a list: { \"explorer\", \"viewport\" }")
+		end
+		local items: { Registrations.MenuItem } = {}
+		local inline: { Registrations.Command } = {}
+		for index, raw in givenItems do
+			if raw == "separator" then
+				items[#items + 1] = { kind = "separator", id = `separator-{index}` }
+				continue
+			end
+			if type(raw) ~= "table" then
+				return fail(`plugin:contextMenu: item {index} must be a command, a menu item table or "separator"`)
+			end
+			local command = commandHandles[raw]
+			if command then
+				items[#items + 1] = { kind = "command", id = command.id, command = command }
+				continue
+			end
+			local item = specTable(raw, "plugin:contextMenu")
+			local itemLabel, run = item.label, item.run
+			if type(itemLabel) ~= "string" or type(run) ~= "function" then
+				return fail(`plugin:contextMenu: item {index} needs a label and a run function`)
+			end
+			local itemId = if type(item.id) == "string" then item.id else `item-{index}`
+			local command: Registrations.Command = table.freeze({
+				id = `menu/{id}/{nextSurface + 1}/{index}/{itemId}`,
+				surface = "menu",
+				title = itemLabel,
+				icon = optionalText(item.icon),
+				when = readWhen(runtime, item.when, "plugin:contextMenu"),
+				run = function(context: unknown)
+					Sandbox.call(runtime, run, context)
+				end,
+			})
+			table.insert(inline, command)
+			items[#items + 1] = { kind = "command", id = itemId, command = command }
+		end
+		local menu: Registrations.Menu = {
+			id = id,
+			label = label,
+			icon = icon,
+			targets = targets,
+			items = items,
+		}
+		local scope = registerInline("menu", inline)
+		table.insert(registry.menus, menu)
+		runtime.changed()
+		return table.freeze({
+			dispose = disposable(runtime, function()
+				scope:close()
+				local index = table.find(registry.menus, menu)
+				if index then
+					table.remove(registry.menus, index)
+				end
+			end),
+		})
+	end
+
+	function registered.exporter(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:exporter")
+		local id = checkId(spec, "plugin:exporter")
+		local label = needText(spec, "label", "plugin:exporter")
+		local extensions = fileExtensions(spec, "plugin:exporter")
+		local exportFile = needCallback(spec, "export", "plugin:exporter")
+		local icon = textOption(spec, "icon", "plugin:exporter")
+		local name = textOption(spec, "name", "plugin:exporter")
+		if registry.exporters[id] then
+			return fail(`plugin:exporter: exporter "{id}" is already registered`)
+		end
+		local entry: Registrations.Exporter = {
+			id = id,
+			label = label,
+			icon = icon,
+			name = name,
+			description = optionalText(spec.description),
+			extensions = extensions,
+			when = readWhen(runtime, spec.when, "plugin:exporter"),
+			export = function(context: unknown): (string?, string?)
+				local contents, name = exportFile(context)
+				if contents ~= nil and type(contents) ~= "string" then
+					return fail(`{label}: export must return file contents as a string, optionally followed by a filename`)
+				end
+				return contents, optionalText(name)
+			end,
+		}
+		registry.exporters[id] = entry
+		runtime.changed()
+		return table.freeze({
+			dispose = disposable(runtime, function()
+				if registry.exporters[id] == entry then
+					registry.exporters[id] = nil
+				end
+			end),
+		})
+	end
+
+	function registered.opener(_: unknown, given: unknown)
+		local spec = specTable(given, "plugin:opener")
+		local id = checkId(spec, "plugin:opener")
+		local label = needText(spec, "label", "plugin:opener")
+		local icon = textOption(spec, "icon", "plugin:opener")
+		local run = needCallback(spec, "open", "plugin:opener")
+		local kinds: { [string]: boolean } = {}
+		for index, kind in itemsOf(spec, "kinds", "plugin:opener") do
+			if type(kind) ~= "string" then
+				return fail(`plugin:opener: kinds[{index}] must be a subject kind (a string)`)
+			end
+			kinds[kind] = true
+		end
+		if registry.openers[id] then
+			return fail(`plugin:opener: opener "{id}" is already registered`)
+		end
+		local entry: Registrations.Opener = {
+			id = id,
+			label = label,
+			icon = icon,
+			kinds = kinds,
+			open = function(subject: string)
+				Sandbox.call(runtime, run, subject)
+			end,
+		}
+		registry.openers[id] = entry
+		runtime.changed()
+		return table.freeze({
+			dispose = disposable(runtime, function()
+				if registry.openers[id] == entry then
+					registry.openers[id] = nil
+				end
+			end),
+		})
+	end
+
+	return table.freeze(registered)
+end
+
+return table.freeze(Registration)

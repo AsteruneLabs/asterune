@@ -1,0 +1,197 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local Properties = require("@studio-internal/features/properties/Properties")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+type Sent = { read name: string, read payload: { [string]: unknown } }
+
+type Launched = {
+	scope: Runtime.Scope,
+	commands: Commands.Registry,
+	service: Properties.Service,
+	selected: { number },
+	focused: { DocumentView.ComponentRow },
+	sent: { Sent },
+	answer: DocumentHost.Outcome?,
+	inserted: { string },
+	opened: { number },
+	chosen: { { number } },
+	said: { string },
+	menus: { { MenuEntry.Entry } },
+}
+
+local function launch(selected: { number }): Launched
+	local scope = Runtime.Scope.new("properties feature")
+	local commands = Commands.registry()
+	local coordinator = Invalidate.coordinator()
+	local s: Launched
+	local pickers = Pickers.layer.build({ commands = commands, region = coordinator.region("pickers"), notify = function() end }, scope).service
+	local bridge = {
+		call = function(): (boolean, unknown) return true, nil end,
+		poll = function(): { unknown } return {} end,
+	}
+	local deps: Properties.Requires = {
+		pickers = pickers,
+		document = DocumentHost.client(Transport.over(bridge)),
+		region = coordinator.region("properties"),
+		commands = commands,
+		shell = {
+			selected = function(): { number } return s.selected end,
+			focusedComponents = function(): { DocumentView.ComponentRow } return s.focused end,
+			layer = "Workspace",
+			screen = Instance.new("Folder"),
+			rows = function() return nil end,
+			documentRevision = function(): number return 1 end,
+			canPaste = function(): boolean return false end,
+			enablePaste = function() end,
+			currentTab = function(): string return "Home" end,
+			viewportRect = function(): DocumentView.Rect return { x = 0, y = 0, width = 100, height = 100 } end,
+			animgraph = { openFrom = function() end },
+			dialogs = { open = function() end },
+			edit = {
+				command = function(edit: DocumentHost.Command): DocumentHost.Outcome?
+					local payload: { [string]: unknown } = {}
+					for key, value in edit do
+						payload[key] = value
+					end
+					table.insert(s.sent, { name = edit.command, payload = payload })
+					local answer = s.answer
+					s.answer = nil
+					return answer
+				end,
+				insertClass = function(class: string) table.insert(s.inserted, class) end,
+			},
+			notify = function(text: string) table.insert(s.said, text) end,
+			layout = { reveal = function() end, showing = function(): boolean return true end },
+			lighting = { bake = function() end, clear = function() end },
+			menus = {
+				lastAnchor = function(): (Instance?, Vector2?) return nil, nil end,
+				openInsert = function() end,
+				show = function(entries: { MenuEntry.Entry }) table.insert(s.menus, entries) end,
+			},
+			dropAsset = function() end,
+			listAssets = function() return nil end,
+			revealAsset = function() end,
+			modelling = { pushMeshSelection = function() end, refreshGeometry = function() end, refreshMeshElements = function() end },
+			rig = { setTab = function() end, show = function() end },
+			scripts = { open = function(id: number) table.insert(s.opened, id) end, select = function() end },
+			selection = { reveal = function() end, set = function(ids: { number }) table.insert(s.chosen, ids) end },
+		},
+	}
+	s = {
+		scope = scope, commands = commands, service = Properties.layer.build(deps, scope).service,
+		selected = selected, focused = {}, sent = {}, answer = nil, inserted = {}, opened = {}, chosen = {}, said = {}, menus = {},
+	}
+	return s
+end
+
+local function last(s: Launched): Sent
+	local sent = s.sent[#s.sent]
+	assert(sent, "an edit was asked for")
+	return sent
+end
+
+local cases: { [string]: () -> () } = {}
+
+cases["a row's value goes to the one instance, or to every one chosen"] = function()
+	local s = launch({ 7 })
+	s.service.change("Transparency", 0.5)
+	local sent = last(s)
+	assert(sent.name == "setProperty" and sent.payload.id == 7 and sent.payload.value == 0.5, "the one instance")
+	s.selected = { 7, 8 }
+	s.service.change("Transparency", 0.25)
+	sent = last(s)
+	assert(sent.name == "setSelectionProperty" and sent.payload.name == "Transparency", "every chosen instance at once")
+	s.selected = {}
+	local count = #s.sent
+	s.service.change("Transparency", 1)
+	assert(#s.sent == count, "nothing chosen, nothing edited")
+	s.scope:close()
+end
+
+cases["an empty Object is made into a recipe in one step, a class or a group"] = function()
+	local s = launch({ 7 })
+	s.service.makeIt({ kind = "components", names = { "Geometry", "Renderable", "Collider" } })
+	local sent = last(s)
+	local names = sent.payload.names
+	assert(sent.name == "addComponent" and type(names) == "table" and #names == 3, "the recipe's components together")
+	s.service.makeIt({ kind = "class", class = "PointLight" })
+	assert(s.inserted[1] == "PointLight", "a class is inserted")
+	s.service.makeIt({ kind = "group" })
+	assert(last(s).name == "group", "a group")
+	s.scope:close()
+end
+
+cases["a shader moved out of its row opens where it went"] = function()
+	local s = launch({ 7 })
+	s.answer = { kind = "created", created = { 42 }, changed = {} }
+	s.service.action("Shader", "extractShader")
+	assert(last(s).name == "extractShader" and s.opened[1] == 42, "the new SurfaceShader opens")
+	s.service.action("Source", "openSource")
+	assert(s.opened[2] == 7, "a script's source opens on it")
+	s.scope:close()
+end
+
+cases["an action Studio does not know is said, not run"] = function()
+	local s = launch({ 7 })
+	s.service.action("Mystery", "explode")
+	assert(#s.sent == 0 and #s.opened == 0, "nothing ran")
+	assert(#s.said == 1, "it says so")
+	s.scope:close()
+end
+
+cases["a suggestion row sets the row and checks the current value"] = function()
+	local s = launch({ 7 })
+	local entry: Properties.Property = {
+		name = "CollisionGroup", label = "Collision Group", kind = "string", value = "Default", suggestions = { "Default", "Players" },
+	}
+	s.service.suggest(entry, nil)
+	local entries = s.menus[#s.menus]
+	assert(entries and entries[1].checked == true and entries[2].checked ~= true, "the current value is checked")
+	local run = entries[2].run
+	assert(run, "a row runs something")
+	run()
+	local sent = last(s)
+	assert(sent.name == "setProperty" and sent.payload.name == "CollisionGroup" and sent.payload.value == "Players", "the row is set")
+	s.scope:close()
+end
+
+cases["leaving a component row chooses each owner once"] = function()
+	local s = launch({ 7 })
+	s.focused = { { id = 3, name = "Collider" }, { id = 3, name = "RigidBody" }, { id = 4, name = "Collider" } }
+	s.service.showAll()
+	local chosen = s.chosen[1]
+	assert(chosen and #chosen == 2 and chosen[1] == 3 and chosen[2] == 4, "the owners, once each")
+	s.scope:close()
+end
+
+cases["a target of the wrong kind is refused, not run"] = function()
+	local s = launch({ 7 })
+	assert(not s.commands.run("properties.makeIt", "test", { kind = "everything" }), "not a way to make something")
+	assert(not s.commands.run("properties.rowAction", "test", "explode"), "not a row action")
+	assert(not s.commands.run("properties.suggest", "test", { name = "CollisionGroup" }), "a suggestion names its value")
+	assert(#s.sent == 0, "nothing was asked for")
+	s.scope:close()
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`properties feature: {#names} cases passed`)

@@ -1,0 +1,336 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Canvas = require("@studio-internal/ui/Canvas")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local tr = UI.tr
+
+type Element = Astrux.Element
+type Flame = ProfilerHost.Flame
+type FlameRect = ProfilerHost.FlameRect
+type Service = ProfilerModel.Service
+
+export type Props = {
+	key: string,
+	detail: Flame?,
+	profiler: Service,
+	settings: ProfilerModel.Settings,
+	model: ProfilerModel.Model,
+	width: number,
+	height: number,
+}
+
+export type CrumbsProps = { key: string, detail: Flame, profiler: Service }
+
+local t = UI.tokens
+
+local ProfilerFlame = {}
+
+local CRUMBS = 26
+local ROW = 20
+local MIN_ROW = 14
+local PAD = 6
+local DOUBLE_CLICK = 0.35
+local INK = Color.fromHex("#0E1016")
+
+local HUES = {
+	Color.fromHex("#F59E4C"),
+	Color.fromHex("#F2C14E"),
+	Color.fromHex("#E8795A"),
+	Color.fromHex("#E5A96B"),
+	Color.fromHex("#D98E5F"),
+	Color.fromHex("#F7D08A"),
+	Color.fromHex("#EE8F6E"),
+	Color.fromHex("#DDB35A"),
+}
+
+local function hash(text: string): number
+	local value = 5381
+	for index = 1, #text do
+		value = (value * 33 + string.byte(text, index)) % 2147483647
+	end
+	return value
+end
+
+local function colorOf(rect: FlameRect): Color
+	local kind = rect.kind
+	if kind == "native" then
+		return Color.fromHex("#9AA3B8")
+	elseif kind == "core" then
+		return Color.fromHex("#7C8BB0")
+	elseif kind == "other" then
+		return Color.fromHex("#5A6070")
+	end
+	local source = rect.source
+	local base = HUES[(hash(source) % #HUES) + 1]
+	if kind == "script" then
+		return base:Lerp(Color.new(1, 1, 1), 0.12)
+	end
+	local shade = (hash(rect.name) % 5) / 5
+	return base:Lerp(Color.fromHex("#8A4A2A"), shade * 0.28)
+end
+
+local Crumbs = Astrux.view<<CrumbsProps>>("ProfilerFlame.Crumbs", function(props: CrumbsProps)
+	local detail = props.detail
+	local profiler = props.profiler
+	local children: { Element } = {
+		UI.stack({ gap = 2, align = "center" }),
+		UI.inset({ x = t.space.sm }),
+		UI.ToolButton({
+			key = "root",
+			Name = "FlameCrumb_root",
+			LayoutOrder = 1,
+			size = 22,
+			icon = "class/code",
+			label = tr("profiler.labels.all_scripts"),
+			active = detail.focus == nil,
+			onActivated = function()
+				profiler.focus(nil)
+			end,
+		}),
+	}
+	for index, crumb in detail.crumbs do
+		children[#children + 1] = UI.Icon({
+			key = `chevron{index}`,
+			LayoutOrder = index * 2,
+			name = "chevron",
+			color = t.color.textSubtle,
+			Size = UDim2.fromOffset(10, 10),
+		})
+		children[#children + 1] = UI.ToolButton({
+			key = `crumb{index}`,
+			Name = `FlameCrumb_{index}`,
+			LayoutOrder = index * 2 + 1,
+			size = 22,
+			label = Looks.functionName({ kind = crumb.kind, name = crumb.name, source = "", line = 0 }),
+			active = crumb.key == detail.focus,
+			onActivated = function()
+				profiler.focus(crumb.key)
+			end,
+		})
+	end
+	children[#children + 1] = UI.Frame({ key = "spring", LayoutOrder = 998, Grow = 1, Size = UDim2.fromOffset(0, 22) })
+	children[#children + 1] = UI.Text({
+		key = "total",
+		LayoutOrder = 999,
+		Text = tr("profiler.messages.total_over_frames_each_per_frame", {
+			total = Looks.ms(detail.totalMs),
+			frames = detail.frames,
+			each = Looks.ms(detail.totalMs / math.max(detail.frames, 1)),
+		}),
+		TextSize = t.type.micro,
+		TextColor = t.color.textSubtle,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextYAlignment = Enum.TextYAlignment.Center,
+	})
+	return UI.Frame({
+		Name = "FlameCrumbs",
+		Size = UDim2.new(1, 0, 0, CRUMBS),
+		children = { children },
+	})
+end)
+
+ProfilerFlame.Flame = Astrux.component<<Props>>("ProfilerFlame.Flame", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local overlayRef = Astrux.ref<<GuiObject>>()
+	local poolRef = Astrux.ref<<Canvas.Pool>>()
+	local lastClick = { current = { at = 0, key = "" } }
+	local noRects: { FlameRect } = {}
+	local latest = { current = { rects = noRects, row = ROW } }
+
+	return function(props: Props)
+		local detail = props.detail
+		local profiler = props.profiler
+		local settings = props.settings
+		local model = props.model
+		local width = props.width
+		local height = props.height
+
+		if not detail or #detail.rects == 0 then
+			return UI.emptyState({
+				icon = "class/fire",
+				title = if settings.astra then tr("profiler.messages.no_astra_execution_frame") else tr("profiler.labels.astra_sampling_disabled"),
+				text = if settings.astra
+					then tr("profiler.messages.select_frames_script_execution_display_call_flame")
+					else tr("profiler.actions.enable_sampling_inspect_function_execution_costs"),
+				density = "compact",
+				actions = if settings.astra
+					then nil
+					else {
+						{
+							label = tr("profiler.actions.enable_sampling"),
+							run = function()
+								profiler.set({ kind = "astra", value = true })
+							end,
+						},
+					},
+			}, { key = "empty", Name = "ProfilerFlameEmpty" })
+		end
+
+		local rects = detail.rects
+		local depth = 0
+		for _, rect in rects do
+			depth = math.max(depth, rect.depth + 1)
+		end
+		local area = height - CRUMBS - PAD
+		local row = math.clamp(math.floor(area / math.max(depth, 1)), MIN_ROW, ROW)
+		local plotW = width - PAD * 2
+		local query = string.lower(model.query)
+		latest.current = { rects = rects, row = row }
+
+		local function rectAt(x: number, y: number): FlameRect?
+			local current = latest.current
+			local level = math.floor((y - PAD) / current.row)
+			for index = #current.rects, 1, -1 do
+				local rect = current.rects[index]
+				if rect.depth == level then
+					local left = PAD + rect.x * plotW
+					if x >= left and x <= left + rect.width * plotW then
+						return rect
+					end
+				end
+			end
+			return nil
+		end
+		local function pool(): Canvas.Pool?
+			local layer = overlayRef.current
+			if not layer then
+				return nil
+			end
+			local kept = poolRef.current
+			if kept and kept.layer == layer then
+				return kept
+			end
+			local made = UI.canvasPool(layer)
+			poolRef.current = made
+			return made
+		end
+		local function localPoint(x: number, y: number): (number, number)
+			local host = hostRef.current
+			if not host then
+				return x, y
+			end
+			return x - host.AbsolutePosition.X, y - host.AbsolutePosition.Y
+		end
+		local function hover(rect: FlameRect?, x: number, y: number)
+			local layer = pool()
+			if not layer then
+				return
+			end
+			UI.paintCanvas(layer, function(brush: Canvas.Brush)
+				if not rect then
+					return
+				end
+				local current = latest.current
+				local left = PAD + rect.x * plotW
+				brush:rect(left, PAD + rect.depth * current.row, math.max(rect.width * plotW - 1, 1), current.row - 2, t.color.white, 0.7, 3)
+				local card = 250
+				local cardX = if x + 16 + card > width then x - 16 - card else x + 16
+				local cardY = math.clamp(y + 12, 2, math.max(height - CRUMBS - 80, 2))
+				local total = detail.totalMs
+				brush:rect(cardX + 2, cardY + 3, card, 74, t.color.black, 0.6, 8)
+				brush:rect(cardX, cardY, card, 74, t.color.surfaceRaised, 0.02, 8)
+				brush:text(cardX + 10, cardY + 6, card - 20, 16, Looks.functionName(rect), t.color.text, 12, "left", false, t.font.semibold)
+				local where = if rect.kind == "lua" or rect.kind == "script" then Looks.where(rect.source, rect.line) else tr("profiler.labels.engine_label")
+				brush:text(cardX + 10, cardY + 22, card - 20, 14, where, t.color.accentText, 11, "left", true)
+				brush:text(cardX + 10, cardY + 38, card - 20, 14, tr("profiler.messages.total_time_share", { time = Looks.ms(rect.total), share = Looks.percent(rect.total / math.max(total, 1e-6)) }), t.color.textSoft, 11, "left")
+				brush:text(cardX + 10, cardY + 54, card - 20, 14, tr("profiler.messages.self_time_time_per_frame_per_frame", { time = Looks.ms(rect.own), perFrame = Looks.ms(rect.total / math.max(detail.frames, 1)) }), t.color.textMuted, 11, "left")
+			end)
+		end
+
+		local canvas = UI.Canvas({
+			key = "flame",
+			Name = "ProfilerFlameCanvas",
+			Position = UDim2.fromOffset(0, CRUMBS),
+			Size = UDim2.new(1, 0, 1, -CRUMBS),
+			width = width,
+			height = height - CRUMBS,
+			CatchesPointer = true,
+			[Astrux.Ref] = hostRef,
+			paint = function(brush: Canvas.Brush)
+				for _, rect in rects do
+					local left = PAD + rect.x * plotW
+					local w = rect.width * plotW
+					if w < 0.6 then
+						continue
+					end
+					local y = PAD + rect.depth * row
+					local color = colorOf(rect)
+					local matched = query ~= ""
+						and (string.find(string.lower(rect.name), query, 1, true) ~= nil
+							or string.find(string.lower(rect.source), query, 1, true) ~= nil)
+					local dim = query ~= "" and not matched
+					brush:rect(left, y, math.max(w - 1, 1), row - 2, color, if dim then 0.75 else 0, if w > 6 then 3 else 0)
+					if matched then
+						brush:rect(left, y + row - 4, math.max(w - 1, 1), 2, t.color.white, 0)
+					end
+					if w > 34 then
+						local label = Looks.functionName(rect)
+						if w > 160 then
+							label = `{label}  {Looks.ms(rect.total)}`
+						end
+						brush:text(left + 5, y, w - 9, row - 2, label, if dim then t.color.textMuted else INK, if row >= 18 then 11 else 10, "left", false, t.font.medium)
+					end
+				end
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				hover(rectAt(lx, ly), lx, ly)
+			end,
+			[Astrux.Event.PointerExited] = function()
+				hover(nil, 0, 0)
+			end,
+			[Astrux.Event.Released] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				local rect = rectAt(lx, ly)
+				if not rect then
+					return
+				end
+				local now = os.clock()
+				local double = now - lastClick.current.at < DOUBLE_CLICK and lastClick.current.key == rect.key
+				lastClick.current = { at = now, key = rect.key }
+				if double then
+					if rect.kind == "lua" or rect.kind == "script" then
+						profiler.openScript(rect.source, rect.line)
+					end
+				else
+					profiler.focus(rect.key)
+				end
+			end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType ~= Enum.UserInputType.MouseButton2 then
+					return
+				end
+				local lx, ly = localPoint(input.Position.X, input.Position.Y)
+				local rect = rectAt(lx, ly)
+				if rect then
+					profiler.openMenu({ kind = "function", row = rect }, nil, Vector2.new(input.Position.X, input.Position.Y))
+				end
+			end,
+			children = {
+				UI.Frame({
+					key = "overlay",
+					Name = "ProfilerFlameOverlay",
+					Size = UDim2.fromScale(1, 1),
+					ZIndex = 4,
+					[Astrux.Ref] = overlayRef,
+				}),
+			},
+		})
+
+		return UI.Frame({
+			Name = "ProfilerFlame",
+			Size = UDim2.fromScale(1, 1),
+			children = {
+				Crumbs({ key = "crumbs", detail = detail, profiler = profiler }),
+				canvas,
+			},
+		})
+	end
+end)
+
+return table.freeze(ProfilerFlame)

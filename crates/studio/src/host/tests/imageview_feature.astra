@@ -1,0 +1,377 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local ImageView = require("@studio-internal/features/imageview/ImageView")
+local ImageViewPanel = require("@studio-internal/features/imageview/ImageViewPanel")
+local ImageViewHost = require("@studio-internal/host/generated/ImageViewHost")
+local UvsHost = require("@studio-internal/host/generated/UvsHost")
+local Document = require("@studio-internal/shell/Document")
+
+local Result = Runtime.Result
+
+type Asked = {
+	source: string, slot: string, mip: number?, channel: string, exposure: number, uvs: number?, faces: { number }?,
+	edges: { { number } }?, uvChannel: string?, uvScale: number?,
+}
+local asked: { Asked } = {}
+type Picked = { u: number, v: number, mode: string, reach: number, channel: string? }
+local picks: { Picked } = {}
+local selected: { { mode: string, element: { number }, additive: boolean } } = {}
+local edits: { Document.Command } = {}
+local held = { ctrl = false, alt = false }
+local menus: { { MenuEntry.Entry } } = {}
+local notices: { Notice.Notice } = {}
+local picks2: { ImageView.Pick } = {}
+local copied: { string } = {}
+local revision = 1
+local editing: ImageView.Editing? = nil
+local additive = false
+
+local host: ImageViewHost.Client = {
+	sources = function() return Result.ok({ { source = "generated://bake", label = "Bake" } }) end,
+	show = function(source: string, slot: string, mip: number?, channel: ImageViewHost.Channel, exposure: number, _tiled: boolean,
+		uvs: number?, _material: number?, faces: { number }?, edges: { { number } }?, _vertices: { number }?, uvChannel: string?,
+		uvScale: number?)
+		table.insert(asked, {
+			source = source, slot = slot, mip = mip, channel = channel, exposure = exposure, uvs = uvs, faces = faces,
+			edges = edges, uvChannel = uvChannel, uvScale = uvScale,
+		})
+		return Result.ok({
+			content = `asterune://generated/image-view/{slot}/{#asked}`, width = 64, height = 32,
+			sourceWidth = 64, sourceHeight = 32, mips = 7, mip = math.min(mip or 0, 6), hdr = false, ready = true,
+			overlay = if uvs then "asterune://generated/uvs" else nil,
+		})
+	end,
+	pixel = function(_source: string, _mip: number?, x: number, y: number)
+		return Result.ok({ x = x, y = y, rgba = { 1, 0.5, 0, 1 }, hex = "#ff8000ff" })
+	end,
+	materials = function(_id: number) return Result.ok({}) end,
+	capture = function() return Result.ok(true) end,
+	release = function() return Result.ok(Runtime.unit) end,
+}
+
+local uvs: UvsHost.Client = {
+	describe = function(_id: number, _channel: string?, faces: { number }?, _edges: { { number } }?, _vertices: { number }?, texture: number?)
+		local bounds = if faces and faces[1] == 1 then { 0.5, 0, 1, 1 } elseif faces and faces[1] == 0 then { 0, 0, 0.5, 1 } else nil
+		return Result.ok({
+			islands = if faces then #faces else 2, density = 128, texture = texture or 1024, lightmap = false, seams = 0,
+			bounds = bounds,
+		})
+	end,
+	pick = function(_id: number, channel: string?, _material: number?, u: number, v: number, mode: string, reach: number)
+		table.insert(picks, { u = u, v = v, mode = mode, reach = reach, channel = channel })
+		local found: UvsHost.UvPick? = nil
+		if mode == "Edge" then
+			found = if u > 1 - reach then { kind = "edge", edge = { 5, 4 } } else nil
+		elseif mode == "Face" then
+			found = { kind = "face", face = if u < 0.5 then 0 else 1 }
+		end
+		return Result.ok(found)
+	end,
+}
+
+local function invoked(entry: MenuEntry.Entry?): (string?, unknown)
+	local command = if entry then entry.command else nil
+	if command then
+		return command.id, command.target
+	end
+	return nil, nil
+end
+
+local registry = Commands.registry()
+local scope = Runtime.Scope.new("image view spec")
+local built = ImageView.layer.build({
+	shell = {
+		selected = function(): (number?, boolean) return 7, true end,
+		editing = function(): ImageView.Editing? return editing end,
+		selectElement = function(mode: string, element: { number }, more: boolean)
+			table.insert(selected, { mode = mode, element = element, additive = more })
+		end,
+		edit = function(command: Document.Command): boolean
+			table.insert(edits, command)
+			return true
+		end,
+		selection = function() return { 7, 8 } end,
+		held = function() return held end,
+		additive = function() return additive end,
+		revision = function() return tostring(revision) end,
+		images = function(): { ImageView.Source } return { { source = "asset://textures/brick.png", label = "textures/brick.png" } } end,
+		reveal = function() end,
+		showMenu = function(entries: { MenuEntry.Entry }, _anchor: Instance?) table.insert(menus, entries) end,
+		pickImage = function(pick: ImageView.Pick) table.insert(picks2, pick) end,
+		copy = function(text: string) table.insert(copied, text) end,
+	},
+	commands = registry,
+	region = { name = "shell", mark = function() end, subscribe = function() end },
+	host = host,
+	uvs = uvs,
+	notify = function(notice: Notice.Notice) table.insert(notices, notice) end,
+}, scope)
+local view = built.service
+
+assert(registry.run("image.open", "palette", "asset://textures/brick.png"), "image.open runs")
+assert(#asked == 1 and asked[1].source == "asset://textures/brick.png" and asked[1].slot == "main", "it is shown")
+assert(asked[1].uvs == 7, "the selected mesh's UVs go over it")
+local state = view.state()
+assert(state.source and state.source.label == "textures/brick.png", "labelled from the project's images")
+assert(state.shown and state.shown.overlay == "asterune://generated/uvs", "with its UV layout")
+
+view.tick()
+assert(#asked == 1, "nothing changed, nothing shown again")
+view.setChannel("a")
+assert(#asked == 2 and asked[2].channel == "a", "a channel is shown")
+assert(registry.run("image.exposure", "palette", 1.5))
+assert(#asked == 3 and asked[3].exposure == 1.5, "exposure is shown")
+view.setMip(99)
+assert(view.state().mip == 6, `mip clamped to the last level ({view.state().mip})`)
+assert(asked[#asked].mip == 6)
+assert(not registry.run("image.channel", "palette", "luma"), "an unknown channel is refused")
+
+local function edit(mode: string, faces: { number }, edges: { { number } })
+	editing = { part = 7, mode = mode, faces = faces, edges = edges, vertices = {} }
+end
+edit("Face", { 1 }, {})
+view.tick()
+local last = asked[#asked]
+assert(last.faces and last.faces[1] == 1, "the picked faces go with the UVs")
+assert(last.uvChannel == "Texture", "the texture channel by default")
+local info = view.state().uvInfo
+assert(info and info.islands == 1 and info.density == 128, "the selection's islands and density are read")
+local count = #asked
+revision += 1
+view.tick()
+assert(#asked == count + 1, "an edit to the document redraws the UVs")
+
+view.click(64 + 10, 5, 3)
+assert(#picks == 1 and math.abs(picks[1].u - 10 / 64) < 1e-6, `uv wrapped ({picks[1].u})`)
+assert(math.abs(picks[1].reach - 3 / 64) < 1e-6 and picks[1].mode == "Face", "reach in UV units, in the selection's mode")
+assert(selected[1].element[1] == 0 and selected[1].additive == false and selected[1].mode == "Face", "face 0 selected alone")
+additive = true
+view.click(40, 5, 3)
+assert(selected[2].element[1] == 1 and selected[2].additive == true, "shift adds face 1")
+additive = false
+
+edit("Edge", {}, {})
+view.click(63.5, 5, 3)
+assert(selected[3].mode == "Edge" and selected[3].element[1] == 5 and selected[3].element[2] == 4, "the edge is picked")
+
+edit("Face", { 1 }, {})
+assert(not view.pressUvs(10, 5, 3), "a press off the selection does not drag (it pans)")
+assert(view.pressUvs(40, 5, 3), "a press on the selected face drags it")
+view.dragUvs(40 + 16, 5 + 8)
+view.dragUvs(40 + 32, 5 + 8)
+view.releaseUvs()
+assert(#edits == 2, `one command a move ({#edits})`)
+local moved = edits[1]
+assert(moved.command == "uv.transform" and moved.id == 7 and moved.faces and moved.faces[1] == 1, "the selection moves")
+if moved.command == "uv.transform" then
+	assert(moved.offset and moved.offset[1] == 0.25 and moved.offset[2] == 0.25, "16 of 64 and 8 of 32 pixels")
+end
+local second = edits[2]
+if second.command == "uv.transform" then
+	assert(second.offset and second.offset[1] == 0.25 and second.offset[2] == 0, "the second move only adds its own")
+end
+held.ctrl = true
+assert(view.pressUvs(40, 5, 3))
+view.dragUvs(40 + 16, 5)
+view.releaseUvs()
+held.ctrl = false
+local turned = edits[3]
+assert(turned.command == "uv.transform" and turned.angle == 90, "Ctrl turns: a quarter picture is 90°")
+held.alt = true
+assert(view.pressUvs(40, 5, 3))
+view.dragUvs(40 + 32, 5)
+view.dragUvs(40 + 64, 5)
+view.releaseUvs()
+held.alt = false
+local grown, more = edits[4], edits[5]
+if grown.command == "uv.transform" and more.command == "uv.transform" then
+	assert(grown.scale and grown.scale[1] == 2, "Alt scales: half a picture is twice")
+	assert(more.scale and more.scale[1] == 1.5, "relative to the last step (2 to 3)")
+else
+	error("scales sent")
+end
+
+view.tick()
+local size = Vector2.new(176, 112)
+local box, handles = ImageViewPanel.handles(view.state(), size)
+assert(box and box[1] == 88 and box[2] == 24 and box[3] == 152 and box[4] == 88, "face 1's box, fitted at 2×")
+local byName: { [string]: ImageViewPanel.Handle } = {}
+for _, handle in handles do
+	byName[handle.name] = handle
+end
+assert(byName.Move.x == 120 and byName.Move.y == 56, "move in the middle")
+assert(byName.Scale3.x == 152 and byName.Scale3.y == 88, "a scale handle on each corner")
+assert(byName.Rotate.x == 120 and byName.Rotate.y == 6, "the knob above the box, in the margin")
+local close: ImageView.State = table.clone(view.state())
+close.fit, close.zoom, close.pan = false, 4, { 0, 0 }
+local _, inside = ImageViewPanel.handles(close, size)
+assert(inside[#inside].name == "Rotate" and inside[#inside].y == 18, `inside the box: {inside[#inside].y}`)
+local hit = ImageViewPanel.handleAt(view.state(), size, 121, 55)
+assert(hit and hit.kind == "move", "a press near a handle takes it")
+assert(ImageViewPanel.handleAt(view.state(), size, 100, 70) == nil, "inside the box but off the handles")
+
+local count = #edits
+assert(view.pressHandle("rotate", 48 + 16, 16))
+view.dragUvs(48, 16 + 8)
+view.releaseUvs()
+local knob = edits[count + 1]
+if knob.command == "uv.transform" then
+	assert(knob.angle and math.abs(knob.angle - 90) < 1e-6, `a quarter turn ({knob.angle})`)
+	assert(knob.pivot and knob.pivot[1] == 0.75 and knob.pivot[2] == 0.5, "about the box's middle in UVs")
+else
+	error("the knob turns the UVs")
+end
+assert(view.pressHandle("scale", 64, 32))
+view.dragUvs(48 + 32, 16 + 8)
+view.releaseUvs()
+local corner = edits[count + 2]
+if corner.command == "uv.transform" then
+	assert(corner.scale and corner.scale[1] == 2 and corner.scale[2] == 0.5, "twice as wide, half as tall")
+else
+	error("the corner scales the UVs")
+end
+editing = nil
+assert(not view.pressHandle("move", 48, 16), "nothing edited, no handles")
+edit("Face", { 1 }, {})
+
+assert(registry.run("uv.channel", "palette", "Lightmap"))
+assert(view.state().uvChannel == "Lightmap" and asked[#asked].uvChannel == "Lightmap", "the lightmap channel is shown")
+assert(registry.run("uv.unwrap", "palette", nil))
+local unwrapped = edits[#edits]
+assert(unwrapped.command == "uv.unwrap" and unwrapped.channel == "Lightmap" and unwrapped.faces and unwrapped.faces[1] == 1,
+	"unwrap acts on the selected faces' lightmap UVs")
+local before = #edits
+assert(registry.run("uv.stitch", "palette", nil))
+assert(#edits == before and #notices == 1, "stitch without edges asks for edges")
+edit("Edge", {}, { { 4, 5 } })
+assert(registry.run("uv.markSeams", "palette", true))
+local seams = edits[#edits]
+assert(seams.command == "uv.markSeams" and seams.seam == true and seams.edges and seams.edges[1][2] == 5, "seams on the edges")
+assert(registry.run("uv.align", "palette", "V-Most"))
+local aligned = edits[#edits]
+assert(aligned.command == "uv.align" and aligned.axis == "V" and aligned.to == "Most")
+assert(not registry.run("uv.align", "palette", "W-Most"), "an unknown axis is refused")
+editing = nil
+assert(registry.run("uv.pack", "palette", nil))
+local packed = edits[#edits]
+assert(packed.command == "uv.pack" and packed.id == 7 and packed.faces and #packed.faces == 0, "no edit: the selected mesh, whole")
+assert(registry.run("uv.evenDensity", "palette", nil))
+local even = edits[#edits]
+assert(even.command == "uv.setDensity" and even.ids and #even.ids == 2 and even.density == nil,
+	"not editing: every selected mesh, evened out")
+edit("Face", {}, {})
+assert(registry.run("uv.density", "palette", 256))
+local set = edits[#edits]
+assert(set.command == "uv.setDensity" and set.id == 7 and set.density == 256 and set.ids == nil, "editing: that mesh")
+assert(registry.run("uv.channel", "palette", "Texture"))
+table.clear(notices)
+
+assert(registry.run("image.compare", "palette", "generated://bake"))
+state = view.state()
+assert(state.compareMode == "swipe" and state.compared ~= nil, "compared by swipe")
+assert(asked[#asked].slot == "compare" and asked[#asked].source == "generated://bake")
+assert(registry.run("image.compare", "palette", ""))
+assert(view.state().compareMode == "off" and view.state().compare == nil, "an empty source stops comparing")
+
+local before = view.state().source
+view.openSourceMenu(nil, false)
+local pick = picks2[#picks2]
+assert(pick and pick.capture and pick.current == "asset://textures/brick.png", "chooses the shown image, can capture")
+assert(#pick.images == 1 and pick.images[1].label == "textures/brick.png", "the project's images")
+assert(#pick.made == 1 and pick.made[1].source == "generated://bake", "and the ones Studio made")
+pick.try(pick.made[1])
+local tried = view.state().source
+assert(tried and tried.source == "generated://bake", "a hovered image is shown")
+pick.try(nil)
+local restored = view.state().source
+assert(restored and before and restored.source == before.source, "and put back once the pointer leaves")
+pick.choose(pick.made[1])
+local chosen = view.state().source
+assert(chosen and chosen.source == "generated://bake", "choosing opens it")
+assert(registry.run("image.open", "palette", "asset://textures/brick.png"))
+view.openSourceMenu(nil, true)
+assert(not picks2[#picks2].capture, "comparing chooses without capturing")
+picks2[#picks2].choose(pick.images[1])
+local compared = view.state().compare
+assert(compared and compared.source == "asset://textures/brick.png" and view.state().compareMode == "swipe", "compared, swiped")
+assert(registry.run("image.compare", "palette", ""))
+
+assert(registry.run("image.compare", "palette", "generated://bake"))
+view.openSourceMenu(nil, true)
+local compareRows = menus[#menus]
+assert(compareRows[1].checked and select(2, invoked(compareRows[1])) == "swipe", "swiped, and says so")
+assert(select(2, invoked(compareRows[2])) == "side", "side by side offered")
+assert(compareRows[4].id == "image-compare-pick", "another image to compare with")
+local stopId, stopTarget = invoked(compareRows[5])
+assert(stopId == "image.compare" and stopTarget == "", "and stopping")
+assert(registry.run("image.compareMode", "palette", "side"))
+assert(view.state().compareMode == "side", "side by side by command")
+assert(not registry.run("image.compareMode", "palette", "over"), "an unknown mode is refused")
+assert(registry.run("image.compare", "palette", ""))
+
+view.openUvMenu(nil)
+local uvRows: { [string]: MenuEntry.Entry } = {}
+for _, entry in menus[#menus] do
+	uvRows[entry.id] = entry
+end
+assert(uvRows["image-uvs"] and uvRows["image-uvs"].checked, "UVs shown, checked")
+assert(uvRows["image-uv-channel-Texture"] and uvRows["image-uv-channel-Texture"].checked, "the texture channel, checked")
+assert(invoked(uvRows["image-uv-unwrap"]) == "uv.unwrap", "unwrap from the 2D view")
+local alignRows = uvRows["image-uv-align"] and uvRows["image-uv-align"].items
+assert(alignRows and #alignRows == 4 and select(2, invoked(alignRows[4])) == "V-Most", "align by side, in a submenu")
+assert(uvRows["image-uv-clear-lightmap"] == nil, "clearing lightmap UVs only on the lightmap channel")
+
+view.fit()
+view.zoomBy(2, 100, 0, 0.5)
+state = view.state()
+assert(not state.fit and state.zoom == 1 and state.pan[1] == -100, `zoom {state.zoom} pan {state.pan[1]}`)
+
+assert(ImageView.snapZoom(2, 2.24) == 3 and ImageView.snapZoom(4, 3.57) == 3, "a notch moves one whole step")
+assert(ImageView.snapZoom(10, 11.2) == 11 and ImageView.snapZoom(1, 1.12) == 1.12)
+view.zoomBy(2.6, 0, 0, 1)
+assert(view.state().zoom == 3, `whole from 2× up: {view.state().zoom}`)
+view.zoomTo(0.25)
+assert(view.state().zoom == 0.25 and not view.state().fit, "a preset zoom")
+assert(registry.run("image.zoom", "palette", 8) and view.state().zoom == 8, "by command")
+assert(ImageViewPanel.percent(0.25) == "25%" and ImageViewPanel.percent(1 / 64) == "1.6%")
+
+assert(ImageView.uvScale(1) == 1 and ImageView.uvScale(3) == 3 and ImageView.uvScale(0.3) == 0.25)
+assert(ImageView.uvScale(1.3) == 1 and ImageView.uvScale(1.6) == 2)
+local before = #asked
+view.showZoom(1.2)
+assert(#asked == before, "near 1×, as drawn")
+view.showZoom(7)
+assert(view.state().uvScale == 7 and #asked == before + 1, "drawn again for 7×")
+assert(asked[#asked].uvScale == 7, "and asked at that scale")
+view.showZoom(0.3)
+view.showZoom(0.26)
+assert(view.state().uvScale == 0.25 and #asked == before + 2, "once for a quarter")
+view.showZoom(1)
+
+local fitted: ImageView.State = table.clone(view.state())
+fitted.fit, fitted.tiled = true, false
+local place = assert(ImageViewPanel.place(fitted, Vector2.new(256, 256)))
+assert(place.zoom == 3 and place.left == 32 and place.top == 80 and place.width == 192, `{place.zoom} {place.left} {place.top}`)
+local px, py = ImageViewPanel.pixelAt(fitted, Vector2.new(256, 256), 32 + 7, 80 + 7)
+assert(px == 2 and py == 2, `pixel {px} {py}`)
+assert(ImageViewPanel.pixelAt(fitted, Vector2.new(256, 256), 40, 70) == nil, "above the picture is off it")
+local small = assert(ImageViewPanel.place(fitted, Vector2.new(80, 80)))
+assert(small.zoom == 0.5 and small.width == 32, `{small.zoom} {small.width}`)
+
+view.hover(3, 4)
+local pixel = view.state().pixel
+assert(pixel and pixel.hex == "#ff8000ff", "the pixel under the pointer is read")
+assert(view.state().pixelLive, "and live while the pointer is on it")
+view.hover(nil, nil)
+assert(view.state().pixel and not view.state().pixelLive, "kept, not live, once the pointer leaves")
+assert(#notices == 0)
+assert(registry.run("image.copyPixel", "palette"))
+assert(copied[1] == "#FF8000", `copied {copied[1]}`)
+assert(#notices == 1, "copying says so")
+assert(ImageView.pixelText({ x = 0, y = 0, rgba = { 1.5, 0, 0.25, 1 }, hex = nil }) == "1.5000, 0.0000, 0.2500, 1.0000", "HDR copies its values")
+scope:close()
+print("imageview_feature: cases passed")

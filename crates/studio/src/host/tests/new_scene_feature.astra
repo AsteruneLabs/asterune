@@ -1,0 +1,75 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local NewScene = require("@studio-internal/features/scenes/NewScene")
+local Notice = require("@studio-internal/shell/Notice")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local Runtime = require("@asterune/runtime")
+local Transport = require("@studio-internal/host/Transport")
+
+local scope = Runtime.Scope.new()
+local commands = Commands.registry()
+local notices: { Notice.Notice } = {}
+local saved = 0
+local closes = 0
+local entered: NewScene.Draft? = nil
+local keys: { string } = {}
+local transport = Transport.over({
+	call = function(method: string, payload: unknown): (boolean, unknown)
+		assert(method == "project.addScene")
+		assert(type(payload) == "table" and type(payload.tags) == "table")
+		table.insert(keys, if type(payload.key) == "string" then payload.key else "")
+		assert(payload.tags[1] == "map" and payload.tags[2] == "lobby")
+		assert(payload.summary == "The first map")
+		if payload.name == "Existing" then
+			return false, { code = "failed", message = "This key already exists" }
+		end
+		return true, { key = "new-map", name = "New Map" }
+	end,
+	poll = function() return {} end,
+})
+local host: ProjectHost.Client = ProjectHost.client(transport)
+local place = NewScene.layer.build({
+	host = host,
+	region = Invalidate.coordinator().region("shell"),
+	commands = commands,
+	game = function() return nil end,
+	existing = function() return {} end,
+	readDraft = function() return entered end,
+	writeBuffers = function() saved += 1 end,
+	notify = function(notice) table.insert(notices, notice) end,
+	show = function() end,
+	dismiss = function() closes += 1 end,
+}, scope).service
+
+local draft = { name = "...", summary = "The first map", tags = " map , lobby, " }
+assert(not commands.run("scenes.create", "test", draft))
+assert(commands.run("scenes.new", "test", nil))
+assert(commands.run("scenes.create", "test", draft))
+assert(#notices == 1 and saved == 0 and closes == 0)
+entered = { name = "Existing", summary = draft.summary, tags = draft.tags }
+place.poll()
+local held = place.state.get()
+assert(held.kind == "NewScene" and held.draft.name == "Existing" and held.draft.summary == draft.summary and held.draft.tags == draft.tags)
+draft.name = "Existing"
+assert(commands.run("scenes.create", "test", draft))
+assert(saved == 1 and closes == 0 and notices[2].text == "This key already exists")
+draft.name = "New Map"
+assert(commands.run("scenes.create", "test", draft))
+assert(saved == 2 and closes == 1)
+assert(keys[#keys] == "", "with no folder the host keys it from its name")
+place.close()
+assert(place.state.get().kind == "Closed")
+
+assert(commands.run("scenes.new", "test", "levels/east"))
+draft.name = "Big Arena"
+assert(commands.run("scenes.create", "test", draft))
+assert(keys[#keys] == "levels/east/big-arena", "in the folder it was made from")
+place.close()
+assert(commands.run("scenes.new", "test", nil))
+assert(commands.run("scenes.create", "test", draft))
+assert(keys[#keys] == "", "a later one outside any folder is keyed by the host again")
+scope:close()
+assert(not commands.has("scenes.create"))
+print("new place cases passed")

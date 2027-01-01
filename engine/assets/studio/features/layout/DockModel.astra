@@ -1,0 +1,760 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DockTree = require("./DockTree")
+local DockGeometry = require("./DockGeometry")
+local DockRestore = require("./DockRestore")
+local LayoutError = require("./LayoutError")
+
+local DockModel = {}
+local Result = Runtime.Result
+
+export type Axis = DockTree.Axis
+export type Side = DockTree.Side
+export type Rect = DockTree.Rect
+export type Panel = DockTree.Panel
+export type Layout = DockTree.Layout
+export type Home = DockTree.Home
+export type Node = DockTree.Node
+export type Stack = DockTree.Stack
+export type Split = DockTree.Split
+export type Floating = DockTree.Floating
+export type Measured = DockGeometry.Measured
+export type StackView = DockGeometry.StackView
+export type Splitter = DockGeometry.Splitter
+export type Target = DockGeometry.Target
+export type Drag = DockGeometry.Drag
+export type Spacing = DockGeometry.Spacing
+export type Change = Runtime.Result<Layout, LayoutError.Error>
+
+DockModel.HEADER = DockTree.HEADER
+DockModel.FLOAT_BAR = DockTree.FLOAT_BAR
+DockModel.GRAB = DockTree.GRAB
+DockModel.TILE = DockTree.TILE
+DockModel.DOCUMENT = DockTree.DOCUMENT
+DockModel.MIN_STACK = DockTree.MIN_STACK
+DockModel.MIN_DOCUMENT = DockTree.MIN_DOCUMENT
+DockModel.FLOAT_MIN = DockTree.FLOAT_MIN
+DockModel.EXTENT = DockTree.EXTENT
+DockModel.AXIS = DockTree.AXIS
+DockModel.PANELS = DockTree.PANELS
+DockModel.panel = DockTree.panel
+DockModel.register = DockTree.register
+DockModel.unregister = DockTree.unregister
+DockModel.isPluginPanel = DockTree.isPluginPanel
+DockModel.measure = DockGeometry.measure
+DockModel.content = DockGeometry.content
+DockModel.showing = DockGeometry.showing
+DockModel.target = DockGeometry.target
+DockModel.clampWindow = DockGeometry.clampWindow
+DockModel.compass = DockGeometry.compass
+DockModel.edgeTiles = DockGeometry.edgeTiles
+DockModel.PRESETS = DockRestore.PRESETS
+DockModel.default = DockRestore.default
+DockModel.normalize = DockRestore.decode
+DockModel.encode = DockRestore.encode
+DockModel.preset = DockRestore.preset
+
+local AXIS = DockTree.AXIS
+local EXTENT = DockTree.EXTENT
+local MIN_STACK = DockTree.MIN_STACK
+local FLOAT_MIN = DockTree.FLOAT_MIN
+local along = DockTree.along
+
+local function findStack(node: Node, test: (Stack) -> boolean): Stack?
+	if node.kind == "stack" and test(node) then
+		return node
+	elseif node.kind == "split" then
+		for _, child in node.children do
+			local found = findStack(child, test)
+			if found then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
+local function stackWhere(layout: Layout, test: (Stack) -> boolean): (Stack?, boolean)
+	local stack = findStack(layout.root, test)
+	if stack then
+		return stack, false
+	end
+	for _, window in layout.floating do
+		if test(window.stack) then
+			return window.stack, true
+		end
+	end
+	return nil, false
+end
+
+function DockModel.locate(layout: Layout, panel: string): (string?, boolean, number?)
+	local stack, floating = stackWhere(layout, function(node: Stack): boolean
+		return DockTree.panelIndex(node, panel) ~= nil
+	end)
+	if not stack then
+		return nil, false, nil
+	end
+	return stack.id, floating, DockTree.panelIndex(stack, panel)
+end
+
+function DockModel.isFloating(layout: Layout, id: string): boolean
+	for _, window in layout.floating do
+		if window.stack.id == id then
+			return true
+		end
+	end
+	return false
+end
+
+type DraftStack = { kind: "stack", id: string, panels: { string }, active: string }
+type DraftSplit = { kind: "split", id: string, axis: Axis, children: { DraftNode }, sizes: { number } }
+type DraftNode = DockTree.PanelLeaf | DraftStack | DraftSplit
+type DraftWindow = { stack: DraftStack, x: number, y: number, w: number, h: number, home: Home? }
+type Draft = {
+	version: number,
+	serial: number,
+	root: DraftNode,
+	floating: { DraftWindow },
+	closed: { [string]: Home },
+	focus: boolean,
+	locks: { [string]: { string } },
+}
+
+local function copyStack(stack: Stack): DraftStack
+	return { kind = "stack", id = stack.id, panels = DockTree.panelIds(stack), active = stack.active }
+end
+
+local function copyNode(node: Node): DraftNode
+	if node.kind == "stack" then
+		return copyStack(node)
+	elseif node.kind == "split" then
+		local children: { DraftNode } = {}
+		for index, child in node.children do
+			children[index] = copyNode(child)
+		end
+		return { kind = "split", id = node.id, axis = node.axis, children = children, sizes = table.clone(node.sizes) }
+	end
+	return node
+end
+
+local function copy(layout: Layout): Draft
+	local floating: { DraftWindow } = {}
+	for index, window in layout.floating do
+		floating[index] = {
+			stack = copyStack(window.stack), x = window.x, y = window.y,
+			w = window.w, h = window.h, home = window.home,
+		}
+	end
+	return {
+		version = layout.version, serial = layout.serial, root = copyNode(layout.root),
+		floating = floating, closed = table.clone(layout.closed), focus = layout.focus,
+		locks = layout.locks,
+	}
+end
+
+local function holdsDocument(node: DraftNode): boolean
+	if node.kind == "panel" then
+		return true
+	elseif node.kind == "split" then
+		for _, child in node.children do
+			if holdsDocument(child) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+type Found = {
+	node: DraftNode,
+	parent: DraftSplit?,
+	index: number?,
+	window: DraftWindow?,
+}
+
+local function search(node: DraftNode, parent: DraftSplit?, index: number?, test: (DraftNode) -> boolean): Found?
+	if test(node) then
+		return { node = node, parent = parent, index = index }
+	end
+	if node.kind == "split" then
+		for position, child in node.children do
+			local found = search(child, node, position, test)
+			if found then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
+local function find(layout: Draft, test: (DraftNode) -> boolean): Found?
+	local found = search(layout.root, nil, nil, test)
+	if found then
+		return found
+	end
+	for _, window in layout.floating do
+		if test(window.stack) then
+			return { node = window.stack, window = window }
+		end
+	end
+	return nil
+end
+
+local function findById(layout: Draft, id: string): Found?
+	return find(layout, function(node: DraftNode): boolean
+		return node.id == id
+	end)
+end
+
+local function findPanel(layout: Draft, panel: string): Found?
+	return find(layout, function(node)
+		return node.kind == "stack" and table.find(node.panels, panel) ~= nil
+	end)
+end
+
+
+local function fresh(layout: Draft, prefix: string): string
+	repeat
+		layout.serial += 1
+		local id = `{prefix}{layout.serial}`
+		if not findById(layout, id) then
+			return id
+		end
+	until false
+end
+
+local function settle(split: DraftSplit, measured: Measured?)
+	if not measured then
+		return
+	end
+	for index, child in split.children do
+		local rect = measured.extents[child.id]
+		if rect and not holdsDocument(child) then
+			split.sizes[index] = along(rect, split.axis)
+		end
+	end
+end
+
+local function newStack(layout: Draft, panels: { string }, active: string?): DraftStack
+	return {
+		kind = "stack",
+		id = fresh(layout, "s"),
+		panels = panels,
+		active = active or panels[1],
+	}
+end
+
+local function insertBeside(layout: Draft, target: Found, node: DraftNode, side: Side, extent: number, measured: Measured?)
+	local axis = AXIS[side]
+	local leads = side == "left" or side == "top"
+	local parent, index = target.parent, target.index
+	local targetNode = target.node
+	local gap = if measured then measured.gap else DockTree.GAP
+	local targetRect = if measured then measured.extents[targetNode.id] else nil
+	if parent and index and parent.axis == axis then
+		settle(parent, measured)
+		local at = if leads then index else index + 1
+		table.insert(parent.children, at, node)
+		table.insert(parent.sizes, at, extent)
+		local shifted = if leads then index + 1 else index
+		if not holdsDocument(targetNode) then
+			parent.sizes[shifted] = math.max((parent.sizes[shifted] or 0) - extent - gap, MIN_STACK[axis])
+		end
+		return
+	end
+	local own = if targetRect then along(targetRect, axis) else EXTENT[side] * 2
+	local wrapper: DraftSplit = {
+		kind = "split",
+		id = fresh(layout, "p"),
+		axis = axis,
+		children = if leads then { node, targetNode } else { targetNode, node },
+		sizes = if leads
+			then { extent, math.max(own - extent - gap, MIN_STACK[axis]) }
+			else { math.max(own - extent - gap, MIN_STACK[axis]), extent },
+	}
+	if parent and index then
+		parent.children[index] = wrapper
+	else
+		layout.root = wrapper
+	end
+end
+
+local function insertAtEdge(layout: Draft, node: DraftNode, side: Side, extent: number, measured: Measured?)
+	local axis = AXIS[side]
+	local leads = side == "left" or side == "top"
+	local root = layout.root
+	if root.kind == "split" and root.axis == axis then
+		settle(root, measured)
+		local at = if leads then 1 else #root.children + 1
+		table.insert(root.children, at, node)
+		table.insert(root.sizes, at, extent)
+		return
+	end
+	layout.root = {
+		kind = "split",
+		id = fresh(layout, "p"),
+		axis = axis,
+		children = if leads then { node, root } else { root, node },
+		sizes = if leads then { extent, 0 } else { 0, extent },
+	}
+end
+
+local function homeOf(layout: Draft, id: string, panel: string, measured: Measured?): Home
+	local found = findById(layout, id)
+	local catalog = DockTree.panel(panel) or DockTree.PANELS[1]
+	local view = if measured then measured.stacks[id] else nil
+	local window = if found then found.window else nil
+	local side = if window and window.home then window.home.side else if view then view.side else nil
+	local beside: DockTree.Beside? = nil
+	local parent, index = if found then found.parent else nil, if found then found.index else nil
+	if found and not window and parent and index and found.node.kind == "stack" and #found.node.panels == 1 then
+		local other = if parent.children[index + 1] then index + 1 else index - 1
+		local neighbour = parent.children[other]
+		if neighbour then
+			local leads = index < other
+			local rect = if measured then measured.extents[id] else nil
+			local on: Side = if parent.axis == "x"
+				then (if leads then "left" else "right")
+				else (if leads then "top" else "bottom")
+			beside = {
+				node = neighbour.id,
+				side = on,
+				extent = if rect then along(rect, parent.axis) else parent.sizes[index] or 0,
+			}
+		end
+	end
+	return {
+		stack = id,
+		index = if found and found.node.kind == "stack" then table.find(found.node.panels, panel) else nil,
+		float = if window then { x = window.x, y = window.y, w = window.w, h = window.h } else nil,
+		side = side or catalog.side,
+		beside = beside,
+	}
+end
+
+local function drawnPanels(id: string, panels: { string }, measured: Measured?): { string }
+	local view = if measured then measured.stacks[id] else nil
+	return table.clone(if view then view.panels else panels)
+end
+
+local function nextActive(stack: DraftStack, index: number, measured: Measured?): string
+	local drawn = drawnPanels(stack.id, stack.panels, measured)
+	local before: string? = nil
+	for at, panel in stack.panels do
+		if table.find(drawn, panel) then
+			if at >= index then
+				return panel
+			end
+			before = panel
+		end
+	end
+	return before or stack.panels[1] or ""
+end
+
+local function detach(layout: Draft, panels: { string }, measured: Measured?)
+	for _, panel in panels do
+		local found = findPanel(layout, panel)
+		if found and found.node.kind == "stack" then
+			local stack = found.node
+			local index = table.find(stack.panels, panel)
+			assert(index, "found stack contains the panel")
+			table.remove(stack.panels, index)
+			if stack.active == panel then
+				stack.active = nextActive(stack, index, measured)
+			end
+		end
+	end
+end
+
+local function place(layout: Draft, panels: { string }, active: string?, target: Target, measured: Measured?, home: Home?): string?
+	if target.kind == "tab" then
+		local found = findById(layout, target.stack)
+		if not found or found.node.kind ~= "stack" then
+			return nil
+		end
+		local stack = found.node
+		local at = if target.before then table.find(stack.panels, target.before) else nil
+		for offset, panel in panels do
+			if at then
+				table.insert(stack.panels, at + offset - 1, panel)
+			else
+				table.insert(stack.panels, panel)
+			end
+		end
+		stack.active = active or panels[1]
+		return nil
+	end
+	local stack = newStack(layout, panels, active)
+	if target.kind == "float" then
+		local rect = target.rect
+		table.insert(layout.floating, {
+			stack = stack,
+			x = rect.x,
+			y = rect.y,
+			w = rect.w,
+			h = rect.h,
+			home = home,
+		})
+		return stack.id
+	end
+	if target.kind == "edge" then
+		insertAtEdge(layout, stack, target.side, target.extent, measured)
+		return stack.id
+	end
+	local found = findById(layout, target.stack)
+	if not found then
+		return nil
+	end
+	if found.window and found.node.kind == "stack" then
+		table.insert(found.node.panels, panels[1])
+		for index = 2, #panels do
+			table.insert(found.node.panels, panels[index])
+		end
+		found.node.active = active or panels[1]
+		return nil
+	end
+	insertBeside(layout, found, stack, target.side, target.extent, measured)
+	return stack.id
+end
+
+function DockModel.drop(layout: Layout, drag: Drag, target: Target, measured: Measured?): (Change, string?)
+	local next = copy(layout)
+	local source = findById(next, drag.source)
+	if not source or source.node.kind ~= "stack" then
+		return Result.err({ kind = "MissingStack", stack = drag.source })
+	end
+	local panels: { string }
+	local active: string?
+	if drag.mode == "panel" then
+		local panel = drag.panel
+		if not panel or not table.find(source.node.panels, panel) then
+			return Result.err({ kind = "MissingPanel", panel = panel or "" })
+		end
+		panels = { panel }
+		active = panel
+	else
+		panels = drawnPanels(source.node.id, source.node.panels, measured)
+		active = if table.find(panels, source.node.active) then source.node.active else panels[1]
+	end
+	local home = homeOf(next, drag.source, panels[1], measured)
+	if drag.mode ~= "panel" and source.window then
+		home = source.window.home or home
+	end
+	if target.kind == "tab" or target.kind == "split" then
+		local destination = findById(next, target.stack)
+		if not destination or (target.kind == "tab" and destination.node.kind ~= "stack") then
+			return Result.err({ kind = "MissingStack", stack = target.stack })
+		end
+		if target.stack == drag.source and #panels == #source.node.panels then
+			return Result.ok(layout)
+		end
+	end
+	detach(next, panels, measured)
+	local made = place(next, panels, active, target, measured, home)
+	return Result.ok(DockRestore.decode(next)), made
+end
+
+function DockModel.activate(layout: Layout, panel: string): Change
+	local stack = stackWhere(layout, function(node: Stack): boolean
+		return DockTree.panelIndex(node, panel) ~= nil
+	end)
+	if not stack then
+		return Result.err({ kind = "MissingPanel", panel = panel })
+	elseif stack.active == panel then
+		return Result.ok(layout)
+	end
+	local next = copy(layout)
+	local found = findPanel(next, panel)
+	assert(found and found.node.kind == "stack", "the draft has the same panels as its source")
+	found.node.active = panel
+	return Result.ok(DockRestore.decode(next))
+end
+
+function DockModel.close(layout: Layout, panel: string, measured: Measured?): Change
+	local next = copy(layout)
+	local found = findPanel(next, panel)
+	if not found or found.node.kind ~= "stack" then
+		return Result.err({ kind = "MissingPanel", panel = panel })
+	end
+	local home = homeOf(next, found.node.id, panel, measured)
+	detach(next, { panel }, measured)
+	next.closed[panel] = home
+	return Result.ok(DockRestore.decode(next))
+end
+
+function DockModel.open(layout: Layout, panel: string, measured: Measured?): (Change, string?)
+	if DockModel.locate(layout, panel) then
+		return DockModel.activate(layout, panel), nil
+	end
+	local catalog = DockTree.panel(panel)
+	if not catalog then
+		return Result.err({ kind = "MissingPanel", panel = panel })
+	end
+	local next = copy(layout)
+	local home: Home = next.closed[panel] or { side = catalog.side }
+	next.closed[panel] = nil
+	local made: string? = nil
+	local stack = if home.stack then findById(next, home.stack) else nil
+	local beside = home.beside
+	local neighbour = if beside then findById(next, beside.node) else nil
+	if stack and stack.node.kind == "stack" then
+		local at = math.clamp(home.index or (#stack.node.panels + 1), 1, #stack.node.panels + 1)
+		table.insert(stack.node.panels, at, panel)
+		stack.node.active = panel
+	elseif home.float then
+		local fresh_ = newStack(next, { panel })
+		table.insert(next.floating, {
+			stack = fresh_,
+			x = home.float.x,
+			y = home.float.y,
+			w = home.float.w,
+			h = home.float.h,
+			home = { side = home.side },
+		})
+		made = fresh_.id
+	elseif beside and neighbour and not neighbour.window and beside.extent > 0 then
+		local created: DraftStack = { kind = "stack", id = home.stack or fresh(next, "s"), panels = { panel }, active = panel }
+		insertBeside(next, neighbour, created, beside.side, beside.extent, measured)
+		made = created.id
+	else
+		local best: DraftStack? = nil
+		local score = 0
+		local function visit(node: DraftNode)
+			if node.kind == "split" then
+				for _, child in node.children do
+					visit(child)
+				end
+				return
+			end
+			if node.kind ~= "stack" then
+				return
+			end
+			local count = 0
+			for _, other in node.panels do
+				local known = DockTree.panel(other)
+				if known and known.side == home.side then
+					count += 1
+				end
+			end
+			local view = if measured then measured.stacks[node.id] else nil
+			if view and view.side == home.side then
+				count += 0.5
+			end
+			if count > score then
+				best, score = node, count
+			end
+		end
+		visit(next.root)
+		if best then
+			table.insert(best.panels, panel)
+			best.active = panel
+		else
+			local created = newStack(next, { panel })
+			insertAtEdge(next, created, home.side, EXTENT[home.side], measured)
+			made = created.id
+		end
+	end
+	return Result.ok(DockRestore.decode(next)), made
+end
+
+function DockModel.resize(layout: Layout, splitter: Splitter, delta: number): Change
+	local next = copy(layout)
+	local found = findById(next, splitter.split)
+	if not found or found.node.kind ~= "split" then
+		return Result.err({ kind = "MissingSplitter", splitter = splitter.id })
+	end
+	local split = found.node
+	for index, extent in splitter.extents do
+		if index ~= splitter.flex then
+			split.sizes[index] = extent
+		end
+	end
+	local a, b, flex = splitter.a, splitter.b, splitter.flex
+	local mins = splitter.mins
+	local function room(index: number): number
+		return math.max((splitter.extents[index] or 0) - (mins[index] or 0), 0)
+	end
+	if b == flex then
+		local size = split.sizes[a]
+		split.sizes[a] = math.clamp(size + delta, mins[a], math.max(size + room(b), mins[a]))
+	elseif a == flex then
+		local size = split.sizes[b]
+		split.sizes[b] = math.clamp(size - delta, mins[b], math.max(size + room(a), mins[b]))
+	else
+		local moved = math.clamp(delta, -room(a), room(b))
+		split.sizes[a] += moved
+		split.sizes[b] -= moved
+	end
+	return Result.ok(DockRestore.decode(next))
+end
+
+local function windowOf(layout: Layout, id: string): DockTree.Floating?
+	for _, window in layout.floating do
+		if window.stack.id == id then
+			return window
+		end
+	end
+	return nil
+end
+
+local function draftWindowOf(layout: Draft, id: string): DraftWindow?
+	for _, window in layout.floating do
+		if window.stack.id == id then
+			return window
+		end
+	end
+	return nil
+end
+
+function DockModel.placeWindow(layout: Layout, id: string, rect: Rect): Change
+	local next = copy(layout)
+	local window = draftWindowOf(next, id)
+	if not window then
+		return Result.err({ kind = "MissingWindow", window = id })
+	end
+	window.x = math.floor(rect.x)
+	window.y = math.floor(rect.y)
+	window.w = math.floor(math.max(rect.w, FLOAT_MIN.w))
+	window.h = math.floor(math.max(rect.h, FLOAT_MIN.h))
+	return Result.ok(DockRestore.decode(next))
+end
+
+function DockModel.raise(layout: Layout, id: string): Change
+	local count = #layout.floating
+	if count > 0 and layout.floating[count].stack.id == id then
+		return Result.ok(layout)
+	elseif not windowOf(layout, id) then
+		return Result.err({ kind = "MissingWindow", window = id })
+	end
+	local next = copy(layout)
+	for index, window in next.floating do
+		if window.stack.id == id then
+			table.remove(next.floating, index)
+			table.insert(next.floating, window)
+			break
+		end
+	end
+	return Result.ok(DockRestore.decode(next))
+end
+
+function DockModel.float(layout: Layout, id: string, panel: string?, rect: Rect, measured: Measured?): (Change, string?)
+	local drag: Drag = {
+		mode = if panel then "panel" else "stack",
+		panel = panel,
+		source = id,
+		x = rect.x,
+		y = rect.y,
+		grab = { x = 0, y = 0 },
+		size = { w = rect.w, h = rect.h },
+	}
+	return DockModel.drop(layout, drag, { kind = "float", rect = rect }, measured)
+end
+
+function DockModel.dock(layout: Layout, id: string, measured: Measured?): (Change, string?)
+	local window = windowOf(layout, id)
+	if not window then
+		return Result.err({ kind = "MissingWindow", window = id })
+	end
+	local home: Home = window.home or { side = (DockTree.panel(window.stack.panels[1].id) or DockTree.PANELS[1]).side }
+	local next = copy(layout)
+	local panels = DockTree.panelIds(window.stack)
+	local active = window.stack.active
+	detach(next, panels, measured)
+	local made: string? = nil
+	local target = if home.stack then findById(next, home.stack) else nil
+	if target and target.node.kind == "stack" and not target.window then
+		local at = math.clamp(home.index or (#target.node.panels + 1), 1, #target.node.panels + 1)
+		for offset, panel in panels do
+			table.insert(target.node.panels, at + offset - 1, panel)
+		end
+		target.node.active = active
+	else
+		local stack = newStack(next, panels, active)
+		insertAtEdge(next, stack, home.side, EXTENT[home.side], measured)
+		made = stack.id
+	end
+	return Result.ok(DockRestore.decode(next)), made
+end
+
+function DockModel.closeStack(layout: Layout, id: string, measured: Measured?): Change
+	local stack = stackWhere(layout, function(candidate: Stack): boolean return candidate.id == id end)
+	if not stack then
+		return Result.err({ kind = "MissingStack", stack = id })
+	end
+	local next = copy(layout)
+	local panels = drawnPanels(id, DockTree.panelIds(stack), measured)
+	for _, panel in panels do
+		next.closed[panel] = homeOf(next, id, panel, measured)
+	end
+	detach(next, panels, measured)
+	return Result.ok(DockRestore.decode(next))
+end
+
+function DockModel.setFocus(layout: Layout, focus: boolean): Change
+	if layout.focus == focus then
+		return Result.ok(layout)
+	end
+	return Result.ok(table.freeze({
+		version = layout.version, serial = layout.serial, root = layout.root,
+		floating = layout.floating, closed = layout.closed, focus = focus, locks = layout.locks,
+	}))
+end
+
+function DockModel.setLock(layout: Layout, panel: string, subjects: { string }?): Change
+	local locks = table.clone(layout.locks)
+	locks[panel] = if subjects and #subjects > 0 then table.freeze(table.clone(subjects)) else nil
+	return Result.ok(table.freeze({
+		version = layout.version, serial = layout.serial, root = layout.root,
+		floating = layout.floating, closed = layout.closed, focus = layout.focus,
+		locks = table.freeze(locks),
+	}))
+end
+
+function DockModel.openBeside(layout: Layout, panel: string, beside: string, side: Side, measured: Measured?): Change
+	if DockModel.locate(layout, panel) then
+		return DockModel.activate(layout, panel)
+	end
+	local next = copy(layout)
+	local found = find(next, function(node: DraftNode): boolean
+		return node.kind == "stack" and table.find(node.panels, beside) ~= nil
+	end)
+	if not found or found.window or not DockTree.panel(panel) then
+		return (DockModel.open(layout, panel, measured))
+	end
+	local rect = if measured then measured.extents[found.node.id] else nil
+	local extent = if rect then math.floor(along(rect, AXIS[side]) / 2) else EXTENT.right
+	next.closed[panel] = nil
+	insertBeside(next, found, newStack(next, { panel }), side, extent, measured)
+	return Result.ok(DockRestore.decode(next))
+end
+
+function DockModel.ensure(layout: Layout, panel: string, axis: Axis, extent: number, measured: Measured?): Change
+	local id, floating = DockModel.locate(layout, panel)
+	if not id then
+		return Result.err({ kind = "MissingPanel", panel = panel })
+	elseif floating or not measured then
+		return Result.ok(layout)
+	end
+	local rect = measured.extents[id]
+	if not rect or along(rect, axis) >= extent then
+		return Result.ok(layout)
+	end
+	local next = copy(layout)
+	local current = findById(next, id)
+	while current do
+		local parent, index = current.parent, current.index
+		if not parent or not index then
+			break
+		end
+		if parent.axis == axis and not holdsDocument(parent.children[index]) then
+			settle(parent, measured)
+			parent.sizes[index] = math.max(parent.sizes[index] or 0, extent)
+			return Result.ok(DockRestore.decode(next))
+		end
+		current = findById(next, parent.id)
+	end
+	return Result.ok(layout)
+end
+
+return table.freeze(DockModel)

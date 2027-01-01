@@ -1,0 +1,135 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local StudioShortcuts = require("@studio-internal/catalogs/StudioShortcuts")
+local PlatformKeys = require("@studio-internal/catalogs/PlatformKeys")
+local ShortcutCommands = require("./ShortcutCommands")
+local ShortcutState = require("./ShortcutState")
+
+local Shortcuts = {}
+
+export type KeyEvent = PlatformKeys.Key & {
+	read pressed: boolean?,
+	read viewport: boolean?,
+	read consumed: boolean?,
+	read text: string?,
+}
+
+export type KeyHandler = (KeyEvent) -> boolean
+export type Binding = ShortcutState.Binding
+export type Code = ShortcutCommands.Code
+
+export type Input = {
+	read modifiers: (ctrl: boolean, shift: boolean, alt: boolean) -> (),
+	read capture: KeyHandler,
+	read preEditor: { KeyHandler },
+	read cancelDrag: () -> boolean,
+	read editor: KeyHandler,
+	read preWorkspace: { KeyHandler },
+	read escape: () -> (),
+	read pluginShortcut: (string) -> (),
+}
+
+export type Shell = {
+	read input: Input,
+	read actions: ShortcutCommands.Actions,
+}
+
+export type Requires = {
+	read input: Input,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read bindings: () -> { Binding },
+}
+
+export type Service = {
+	read state: ShortcutState.Reader,
+	read rebind: () -> (),
+	read run: (string, Commands.Source) -> boolean,
+	read onKey: (KeyEvent) -> (),
+}
+
+function Shortcuts.bindings(): { Binding }
+	local bindings: { Binding } = {}
+	for _, shortcut in StudioShortcuts.LIST do
+		table.insert(bindings, table.freeze({
+			chord = ShortcutState.chord(shortcut.combo),
+			command = shortcut.id,
+			context = if shortcut.anywhere then "Anywhere" else "Studio",
+		}))
+	end
+	return table.freeze(bindings)
+end
+
+Shortcuts.register = ShortcutCommands.register
+
+local function handled(routes: { KeyHandler }, event: KeyEvent): boolean
+	for _, route in routes do
+		if route(event) then
+			return true
+		end
+	end
+	return false
+end
+
+Shortcuts.layer = Runtime.Layer.make("shortcuts", function(deps: Requires, _scope: Runtime.Scope): Runtime.Built<Service>
+	local input = deps.input
+	local state = ShortcutState.create(deps.region, deps.bindings())
+	local function onKey(event: KeyEvent)
+		input.modifiers(event.ctrl == true, event.shift == true, event.alt == true)
+		if event.pressed ~= true or event.viewport == true then
+			return
+		end
+		if input.capture(event) or handled(input.preEditor, event) then
+			return
+		end
+		local escape = event.key == "Escape"
+		if escape and input.cancelDrag() then
+			return
+		end
+		if input.editor(event) then
+			return
+		end
+
+		local combo = PlatformKeys.combo(event)
+		local bindings = state.reader.get()
+		if event.consumed then
+			local command = bindings.anywhere[combo]
+			if command then
+				deps.commands.run(command, "shortcut", nil)
+			end
+			return
+		end
+		if handled(input.preWorkspace, event) then
+			return
+		end
+		if escape then
+			input.escape()
+			return
+		end
+		local command = bindings.studio[combo]
+		if command then
+			deps.commands.run(command, "shortcut", nil)
+		else
+			input.pluginShortcut(combo)
+		end
+	end
+
+	local service: Service = table.freeze({
+		state = state.reader,
+		rebind = function()
+			state.replace(deps.bindings())
+		end,
+		run = function(id: string, source: Commands.Source): boolean
+			return deps.commands.run(id, source, nil)
+		end,
+		onKey = onKey,
+	})
+	return { service = service }
+end)
+
+Shortcuts.chord = ShortcutState.chord
+
+return table.freeze(Shortcuts)

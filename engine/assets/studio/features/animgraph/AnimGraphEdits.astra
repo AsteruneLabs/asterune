@@ -1,0 +1,276 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraphState = require("./AnimGraphState")
+local AnimGraphError = require("./AnimGraphError")
+local GraphLooks = require("./GraphLooks")
+local Document = require("@studio-internal/shell/Document")
+local AnimGraphSession = require("./AnimGraphSession")
+local AnimGraphNavigation = require("./AnimGraphNavigation")
+local AnimGraphPreview = require("./AnimGraphPreview")
+
+local Result = Runtime.Result
+
+local AnimGraphEdits = {}
+
+type Rename = AnimGraphState.Rename
+
+type Edit = AnimGraphHost.Edit
+type Outcome = AnimGraphError.Outcome<AnimGraphHost.EditOutcome>
+
+export type Edits = {
+	read addStockClip: (stock: string, name: string) -> AnimGraphError.Outcome<Runtime.Unit>,
+	read edit: (edit: Edit) -> Outcome,
+	read motionEdit: (build: (path: AnimGraphHost.MotionPath) -> Edit) -> Outcome,
+	read apply: (edit: Edit) -> (),
+	read applyMotion: (build: (path: AnimGraphHost.MotionPath) -> Edit) -> (),
+	read layer: () -> string,
+	read addState: (AnimGraphHost.Motion?, { number }?, string?) -> AnimGraphError.Outcome<string>,
+	read sceneState: (AnimGraphHost.Motion?, { number }?, string?) -> (),
+	read moveStates: (moves: { AnimGraphHost.StateMove }, entryAt: { number }?, anyAt: { number }?) -> (),
+	read wire: (from: string?, to: string) -> (),
+	read deleteSelection: () -> boolean,
+	read duplicateSelection: () -> (),
+	read setEntry: (name: string) -> (),
+	read arrange: () -> (),
+	read rename: (target: Rename) -> (),
+	read renaming: () -> Rename?,
+	read finishRename: (name: string) -> (),
+	read addParameter: (kind: AnimGraphHost.ParameterKind) -> (),
+	read setValue: (name: string, value: number | boolean) -> (),
+	read fire: (name: string) -> (),
+	read value: (name: string) -> number?,
+	read field: () -> AnimGraphHost.BlendField?,
+}
+
+function AnimGraphEdits.create(slice: AnimGraphState.Slice, host: AnimGraphHost.Client,
+	shell: AnimGraphSession.Shell, session: AnimGraphSession.Session, navigation: AnimGraphNavigation.Navigation,
+	preview: AnimGraphPreview.Preview
+): Edits
+	local view, model = slice.reader.view, slice.reader.model
+	local ag = {}
+	local cachedModel: AnimGraphHost.Model? = nil
+	local cachedDrill: AnimGraphState.Drill? = nil
+	local cachedField: AnimGraphHost.BlendField? = nil
+
+	local function report<T>(answer: AnimGraphError.Outcome<T>)
+		if not answer.ok then slice.setNotice(answer.error) end
+	end
+
+	local function editDocument(edit: Edit): Outcome
+		if model().open == nil then return Result.err({ kind = "noGraph" }) end
+		local answer = try host.edit(edit) |> Result.mapError(AnimGraphError.host)
+		cachedField, cachedModel = nil, nil
+		try session.refresh(true)
+		return Result.ok(answer)
+	end
+
+	function ag.edit(edit: Edit): Outcome
+		local answer = editDocument(edit)
+		slice.setNotice(if answer.ok then nil else answer.error)
+		return answer
+	end
+
+	function ag.layer(): string
+		return view().layer
+	end
+
+	function ag.addStockClip(stock: string, name: string): AnimGraphError.Outcome<Runtime.Unit>
+		local written = host.addClip(name, nil, stock) |> Result.mapError(AnimGraphError.host)
+		report(written)
+		try written
+		local refreshed = session.refresh(true)
+		report(refreshed)
+		return refreshed
+	end
+
+	function ag.addState(motion: AnimGraphHost.Motion?, at: { number }?, name: string?): AnimGraphError.Outcome<string>
+		local answer = ag.edit({ op = "addState", layer = view().layer, motion = motion, at = at, name = name })
+		if answer.ok and answer.value.kind == "named" then
+			navigation.select({ kind = "state", name = answer.value.name })
+			return Result.ok(answer.value.name)
+		end
+		if not answer.ok then return answer end
+		local unexpected: AnimGraphError.Outcome<string> = Result.err({ kind = "unexpectedEdit" })
+		report(unexpected)
+		return unexpected
+	end
+
+	function ag.moveStates(moves: { AnimGraphHost.StateMove }, entryAt: { number }?, anyAt: { number }?)
+		ag.apply({ op = "moveStates", layer = view().layer, moves = moves, entryAt = entryAt, anyAt = anyAt })
+	end
+
+	function ag.wire(from: string?, to: string)
+		local answer = ag.edit({ op = "addTransition", layer = view().layer, from = from, to = to })
+		if answer.ok and answer.value.kind == "index" then
+			navigation.select({ kind = "transition", index = answer.value.index + 1 })
+		end
+	end
+
+	function ag.deleteSelection(): boolean
+		local selection = view().selection
+		if selection.kind == "transition" and selection.index then
+			local answer = ag.edit({ op = "removeTransitions", layer = view().layer, indices = { selection.index - 1 } })
+			if answer.ok then navigation.clearSelection() end
+			return true
+		end
+		local names = navigation.selectedStates()
+		if #names > 0 then
+			local answer = ag.edit({ op = "removeStates", layer = view().layer, names = names })
+			if answer.ok then navigation.clearSelection() end
+			return true
+		end
+		if selection.kind == "parameter" and selection.name then
+			local answer = ag.edit({ op = "removeParameter", name = selection.name })
+			if answer.ok then navigation.clearSelection() end
+			return true
+		end
+		return false
+	end
+
+	function ag.duplicateSelection()
+		local names = navigation.selectedStates()
+		if #names == 0 then
+			return
+		end
+		local answer = ag.edit({ op = "duplicateStates", layer = view().layer, names = names })
+		if answer.ok and answer.value.kind == "names" then
+			navigation.selectStates(answer.value.names)
+		end
+	end
+
+	function ag.setEntry(name: string)
+		ag.apply({ op = "setEntry", layer = view().layer, name = name })
+	end
+
+	function ag.arrange()
+		ag.apply({ op = "autoLayout", layer = view().layer })
+		navigation.frame()
+	end
+
+	function ag.rename(target: Rename)
+		slice.setRenaming(target)
+		shell.openDialog("renameGraphItem")
+	end
+
+	function ag.renaming(): Rename?
+		return view().renaming
+	end
+
+	function ag.finishRename(name: string)
+		local target = view().renaming
+		slice.setRenaming(nil)
+		if not target then
+			return
+		end
+		if target.kind == "state" then
+			local answer = ag.edit({ op = "renameState", layer = view().layer, name = target.name, to = name })
+			if answer.ok and answer.value.kind == "named" then
+				navigation.select({ kind = "state", name = answer.value.name })
+			end
+		elseif target.kind == "parameter" then
+			local answer = ag.edit({ op = "renameParameter", name = target.name, to = name })
+			if answer.ok and answer.value.kind == "named" then
+				navigation.select({ kind = "parameter", name = answer.value.name })
+			end
+		elseif target.kind == "layer" then
+			local answer = ag.edit({ op = "renameLayer", layer = target.name, to = name })
+			if answer.ok and answer.value.kind == "named" then
+				slice.setLayer(answer.value.name)
+				navigation.select({ kind = "layer", name = answer.value.name })
+			end
+		elseif target.kind == "mask" then
+			ag.apply({ op = "renameMask", mask = target.name, to = name })
+		elseif target.kind == "graph" then
+			local open = model().open
+			if open then
+				shell.edit({ command = "rename", id = open, name = name })
+				report(session.refresh(true))
+			end
+		end
+	end
+
+	function ag.addParameter(kind: AnimGraphHost.ParameterKind)
+		local answer = ag.edit({ op = "addParameter", kind = kind })
+		if answer.ok and answer.value.kind == "named" then
+			navigation.select({ kind = "parameter", name = answer.value.name })
+		end
+	end
+
+	function ag.setValue(name: string, value: number | boolean)
+		local numeric = if type(value) == "boolean" then (if value then 1 else 0) else value
+		if model().preview then
+			report(preview.action({ action = "set", name = name, value = numeric }))
+		else
+			ag.apply({ op = "setParameter", name = name, default = numeric })
+		end
+	end
+
+	function ag.fire(name: string)
+		if model().preview == nil then
+			local started = preview.start(nil)
+			report(started)
+			if not started.ok then return end
+		end
+		report(preview.action({ action = "fire", name = name }))
+	end
+
+	function ag.value(name: string): number?
+		local debug = preview.debug()
+		if model().preview and debug then
+			for _, entry in debug.params or {} do
+				if entry.name == name then
+					return entry.value
+				end
+			end
+		end
+		for _, param in (navigation.graph() or GraphLooks.EMPTY_GRAPH).parameters or {} do
+			if param.name == name then
+				return param.default or 0
+			end
+		end
+		return nil
+	end
+
+	function ag.motionEdit(build: (path: AnimGraphHost.MotionPath) -> Edit): Outcome
+		local drill = view().drill
+		if not drill then
+			local none: Outcome = Result.err({ kind = "noBlend" })
+			report(none)
+			return none
+		end
+		return ag.edit(build({ layer = drill.layer, state = drill.state, steps = drill.path }))
+	end
+
+	function ag.apply(edit: Edit)
+		local _ = ag.edit(edit)
+	end
+
+	function ag.applyMotion(build: (path: AnimGraphHost.MotionPath) -> Edit)
+		local _ = ag.motionEdit(build)
+	end
+
+	function ag.sceneState(motion: AnimGraphHost.Motion?, at: { number }?, name: string?)
+		local _ = ag.addState(motion, at, name)
+	end
+
+	function ag.field(): AnimGraphHost.BlendField?
+		local drill = view().drill
+		if not drill then
+			return nil
+		end
+		if cachedModel == model() and cachedDrill == drill then return cachedField end
+		local answer = host.blendField(drill.layer, drill.state, drill.path, 36)
+		if not answer.ok then
+			slice.setNotice(AnimGraphError.host(answer.error))
+		end
+		cachedModel, cachedDrill = model(), drill
+		cachedField = if answer.ok then answer.value else nil
+		return cachedField
+	end
+
+	return table.freeze(ag)
+end
+
+return table.freeze(AnimGraphEdits)

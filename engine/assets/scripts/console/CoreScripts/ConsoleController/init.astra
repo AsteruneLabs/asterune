@@ -1,0 +1,862 @@
+--!strict
+
+local Time = game:GetService("Time")
+local Input = game:GetService("Input")
+
+local Astrux = require("@asterune/astrux")
+local Format = require(script:WaitForChild("ConsoleFormat"))
+local Complete = require(script:WaitForChild("ConsoleComplete"))
+local View = require(script:WaitForChild("ConsoleView"))
+
+type ConsoleEntry = {
+	read id: number,
+	read kind: string,
+	read text: string,
+	read time: number,
+	read source: string?,
+	read line: number?,
+	read trace: string?,
+}
+type Answer =
+	{ read ok: true, read id: number, read values: { unknown }, read n: number }
+	| { read ok: false, read id: number, read error: string }
+type ConsoleKey = { read target: Instance, read key: string, read shift: boolean, read ctrl: boolean }
+type ConsoleCalls = {
+	read access: () -> string,
+	read context: () -> string,
+	read studio: () -> boolean,
+	read openSource: (string, number) -> boolean,
+	read note: (string, string) -> (),
+	read clear: () -> (),
+	read bindInput: (TextBox?, boolean) -> (),
+	read evaluate: (string, string?) -> (),
+	read entries: (number) -> ({ ConsoleEntry }, number),
+	read answers: () -> { Answer },
+	read peek: (string, string?) -> (boolean, ...unknown),
+	read takeRequests: () -> { boolean | "toggle" },
+	read takeKeys: () -> { ConsoleKey },
+}
+type DevPatch = { read stat: string?, read debugView: number? }
+type DevCalls = {
+	read devTools: () -> { read views: { { read id: number, read label: string } } },
+	read setDevTools: (DevPatch) -> (),
+}
+
+local console = AstConsole :: ConsoleCalls?
+local Dev = AstDev :: DevCalls?
+
+local TOGGLE = Enum.KeyCode.F9
+
+local KEEP = 2000
+local HISTORY = 100
+local WATCH_EVERY = 0.25
+local OVERSCAN = 240
+local RESULT_LINES = 40
+local INPUT_LINES = 6
+
+local COMMANDS = { "help", "clear", "watch", "unwatch", "history", "stat", "viewmode" }
+
+local HELP = table.concat({
+	"Type Astra and press Enter: it runs as the game's own code, and what it returns is written back.",
+	"  1 + 1    world:GetChildren()    game.Players.LocalPlayer.Controlled",
+	"Shift+Enter starts a new line, Tab completes names, Up/Down go through what you ran,",
+	"and clicking a line opens it (its script, in Studio, from the name on its right).",
+	"Commands:",
+	"  clear                 empty the log",
+	"  watch <expression>    keep a value on screen (click it to stop)",
+	"  unwatch [n|all]       stop watching",
+	"  history               what you ran",
+	"  stat <name|none>      stat overlays: fps, unit, unitgraph, gpu, game, scene, memory, net",
+	"  viewmode <n|name>     the renderer's debug views (0 is the normal picture)",
+}, "\n")
+
+export type Entry = {
+	id: number,
+	kind: string,
+	text: string,
+	time: number,
+	source: string?,
+	line: number?,
+	trace: string?,
+	expanded: boolean,
+	result: string?,
+	resultOk: boolean?,
+}
+
+local ConsoleController = {}
+
+local function clockText(seconds: number): string
+	local minutes = math.floor(seconds / 60)
+	return string.format("%02d:%04.1f", minutes, seconds - minutes * 60)
+end
+
+local function shortSource(chunk: string, line: number): string
+	local name = string.match(chunk, "([^%./\\]+)$") or chunk
+	return `{name}:{line}`
+end
+
+local function countLines(text: string, columns: number): number
+	local lines = 0
+	for _, piece in string.split(text, "\n") do
+		lines += math.max(1, math.ceil(#piece / math.max(columns, 8)))
+	end
+	return lines
+end
+
+function ConsoleController.start(parent: Instance)
+	local Console = console
+	if not Console then
+		return nil
+	end
+	local access = Console.access()
+	if access == "off" then
+		return nil
+	end
+	local readOnly = access ~= "full"
+
+	local layer = Instance.new("ScreenGui")
+	layer.Name = "DeveloperConsole"
+	layer.DisplayOrder = 1000000
+	layer.Parent = parent.Parent
+	local root = Astrux.createRoot(layer, "Console")
+	local listRef = Astrux.ref<<ScrollingFrame>>()
+	local inputRef = Astrux.ref<<TextBox>>()
+
+	local open = false
+	local height: number? = nil
+	local entries: { Entry } = {}
+	local byId: { [number]: Entry } = {}
+	local lastId = 0
+	local filters: { [string]: boolean } = { output = true, info = true, warning = true, error = true }
+	local search = ""
+	local timestamps = false
+	local collapse = true
+	local history: { string } = {}
+	local historyAt: number? = nil
+	local draft = ""
+	local inputText = ""
+	local completion: Complete.Completion? = nil
+	local selected = 1
+	local watches: { { code: string, value: string, ok: boolean } } = {}
+	local watchedAt = -math.huge
+	local gripHeld = false
+	local gripY: number? = nil
+	local newBelow = 0
+	local side: string? = nil
+
+	local function runSide(): string?
+		if Console.context() ~= "solo" then
+			return nil
+		end
+		return side or "server"
+	end
+
+	local layout: { View.Row } = {}
+	local canvas = 0
+	local drawn = { top = -1, bottom = -1 }
+	local dirty = true
+
+	local render: () -> ()
+
+	local function setInput(text: string)
+		inputText = text
+		completion = nil
+		local input = inputRef.current
+		if input then
+			input.Text = text
+			input.CursorPosition = (utf8.len(text) or #text) + 1
+			input.SelectionStart = -1
+		end
+	end
+
+	local function screenHeight(): number
+		local ok, size = pcall(function()
+			return game:GetService("UI"):GetScreenResolution()
+		end)
+		return if ok and size.Y > 0 then size.Y else 720
+	end
+
+	local function sheetHeight(): number
+		local screen = screenHeight()
+		local maximum = math.max(1, screen - 20)
+		return math.clamp(height or math.floor(screen * 0.45), math.min(180, maximum), maximum)
+	end
+
+	local function counts(): { [string]: number }
+		local tally = { output = 0, info = 0, warning = 0, error = 0 }
+		for _, entry in entries do
+			if tally[entry.kind] then
+				tally[entry.kind] += 1
+			end
+		end
+		return tally
+	end
+
+	local function matches(entry: Entry): boolean
+		if entry.kind ~= "input" and filters[entry.kind] == false then
+			return false
+		end
+		if search == "" then
+			return true
+		end
+		local needle = string.lower(search)
+		return string.find(string.lower(entry.text), needle, 1, true) ~= nil
+			or (entry.result ~= nil and string.find(string.lower(entry.result), needle, 1, true) ~= nil)
+			or (entry.source ~= nil and string.find(string.lower(entry.source), needle, 1, true) ~= nil)
+	end
+
+	local function listWidth(): number
+		local list = listRef.current
+		return if list then list.AbsoluteSize.X else 800
+	end
+
+	local function relayout()
+		layout = {}
+		local textWidth = listWidth()
+			- View.GUTTER
+			- (if timestamps then View.TIME_WIDTH else 0)
+			- View.SOURCE_WIDTH
+		local columns = math.floor(textWidth / View.CHAR)
+		local y = 0
+		local previous: View.Row? = nil
+		local previousEntry: Entry? = nil
+		for _, entry in entries do
+			if not matches(entry) then
+				continue
+			end
+			if
+				collapse
+				and previous
+				and previousEntry
+				and entry.kind ~= "input"
+				and previousEntry.kind == entry.kind
+				and previousEntry.text == entry.text
+				and previousEntry.source == entry.source
+				and previousEntry.line == entry.line
+			then
+				previous.count += 1
+				continue
+			end
+			local expanded = entry.expanded or entry.kind == "input"
+			local lines = if expanded then countLines(entry.text, columns) else 1
+			local resultLines = nil
+			local result = entry.result
+			if result then
+				resultLines = math.min(countLines(result, columns), RESULT_LINES)
+			end
+			local detail: string? = nil
+			if entry.expanded and entry.kind ~= "input" then
+				local parts = {}
+				if entry.source then
+					parts[#parts + 1] = `at {entry.source}:{entry.line}`
+				end
+				if entry.trace then
+					parts[#parts + 1] = entry.trace
+				end
+				detail = if #parts > 0 then table.concat(parts, "\n") else nil
+			end
+			local detailLines = if detail then select(2, string.gsub(detail, "\n", "")) + 1 else 0
+			local rowHeight = (lines + (resultLines or 0) + detailLines) * View.LINE + 2 * View.ROW_PAD
+			local source, line = entry.source, entry.line
+			local item: View.Row = {
+				key = `e{entry.id}`,
+				y = y,
+				height = rowHeight,
+				kind = entry.kind,
+				text = entry.text,
+				expanded = expanded,
+				time = if timestamps then clockText(entry.time) else nil,
+				count = 1,
+				sourceLabel = if source and line then shortSource(source, line) else nil,
+				result = result,
+				resultOk = entry.resultOk,
+				resultLines = resultLines,
+				detail = detail,
+				onToggle = function()
+					if entry.kind == "input" then
+						local input = inputRef.current
+						if input then
+						setInput(entry.text)
+							input:CaptureFocus()
+						end
+						return
+					end
+					entry.expanded = not entry.expanded
+					dirty = true
+					render()
+				end,
+				onSource = if source and line
+					then function()
+						if Console.studio() and Console.openSource(source, line) then
+							Console.note("info", `Opened {source}:{line} in Studio`)
+						else
+							entry.expanded = true
+							dirty = true
+							render()
+						end
+					end
+					else nil,
+			}
+			layout[#layout + 1] = item
+			previous = item
+			previousEntry = entry
+			y += rowHeight
+		end
+		canvas = y
+		dirty = false
+	end
+
+	local function atBottom(): boolean
+		local list = listRef.current
+		if not list then
+			return true
+		end
+		return list.CanvasPosition.Y + list.AbsoluteSize.Y >= canvas - 6
+	end
+
+	local function toBottom()
+		local list = listRef.current
+		if list then
+			list.CanvasPosition = Vector2.new(0, math.max(0, canvas - list.AbsoluteSize.Y))
+		end
+		newBelow = 0
+	end
+
+	local function visibleRows(): { View.Row }
+		local list = listRef.current
+		local top = if list then list.CanvasPosition.Y else 0
+		local bottom = top + (if list then list.AbsoluteSize.Y else 600)
+		drawn = { top = top, bottom = bottom }
+		local shown = {}
+		for _, item in layout do
+			if item.y + item.height >= top - OVERSCAN and item.y <= bottom + OVERSCAN then
+				shown[#shown + 1] = item
+			end
+		end
+		return shown
+	end
+
+	local function popupItems()
+		if not completion then
+			return nil
+		end
+		return {
+			items = completion.candidates,
+			selected = selected,
+			onPick = function(index: number)
+				selected = index
+				local input = inputRef.current
+				if input and completion then
+					local pick = completion.candidates[index]
+					setInput(string.sub(input.Text, 1, completion.from - 1) .. pick.text)
+					input:CaptureFocus()
+				end
+				completion = nil
+				render()
+			end,
+		}
+	end
+
+	local function setOpen(visible: boolean)
+		if open == visible then
+			return
+		end
+		open = visible
+		dirty = true
+		render()
+		if open then
+			toBottom()
+			if readOnly then
+				return
+			end
+			task.defer(function()
+				local input = inputRef.current
+				if input then
+					input:CaptureFocus()
+				end
+			end)
+		else
+			completion = nil
+			gripHeld = false
+			gripY = nil
+		end
+	end
+
+	render = function()
+		if not open then
+			root:render(nil)
+			return
+		end
+		if dirty then
+			relayout()
+		end
+		local lines = math.clamp(#string.split(inputText, "\n"), 1, INPUT_LINES)
+		local emptyText = nil
+		if #layout == 0 then
+			emptyText = if #entries == 0
+				then (if readOnly then "Nothing logged yet." else "Nothing logged yet. Type Astra below, or help.")
+				else "No lines match the filters."
+		end
+		local watchRows = {}
+		for index, watch in watches do
+			watchRows[index] = {
+				label = watch.code,
+				value = watch.value,
+				ok = watch.ok,
+				onRemove = function()
+					table.remove(watches, index)
+					render()
+				end,
+			}
+		end
+		root:render(View.render({
+			open = true,
+			readOnly = readOnly,
+			height = sheetHeight(),
+			context = Console.context(),
+			side = runSide(),
+			onSide = function()
+				side = if runSide() == "server" then "client" else "server"
+				render()
+			end,
+			counts = counts(),
+			filters = filters,
+			onFilter = function(kind: string)
+				filters[kind] = not filters[kind]
+				dirty = true
+				render()
+			end,
+			search = search,
+			onSearch = function(text: string)
+				if text ~= search then
+					search = text
+					dirty = true
+					render()
+				end
+			end,
+			timestamps = timestamps,
+			onTimestamps = function()
+				timestamps = not timestamps
+				dirty = true
+				render()
+			end,
+			collapse = collapse,
+			onCollapse = function()
+				collapse = not collapse
+				dirty = true
+				render()
+			end,
+			onClear = function()
+				Console.clear()
+				entries = {}
+				byId = {}
+				dirty = true
+				newBelow = 0
+				render()
+			end,
+			onClose = function()
+				setOpen(false)
+			end,
+			onGrip = function(held: boolean)
+				gripHeld = held
+				gripY = nil
+			end,
+			onResize = function(y: number)
+				if not gripHeld then
+					return
+				end
+				if gripY then
+					height = sheetHeight() + (y - gripY)
+					render()
+				end
+				gripY = y
+			end,
+			rows = visibleRows(),
+			canvas = canvas,
+			listRef = listRef,
+			newBelow = newBelow,
+			onLatest = function()
+				toBottom()
+				render()
+			end,
+			watches = watchRows,
+			inputText = inputText,
+			onInputRef = function(input: TextBox?)
+				inputRef.current = input
+				Console.bindInput(input, completion ~= nil or not string.find(inputText, "\n", 1, true))
+			end,
+			inputLines = lines,
+			onInputChanged = function(text: string)
+				if text == inputText then
+					return
+				end
+				inputText = text
+				if #text > 0 and #text < 300 and string.match(text, "[%w_%.:]$") then
+					local ok, found = pcall(Complete.complete, text, COMMANDS, runSide())
+					completion = if ok and found and (found.partial ~= "" or string.match(text, "[%.:]$")) then found else nil
+					selected = 1
+				else
+					completion = nil
+				end
+				render()
+			end,
+			onInputFocusLost = function() end,
+			placeholder = "Astra  ·  Enter runs  ·  Shift+Enter new line  ·  Tab completes  ·  Up/Down history  ·  help",
+			completion = popupItems(),
+			empty = emptyText,
+		}))
+	end
+
+	local function note(text: string, kind: string?)
+		Console.note(kind or "info", text)
+	end
+
+	local function currentText(): string
+		local input = inputRef.current
+		return if input then input.Text else inputText
+	end
+
+	local function devTools(patch: DevPatch, done: string)
+		if Dev == nil or Dev.setDevTools == nil then
+			note("This needs the dev tools: a development build, playtested from Studio.", "warning")
+			return
+		end
+		local ok, problem = pcall(Dev.setDevTools, patch)
+		note(if ok then done else tostring(problem), if ok then "info" else "error")
+	end
+
+	local function command(line: string): boolean
+		local name, rest = string.match(line, "^%s*(%a+)(.-)%s*$")
+		if not name or rest == nil or not table.find(COMMANDS, string.lower(name)) then
+			return false
+		end
+		if rest ~= "" and not string.match(rest, "^%s") then
+			return false
+		end
+		rest = string.gsub(rest, "^%s+", "")
+		if string.match(rest, "^[=%.:%(%[{\"']") then
+			return false
+		end
+		name = string.lower(name)
+		Console.note("input", line)
+		if name == "help" then
+			note(HELP)
+		elseif name == "clear" then
+			Console.clear()
+			entries = {}
+			byId = {}
+			dirty = true
+		elseif name == "watch" then
+			if rest == "" then
+				note("watch what? watch world.CurrentCamera.FieldOfView", "warning")
+			else
+				watches[#watches + 1] = { code = rest, value = "…", ok = true }
+				watchedAt = -math.huge
+			end
+		elseif name == "unwatch" then
+			if rest == "" or rest == "all" then
+				watches = {}
+			else
+				local index = tonumber(rest)
+				if index and watches[index] then
+					table.remove(watches, index)
+				else
+					note(`no watch {rest}; there are {#watches}`, "warning")
+				end
+			end
+		elseif name == "history" then
+			local lines = {}
+			for index = math.max(1, #history - 19), #history do
+				lines[#lines + 1] = `{index}  {history[index]}`
+			end
+			note(if #lines > 0 then table.concat(lines, "\n") else "nothing run yet")
+		elseif name == "stat" then
+			if rest == "" then
+				note("stat what? fps, unit, unitgraph, gpu, game, scene, memory, net, or none", "warning")
+			else
+				devTools({ stat = rest }, `stat {rest}`)
+			end
+		elseif name == "viewmode" then
+			local view: number? = tonumber(rest)
+			if not view and Dev and Dev.devTools then
+				for _, entry in Dev.devTools().views do
+					local label = string.gsub(entry.label, " ", "")
+					if string.lower(label) == string.lower(rest) then
+						view = entry.id
+					end
+				end
+			end
+			if view then
+				devTools({ debugView = view }, `view mode {view}`)
+			else
+				note("viewmode what? 0 (normal), 1 cascades, 3 normals, 4 albedo, 5 lighting, 7 roughness, 10 motion …", "warning")
+			end
+		end
+		return true
+	end
+
+	local function submit(text: string)
+		local code = string.gsub(text, "^%s+", "")
+		code = string.gsub(code, "%s+$", "")
+		setInput("")
+		inputText = ""
+		if code == "" then
+			return
+		end
+		if history[#history] ~= code then
+			history[#history + 1] = code
+			if #history > HISTORY then
+				table.remove(history, 1)
+			end
+		end
+		historyAt = nil
+		if not command(code) then
+			Console.evaluate(code, runSide())
+		end
+		task.defer(toBottom)
+	end
+
+	local function walkHistory(step: number)
+		if #history == 0 then
+			return
+		end
+		if historyAt == nil then
+			if step > 0 then
+				return
+			end
+			draft = inputText
+			historyAt = #history + 1
+		end
+		local at = math.clamp((historyAt or #history + 1) + step, 1, #history + 1)
+		historyAt = at
+		setInput(if at > #history then draft else history[at])
+		inputText = inputRef.current and inputRef.current.Text or ""
+		if at > #history then
+			historyAt = nil
+		end
+	end
+
+	local function pickCompletion()
+		inputText = currentText()
+		local input = inputRef.current
+		if not input or input.CursorPosition ~= (utf8.len(inputText) or #inputText) + 1 then
+			completion = nil
+			return
+		end
+		local found: Complete.Completion? = completion
+		local fresh = found == nil
+		if fresh then
+			local ok, made = pcall(Complete.complete, inputText, COMMANDS, runSide())
+			found = if ok then made else nil
+		end
+		if not found then
+			return
+		end
+		if fresh then
+			if #found.candidates > 1 then
+				local shared = Complete.common(found.candidates)
+				if #shared > #found.partial then
+					setInput(string.sub(inputText, 1, found.from - 1) .. shared)
+					inputText = inputRef.current and inputRef.current.Text or inputText
+				end
+				completion = found
+				selected = 1
+				return
+			end
+			selected = 1
+		end
+		local pick = found.candidates[selected]
+		if pick then
+			setInput(string.sub(inputText, 1, found.from - 1) .. pick.text)
+			inputText = inputRef.current and inputRef.current.Text or inputText
+		end
+		completion = nil
+	end
+
+	local function onKey(key: ConsoleKey)
+		local input = inputRef.current
+		if not input or key.target ~= input then
+			return
+		end
+		inputText = currentText()
+		if key.key == "Enter" then
+			if completion and not key.shift then
+				pickCompletion()
+			elseif key.shift then
+				local cursor = input.CursorPosition
+				local anchor = input.SelectionStart
+				if anchor < 1 then anchor = cursor end
+				local first, last = math.min(cursor, anchor), math.max(cursor, anchor)
+				local from = utf8.offset(inputText, math.max(1, first)) or #inputText + 1
+				local to = utf8.offset(inputText, math.max(1, last)) or #inputText + 1
+				local changed = string.sub(inputText, 1, from - 1) .. "\n" .. string.sub(inputText, to)
+				setInput(changed)
+				inputText = changed
+				input.CursorPosition = math.max(1, first) + 1
+				input.SelectionStart = -1
+			else
+				submit(input and input.Text or inputText)
+			end
+			if input then
+				input:CaptureFocus()
+			end
+		elseif key.key == "Tab" then
+			pickCompletion()
+		elseif key.key == "Up" or key.key == "Down" then
+			local step = if key.key == "Up" then -1 else 1
+			if completion then
+				selected = math.clamp(selected + step, 1, #completion.candidates)
+			elseif key.ctrl or not string.find(inputText, "\n", 1, true) then
+				walkHistory(step)
+			end
+		elseif key.key == "PageUp" or key.key == "PageDown" then
+			local list = listRef.current
+			if list then
+				local page = list.AbsoluteSize.Y * 0.9 * (if key.key == "PageUp" then -1 else 1)
+				list.CanvasPosition = Vector2.new(0, math.clamp(list.CanvasPosition.Y + page, 0, math.max(0, canvas - list.AbsoluteSize.Y)))
+			end
+		end
+		render()
+	end
+
+	local function pull(): number
+		local fresh, latest = Console.entries(lastId)
+		lastId = latest
+		for _, raw in fresh do
+			local entry: Entry = {
+				id = raw.id,
+				kind = raw.kind,
+				text = raw.text,
+				time = raw.time,
+				source = raw.source,
+				line = raw.line,
+				trace = raw.trace,
+				expanded = false,
+			}
+			entries[#entries + 1] = entry
+			byId[entry.id] = entry
+		end
+		while #entries > KEEP do
+			local gone = table.remove(entries, 1)
+			if gone then
+				byId[gone.id] = nil
+			end
+		end
+		local answered = 0
+		for _, answer in Console.answers() do
+			local entry = byId[answer.id]
+			if entry then
+				entry.resultOk = answer.ok
+				if answer.ok then
+					entry.result = Format.values(answer.values, answer.n)
+				else
+					local message = tostring(answer.error)
+					message = string.gsub(message, "^console:", "line ")
+					entry.result = message
+				end
+				answered += 1
+			end
+		end
+		return #fresh + answered
+	end
+
+	local function refreshWatches(): boolean
+		local changed = false
+		for _, watch in watches do
+			local results = table.pack(Console.peek(watch.code, runSide()))
+			local ok = results[1] == true
+			local value
+			if ok then
+				local parts = {}
+				for index = 2, results.n do
+					parts[#parts + 1] = Format.inline(results[index])
+				end
+				value = if #parts > 0 then table.concat(parts, ", ") else "nil"
+			else
+				value = tostring(results[2])
+			end
+			if #value > 90 then
+				value = Format.truncate(value, 90)
+			end
+			if value ~= watch.value or ok ~= watch.ok then
+				watch.value = value
+				watch.ok = ok
+				changed = true
+			end
+		end
+		return changed
+	end
+
+	root.scope:connect(Input.Began, function(input)
+		if input.KeyCode == TOGGLE then
+			setOpen(not open)
+		end
+	end)
+
+	local lastWidth = 0
+	root.scope:connect(Time.Update, function()
+		for _, request in Console.takeRequests() do
+			setOpen(if request == "toggle" then not open else request == true)
+		end
+		local keys = Console.takeKeys()
+		if not open then
+			if pull() > 0 then
+				dirty = true
+			end
+			return
+		end
+		if not readOnly then
+			for _, key in keys do
+				onKey(key)
+			end
+		end
+		local following = atBottom()
+		local added = pull()
+		local redraw = false
+		if added > 0 then
+			dirty = true
+			redraw = true
+		end
+		local width = listWidth()
+		if width ~= lastWidth then
+			lastWidth = width
+			dirty = true
+			redraw = true
+		end
+		local now = os.clock()
+		if #watches > 0 and now - watchedAt >= WATCH_EVERY then
+			watchedAt = now
+			redraw = refreshWatches() or redraw
+		end
+		local list = listRef.current
+		local input = inputRef.current
+		if completion and input and input.CursorPosition ~= (utf8.len(input.Text) or #input.Text) + 1 then
+			completion = nil
+			redraw = true
+		end
+		if list then
+			local top = list.CanvasPosition.Y
+			local bottom = top + list.AbsoluteSize.Y
+			if math.abs(top - drawn.top) > OVERSCAN / 2 or math.abs(bottom - drawn.bottom) > OVERSCAN / 2 then
+				redraw = true
+			end
+		end
+		if redraw then
+			render()
+			if added > 0 then
+				if following then
+					toBottom()
+					render()
+				else
+					newBelow += added
+					render()
+				end
+			end
+		end
+	end)
+
+	render()
+	return root
+end
+
+return ConsoleController

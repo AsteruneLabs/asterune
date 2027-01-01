@@ -1,0 +1,609 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require(script.Parent.Parent:WaitForChild("AsteruneUI"))
+
+local h = Astrux.h
+local t = UI.tokens
+
+local ConsoleView = {}
+
+ConsoleView.LINE = 17
+ConsoleView.ROW_PAD = 3
+ConsoleView.HEADER = 40
+ConsoleView.INPUT_LINE = 18
+ConsoleView.CHAR = 7.8
+ConsoleView.TIME_WIDTH = 66
+ConsoleView.SOURCE_WIDTH = 170
+ConsoleView.GUTTER = 14
+ConsoleView.MARGIN = 10
+ConsoleView.WATCH = 26
+ConsoleView.POPUP_ROWS = 8
+
+local LINE = ConsoleView.LINE
+local PAD = ConsoleView.ROW_PAD
+local HEADER = ConsoleView.HEADER
+local MARGIN = ConsoleView.MARGIN
+local TEXT = 13
+
+export type Row = {
+	key: string,
+	y: number,
+	height: number,
+	kind: string,
+	text: string,
+	expanded: boolean,
+	time: string?,
+	count: number,
+	source: string?,
+	sourceLabel: string?,
+	result: string?,
+	resultOk: boolean?,
+	resultLines: number?,
+	detail: string?,
+	onToggle: () -> (),
+	onSource: (() -> ())?,
+}
+
+export type Props = {
+	open: boolean,
+	readOnly: boolean?,
+	height: number,
+	context: string,
+	side: string?,
+	onSide: () -> (),
+	counts: { [string]: number },
+	filters: { [string]: boolean },
+	onFilter: (string) -> (),
+	search: string,
+	onSearch: (string) -> (),
+	timestamps: boolean,
+	onTimestamps: () -> (),
+	collapse: boolean,
+	onCollapse: () -> (),
+	onClear: () -> (),
+	onClose: () -> (),
+	onGrip: (boolean) -> (),
+	onResize: (number) -> (),
+	rows: { Row },
+	canvas: number,
+	listRef: UI.Ref<ScrollingFrame>,
+	newBelow: number,
+	onLatest: () -> (),
+	watches: { { label: string, value: string, ok: boolean, onRemove: () -> () } },
+	inputText: string,
+	onInputRef: (TextBox?) -> (),
+	inputLines: number,
+	onInputChanged: (string) -> (),
+	onInputFocusLost: (boolean) -> (),
+	placeholder: string,
+	completion: { items: { { text: string, kind: string } }, selected: number, onPick: (number) -> () }?,
+	empty: string?,
+}
+
+local KIND_COLOR: { [string]: Color } = {
+	output = t.color.text,
+	info = t.color.info,
+	warning = t.color.warning,
+	error = t.color.danger,
+	input = t.color.accentText,
+}
+
+local KIND_LABEL: { { string } } = {
+	{ "output", "Output" },
+	{ "info", "Info" },
+	{ "warning", "Warnings" },
+	{ "error", "Errors" },
+}
+
+local function mono(props: Astrux.Props): UI.Element
+	local merged: Astrux.Props = {
+		BackgroundTransparency = 1,
+		FontMono = true,
+		TextSize = TEXT,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor = t.color.text,
+		CatchesPointer = false,
+	}
+	for key, value in props do
+		merged[key] = value
+	end
+	return h("TextLabel", merged)
+end
+
+local function chip(key: string, label: string, active: boolean, tint: Color?, run: () -> ()): UI.Element
+	return UI.Button({
+		key = key,
+		Name = `Console_{key}`,
+		Text = label,
+		kind = if active then "secondary" else "ghost",
+		TextSize = t.type.caption,
+		TextColor = if active then (tint or t.color.text) else t.color.textSubtle,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 24),
+		onActivated = run,
+		children = {
+			UI.inset({ x = t.space.sm }),
+		},
+	})
+end
+
+local function row(item: Row, width: number): UI.Element
+	local color = KIND_COLOR[item.kind] or t.color.text
+	local left = ConsoleView.GUTTER + (if item.time then ConsoleView.TIME_WIDTH else 0)
+	local right = if item.sourceLabel then ConsoleView.SOURCE_WIDTH else 8
+	local tinted = item.kind == "error" or item.kind == "warning"
+	local children: { Astrux.Child } = {
+		UI.Frame({
+			key = "bar",
+			Position = UDim2.fromOffset(2, 2),
+			Size = UDim2.new(0, 3, 1, -4),
+			BackgroundColor = color,
+			BackgroundTransparency = if item.kind == "output" then 0.8 else 0.1,
+			CatchesPointer = false,
+		}),
+	}
+	if item.time then
+		children[#children + 1] = mono({
+			key = "time",
+			Text = item.time,
+			TextColor = t.color.textSubtle,
+			Position = UDim2.fromOffset(ConsoleView.GUTTER, PAD),
+			Size = UDim2.fromOffset(ConsoleView.TIME_WIDTH, LINE),
+		})
+	end
+	local textHeight = item.height - 2 * PAD - (if item.result then (item.resultLines or 1) * LINE else 0)
+	local prefix = if item.kind == "input" then "› " else ""
+	children[#children + 1] = mono({
+		key = "text",
+		Name = "ConsoleRowText",
+		Text = prefix .. (if item.expanded
+			then (if item.kind == "input" then string.gsub(item.text, "\n", "\n  ") else item.text)
+			else (string.match(item.text, "^[^\n]*") or "")),
+		TextColor = if item.kind == "output" then t.color.textSoft else color,
+		TextWrapped = item.expanded,
+		TextTruncate = if item.expanded then Enum.TextTruncate.None else Enum.TextTruncate.AtEnd,
+		Position = UDim2.fromOffset(left, PAD),
+		Size = UDim2.new(1, -(left + right), 0, textHeight),
+	})
+	if item.result then
+		children[#children + 1] = mono({
+			key = "result",
+			Name = "ConsoleResult",
+			Text = "← " .. item.result,
+			TextColor = if item.resultOk then t.color.textSoft else t.color.danger,
+			TextWrapped = true,
+			Position = UDim2.fromOffset(left, PAD + textHeight),
+			Size = UDim2.new(1, -(left + right), 0, (item.resultLines or 1) * LINE),
+		})
+	end
+	if item.count > 1 then
+		children[#children + 1] = UI.Text({
+			key = "count",
+			Text = `×{item.count}`,
+			TextSize = t.type.micro,
+			FontWeight = t.font.semibold,
+			TextColor = color,
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -(right + 4), 0, PAD),
+			Size = UDim2.fromOffset(40, LINE),
+			TextXAlignment = Enum.TextXAlignment.Right,
+		})
+	end
+	if item.sourceLabel then
+		children[#children + 1] = h("TextButton", {
+			key = "source",
+			Name = "ConsoleSource",
+			Text = item.sourceLabel,
+			FontMono = true,
+			TextSize = 12,
+			TextColor = if item.onSource then t.color.accentText else t.color.textSubtle,
+			TextXAlignment = Enum.TextXAlignment.Right,
+			BackgroundTransparency = 1,
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -8, 0, PAD),
+			Size = UDim2.fromOffset(ConsoleView.SOURCE_WIDTH - 16, LINE),
+			[Astrux.Event.Activated] = item.onSource,
+		})
+	end
+	if item.detail then
+		children[#children + 1] = h("TextBox", {
+			key = "detail",
+			Name = "ConsoleDetail",
+			Text = item.detail,
+			TextEditable = false,
+			ClearTextOnFocus = false,
+			MultiLine = true,
+			FontMono = true,
+			TextSize = 12,
+			TextWrapped = true,
+			TextColor = t.color.textMuted,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			BackgroundTransparency = 1,
+			Position = UDim2.new(0, left, 1, -(PAD + (select(2, string.gsub(item.detail, "\n", "")) + 1) * LINE)),
+			Size = UDim2.new(1, -(left + 8), 0, (select(2, string.gsub(item.detail, "\n", "")) + 1) * LINE),
+		})
+	end
+	return UI.Pressable({
+		key = item.key,
+		Name = "ConsoleRow",
+		Position = UDim2.fromOffset(0, item.y),
+		Size = UDim2.new(0, width, 0, item.height),
+		CornerRadius = 0,
+		onActivated = item.onToggle,
+		paint = function(state)
+			local base = if item.kind == "error"
+				then t.color.danger
+				elseif item.kind == "warning" then t.color.warning
+				else t.color.text
+			return {
+				BackgroundColor = base,
+				BackgroundTransparency = if state.hovered then 0.9 elseif tinted then 0.93 else 1,
+			}
+		end,
+		deps = { item.kind },
+		children = { children },
+	})
+end
+
+local function header(props: Props): UI.Element
+	local items: { Astrux.Child } = {
+		UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+		UI.inset({ x = MARGIN }),
+		UI.Text({
+			key = "title",
+			Text = "Console",
+			TextSize = t.type.body,
+			FontWeight = t.font.semibold,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+		if props.readOnly
+			then UI.Text({
+				key = "context",
+				Text = "log only",
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			})
+			elseif props.side
+			then chip("side", `{props.context} · runs as {props.side}`, true, t.color.accentText, props.onSide)
+			else UI.Text({
+				key = "context",
+				Text = `{props.context} · runs as the {props.context}`,
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		UI.Frame({ key = "gap", Size = UDim2.fromOffset(t.space.md, 1) }),
+	}
+	for _, pair in KIND_LABEL do
+		local kind, label = pair[1], pair[2]
+		items[#items + 1] = chip(
+			`filter-{kind}`,
+			`{label} {props.counts[kind] or 0}`,
+			props.filters[kind] ~= false,
+			KIND_COLOR[kind],
+			function()
+				props.onFilter(kind)
+			end
+		)
+	end
+	items[#items + 1] = UI.Well({
+		key = "search",
+		Name = "ConsoleSearch",
+		control = true,
+		Size = UDim2.fromOffset(220, 26),
+		Grow = 1,
+		CornerRadius = t.radius.tight,
+		children = {
+			h("TextBox", {
+				key = "box",
+				Name = "ConsoleSearchBox",
+				Text = props.search,
+				Placeholder = "Filter the log",
+				PlaceholderColor = t.color.textSubtle,
+				ClearTextOnFocus = false,
+				TextSize = t.type.caption,
+				TextColor = t.color.text,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(t.space.sm, 0),
+				Size = UDim2.new(1, -2 * t.space.sm, 1, 0),
+				[Astrux.Change.Text] = function(box: TextBox)
+					props.onSearch(box.Text)
+				end,
+			}),
+		},
+	})
+	items[#items + 1] = chip("timestamps", "Time", props.timestamps, nil, props.onTimestamps)
+	items[#items + 1] = chip("collapse", "Group", props.collapse, nil, props.onCollapse)
+	items[#items + 1] = chip("clear", "Clear", false, nil, props.onClear)
+	items[#items + 1] = UI.IconButton({
+		key = "close",
+		Name = "ConsoleClose",
+		icon = "close",
+		kind = "ghost",
+		Size = UDim2.fromOffset(26, 26),
+		iconSize = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+		onActivated = props.onClose,
+	})
+	return UI.Frame({
+		key = "header",
+		Name = "ConsoleHeader",
+		Size = UDim2.new(1, 0, 0, HEADER),
+		children = { items },
+	})
+end
+
+local function watches(props: Props): UI.Element?
+	if #props.watches == 0 then
+		return nil
+	end
+	local items: { Astrux.Child } = {
+		UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+		UI.inset({ x = MARGIN }),
+	}
+	for index, watch in props.watches do
+		items[#items + 1] = UI.Pressable({
+			key = `watch-{index}`,
+			Name = "ConsoleWatch",
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, ConsoleView.WATCH - 6),
+			CornerRadius = t.radius.tight,
+			onActivated = watch.onRemove,
+			paint = function(state)
+				return {
+					BackgroundColor = t.color.well,
+					BackgroundTransparency = if state.hovered then 0 else 0.2,
+				}
+			end,
+			children = {
+				UI.inset({ x = t.space.sm }),
+				mono({
+					key = "text",
+					Text = `{watch.label} = {watch.value}`,
+					TextSize = 12,
+					TextColor = if watch.ok then t.color.textSoft else t.color.danger,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+	return UI.Frame({
+		key = "watches",
+		Name = "ConsoleWatches",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 0, 1, -(props.inputLines * ConsoleView.INPUT_LINE + 16)),
+		Size = UDim2.new(1, 0, 0, ConsoleView.WATCH),
+		ClipsDescendants = true,
+		children = { items },
+	})
+end
+
+local function completion(props: Props, inputHeight: number): UI.Element?
+	local popup = props.completion
+	if not popup or #popup.items == 0 then
+		return nil
+	end
+	local shown = math.min(#popup.items, ConsoleView.POPUP_ROWS)
+	local first = math.clamp(popup.selected - shown + 1, 1, math.max(1, #popup.items - shown + 1))
+	local items: { Astrux.Child } = {}
+	for offset = 0, shown - 1 do
+		local index = first + offset
+		local item = popup.items[index]
+		if not item then
+			break
+		end
+		local selected = index == popup.selected
+		items[#items + 1] = UI.Pressable({
+			key = `item-{index}`,
+			Name = "ConsoleCompletion",
+			Position = UDim2.fromOffset(0, offset * 20),
+			Size = UDim2.new(1, 0, 0, 20),
+			CornerRadius = 0,
+			onActivated = function()
+				popup.onPick(index)
+			end,
+			paint = function(state)
+				return {
+					BackgroundColor = t.color.accent,
+					BackgroundTransparency = if selected then 0.55 elseif state.hovered then 0.85 else 1,
+				}
+			end,
+			deps = { selected },
+			children = {
+				mono({
+					key = "name",
+					Text = item.text,
+					Position = UDim2.fromOffset(8, 2),
+					Size = UDim2.new(1, -90, 1, -2),
+				}),
+				UI.Text({
+					key = "kind",
+					Text = item.kind,
+					TextSize = t.type.micro,
+					TextColor = t.color.textSubtle,
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -8, 0, 0),
+					Size = UDim2.fromOffset(80, 20),
+					TextXAlignment = Enum.TextXAlignment.Right,
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+	return UI.Panel({
+		key = "completion",
+		Name = "ConsoleCompletions",
+		BackgroundColor = t.color.surfaceRaised,
+		elevation = "raised",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, MARGIN + 18, 1, -(inputHeight + 4)),
+		Size = UDim2.fromOffset(340, shown * 20),
+		CornerRadius = t.radius.tight,
+		ClipsDescendants = true,
+		ZIndex = 5,
+		children = { items },
+	})
+end
+
+function ConsoleView.render(props: Props): UI.Element?
+	if not props.open then
+		return nil
+	end
+	local readOnly = props.readOnly == true
+	local inputHeight = if readOnly then 8 else props.inputLines * ConsoleView.INPUT_LINE + 16
+	local watchHeight = if #props.watches > 0 and not readOnly then ConsoleView.WATCH else 0
+	local listTop = HEADER + 1
+	local listHeight = -(listTop + inputHeight + watchHeight + 1)
+	local width = 0
+	local list = props.listRef.current
+	if list then
+		width = list.AbsoluteSize.X
+	end
+	local rows: { Astrux.Child } = {}
+	for _, item in props.rows do
+		rows[#rows + 1] = row(item, width)
+	end
+	if props.empty then
+		rows[#rows + 1] = UI.Text({
+			key = "empty",
+			Text = props.empty,
+			TextSize = t.type.caption,
+			TextColor = t.color.textSubtle,
+			Position = UDim2.fromOffset(ConsoleView.GUTTER, 12),
+			Size = UDim2.new(1, -2 * ConsoleView.GUTTER, 0, 20),
+		})
+	end
+	return UI.Frame({
+		Name = "Console",
+		Size = UDim2.fromScale(1, 1),
+		CatchesPointer = false,
+		children = {
+			h("TextButton", {
+				key = "modal",
+				Name = "ConsoleModal",
+				Modal = true,
+				Text = "",
+				BackgroundTransparency = 1,
+				Size = UDim2.fromOffset(0, 0),
+			}),
+			UI.Surface({
+				key = "sheet",
+				Name = "ConsoleSheet",
+				Active = true,
+				Position = UDim2.fromOffset(MARGIN, MARGIN),
+				Size = UDim2.new(1, -2 * MARGIN, 0, props.height),
+				CornerRadius = t.radius.sheet,
+				ClipsDescendants = true,
+				ZIndex = 50,
+				children = {
+					UI.shadow("floating"),
+					header(props),
+					UI.Divider({ key = "rule", Position = UDim2.fromOffset(0, HEADER) }),
+					UI.Scroller({
+						key = "list",
+						Name = "ConsoleLog",
+						Position = UDim2.fromOffset(0, listTop),
+						Size = UDim2.new(1, 0, 1, listHeight),
+						CanvasSize = UDim2.fromOffset(0, props.canvas),
+						ScrollBarThickness = 6,
+						[Astrux.Ref] = props.listRef,
+						children = { rows },
+					}),
+					if props.newBelow > 0
+						then UI.Button({
+							key = "latest",
+							Name = "ConsoleLatest",
+							Text = `{props.newBelow} new below`,
+							kind = "primary",
+							TextSize = t.type.caption,
+							AnchorPoint = Vector2.new(0.5, 1),
+							Position = UDim2.new(0.5, 0, 1, -(inputHeight + watchHeight + 8)),
+							AutomaticSize = Enum.AutomaticSize.X,
+							Size = UDim2.fromOffset(0, 24),
+							onActivated = props.onLatest,
+							children = { UI.inset({ x = t.space.md }) },
+						})
+						else nil,
+					if readOnly then nil else watches(props),
+					if readOnly then nil else UI.Frame({
+						key = "inputRule",
+						AnchorPoint = Vector2.new(0, 1),
+						Position = UDim2.new(0, 0, 1, -inputHeight),
+						Size = UDim2.new(1, 0, 0, 1),
+						BackgroundColor = t.color.border,
+						BackgroundTransparency = 0,
+					}),
+					if readOnly then nil else mono({
+						key = "prompt",
+						Text = "›",
+						TextColor = t.color.accentText,
+						Position = UDim2.new(0, MARGIN + 2, 1, -(inputHeight - 8)),
+						Size = UDim2.fromOffset(14, ConsoleView.INPUT_LINE),
+						TextYAlignment = Enum.TextYAlignment.Top,
+					}),
+					if readOnly then nil else h("TextBox", {
+						key = "input",
+						Name = "ConsoleInput",
+						Text = props.inputText,
+						MultiLine = true,
+						Placeholder = props.placeholder,
+						PlaceholderColor = t.color.textSubtle,
+						ClearTextOnFocus = false,
+						FontMono = true,
+						TextSize = TEXT,
+						TextColor = t.color.text,
+						TextXAlignment = Enum.TextXAlignment.Left,
+						TextYAlignment = Enum.TextYAlignment.Top,
+						BackgroundTransparency = 1,
+						AnchorPoint = Vector2.new(0, 1),
+						Position = UDim2.new(0, MARGIN + 18, 1, -8),
+						Size = UDim2.new(1, -(2 * MARGIN + 18), 0, inputHeight - 16),
+						[Astrux.Ref] = props.onInputRef,
+						[Astrux.Change.Text] = function(box: TextBox)
+							props.onInputChanged(box.Text)
+						end,
+						[Astrux.Event.FocusLost] = props.onInputFocusLost,
+					}),
+					if readOnly then nil else completion(props, inputHeight),
+					UI.Pressable({
+						key = "grip",
+						Name = "ConsoleGrip",
+						AnchorPoint = Vector2.new(0.5, 1),
+						Position = UDim2.new(0.5, 0, 1, 0),
+						Size = UDim2.new(0, 120, 0, 5),
+						CornerRadius = t.radius.pill,
+						onPress = function()
+							props.onGrip(true)
+						end,
+						onRelease = function()
+							props.onGrip(false)
+						end,
+						paint = function(state)
+							return {
+								BackgroundColor = t.color.borderStrong,
+								BackgroundTransparency = if state.hovered or state.pressed then 0.2 else 0.7,
+							}
+						end,
+						[Astrux.Event.PointerMoved] = function(_: number, y: number)
+							props.onResize(y)
+						end,
+					}),
+				},
+			}),
+		},
+	})
+end
+
+return ConsoleView

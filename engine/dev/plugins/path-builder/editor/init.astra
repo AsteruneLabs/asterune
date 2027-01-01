@@ -1,0 +1,340 @@
+--!strict
+
+local Studio = require("@studio")
+local UI = require("@studio/ui")
+local Spline = require("@self/Spline")
+
+local POINT = "PathPoint"
+local STEPS = 10
+
+return function(plugin: Studio.Plugin)
+	local subscriptions = plugin:scope("observations")
+	local doc = plugin.document
+
+	local function notify(failure: Studio.DocumentError)
+		plugin:notify(Studio.documentErrorMessage(failure), { tone = "error" })
+	end
+
+	local active: Studio.Instance? = nil
+	local stale: { [Studio.Instance]: boolean } = {}
+
+	local function pointsOf(path: Studio.Instance): { Studio.Instance }
+		local list = {}
+		for _, child in path:GetChildren() do
+			if child.Name == POINT then
+				list[#list + 1] = child
+			end
+		end
+		table.sort(list, function(a, b)
+			return (a:GetAttribute("PathIndex") or 0) < (b:GetAttribute("PathIndex") or 0)
+		end)
+		return list
+	end
+
+	local function positions(path: Studio.Instance): { Vector3 }
+		local list = {}
+		for _, point in pointsOf(path) do
+			local position = point.Position
+			if position then
+				list[#list + 1] = position
+			end
+		end
+		return list
+	end
+
+	local function pathOf(instance: Studio.Instance?): Studio.Instance?
+		if instance == nil or not instance:IsCurrent() then
+			return nil
+		end
+		if instance.Name == POINT then
+			return instance.Parent
+		end
+		local object = instance:IsA("Object")
+		if object and #pointsOf(instance) > 0 then
+			return instance
+		end
+		return nil
+	end
+
+	local function current(): Studio.Instance?
+		if active and active:IsCurrent() then
+			return active
+		end
+		return nil
+	end
+
+	local function paths(): Studio.Result<{ Studio.Instance }, Studio.DocumentError>
+		local list: { Studio.Instance } = {}
+		local models = try doc:query({ class = "Object", name = "Path" })
+		for _, model in models do
+			if #pointsOf(model) > 0 then
+				list[#list + 1] = model
+			end
+		end
+		return { ok = true, value = list }
+	end
+
+	local function addPoint(edit: Studio.Edit, path: Studio.Instance, index: number, position: Vector3): Studio.Instance
+		local point = edit:create("Object", { Recipe = "Block", Name = POINT, Physics = "Static", Position = position, Collider = { Sensor = true }, Parent = path, Geometry = { Size = Vector3.new(1, 1, 1) }, Renderable = { Color = Color.fromRGB(255, 170, 60) } })
+		edit:setAttribute(point, "PathIndex", index)
+		return point
+	end
+
+	local hover: Vector3? = nil
+
+	local tool = plugin:tool({
+		id = "path",
+		title = "Path",
+		icon = "class/bezier-curve",
+		hint = "Click to add points · Backspace removes the last · Enter finishes",
+		shortcut = "Ctrl+Alt+L",
+		onHover = function(event)
+			hover = event.position
+		end,
+		onPress = function(event)
+			local at = event.position + Vector3.new(0, 0.5, 0)
+			local path = current()
+			if path then
+				local index = #pointsOf(path) + 1
+				local edited = doc:edit("Add path point", function(edit)
+					addPoint(edit, path, index, at)
+				end)
+				if not edited.ok then
+					plugin:notify(Studio.documentErrorMessage(edited.error), { tone = "error" })
+				end
+			else
+				local world = doc:service("World")
+				if not world.ok then notify(world.error) return end
+				local parent = world.value
+				if not parent then
+					plugin:notify("This place has no World to draw a path in", { tone = "error" })
+					return
+				end
+				local edited = doc:edit("New path", function(edit)
+					local made = edit:create("Object", { Name = "Path", Parent = parent })
+					addPoint(edit, made, 1, at)
+					return made
+				end)
+				if not edited.ok then
+					plugin:notify(Studio.documentErrorMessage(edited.error), { tone = "error" })
+					return
+				end
+				active = edited.value
+			end
+		end,
+		onKey = function(key)
+			local path = current()
+			if key.key == "Enter" then
+				active = nil
+				return true
+			elseif key.key == "Backspace" and path then
+				local list = pointsOf(path)
+				local last = list[#list]
+				if last then
+					local edited = doc:edit("Remove path point", function(edit)
+						edit:destroy(if #list == 1 then path else last)
+					end)
+					if not edited.ok then
+						plugin:notify(Studio.documentErrorMessage(edited.error), { tone = "error" })
+					end
+				end
+				return true
+			end
+			return false
+		end,
+		onDeactivate = function()
+			hover = nil
+		end,
+		draw = function(draw)
+			local path = current()
+			if path and hover then
+				local list = positions(path)
+				local last = list[#list]
+				if last then
+					draw:line(last, hover + Vector3.new(0, 0.5, 0), { color = Color.fromRGB(255, 200, 120), thickness = 1, transparency = 0.4 })
+				end
+			end
+		end,
+	})
+
+	assert(plugin.selection.changed:subscribe(subscriptions, function(selection)
+		local found = pathOf(selection[1])
+		if found then
+			active = found
+		end
+	end).ok)
+
+	local dragging: Studio.Session? = nil
+
+	plugin:gizmo({
+		id = "curve",
+		draw = function(draw)
+			local found = paths()
+			if not found.ok then return end
+			for _, path in found.value do
+				local curve = Spline.sample(positions(path), STEPS)
+				local mine = path == current()
+				draw:polyline(curve, {
+					color = if mine then Color.fromRGB(255, 170, 60) else Color.fromRGB(150, 150, 160),
+					thickness = if mine then 3 else 2,
+				})
+			end
+			local path = current()
+			if not path then
+				return
+			end
+			for _, point in pointsOf(path) do
+				local position = point.Position
+				if not position then
+					continue
+				end
+				draw:handle(`point-{point.Id}`, {
+					position = position,
+					plane = Vector3.new(0, 1, 0),
+					color = Color.fromRGB(255, 170, 60),
+					hint = `Point {point:GetAttribute("PathIndex")}`,
+					onPress = function()
+						local session = doc:begin("Move path point")
+						if session.ok then dragging = session.value else notify(session.error) end
+					end,
+					onDrag = function(event)
+						local session = dragging
+						if session and session:isOpen() then
+							local preview = session:preview(function(edit)
+								edit:set(point, { Position = event.position })
+							end)
+							if not preview.ok then notify(preview.error) end
+						end
+					end,
+					onRelease = function()
+						if dragging then
+							local committed = dragging:commit()
+							if not committed.ok then notify(committed.error) end
+							dragging = nil
+						end
+					end,
+				})
+			end
+		end,
+	})
+
+	local function railOf(path: Studio.Instance): Studio.Instance?
+		return path:FindFirstChild("Rail")
+	end
+
+	local function buildRail(path: Studio.Instance)
+		local curve = Spline.sample(positions(path), STEPS)
+		local edited = doc:edit("Build rail", function(edit)
+			local old = railOf(path)
+			if old then
+				edit:destroy(old)
+			end
+			local rail = edit:create("Object", { Name = "Rail", Parent = path })
+			for index = 2, #curve do
+				local from, to = curve[index - 1], curve[index]
+				local length = (to - from).Magnitude
+				if length > 1e-3 then
+					edit:create("Object", { Recipe = "Block", Name = "RailSegment", Physics = "Static", Transform = Transform.lookAt((from + to) / 2, to), Parent = rail, Geometry = { Size = Vector3.new(0.6, 0.6, length) }, Renderable = { Color = Color.fromRGB(90, 96, 110) } })
+				end
+			end
+		end)
+		if not edited.ok then
+			plugin:notify(Studio.documentErrorMessage(edited.error), { tone = "error" })
+		end
+		if edited.ok then
+			stale[path] = nil
+		end
+	end
+
+	assert(doc:observe(subscriptions, { class = "Object", properties = { "Position" } }, function(change)
+		for _, entry in change.changed do
+			local point = entry.instance
+			if point.Name == POINT and point:IsCurrent() then
+				local path = point.Parent
+				if path and railOf(path) then
+					stale[path] = true
+				end
+			end
+		end
+	end).ok)
+
+	local build = plugin:command({
+		id = "build-rail",
+		title = "Build a rail along the path",
+		label = "Build rail",
+		icon = "class/bezier-curve",
+		when = function()
+			local path = current()
+			if not path then
+				return false, "Select a path first"
+			end
+			return #pointsOf(path) >= 2, "A path needs two points or more"
+		end,
+		run = function()
+			local path = current()
+			if path then
+				buildRail(path)
+			end
+		end,
+	})
+
+	plugin:ribbon({
+		group = "Paths",
+		items = {
+			{
+				label = "Path",
+				icon = "class/bezier-curve",
+				run = function()
+					tool:toggle()
+				end,
+				active = function()
+					return tool:isActive()
+				end,
+			},
+			build,
+		},
+	})
+
+	plugin:dock({
+		id = "paths",
+		title = "Paths",
+		icon = "class/bezier-curve",
+		side = "right",
+		render = UI.component(function(self)
+			self.document()
+			return function()
+				local found = paths()
+				if not found.ok then
+					return UI.Text({ text = Studio.documentErrorMessage(found.error) })
+				end
+				local list = found.value
+				if #list == 0 then
+					return UI.EmptyState({
+						icon = "class/bezier-curve",
+						title = "No paths yet",
+						text = "Pick the Path tool and click in the viewport to lay one out.",
+					})
+				end
+				local rows: { UI.Child } = {}
+				for index, path in list do
+					local count = #pointsOf(path)
+					local length = Spline.length(Spline.sample(positions(path), STEPS))
+					rows[#rows + 1] = UI.Row({
+						gap = 8,
+						UI.Text({ text = `{path.Name} {index}`, grow = true }),
+						UI.Text({ text = `{count} points · {math.floor(length + 0.5)} metres`, tone = "muted" }),
+						if stale[path] then UI.Badge({ text = "Rail out of date", tone = "warning" }) else false,
+						UI.Button({
+							name = `Build_{index}`,
+							label = if railOf(path) then "Rebuild" else "Build rail",
+							onClick = function()
+								buildRail(path)
+							end,
+						}),
+					})
+				end
+				return UI.Scroll({ padding = 12, gap = 8, table.unpack(rows) })
+			end
+		end),
+	})
+end

@@ -1,0 +1,1257 @@
+--!strict
+
+local Text = game:GetService("Text")
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@asterune/ui")
+local I18n = require("@studio-internal/i18n/I18n")
+local Fill = require("./Fill")
+local StudioTokens = require("./StudioTokens")
+local ToolButton = require("./ToolButton")
+local SearchInput = require("./SearchInput")
+local MenuList = require("./MenuList")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+
+local t = UI.tokens
+local m = StudioTokens.metrics
+
+local PanelBar = {}
+
+type Element = UI.Element
+type Entry = MenuEntry.Entry
+
+export type Role = "toolbar" | "context" | "footer"
+
+export type Kind = "action" | "toggle" | "menu" | "choice" | "search" | "filter" | "status" | "readout" | "keys" | "stepper" | "custom"
+
+export type Choice = {
+	id: string,
+	name: string?,
+	label: string?,
+	icon: string?,
+	hint: string?,
+	detail: string?,
+	disabled: boolean?,
+}
+
+export type KeyHint = { keys: { string }, text: string }
+
+export type SearchSpec = {
+	value: string?,
+	resetKey: unknown,
+	placeholder: string?,
+	icon: string?,
+	count: (string | number)?,
+	invalid: boolean?,
+	live: boolean?,
+	delay: number?,
+	keycap: string?,
+	boxName: string?,
+	options: { SearchInput.Option }?,
+	menuIcon: string?,
+	menuHint: string?,
+	menuActive: boolean?,
+	boxRef: { current: TextBox? }?,
+	onChange: ((text: string) -> ())?,
+	onSubmit: ((text: string) -> ())?,
+	onClear: (() -> ())?,
+	onOption: ((id: string) -> ())?,
+	onMenu: ((anchor: Instance?) -> ())?,
+}
+
+export type Item = {
+	id: string,
+	kind: Kind?,
+	name: string?,
+	zone: ("start" | "end")?,
+	group: string?,
+	priority: number?,
+	pinned: boolean?,
+	droppable: boolean?,
+	icon: string?,
+	label: string?,
+	keepLabel: boolean?,
+	hint: (UI.TooltipHint | string)?,
+	tone: ToolButton.Tone?,
+	look: ("secondary" | "primary")?,
+	active: boolean?,
+	disabled: boolean?,
+	tint: Color?,
+	onAlternate: ((anchor: Instance) -> ())?,
+	mono: boolean?,
+	chevron: (boolean | string)?,
+	width: number?,
+	onActivated: ((anchor: Instance?) -> ())?,
+	menu: (() -> { Entry })?,
+	choices: { Choice }?,
+	value: string?,
+	onChoose: ((id: string) -> ())?,
+	search: SearchSpec?,
+	minWidth: number?,
+	count: number?,
+	color: Color?,
+	strong: boolean?,
+	keys: { KeyHint }?,
+	onDecrease: (() -> ())?,
+	onIncrease: (() -> ())?,
+	render: ((width: number) -> Element)?,
+	entry: Entry?,
+	grow: boolean?,
+}
+
+export type Props = {
+	key: string?,
+	Name: string?,
+	role: Role?,
+	items: { Item },
+	bare: boolean?,
+	Position: UDim2?,
+	AnchorPoint: Vector2?,
+	Size: UDim2?,
+	LayoutOrder: number?,
+	ZIndex: number?,
+	layer: string?,
+}
+
+export type Shape = { width: number, labelled: boolean }
+
+export type Plan = {
+	shapes: { [string]: Shape },
+	folded: { Item },
+	search: "field" | "glyph" | "narrow",
+	total: number,
+}
+
+local GAP = 2
+local SEAM_MARGIN = t.space.sm
+local TEXT_PAD = 7
+local SEARCH_MIN = 120
+local COUNT_MIN = 200
+local STATUS_DOT = 7
+local STEPPER_PAD = 4
+local KEYCAP_PAD = 6
+local KEYCAP_GAP = 4
+local KEY_HINT_GAP = 10
+local MORE_ID = "__more"
+
+local DEFAULT_PRIORITY: { [Kind]: number } = {
+	readout = 10,
+	keys = 12,
+	choice = 40,
+	stepper = 45,
+	action = 50,
+	toggle = 50,
+	menu = 50,
+	custom = 50,
+	status = 70,
+	filter = 75,
+	search = 100,
+}
+
+function PanelBar.height(role: Role?): number
+	return if role == "footer" then m.footer else m.bar
+end
+
+function PanelBar.control(role: Role?): number
+	return if role == "footer" then m.footer - 6 else m.barControl
+end
+
+local widths: { [string]: number } = {}
+
+local function textWidth(text: string, size: number, weight: Enum.FontWeight, mono: boolean?): number
+	local key = `{size}\0{tostring(weight)}\0{if mono then 1 else 0}\0{text}`
+	local known = widths[key]
+	if known then
+		return known
+	end
+	local measured = math.ceil(Text:GetTextSize(text, size, weight, Vector2.new(4096, 0), false, mono == true).X)
+	widths[key] = measured
+	return measured
+end
+
+local function kindOf(item: Item): Kind
+	return item.kind or "action"
+end
+
+local function priorityOf(item: Item): number
+	return item.priority or DEFAULT_PRIORITY[kindOf(item)]
+end
+
+local function hintOf(item: Item): UI.TooltipHint?
+	local given = item.hint
+	return if type(given) == "string" then { label = given } else given
+end
+
+local function nameOf(item: Item): string
+	local hint = hintOf(item)
+	return item.label or (if hint then hint.label else nil) or item.id
+end
+
+local function countText(count: number?): string
+	local value = count or 0
+	return if value > 9999 then "9999+" else I18n.number(value, 0)
+end
+
+local function shownLabel(item: Item): string?
+	if kindOf(item) == "filter" then
+		return countText(item.count)
+	end
+	return item.label
+end
+
+local function chevronWidth(item: Item, labelled: boolean): number
+	if not item.chevron then
+		return 0
+	end
+	return if labelled then 10 + t.space.xs else 8 + 2
+end
+
+local function buttonWidth(item: Item, control: number, labelled: boolean): number
+	local label = shownLabel(item)
+	if labelled and label then
+		local width = TEXT_PAD * 2 + textWidth(label, t.type.caption, t.font.semibold, item.mono or kindOf(item) == "filter")
+		if item.icon then
+			width += t.size.iconSmall + t.space.xs
+		end
+		return math.max(item.width or 0, width + chevronWidth(item, true))
+	end
+	if item.chevron then
+		return 4 + 3 + t.size.iconSmall + chevronWidth(item, false)
+	end
+	return control
+end
+
+local function iconChoices(item: Item): boolean
+	for _, choice in item.choices or {} do
+		if not choice.icon then
+			return false
+		end
+	end
+	return true
+end
+
+local function chosenLabel(item: Item): string
+	for _, choice in item.choices or {} do
+		if choice.id == item.value then
+			return choice.label or choice.hint or choice.id
+		end
+	end
+	return item.label or ""
+end
+
+local function collapsedChoice(item: Item): Item
+	return {
+		id = item.id,
+		label = chosenLabel(item),
+		chevron = true,
+		hint = item.hint or item.label,
+	}
+end
+
+local function segmentWidth(choice: Choice, labelled: boolean): number
+	if labelled and choice.label then
+		local words = textWidth(choice.label, t.type.caption, t.font.regular)
+		return 2 * 10 + words + (if choice.icon then t.size.iconSmall + 8 else 0)
+	end
+	return t.size.iconSmall + 2 * 7
+end
+
+local function choiceWidth(item: Item, control: number, labelled: boolean): number
+	if not labelled and not iconChoices(item) then
+		return buttonWidth(collapsedChoice(item), control, true)
+	end
+	local choices = item.choices or {}
+	local width = 0
+	for _, choice in choices do
+		width += segmentWidth(choice, labelled)
+	end
+	return width + math.max(#choices - 1, 0) * 2 + 4
+end
+
+local function statusWidth(item: Item): number
+	return 9 + 11 + STATUS_DOT + t.space.xs + 2 + textWidth(item.label or "", t.type.caption, t.font.semibold)
+end
+
+local function keysWidth(item: Item): number
+	local width = 0
+	for index, hint in item.keys or {} do
+		if index > 1 then
+			width += KEY_HINT_GAP
+		end
+		for at, key in hint.keys do
+			if at > 1 then
+				width += KEYCAP_GAP
+			end
+			width += KEYCAP_PAD * 2 + textWidth(I18n.keys(key), t.type.micro, t.font.regular, true)
+		end
+		width += KEYCAP_GAP + textWidth(hint.text, t.type.micro, t.font.regular)
+	end
+	return width
+end
+
+local function canDropLabel(item: Item): boolean
+	local kind = kindOf(item)
+	if item.keepLabel or kind == "filter" or kind == "status" or kind == "readout" or kind == "keys" or kind == "stepper" then
+		return false
+	end
+	if kind == "choice" then
+		return true
+	end
+	return item.icon ~= nil and item.label ~= nil
+end
+
+local function canFold(item: Item): boolean
+	local kind = kindOf(item)
+	if item.pinned or kind == "search" or kind == "keys" or kind == "readout" then
+		return false
+	end
+	if kind == "custom" then
+		return item.entry ~= nil
+	end
+	if kind == "status" then
+		return item.onActivated ~= nil
+	end
+	return true
+end
+
+local function canDrop(item: Item): boolean
+	local kind = kindOf(item)
+	return kind == "readout" or kind == "keys"
+end
+
+local function quiet(item: Item): boolean
+	return canDrop(item) and priorityOf(item) < DEFAULT_PRIORITY.action
+end
+
+local function canLeave(item: Item): boolean
+	return canFold(item) or canDrop(item) or (item.droppable == true and not item.pinned)
+end
+
+function PanelBar.width(item: Item, control: number, labelled: boolean): number
+	local kind = kindOf(item)
+	if kind == "search" then
+		return item.minWidth or SEARCH_MIN
+	elseif kind == "choice" then
+		return choiceWidth(item, control, labelled)
+	elseif kind == "status" then
+		return statusWidth(item)
+	elseif kind == "readout" then
+		local words = if item.strong
+			then textWidth(item.label or "", t.type.caption, t.font.semibold, item.mono) + t.space.xs
+			else textWidth(item.label or "", t.type.micro, t.font.regular, item.mono)
+		return words + (if item.icon then t.size.iconSmall + t.space.xs else 0)
+	elseif kind == "keys" then
+		return keysWidth(item)
+	elseif kind == "stepper" then
+		return 2 * control + 2 * STEPPER_PAD + textWidth(item.label or "", t.type.caption, t.font.medium, item.mono)
+	elseif kind == "custom" then
+		return if item.grow then item.minWidth or SEARCH_MIN else item.width or control
+	end
+	return buttonWidth(item, control, labelled)
+end
+
+function PanelBar.plan(items: { Item }, width: number, role: Role?): Plan
+	local control = PanelBar.control(role)
+	local inset = SEAM_MARGIN
+	local shown: { [string]: boolean } = {}
+	local labelled: { [string]: boolean } = {}
+	local glyphSearch = false
+	local narrowSearch = false
+	for _, item in items do
+		shown[item.id] = true
+		labelled[item.id] = shownLabel(item) ~= nil or kindOf(item) == "choice"
+	end
+
+	local function measure(): (number, { [string]: Shape }, boolean)
+		local shapes: { [string]: Shape } = {}
+		local total = inset * 2
+		local count = 0
+		local lastGroup: string? = nil
+		local lastZone: string? = nil
+		local anyFolded = false
+		for _, item in items do
+			if not shown[item.id] then
+				anyFolded = anyFolded or canFold(item)
+				continue
+			end
+			local kind = kindOf(item)
+			local cell = PanelBar.width(item, control, labelled[item.id])
+			if kind == "search" then
+				cell = if glyphSearch then control elseif narrowSearch then item.minWidth or SEARCH_MIN else item.width or cell
+			end
+			shapes[item.id] = { width = cell, labelled = labelled[item.id] }
+			local zone = item.zone or "start"
+			if count > 0 then
+				total += GAP
+				if zone ~= lastZone then
+					total += GAP
+				elseif item.group ~= lastGroup then
+					total += SEAM_MARGIN * 2 + t.size.hairline
+				end
+			end
+			total += cell
+			count += 1
+			lastGroup, lastZone = item.group, zone
+		end
+		if anyFolded then
+			total += GAP + SEAM_MARGIN + control
+		end
+		return total, shapes, anyFolded
+	end
+
+	local order: { { item: Item, at: number } } = {}
+	for index, item in items do
+		order[#order + 1] = { item = item, at = index }
+	end
+	table.sort(order, function(a, b)
+		local pa, pb = priorityOf(a.item), priorityOf(b.item)
+		if pa ~= pb then
+			return pa < pb
+		end
+		return a.at > b.at
+	end)
+
+	local total, shapes = measure()
+	local steps: { () -> boolean } = {
+		function()
+			for _, entry in order do
+				local item = entry.item
+				if not shown[item.id] then
+					continue
+				end
+				if quiet(item) then
+					shown[item.id] = false
+					return true
+				elseif labelled[item.id] and canDropLabel(item) then
+					labelled[item.id] = false
+					return true
+				end
+			end
+			return false
+		end,
+		function()
+			for _, item in items do
+				if kindOf(item) == "search" and item.width and not narrowSearch then
+					narrowSearch = true
+					return true
+				end
+			end
+			return false
+		end,
+		function()
+			for _, entry in order do
+				local item = entry.item
+				if shown[item.id] and canLeave(item) then
+					shown[item.id] = false
+					return true
+				end
+			end
+			return false
+		end,
+		function()
+			for _, item in items do
+				if kindOf(item) == "search" and not glyphSearch then
+					glyphSearch = true
+					return true
+				end
+			end
+			return false
+		end,
+	}
+	for _, step in steps do
+		while total > width and step() do
+			total, shapes = measure()
+		end
+	end
+
+	local folded: { Item } = {}
+	for _, item in items do
+		if not shown[item.id] and canFold(item) then
+			folded[#folded + 1] = item
+		end
+	end
+	return {
+		shapes = shapes,
+		folded = folded,
+		search = if glyphSearch then "glyph" elseif narrowSearch then "narrow" else "field",
+		total = total,
+	}
+end
+
+local function entryFor(item: Item, anchor: () -> Instance?): Entry?
+	local kind = kindOf(item)
+	if kind == "custom" then
+		return item.entry
+	end
+	local label = nameOf(item)
+	if kind == "choice" then
+		local rows: { Entry } = {}
+		for _, choice in item.choices or {} do
+			local onChoose = item.onChoose
+			rows[#rows + 1] = {
+				id = `{item.id}.{choice.id}`,
+				label = choice.label or choice.hint or choice.id,
+				icon = choice.icon,
+				checked = choice.id == item.value,
+				disabled = choice.disabled,
+				run = if onChoose
+					then function()
+						onChoose(choice.id)
+					end
+					else nil,
+			}
+		end
+		return { id = item.id, label = label, icon = item.icon, items = rows, disabled = item.disabled }
+	end
+	if kind == "stepper" then
+		local hint = hintOf(item)
+		local title = if hint then hint.label else item.id
+		return {
+			id = item.id,
+			label = `{title} · {item.label or ""}`,
+			icon = item.icon,
+			items = {
+				{ id = `{item.id}.down`, label = I18n.tr("common.actions.decrease"), icon = "minus", run = item.onDecrease },
+				{ id = `{item.id}.up`, label = I18n.tr("common.actions.increase"), icon = "plus", run = item.onIncrease },
+			},
+		}
+	end
+	local menu = item.menu
+	if menu then
+		return { id = item.id, label = label, icon = item.icon, items = menu(), disabled = item.disabled }
+	end
+	local activate = item.onActivated
+	local checked: boolean? = nil
+	if kind == "toggle" or kind == "filter" then
+		checked = item.active == true
+	end
+	return {
+		id = item.id,
+		label = if kind == "filter" then `{label} · {countText(item.count)}` else label,
+		icon = item.icon,
+		tint = if kind == "filter" then item.tint else nil,
+		checked = checked,
+		disabled = item.disabled,
+		run = if activate
+			then function()
+				activate(anchor())
+			end
+			else nil,
+	}
+end
+
+function PanelBar.overflow(folded: { Item }, anchor: () -> Instance?): { Entry }
+	local entries: { Entry } = {}
+	local lastGroup: string? = nil
+	for index, item in folded do
+		if index > 1 and item.group ~= lastGroup then
+			entries[#entries + 1] = MenuEntry.separator(`sep-{index}`)
+		end
+		lastGroup = item.group
+		local entry = entryFor(item, anchor)
+		if entry then
+			entries[#entries + 1] = entry
+		end
+	end
+	return MenuList.tidy(entries)
+end
+
+local function openMenu(layer: string, entries: { Entry }, anchor: Instance?, alignEnd: boolean?)
+	local tidy = MenuList.tidy(entries)
+	if #tidy == 0 or not anchor then
+		return
+	end
+	UI.openPopover(layer, {
+		anchor = anchor,
+		size = MenuList.measure(tidy),
+		placement = "below",
+		alignEnd = alignEnd,
+		gap = 1,
+		instant = true,
+		render = function()
+			return MenuList.MenuList({
+				entries = tidy,
+				bounds = UI.popoverBounds(layer),
+				onChoose = function(entry: Entry)
+					UI.closePopover(layer)
+					local run = entry.run
+					if run then
+						run()
+					end
+				end,
+			})
+		end,
+	})
+end
+PanelBar.openMenu = openMenu
+
+local function seam(key: string, order: number, height: number?): Element
+	return UI.Frame({
+		key = key,
+		Name = "BarSeam",
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(SEAM_MARGIN * 2 + t.size.hairline, height or 16),
+		CatchesPointer = false,
+		children = {
+			UI.Frame({
+				key = "line",
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.new(0, t.size.hairline, 1, 0),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0.25,
+			}),
+		},
+	})
+end
+
+function PanelBar.seam(key: string, order: number?, height: number?): Element
+	return UI.Frame({
+		key = key,
+		Name = "Seam",
+		LayoutOrder = order,
+		Size = UDim2.fromOffset(t.size.hairline, height or 16),
+		BackgroundColor = t.color.border,
+		BackgroundTransparency = 0.25,
+		CatchesPointer = false,
+	})
+end
+
+type StatusProps = {
+	key: string?,
+	item: Item,
+	order: number,
+	height: number,
+	width: number,
+	onHint: UI.Report,
+}
+
+local Status = Astrux.component<<StatusProps>>("PanelBar.Status", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local enter, leave = UI.hinting(self, function(props: StatusProps)
+		return hintOf(props.item), props.onHint
+	end, anchor)
+
+	return function(props: StatusProps)
+		local item = props.item
+		local tone = item.color or t.color.textMuted
+		local activate = item.onActivated
+		local children: { Element } = {
+			UI.stack({ flow = "row", gap = t.space.xs + 2, align = "center", justify = "center" }),
+			UI.Frame({
+				key = "dot",
+				Name = "StatusDot",
+				LayoutOrder = 1,
+				Size = UDim2.fromOffset(STATUS_DOT, STATUS_DOT),
+				BackgroundColor = tone,
+				BackgroundTransparency = if item.active == false then 1 else 0,
+				CornerRadius = t.radius.pill,
+				CatchesPointer = false,
+				children = if item.active == false
+					then { UI.stroke({ key = "ring", color = tone, thickness = 1.5, align = "inside" }) }
+					else nil,
+			}),
+			UI.Text({
+				key = "label",
+				Name = "StatusLabel",
+				LayoutOrder = 2,
+				Text = item.label or "",
+				TextSize = t.type.caption,
+				FontWeight = t.font.semibold,
+				TextColor = tone,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextYAlignment = Enum.TextYAlignment.Center,
+				CatchesPointer = false,
+			}),
+		}
+		local disabled = item.disabled == true or activate == nil
+		return UI.Pressable({
+			key = props.key,
+			Name = item.name or `Bar_{item.id}`,
+			LayoutOrder = props.order,
+			Size = UDim2.fromOffset(props.width, props.height),
+			CornerRadius = t.radius.pill,
+			AccessibleName = item.label or "",
+			disabled = disabled,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = if disabled
+				then nil
+				else function()
+					if activate then
+						activate(anchor.current)
+					end
+				end,
+			paint = function(state)
+				local wash = if state.pressed then 0.74 elseif state.hovered then 0.8 else 0.86
+				return { BackgroundColor = tone, BackgroundTransparency = wash }
+			end,
+			deps = { tone },
+			children = { children },
+		})
+	end
+end, { equal = UI.alike })
+
+type FilterProps = {
+	key: string?,
+	item: Item,
+	order: number,
+	height: number,
+	width: number,
+	onHint: UI.Report,
+}
+
+local Filter = Astrux.component<<FilterProps>>("PanelBar.Filter", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	local enter, leave = UI.hinting(self, function(props: FilterProps)
+		return hintOf(props.item), props.onHint
+	end, anchor)
+
+	return function(props: FilterProps)
+		local item = props.item
+		local on = item.active == true
+		local tone = item.tint or t.color.icon
+		local count = item.count
+		local lit: UI.OnOptions = { quiet = count == nil or count == 0 }
+		local activate = item.onActivated
+		return UI.Pressable({
+			key = props.key,
+			Name = item.name or `Bar_{item.id}`,
+			LayoutOrder = props.order,
+			Size = UDim2.fromOffset(props.width, props.height),
+			CornerRadius = t.radius.tight,
+			AccessibleName = nameOf(item),
+			AccessibleChecked = if on then Enum.AccessibleChecked.On else Enum.AccessibleChecked.Off,
+			disabled = item.disabled == true or activate == nil,
+			[Astrux.Ref] = anchor,
+			onHover = enter,
+			onHoverEnd = leave,
+			onActivated = if activate
+				then function()
+					activate(anchor.current)
+				end
+				else nil,
+			paint = function(state)
+				return if on then Fill.on(state, tone, lit) else Fill.paint(state, "plain")
+			end,
+			deps = { on, tone, lit.quiet },
+			children = {
+				if on then Fill.onDecor(tone, lit) else nil,
+				UI.stack({ flow = "row", gap = t.space.xs, align = "center", justify = "center" }),
+				UI.Icon({
+					key = "glyph",
+					Name = "FilterGlyph",
+					LayoutOrder = 1,
+					name = item.icon or "filter",
+					color = if on then tone else t.color.textSubtle,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				UI.Text({
+					key = "count",
+					Name = "FilterCount",
+					LayoutOrder = 2,
+					Text = countText(item.count),
+					TextSize = t.type.caption,
+					FontMono = true,
+					FontWeight = t.font.medium,
+					TextColor = if not on then t.color.textSubtle elseif lit.quiet then t.color.textMuted else t.color.text,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+			},
+		})
+	end
+end, { equal = UI.alike })
+
+local function keyHints(item: Item, order: number, width: number): Element
+	local row: { Element } = { UI.stack({ flow = "row", gap = KEYCAP_GAP, align = "center" }) }
+	local at = 0
+	for index, hint in item.keys or {} do
+		if index > 1 then
+			at += 1
+			row[#row + 1] = UI.Frame({ key = `gap-{index}`, LayoutOrder = at, Size = UDim2.fromOffset(KEY_HINT_GAP - 2 * KEYCAP_GAP, 1) })
+		end
+		for keyIndex, key in hint.keys do
+			at += 1
+			row[#row + 1] = UI.Keycap({ key = `key-{index}-{keyIndex}`, LayoutOrder = at, legend = key })
+		end
+		at += 1
+		row[#row + 1] = UI.Text({
+			key = `text-{index}`,
+			Name = "KeyHintText",
+			LayoutOrder = at,
+			Text = hint.text,
+			TextSize = t.type.micro,
+			TextColor = t.color.textSubtle,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		})
+	end
+	return UI.Frame({
+		key = item.id,
+		Name = item.name or "KeyHints",
+		LayoutOrder = order,
+		Size = UDim2.new(0, width, 1, 0),
+		CatchesPointer = false,
+		children = { row },
+	})
+end
+
+type SearchProps = {
+	key: string?,
+	item: Item,
+	order: number,
+	control: number,
+	glyph: boolean,
+	onHint: UI.Report,
+	onOpen: () -> (),
+}
+
+local function searchField(item: Item, spec: SearchSpec, control: number, order: number, width: number?, onHint: UI.Report, extra: {
+	autoFocus: boolean?,
+	onBlur: (() -> ())?,
+}?): Element
+	local given = extra or {}
+	return SearchInput.SearchField({
+		key = item.id,
+		Name = item.name or `Bar_{item.id}`,
+		boxName = spec.boxName,
+		LayoutOrder = order,
+		Grow = if width then nil else 1,
+		Size = UDim2.fromOffset(width or item.minWidth or SEARCH_MIN, control),
+		size = "sm",
+		textSize = t.type.caption,
+		icon = spec.icon,
+		placeholder = spec.placeholder,
+		value = spec.value,
+		resetKey = spec.resetKey,
+		count = if width and width < COUNT_MIN then nil else spec.count,
+		invalid = spec.invalid,
+		live = spec.live,
+		delay = spec.delay,
+		keycap = spec.keycap,
+		options = spec.options,
+		menuIcon = spec.menuIcon,
+		menuHint = spec.menuHint,
+		menuActive = spec.menuActive,
+		boxRef = spec.boxRef,
+		autoFocus = given.autoFocus,
+		onBlur = given.onBlur,
+		onChange = spec.onChange,
+		onSubmit = spec.onSubmit,
+		onClear = spec.onClear,
+		onOption = spec.onOption,
+		onMenu = spec.onMenu,
+		onHint = onHint,
+	})
+end
+
+local function cell(item: Item, shape: Shape, order: number, control: number, onHint: UI.Report, layer: string, spare: number): Element
+	local kind = kindOf(item)
+	local name = item.name or `Bar_{item.id}`
+	if kind == "choice" and not shape.labelled and not iconChoices(item) then
+		local rows: { Entry } = {}
+		local onChoose = item.onChoose
+		for _, choice in item.choices or {} do
+			rows[#rows + 1] = {
+				id = `{item.id}.{choice.id}`,
+				label = choice.label or choice.hint or choice.id,
+				icon = choice.icon,
+				checked = choice.id == item.value,
+				disabled = choice.disabled,
+				run = if onChoose
+					then function()
+						onChoose(choice.id)
+					end
+					else nil,
+			}
+		end
+		return ToolButton.ToolButton({
+			key = item.id,
+			Name = name,
+			LayoutOrder = order,
+			size = control,
+			width = shape.width,
+			label = chosenLabel(item),
+			kind = "secondary",
+			chevron = true,
+			disabled = item.disabled,
+			hint = hintOf(item) or (if item.label then { label = item.label } else nil),
+			onHint = onHint,
+			onActivated = function(anchor: Instance?)
+				openMenu(layer, rows, anchor)
+			end,
+		})
+	end
+	if kind == "choice" then
+		local cells: { UI.TabItem } = {}
+		for _, choice in item.choices or {} do
+			cells[#cells + 1] = {
+				id = choice.id,
+				name = choice.name or `{name}_{choice.id}`,
+				label = if shape.labelled then choice.label else nil,
+				icon = choice.icon,
+				disabled = choice.disabled,
+				hint = { label = choice.hint or choice.label or choice.id, detail = choice.detail },
+			}
+		end
+		return UI.Frame({
+			key = item.id,
+			Name = `{name}Host`,
+			LayoutOrder = order,
+			Size = UDim2.fromOffset(shape.width, control),
+			children = {
+				UI.Segmented({
+					key = "choice",
+					Name = name,
+					height = control,
+					textSize = t.type.caption,
+					items = cells,
+					value = item.value,
+					onChange = item.onChoose,
+					onHint = onHint,
+				}),
+			},
+		})
+	elseif kind == "status" then
+		return Status({ key = item.id, item = item, order = order, height = control - 2, width = shape.width, onHint = onHint })
+	elseif kind == "filter" then
+		return Filter({ key = item.id, item = item, order = order, height = control, width = shape.width, onHint = onHint })
+	elseif kind == "readout" and item.icon then
+		local ink = item.color or (if item.strong then t.color.text else t.color.textSubtle)
+		return UI.Frame({
+			key = item.id,
+			Name = `{name}Host`,
+			LayoutOrder = order,
+			Size = UDim2.fromOffset(shape.width, control),
+			children = {
+				UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+				UI.Icon({ key = "glyph", LayoutOrder = 1, name = item.icon, color = ink, Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall) }),
+				UI.Text({
+					key = "text",
+					Name = name,
+					LayoutOrder = 2,
+					Text = item.label or "",
+					TextSize = if item.strong then t.type.caption else t.type.micro,
+					FontWeight = if item.strong then t.font.semibold else nil,
+					TextColor = ink,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+				}),
+			},
+		})
+	elseif kind == "readout" then
+		return UI.Text({
+			key = item.id,
+			Name = name,
+			LayoutOrder = order,
+			Text = item.label or "",
+			TextSize = if item.strong then t.type.caption else t.type.micro,
+			FontWeight = if item.strong then t.font.semibold else nil,
+			FontMono = item.mono == true,
+			TextColor = item.color or (if item.strong then t.color.text else t.color.textSubtle),
+			Size = UDim2.fromOffset(shape.width, control),
+			TextYAlignment = Enum.TextYAlignment.Center,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+	elseif kind == "keys" then
+		return keyHints(item, order, shape.width)
+	elseif kind == "stepper" then
+		local hint = hintOf(item)
+		local step = function(key: string, icon: string, run: (() -> ())?, at: number): Element
+			return ToolButton.ToolButton({
+				key = key,
+				Name = `{name}{if key == "down" then "Down" else "Up"}`,
+				LayoutOrder = at,
+				size = control - 4,
+				icon = icon,
+				glyphSize = 10,
+				disabled = run == nil,
+				hint = hint,
+				onHint = onHint,
+				onActivated = run,
+			})
+		end
+		return UI.Frame({
+			key = item.id,
+			Name = `{name}Stepper`,
+			LayoutOrder = order,
+			Size = UDim2.fromOffset(shape.width, control),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.soft,
+			children = {
+				UI.stroke({ key = "edge", color = t.color.border, thickness = t.size.hairline, align = "inside" }),
+				UI.stack({ flow = "row", gap = 0, align = "center", justify = "center" }),
+				step("down", "minus", item.onDecrease, 1),
+				UI.Text({
+					key = "value",
+					Name = name,
+					LayoutOrder = 2,
+					Text = item.label or "",
+					TextSize = t.type.caption,
+					FontMono = item.mono == true,
+					FontWeight = t.font.medium,
+					TextColor = item.color or t.color.textSoft,
+					TextXAlignment = Enum.TextXAlignment.Center,
+					Size = UDim2.fromOffset(shape.width - 2 * (control - 4), control),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				step("up", "plus", item.onIncrease, 3),
+			},
+		})
+	elseif kind == "custom" then
+		local render = item.render
+		local width = if item.grow then shape.width + math.max(spare, 0) else shape.width
+		return UI.Frame({
+			key = item.id,
+			Name = name,
+			LayoutOrder = order,
+			Grow = if item.grow then 1 else nil,
+			Size = UDim2.fromOffset(shape.width, control),
+			ClipsDescendants = item.grow == true,
+			children = { if render then render(width) else nil },
+		})
+	end
+	local menu = item.menu
+	local activate = item.onActivated
+	local label = if shape.labelled then shownLabel(item) else nil
+	return ToolButton.ToolButton({
+		key = item.id,
+		Name = name,
+		LayoutOrder = order,
+		size = control,
+		width = shape.width,
+		icon = item.icon,
+		label = label,
+		tone = item.tone or (if kind == "toggle" or kind == "filter" then "mode" else "tool"),
+		kind = item.look,
+		active = if kind == "toggle" or kind == "filter" then item.active == true else item.active,
+		disabled = item.disabled,
+		tint = item.tint,
+		mono = item.mono or kind == "filter",
+		chevron = item.chevron,
+		onAlternate = item.onAlternate,
+		hint = hintOf(item) or (if not label and item.label then { label = item.label } else nil),
+		onHint = onHint,
+		onActivated = if menu
+			then function(anchor: Instance?)
+				openMenu(layer, menu(), anchor)
+			end
+			else activate,
+	})
+end
+
+PanelBar.PanelBar = Astrux.component<<Props>>("PanelBar", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local moreRef = Astrux.ref<<Instance>>()
+	local width = self.state(0)
+	local searching = self.state(false)
+	local readHint, report = UI.tooltipTracking(self, rootRef)
+
+	UI.LayoutReads.watch(self.scope, function()
+		local root = rootRef.current
+		local measured = if root then math.floor(root.AbsoluteSize.X) else 0
+		if measured > 0 and measured ~= width.get() then
+			return function()
+				width.set(measured)
+			end
+		end
+		return nil
+	end)
+
+	return function(props: Props)
+		local role: Role = props.role or "toolbar"
+		local height = PanelBar.height(role)
+		local control = PanelBar.control(role)
+		local layer = props.layer or StudioTokens.popoverLayer
+		local items = props.items
+		local room = width.get()
+		local plan = PanelBar.plan(items, if room > 0 then room else math.huge, role)
+		local spare = if room > 0 then room - plan.total else 0
+
+		local row: { Element } = {
+			UI.stack({ flow = "row", gap = GAP, align = "center" }),
+			UI.inset({ x = SEAM_MARGIN }),
+		}
+		local order = 0
+		local lastGroup: string? = nil
+		local lastZone: string? = nil
+		local placedAny = false
+		local grows = false
+		local searchItem: Item? = nil
+		for _, item in items do
+			local zone = item.zone or "start"
+			if zone == "end" and lastZone ~= "end" then
+				order += 1
+				row[#row + 1] = UI.Frame({
+					key = "spring",
+					Name = "BarSpring",
+					LayoutOrder = order,
+					Grow = if grows then nil else 1,
+					Size = UDim2.fromOffset(0, 1),
+				})
+				lastGroup = nil
+				placedAny = false
+			end
+			local shape = plan.shapes[item.id]
+			if not shape then
+				lastZone = zone
+				continue
+			end
+			order += 1
+			if placedAny and zone == lastZone and item.group ~= lastGroup then
+				row[#row + 1] = seam(`seam-{item.id}`, order, if role == "footer" then 12 else 16)
+				order += 1
+			end
+			local kind = kindOf(item)
+			if kind == "search" then
+				searchItem = item
+				local spec = item.search or {}
+				if plan.search == "glyph" then
+					local query = spec.value
+					row[#row + 1] = ToolButton.ToolButton({
+						key = item.id,
+						Name = `{item.name or `Bar_{item.id}`}Glyph`,
+						LayoutOrder = order,
+						size = control,
+						icon = spec.icon or "search",
+						tone = "mode",
+						active = query ~= nil and query ~= "",
+						hint = { label = spec.placeholder or nameOf(item) },
+						onHint = report,
+						onActivated = function()
+							searching.set(true)
+						end,
+					})
+				else
+					local fixed = item.width
+					if plan.search == "narrow" then
+						fixed = item.minWidth or SEARCH_MIN
+					end
+					grows = grows or (zone == "start" and fixed == nil)
+					row[#row + 1] = searchField(item, spec, control, order, fixed, report)
+				end
+			else
+				grows = grows or (zone == "start" and item.grow == true)
+				row[#row + 1] = cell(item, shape, order, control, report, layer, spare)
+			end
+			placedAny = true
+			lastGroup, lastZone = item.group, zone
+		end
+		if #plan.folded > 0 then
+			order += 1
+			if lastZone ~= "end" and not grows then
+				row[#row + 1] = UI.Frame({ key = "spring", Name = "BarSpring", LayoutOrder = order, Grow = 1, Size = UDim2.fromOffset(0, 1) })
+				order += 1
+			end
+			local folded = plan.folded
+			row[#row + 1] = ToolButton.ToolButton({
+				key = MORE_ID,
+				Name = `{props.Name or "PanelBar"}More`,
+				LayoutOrder = order,
+				size = control,
+				icon = "more",
+				hint = { label = I18n.tr("common.labels.more") },
+				onHint = report,
+				hostRef = moreRef,
+				onActivated = function(anchor: Instance?)
+					openMenu(layer, PanelBar.overflow(folded, function()
+						return moreRef.current
+					end), anchor, true)
+				end,
+			})
+		end
+
+		local open = searching.get() and plan.search == "glyph" and searchItem ~= nil
+		local overlay: Element? = nil
+		if open and searchItem then
+			local spec = searchItem.search or {}
+			overlay = UI.Frame({
+				key = "searching",
+				Name = "BarSearching",
+				Size = UDim2.fromScale(1, 1),
+				BackgroundColor = if role == "context" then t.color.well else t.color.surface,
+				BackgroundTransparency = 0,
+				ZIndex = 3,
+				children = {
+					UI.stack({ flow = "row", gap = GAP, align = "center" }),
+					UI.inset({ x = SEAM_MARGIN }),
+					searchField(searchItem, spec, control, 1, nil, report, {
+						autoFocus = true,
+						onBlur = function()
+							local value = spec.value
+							if value == nil or value == "" then
+								searching.set(false)
+							end
+						end,
+					}),
+					ToolButton.ToolButton({
+						key = "close",
+						Name = "BarSearchClose",
+						LayoutOrder = 2,
+						size = control,
+						icon = "close",
+						hint = { label = I18n.tr("common.actions.close") },
+						onHint = report,
+						onActivated = function()
+							searching.set(false)
+						end,
+					}),
+				},
+			})
+		end
+
+		local footer = role == "footer"
+		return UI.Frame({
+			key = props.key,
+			Name = props.Name or "PanelBar",
+			LayoutOrder = props.LayoutOrder,
+			AnchorPoint = props.AnchorPoint,
+			Position = props.Position,
+			Size = props.Size or UDim2.new(1, 0, 0, height),
+			ZIndex = props.ZIndex,
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = if role == "context" then 0.55 else 1,
+			AccessibleRole = Enum.AccessibleRole.Toolbar,
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.Frame({
+					key = "row",
+					Name = "BarRow",
+					Size = UDim2.fromScale(1, 1),
+					ClipsDescendants = true,
+					children = { row },
+				}),
+				overlay,
+				if props.bare
+					then nil
+					else UI.Frame({
+						key = "rule",
+						Name = "BarRule",
+						AnchorPoint = Vector2.new(0, if footer then 0 else 1),
+						Position = UDim2.fromScale(0, if footer then 0 else 1),
+						Size = UDim2.new(1, 0, 0, t.size.hairline),
+						BackgroundColor = t.color.border,
+						BackgroundTransparency = 0.45,
+						CatchesPointer = false,
+					}),
+				UI.Tooltip({
+					key = "hint",
+					Name = `{props.Name or "PanelBar"}Hint`,
+					state = readHint(),
+					side = if footer then "above" else "below",
+					ZIndex = 80,
+				}),
+			},
+		})
+	end
+end)
+
+return table.freeze(PanelBar)

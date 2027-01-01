@@ -1,0 +1,281 @@
+--!strict
+
+local PluginSignal = require("./PluginSignal")
+local SettingsSchema = require("./PluginSettingsSchema")
+
+export type Requires = {
+	read invoke: (string, unknown?) -> unknown,
+	read changed: PluginSignal.Signal,
+	read fire: (...unknown) -> (),
+}
+
+type Saved = { [string]: unknown }
+
+local Preferences = {}
+local USER_FIRST: { SettingsSchema.Scope } = { "user", "project" }
+local PROJECT_FIRST: { SettingsSchema.Scope } = { "project", "user" }
+
+local function fail(message: string): never
+	error(message, 3)
+end
+
+local function fields(raw: unknown): Saved
+	local copy: Saved = {}
+	if type(raw) == "table" then
+		for key, value in raw do
+			if type(key) == "string" then
+				copy[key] = value
+			end
+		end
+	end
+	return copy
+end
+
+local function keepable(value: unknown, depth: number): (boolean, string?)
+	if type(value) == "nil" or type(value) == "boolean" or type(value) == "string" then
+		return true
+	elseif type(value) == "number" then
+		return value == value and value ~= math.huge and value ~= -math.huge, "a number that is not finite"
+	elseif type(value) == "table" then
+		if depth > 32 then
+			return false, "a table nested too deep"
+		end
+		for key, inner in next, value do
+			if type(key) ~= "string" and type(key) ~= "number" then
+				return false, `a table with a {typeof(key)} key`
+			end
+			local ok, why = keepable(inner, depth + 1)
+			if not ok then
+				return false, why
+			end
+		end
+		return true
+	end
+	return false, `a {typeof(value)}`
+end
+
+function Preferences.create(deps: Requires)
+	local invoke = deps.invoke
+	local RESERVED = SettingsSchema.reserved
+	local stores: { [SettingsSchema.Scope]: Saved? } = {}
+	local schema: SettingsSchema.Schema? = nil
+
+	local function data(scope: SettingsSchema.Scope): Saved
+		local cached = stores[scope]
+		if cached == nil then
+			local answer = invoke("settings.get", { scope = scope })
+			cached = fields(answer)
+			stores[scope] = cached
+		end
+		return cached
+	end
+
+	local function fieldOf(key: string): SettingsSchema.Field?
+		return if schema then schema.fields[key] else nil
+	end
+
+	local function encodeSetting(field: SettingsSchema.Field, value: unknown): SettingsSchema.Encoded?
+		local encoded = SettingsSchema.encodeValue(field, value)
+		if not encoded.ok then
+			return fail("settings:set: " .. SettingsSchema.valueMessage(encoded.error))
+		end
+		return encoded.value
+	end
+
+	local function write(scope: SettingsSchema.Scope, key: string, raw: unknown)
+		local saved = data(scope)
+		if schema and key ~= "__version" and saved.__version == nil then
+			invoke("settings.set", { scope = scope, key = "__version", value = schema.version })
+			saved.__version = schema.version
+		end
+		invoke("settings.set", { scope = scope, key = key, value = raw })
+		saved[key] = raw
+	end
+
+	local settings = { changed = deps.changed }
+	function settings.get(_: unknown, key: string, default: unknown): unknown
+		if type(key) ~= "string" then
+			fail("settings:get takes a key (string)")
+		end
+		local field = fieldOf(key)
+		if field then
+			local value = SettingsSchema.decodeValue(field.stored, data(field.scope)[key])
+			if value == nil then
+				return if default ~= nil then default else field.default
+			end
+			return value
+		end
+		local value = data("user")[key]
+		if value == nil then
+			return default
+		end
+		return value
+	end
+	function settings.set(_: unknown, key: string, value: unknown)
+		if type(key) ~= "string" or key == "" or RESERVED[key] then
+			fail("settings:set takes a key (string) and a value")
+		end
+		local field = fieldOf(key)
+		if field then
+			write(field.scope, key, encodeSetting(field, value))
+		else
+			local ok, why = keepable(value, 0)
+			if not ok then
+				fail(`Unsupported setting value ({why}). Use booleans, numbers, strings, or tables of these types`)
+			end
+			write("user", key, value)
+		end
+		deps.fire(key, value)
+	end
+	function settings.reset(_: unknown, key: string?)
+		if not schema then
+			return
+		end
+		for _, field in schema.order do
+			if key == nil or field.key == key then
+				write(field.scope, field.key, nil)
+				deps.fire(field.key, field.default)
+			end
+		end
+	end
+	function settings.presets(_: unknown): { { name: string, scope: string } }
+		local list = {}
+		for _, scope in PROJECT_FIRST do
+			local presets = data(scope).__presets
+			if type(presets) == "table" then
+				for name in presets do
+					if type(name) == "string" then
+						list[#list + 1] = { name = name, scope = scope }
+					end
+				end
+			end
+		end
+		table.sort(list, function(a, b)
+			return a.name < b.name
+		end)
+		return list
+	end
+	function settings.savePreset(_: unknown, name: string, options: unknown)
+		if type(name) ~= "string" or name == "" then
+			fail("savePreset takes a name")
+		end
+		local declared = schema
+		if not declared then
+			return fail("Call plugin:settingsSchema to define fields before saving a preset")
+		end
+		local scope: SettingsSchema.Scope = if type(options) == "table" and rawget(options, "scope") == "project" then "project" else "user"
+		local values = {}
+		for _, field in declared.order do
+			values[field.key] = encodeSetting(field, settings:get(field.key))
+		end
+		local presets = fields(data(scope).__presets)
+		presets[name] = values
+		write(scope, "__presets", presets)
+	end
+	function settings.applyPreset(_: unknown, name: string)
+		for _, scope in USER_FIRST do
+			local presets = data(scope).__presets
+			local values = if type(presets) == "table" then presets[name] else nil
+			if type(values) == "table" then
+				for key, raw in values do
+					local field = if type(key) == "string" then fieldOf(key) else nil
+					if field and type(key) == "string" then
+						local value = SettingsSchema.decodeValue(field.stored, raw)
+						if value ~= nil then
+							write(field.scope, key, raw)
+							deps.fire(key, value)
+						end
+					end
+				end
+				return
+			end
+		end
+		fail(`Preset "{tostring(name)}" not found`)
+	end
+	function settings.deletePreset(_: unknown, name: string)
+		for _, scope in USER_FIRST do
+			local presets = data(scope).__presets
+			if type(presets) == "table" and presets[name] ~= nil then
+				local copy = fields(presets)
+				copy[name] = nil
+				write(scope, "__presets", copy)
+			end
+		end
+	end
+	table.freeze(settings)
+
+	local projectSettings = { changed = deps.changed }
+	function projectSettings.get(_: unknown, key: string, default: unknown): unknown
+		local value = data("project")[key]
+		if value == nil then
+			return default
+		end
+		return value
+	end
+	function projectSettings.set(_: unknown, key: string, value: unknown)
+		if type(key) ~= "string" or key == "" or RESERVED[key] then
+			fail("projectSettings:set takes a key (string) and a value")
+		end
+		local ok, why = keepable(value, 0)
+		if not ok then
+			fail(`Unsupported setting value ({why}). Use booleans, numbers, strings, or tables of these types`)
+		end
+		write("project", key, value)
+		deps.fire(key, value)
+	end
+	table.freeze(projectSettings)
+
+	local function declare(spec: unknown)
+		local decoded = SettingsSchema.decode(spec)
+		if not decoded.ok then
+			return fail(SettingsSchema.message(decoded.error))
+		end
+		local declared = decoded.value
+		local version = declared.version
+		local migrate = declared.migrate
+		for _, scope in USER_FIRST do
+			local saved = data(scope)
+			local savedVersion = saved.__version
+			if next(saved) == nil then
+				continue
+			end
+			local from = if type(savedVersion) == "number" then savedVersion else 1
+			if from < version and migrate then
+				local copy = table.clone(saved)
+				copy.__version = nil
+				local migrated = migrate(copy, from, scope)
+				if type(migrated) ~= "table" then
+					fail("plugin:settingsSchema: migrate must return the migrated data (a table)")
+				end
+				local ok, why = keepable(migrated, 0)
+				if not ok then
+					fail(`plugin:settingsSchema: migrate returned {why}`)
+				end
+				local nextData: { [string]: unknown } = {}
+				for field, value in next, migrated do
+					local key: unknown = field
+					if type(key) ~= "string" then
+						return fail("plugin:settingsSchema: migrated settings need string keys")
+					end
+					nextData[key] = value
+				end
+				nextData.__version = version
+				nextData.__presets = saved.__presets
+				invoke("settings.replace", { scope = scope, data = nextData })
+				stores[scope] = nextData
+			elseif from ~= version then
+				write(scope, "__version", version)
+			end
+		end
+		schema = declared
+	end
+
+	return settings, projectSettings, table.freeze({
+		schema = function(): SettingsSchema.Schema?
+			return schema
+		end,
+		declare = declare,
+	})
+end
+
+return table.freeze(Preferences)

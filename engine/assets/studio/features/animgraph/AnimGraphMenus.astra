@@ -1,0 +1,412 @@
+--!strict
+
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local GraphLooks = require("./GraphLooks")
+local AnimGraphTargets = require("./AnimGraphTargets")
+local I18n = require("@studio-internal/i18n/I18n")
+local tr = I18n.tr
+
+local AnimGraphMenus = {}
+
+export type Menu =
+	{ read kind: "graphs" }
+	| { read kind: "newGraph" }
+	| { read kind: "addParameter" }
+	| { read kind: "parameter", read name: string, read index: number, read parameter: AnimGraphHost.ParameterKind }
+	| { read kind: "layer", read name: string }
+	| { read kind: "state", read name: string, read color: string?, read motion: AnimGraphHost.Motion, read entry: boolean }
+	| { read kind: "transition", read index: number }
+	| { read kind: "canvas", read at: { number } }
+	| { read kind: "addState", read at: { number }? }
+	| { read kind: "rigs" }
+	| { read kind: "speed" }
+	| { read kind: "more" }
+	| { read kind: "clip", read use: AnimGraphTargets.ClipUse }
+	| { read kind: "wire", read from: string? }
+	| { read kind: "maskPresets", read layer: string, read mask: string? }
+
+export type Facts = {
+	read model: AnimGraphHost.Model,
+	read layer: string,
+	read speed: number,
+}
+
+type Entry = MenuEntry.Entry
+type Look = MenuEntry.Look
+
+local SPEEDS = { 0.1, 0.25, 0.5, 1, 1.5, 2 }
+
+local function graphOf(model: AnimGraphHost.Model): AnimGraphHost.GraphDef
+	return model.graph or GraphLooks.EMPTY_GRAPH
+end
+
+local function layerOf(facts: Facts, name: string?): AnimGraphHost.LayerDef?
+	for _, entry in graphOf(facts.model).layers do
+		if entry.name == (name or facts.layer) then
+			return entry
+		end
+	end
+	return nil
+end
+
+local function numbers(model: AnimGraphHost.Model): { string }
+	local out: { string } = {}
+	for _, param in graphOf(model).parameters or {} do
+		if param.kind == "float" or param.kind == "int" then
+			out[#out + 1] = param.name
+		end
+	end
+	return out
+end
+
+local function submenu(key: string, label: string, items: { Entry }, look: { read icon: string?, read disabled: boolean? }?): Entry
+	return { id = key, label = label, icon = if look then look.icon else nil, disabled = if look then look.disabled else nil, submenu = true, items = items }
+end
+
+function AnimGraphMenus.entries(registry: Commands.Registry, menu: Menu, facts: Facts): { Entry }
+	local model = facts.model
+	local function row(id: string, target: unknown, look: Look?): Entry
+		return MenuEntry.command(registry, id, target, look)
+	end
+	local function edit(edit: AnimGraphHost.Edit, look: Look): Entry
+		return row("animgraph.edit", edit, look)
+	end
+
+	local function templates(): { Entry }
+		local items: { Entry } = {}
+		for _, template in model.templates do
+			items[#items + 1] = row("animgraph.create", template.key, {
+				key = `template:{template.key}`,
+				label = tr("rig.messages.name_detail", { name = template.name, detail = template.detail }),
+				icon = if template.key == "blank" then "class/tree-structure" else "class/person-simple-run",
+			})
+		end
+		return items
+	end
+
+	local function clips(use: AnimGraphTargets.ClipUse): { Entry }
+		local items: { Entry } = {}
+		for _, clip in model.clips or {} do
+			local length = GraphLooks.seconds(clip.length)
+			items[#items + 1] = row("animgraph.useClip", { clip = { kind = "graph", name = clip.name }, use = use }, {
+				key = `clip:{clip.name}`,
+				label = if clip.looped
+					then tr("animgraph.messages.name_length_loops", { name = clip.name, length = length })
+					else tr("animgraph.messages.name_length", { name = clip.name, length = length }),
+				icon = "class/film-strip",
+			})
+		end
+		local stock: { Entry } = {}
+		for _, id in model.stock do
+			stock[#stock + 1] = row("animgraph.useClip", { clip = { kind = "stock", id = id }, use = use }, {
+				key = `stock:{id}`,
+				label = AnimGraphTargets.stockName(id),
+				icon = "class/person-simple-walk",
+			})
+		end
+		if #items > 0 then
+			items[#items + 1] = MenuEntry.separator("clips-separator")
+		end
+		items[#items + 1] = submenu("stock", tr("animgraph.actions.copy_built_clip"), stock, { icon = "download" })
+		return items
+	end
+
+	local function addStates(at: { number }?): { Entry }
+		local params = numbers(model)
+		local function place(motion: AnimGraphHost.Motion, name: string, look: Look): Entry
+			return row("animgraph.addState", { motion = motion, at = at, name = name }, look)
+		end
+		return {
+			submenu("add-clip", tr("animgraph.labels.clip"), clips({ kind = "newState", at = at }), { icon = "class/film-strip" }),
+			place({ kind = "blend1d", param = params[1] or "", points = {} }, "Blend", {
+				key = "add-blend1d",
+				label = tr("animgraph.messages.blend_1_d_motions_controlled_one_parameter"),
+				icon = "class/arrows-horizontal",
+			}),
+			place({ kind = "blend2d", x = params[1] or "", y = params[2] or "", mode = "cartesian", points = {} }, "Blend Space", {
+				key = "add-blend2d",
+				label = tr("animgraph.messages.blend_space_motions_controlled_two_parameters"),
+				icon = "class/grid-four",
+			}),
+			place({ kind = "direct", children = {} }, "Direct", {
+				key = "add-direct",
+				label = tr("animgraph.labels.direct_independent_weights_per_motion"),
+				icon = "class/faders",
+			}),
+			place({ kind = "empty" }, "State", {
+				key = "add-empty",
+				label = tr("animgraph.labels.empty_no_motion_assigned"),
+				icon = "class/circle-dashed",
+			}),
+		}
+	end
+
+	local function wires(from: string?): { Entry }
+		local found = layerOf(facts, nil)
+		local items: { Entry } = {}
+		for _, entry in if found then found.machine.states else {} do
+			if entry.name ~= from then
+				items[#items + 1] = row("animgraph.wire", { from = from, to = entry.name }, {
+					key = `to:{entry.name}`, label = entry.name,
+				})
+			end
+		end
+		return items
+	end
+
+	local function view(): { Entry }
+		return {
+			row("animgraph.arrange", nil, { key = "arrange", label = tr("animgraph.labels.arrange_states"), icon = "layout" }),
+			row("animgraph.frame", nil, { key = "frame", label = tr("animgraph.labels.frame_all"), icon = "focus", shortcut = "F" }),
+		}
+	end
+
+	if menu.kind == "graphs" then
+		local items: { Entry } = {}
+		for _, summary in model.graphs do
+			items[#items + 1] = row("animgraph.open", summary.id, {
+				key = `graph:{summary.id}`,
+				label = summary.name,
+				icon = "class/tree-structure",
+				checked = summary.id == model.open,
+				shortcut = if summary.errors > 0 then tr("animgraph.counts.errors", { count = summary.errors }) else nil,
+			})
+		end
+		if #items > 0 then
+			items[#items + 1] = MenuEntry.separator("graphs-separator")
+		end
+		items[#items + 1] = submenu("new", tr("common.actions.new_graph"), templates(), { icon = "plus" })
+		if model.open then
+			items[#items + 1] = row("animgraph.rename", { kind = "graph", name = model.name or "" }, {
+				key = "rename",
+				label = tr("animgraph.actions.rename_graph_label"),
+			})
+			items[#items + 1] = row("animgraph.close", nil, { key = "close" })
+		end
+		return items
+	elseif menu.kind == "newGraph" then
+		return templates()
+	elseif menu.kind == "addParameter" then
+		local items: { Entry } = {}
+		for _, kind in GraphLooks.PARAMETER_ORDER do
+			local look = GraphLooks.PARAMETERS[kind]
+			items[#items + 1] = row("animgraph.addParameter", kind, {
+				key = `param:{kind}`,
+				label = tr("animgraph.messages.label_detail", { label = look.label, detail = look.detail }),
+				icon = look.icon,
+				tint = look.color,
+			})
+		end
+		return items
+	elseif menu.kind == "parameter" then
+		local name, index = menu.name, menu.index
+		local kinds: { Entry } = {}
+		for _, kind in GraphLooks.PARAMETER_ORDER do
+			local look = GraphLooks.PARAMETERS[kind]
+			kinds[#kinds + 1] = edit({ op = "setParameter", name = name, kind = kind }, {
+				key = `kind:{kind}`,
+				label = look.label,
+				icon = look.icon,
+				tint = look.color,
+				checked = kind == menu.parameter,
+			})
+		end
+		local count = #(graphOf(model).parameters or {})
+		return {
+			row("animgraph.rename", { kind = "parameter", name = name }, { key = "rename", shortcut = "F2" }),
+			submenu("kind", tr("animgraph.labels.kind"), kinds),
+			MenuEntry.separator("order"),
+			edit({ op = "moveParameter", name = name, to = index - 2 }, {
+				key = "up", label = tr("animgraph.actions.move_up"), icon = "chevron-up", disabled = index <= 1,
+			}),
+			edit({ op = "moveParameter", name = name, to = index }, {
+				key = "down", label = tr("animgraph.actions.move_down"), icon = "chevron-down", disabled = index >= count,
+			}),
+			MenuEntry.separator("end"),
+			edit({ op = "removeParameter", name = name }, {
+				key = "delete", label = tr("common.actions.delete"), icon = "trash", shortcut = "Del",
+			}),
+		}
+	elseif menu.kind == "layer" then
+		local name = menu.name
+		local found = layerOf(facts, name)
+		local mask = if found then found.mask else nil
+		local masks: { Entry } = {
+			edit({ op = "setLayer", layer = name, mask = false }, {
+				key = "mask:none", label = tr("animgraph.labels.none_all_joints"), checked = mask == nil,
+			}),
+		}
+		for _, entry in graphOf(model).masks or {} do
+			masks[#masks + 1] = edit({ op = "setLayer", layer = name, mask = entry.name }, {
+				key = `mask:{entry.name}`, label = entry.name, checked = mask == entry.name,
+			})
+		end
+		local presets: { Entry } = {}
+		for _, preset in model.presets do
+			presets[#presets + 1] = edit({ op = "addMask", preset = preset.key, layer = name }, {
+				key = `preset:{preset.key}`, label = preset.name,
+			})
+		end
+		masks[#masks + 1] = MenuEntry.separator("mask-new")
+		masks[#masks + 1] = submenu("mask:new", tr("animgraph.actions.new_mask"), presets)
+		local layers = graphOf(model).layers
+		local index = 1
+		for at, entry in layers do
+			if entry.name == name then
+				index = at
+			end
+		end
+		local additive = found ~= nil and found.blend == "additive"
+		return {
+			row("animgraph.rename", { kind = "layer", name = name }, { key = "rename" }),
+			submenu("blend", tr("animgraph.labels.blend"), {
+				edit({ op = "setLayer", layer = name, blend = "override" }, {
+					key = "override", label = tr("animgraph.labels.override_replaces_lower_layers"), checked = not additive,
+				}),
+				edit({ op = "setLayer", layer = name, blend = "additive" }, {
+					key = "additive", label = tr("animgraph.messages.additive_combines_base_pose"), checked = additive,
+				}),
+			}),
+			submenu("mask", tr("animgraph.labels.mask"), masks),
+			MenuEntry.separator("order"),
+			edit({ op = "moveLayer", layer = name, to = index - 2 }, {
+				key = "up", label = tr("animgraph.actions.move_layer_below"), icon = "chevron-up", disabled = index <= 1,
+			}),
+			edit({ op = "moveLayer", layer = name, to = index }, {
+				key = "down", label = tr("animgraph.actions.move_layer_above"), icon = "chevron-down", disabled = index >= #layers,
+			}),
+			MenuEntry.separator("end"),
+			edit({ op = "removeLayer", layer = name }, {
+				key = "delete", label = tr("animgraph.actions.delete_layer"), icon = "trash", disabled = #layers <= 1,
+			}),
+		}
+	elseif menu.kind == "state" then
+		local name = menu.name
+		local targets = wires(name)
+		local tints: { Entry } = {}
+		for _, tint in GraphLooks.TINTS do
+			tints[#tints + 1] = edit({ op = "setState", layer = facts.layer, name = name, color = tint.id }, {
+				key = `tint:{tint.id}`, label = tint.label, icon = "color", tint = tint.color, checked = menu.color == tint.id,
+			})
+		end
+		local kind = menu.motion.kind
+		local items: { Entry } = { row("animgraph.crossFade", name, { key = "preview" }) }
+		if kind == "blend1d" or kind == "blend2d" or kind == "direct" then
+			items[#items + 1] = row("animgraph.openBlend", name, { key = "open" })
+		end
+		items[#items + 1] = row("animgraph.setEntry", name, { key = "entry", disabled = menu.entry })
+		items[#items + 1] = submenu("wire", tr("animgraph.actions.add_transition_label"), targets, {
+			icon = "class/arrow-right", disabled = #targets == 0,
+		})
+		items[#items + 1] = MenuEntry.separator("edit")
+		items[#items + 1] = row("animgraph.rename", { kind = "state", name = name }, { key = "rename", shortcut = "F2" })
+		items[#items + 1] = row("animgraph.duplicate", nil, { key = "duplicate", shortcut = "Ctrl+D" })
+		items[#items + 1] = submenu("tint", tr("common.labels.colour"), tints, { icon = "palette" })
+		items[#items + 1] = MenuEntry.separator("end")
+		items[#items + 1] = row("animgraph.delete", nil, { key = "delete", shortcut = "Del" })
+		return items
+	elseif menu.kind == "transition" then
+		local index = menu.index
+		local found = layerOf(facts, nil)
+		local transitions: { AnimGraphHost.TransitionDef } = if found then found.machine.transitions or {} else {}
+		local transition = transitions[index]
+		local muted = transition ~= nil and transition.muted == true
+		return {
+			edit({ op = "setTransition", layer = facts.layer, index = index - 1, muted = not muted }, {
+				key = "mute",
+				label = if muted then tr("animgraph.actions.unmute") else tr("animgraph.labels.mute_preserve_transition_without_activating"),
+				icon = "mute",
+			}),
+			row("animgraph.moveTransition", { index = index, to = index - 1 }, {
+				key = "earlier", label = tr("animgraph.labels.try_earlier"), icon = "chevron-up", disabled = index <= 1,
+			}),
+			row("animgraph.moveTransition", { index = index, to = index + 1 }, {
+				key = "later", label = tr("animgraph.labels.try_later"), icon = "chevron-down", disabled = index >= #transitions,
+			}),
+			MenuEntry.separator("end"),
+			row("animgraph.delete", nil, { key = "delete", shortcut = "Del" }),
+		}
+	elseif menu.kind == "canvas" then
+		local items = addStates(menu.at)
+		items[#items + 1] = MenuEntry.separator("view")
+		for _, entry in view() do
+			items[#items + 1] = entry
+		end
+		return items
+	elseif menu.kind == "addState" then
+		return addStates(menu.at)
+	elseif menu.kind == "rigs" then
+		local items: { Entry } = {}
+		local preview = model.preview
+		local current = if preview then preview.rig else model.rig
+		for _, rig in model.rigs do
+			items[#items + 1] = row("animgraph.startPreview", InstanceId.encode(rig.id), {
+				key = `rig:{rig.id}`,
+				label = rig.name,
+				icon = if rig.human then "class/person-simple" else "rig",
+				checked = rig.id == current,
+				shortcut = tr("animgraph.counts.joints", { count = rig.joints }),
+			})
+		end
+		if #items == 0 then
+			items[1] = { id = "none", label = tr("animgraph.messages.no_rigs_place_build_rig_animate_tab"), disabled = true }
+		end
+		if preview then
+			items[#items + 1] = MenuEntry.separator("stop")
+			items[#items + 1] = row("animgraph.previewAction", { action = "controls", on = not preview.controls }, {
+				key = "controls", label = tr("animgraph.labels.rig_controls_preview"), checked = preview.controls == true,
+			})
+			items[#items + 1] = row("animgraph.stopPreview", nil, { key = "stop" })
+		end
+		return items
+	elseif menu.kind == "speed" then
+		local items: { Entry } = {}
+		for _, speed in SPEEDS do
+			items[#items + 1] = row("animgraph.previewAction", { action = "speed", speed = speed }, {
+				key = `speed:{speed}`, label = tr("animgraph.messages.speed", { speed = speed }), checked = facts.speed == speed,
+			})
+		end
+		return items
+	elseif menu.kind == "more" then
+		local extract = graphOf(model).rootMotion == "extract"
+		local items: { Entry } = {
+			submenu("root", tr("animgraph.labels.root_motion"), {
+				edit({ op = "setRootMotion", mode = "off" }, {
+					key = "off", label = tr("animgraph.labels.off_clips_control_root_motion"), checked = not extract,
+				}),
+				edit({ op = "setRootMotion", mode = "extract" }, {
+					key = "extract", label = tr("animgraph.actions.extract_scripts_apply_root_motion"), checked = extract,
+				}),
+			}),
+			MenuEntry.separator("view"),
+		}
+		for _, entry in view() do
+			items[#items + 1] = entry
+		end
+		return items
+	elseif menu.kind == "clip" then
+		return clips(menu.use)
+	elseif menu.kind == "wire" then
+		return wires(menu.from)
+	elseif menu.kind == "maskPresets" then
+		local mask = menu.mask
+		local items: { Entry } = {}
+		for _, preset in model.presets do
+			items[#items + 1] = edit(
+				if mask
+					then { op = "applyMaskPreset", mask = mask, preset = preset.key }
+					else { op = "addMask", preset = preset.key, layer = menu.layer },
+				{ key = `preset:{preset.key}`, label = preset.name, icon = "class/person-simple" }
+			)
+		end
+		return items
+	else
+		return Runtime.absurd(menu)
+	end
+end
+
+return table.freeze(AnimGraphMenus)

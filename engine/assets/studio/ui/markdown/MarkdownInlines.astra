@@ -1,0 +1,1164 @@
+--!strict
+
+local MarkdownText = require("./MarkdownText")
+local MarkdownTypes = require("./MarkdownTypes")
+
+local MarkdownInlines = {}
+
+type Inline = MarkdownTypes.Inline
+type Props = MarkdownTypes.Props
+
+export type Reference = { read destination: string, read title: string }
+
+export type Context = {
+	read references: { [string]: Reference },
+	read footnotes: { [string]: boolean },
+	read referred: { [string]: { index: number, refs: number, label: string } },
+	read order: { string },
+	read gfm: boolean,
+	read components: { [string]: boolean },
+}
+
+type Node = {
+	kind: string,
+	text: string,
+	destination: string,
+	title: string,
+	label: string,
+	index: number,
+	ref: number,
+	props: Props,
+	parent: Node?,
+	first: Node?,
+	last: Node?,
+	previous: Node?,
+	next: Node?,
+}
+
+type Delimiter = {
+	byte: number,
+	count: number,
+	original: number,
+	node: Node,
+	previous: Delimiter?,
+	next: Delimiter?,
+	canOpen: boolean,
+	canClose: boolean,
+}
+
+type Bracket = {
+	node: Node,
+	previous: Bracket?,
+	previousDelimiter: Delimiter?,
+	index: number,
+	image: boolean,
+	active: boolean,
+	bracketAfter: boolean,
+}
+
+type Parser = {
+	subject: string,
+	pos: number,
+	delimiters: Delimiter?,
+	brackets: Bracket?,
+	context: Context,
+}
+
+local EMPTY_PROPS: Props = table.freeze({})
+
+local function node(kind: string, text: string?): Node
+	return {
+		kind = kind,
+		text = text or "",
+		destination = "",
+		title = "",
+		label = "",
+		index = 0,
+		ref = 0,
+		props = EMPTY_PROPS,
+		parent = nil,
+		first = nil,
+		last = nil,
+		previous = nil,
+		next = nil,
+	}
+end
+
+local function unlink(n: Node)
+	local previous, next, parent = n.previous, n.next, n.parent
+	if previous then
+		previous.next = next
+	elseif parent then
+		parent.first = next
+	end
+	if next then
+		next.previous = previous
+	elseif parent then
+		parent.last = previous
+	end
+	n.parent = nil
+	n.previous = nil
+	n.next = nil
+end
+
+local function append(parent: Node, child: Node)
+	unlink(child)
+	child.parent = parent
+	local last = parent.last
+	if last then
+		last.next = child
+		child.previous = last
+		parent.last = child
+	else
+		parent.first = child
+		parent.last = child
+	end
+end
+
+local function insertAfter(at: Node, child: Node)
+	unlink(child)
+	local next = at.next
+	child.next = next
+	if next then
+		next.previous = child
+	elseif at.parent then
+		local parent = at.parent
+		parent.last = child
+	end
+	at.next = child
+	child.previous = at
+	child.parent = at.parent
+end
+
+local function text(s: string): Node
+	return node("text", s)
+end
+
+local function peek(p: Parser, offset: number?): number?
+	return string.byte(p.subject, p.pos + (offset or 0))
+end
+
+local SPECIAL: { [number]: boolean } = {}
+for byte in string.gmatch("\n`[]\\!<&*_~", ".") do
+	SPECIAL[string.byte(byte)] = true
+end
+table.freeze(SPECIAL)
+
+local function parseNewline(p: Parser, block: Node)
+	p.pos += 1
+	local last = block.last
+	if last and last.kind == "text" and string.sub(last.text, -1) == " " then
+		local hard = string.sub(last.text, -2) == "  "
+		last.text = string.gsub(last.text, " +$", "")
+		append(block, node(if hard then "lineBreak" else "softBreak"))
+	else
+		append(block, node("softBreak"))
+	end
+	while peek(p) == 32 do
+		p.pos += 1
+	end
+end
+
+local function parseBackslash(p: Parser, block: Node)
+	p.pos += 1
+	local byte = peek(p)
+	if byte == 10 then
+		p.pos += 1
+		append(block, node("lineBreak"))
+	elseif MarkdownText.escapable(byte) then
+		append(block, text(string.sub(p.subject, p.pos, p.pos)))
+		p.pos += 1
+	else
+		append(block, text("\\"))
+	end
+end
+
+local function parseBackticks(p: Parser, block: Node)
+	local s = p.subject
+	local ticks = string.match(s, "^`+", p.pos) or "`"
+	local after = p.pos + #ticks
+	local search = after
+	while true do
+		local first, last = string.find(s, "`+", search)
+		if not first or not last then
+			break
+		end
+		if last - first + 1 == #ticks then
+			local contents = string.gsub(string.sub(s, after, first - 1), "\n", " ")
+			if
+				#contents > 1
+				and string.find(contents, "[^ ]")
+				and string.sub(contents, 1, 1) == " "
+				and string.sub(contents, -1) == " "
+			then
+				contents = string.sub(contents, 2, -2)
+			end
+			append(block, node("code", contents))
+			p.pos = last + 1
+			return
+		end
+		search = last + 1
+	end
+	p.pos = after
+	append(block, text(ticks))
+end
+
+local function parseEntity(p: Parser, block: Node)
+	local value, after = MarkdownText.entityAt(p.subject, p.pos)
+	if value then
+		append(block, text(value))
+		p.pos = after
+	else
+		append(block, text("&"))
+		p.pos += 1
+	end
+end
+
+local function scanDelimiters(p: Parser, byte: number): (number, boolean, boolean)
+	local s = p.subject
+	local start = p.pos
+	local count = 0
+	while string.byte(s, start + count) == byte do
+		count += 1
+	end
+	local before = MarkdownText.codepointBefore(s, start)
+	local after = MarkdownText.codepointAt(s, start + count)
+	local afterSpace = MarkdownText.whitespace(after)
+	local afterPunct = MarkdownText.punctuation(after)
+	local beforeSpace = MarkdownText.whitespace(before)
+	local beforePunct = MarkdownText.punctuation(before)
+	local left = not afterSpace and (not afterPunct or beforeSpace or beforePunct)
+	local right = not beforeSpace and (not beforePunct or afterSpace or afterPunct)
+	if byte == 95 then
+		return count, left and (not right or beforePunct), right and (not left or afterPunct)
+	end
+	return count, left, right
+end
+
+local function handleDelimiter(p: Parser, block: Node, byte: number)
+	local count, canOpen, canClose = scanDelimiters(p, byte)
+	local run = text(string.sub(p.subject, p.pos, p.pos + count - 1))
+	p.pos += count
+	append(block, run)
+	if byte == 126 and (count > 2 or not p.context.gfm) then
+		return
+	end
+	if canOpen or canClose then
+		local delimiter: Delimiter = {
+			byte = byte,
+			count = count,
+			original = count,
+			node = run,
+			previous = p.delimiters,
+			next = nil,
+			canOpen = canOpen,
+			canClose = canClose,
+		}
+		local previous = p.delimiters
+		if previous then
+			previous.next = delimiter
+		end
+		p.delimiters = delimiter
+	end
+end
+
+local function removeDelimiter(p: Parser, delimiter: Delimiter)
+	local previous, next = delimiter.previous, delimiter.next
+	if previous then
+		previous.next = next
+	end
+	if next then
+		next.previous = previous
+	else
+		p.delimiters = previous
+	end
+end
+
+local function removeDelimitersBetween(bottom: Delimiter, top: Delimiter)
+	if top.previous ~= bottom then
+		bottom.next = top
+		top.previous = bottom
+	end
+end
+
+local function processEmphasis(p: Parser, bottom: Delimiter?)
+	local openersBottom: { [string]: Delimiter? } = {}
+	local closer = p.delimiters
+	while closer and closer.previous ~= bottom do
+		closer = closer.previous
+	end
+	while closer do
+		local current: Delimiter = closer
+		if not current.canClose then
+			closer = current.next
+			continue
+		end
+		local byte = current.byte
+		local slot = if byte == 126
+			then `~{current.original}`
+			else `{byte}:{if current.canOpen then 1 else 0}:{current.original % 3}`
+		local floor = openersBottom[slot]
+		local opener = current.previous
+		local found = false
+		while opener and opener ~= bottom and opener ~= floor do
+			local candidate: Delimiter = opener
+			if byte == 126 then
+				if candidate.byte == 126 and candidate.canOpen and candidate.original == current.original then
+					found = true
+					break
+				end
+			else
+				local odd = (current.canOpen or candidate.canClose)
+					and current.original % 3 ~= 0
+					and (candidate.original + current.original) % 3 == 0
+				if candidate.byte == byte and candidate.canOpen and not odd then
+					found = true
+					break
+				end
+			end
+			opener = candidate.previous
+		end
+		local oldCloser = current
+		if found and opener then
+			local open: Delimiter = opener
+			local used = if byte == 126
+				then current.count
+				elseif current.count >= 2 and open.count >= 2 then 2
+				else 1
+			local openNode, closeNode = open.node, current.node
+			open.count -= used
+			current.count -= used
+			openNode.text = string.sub(openNode.text, 1, #openNode.text - used)
+			closeNode.text = string.sub(closeNode.text, 1, #closeNode.text - used)
+			local kind = if byte == 126 then "strikethrough" elseif used == 1 then "emphasis" else "strong"
+			local wrap = node(kind)
+			local child = openNode.next
+			while child and child ~= closeNode do
+				local following = child.next
+				append(wrap, child)
+				child = following
+			end
+			insertAfter(openNode, wrap)
+			removeDelimitersBetween(open, current)
+			if open.count == 0 then
+				unlink(openNode)
+				removeDelimiter(p, open)
+			end
+			if current.count == 0 then
+				unlink(closeNode)
+				local following = current.next
+				removeDelimiter(p, current)
+				closer = following
+			end
+		else
+			closer = current.next
+			openersBottom[slot] = oldCloser.previous
+			if not oldCloser.canOpen then
+				removeDelimiter(p, oldCloser)
+			end
+		end
+	end
+	while p.delimiters and p.delimiters ~= bottom do
+		local top: Delimiter = p.delimiters
+		removeDelimiter(p, top)
+	end
+end
+
+local function spnl(p: Parser)
+	local s = p.subject
+	local seenNewline = false
+	while true do
+		local byte = string.byte(s, p.pos)
+		if byte == 32 or byte == 9 then
+			p.pos += 1
+		elseif byte == 10 and not seenNewline then
+			seenNewline = true
+			p.pos += 1
+		else
+			return
+		end
+	end
+end
+
+local function linkLabelLength(s: string, pos: number): number
+	if string.byte(s, pos) ~= 91 then
+		return 0
+	end
+	local i = pos + 1
+	local inner = 0
+	while true do
+		local byte = string.byte(s, i)
+		if byte == nil or byte == 91 then
+			return 0
+		elseif byte == 93 then
+			break
+		elseif byte == 92 and string.byte(s, i + 1) ~= nil then
+			i += 2
+			inner += 2
+		else
+			i += 1
+			inner += 1
+		end
+		if inner > 999 then
+			return 0
+		end
+	end
+	return i - pos + 1
+end
+
+local function parseLinkDestination(p: Parser): string?
+	local s = p.subject
+	if string.byte(s, p.pos) == 60 then
+		local i = p.pos + 1
+		while true do
+			local byte = string.byte(s, i)
+			if byte == nil or byte == 10 or byte == 60 then
+				return nil
+			elseif byte == 62 then
+				break
+			elseif byte == 92 and string.byte(s, i + 1) ~= nil and string.byte(s, i + 1) ~= 10 then
+				i += 2
+			else
+				i += 1
+			end
+		end
+		local inner = string.sub(s, p.pos + 1, i - 1)
+		p.pos = i + 1
+		return MarkdownText.normalizeUri(MarkdownText.unescape(inner))
+	end
+	local start = p.pos
+	local depth = 0
+	local byte: number? = nil
+	while true do
+		byte = string.byte(s, p.pos)
+		if byte == nil then
+			break
+		elseif byte == 92 and MarkdownText.escapable(string.byte(s, p.pos + 1)) then
+			p.pos += 2
+		elseif byte == 40 then
+			depth += 1
+			p.pos += 1
+		elseif byte == 41 then
+			if depth < 1 then
+				break
+			end
+			depth -= 1
+			p.pos += 1
+		elseif MarkdownText.asciiSpace(byte) or byte < 32 or byte == 127 then
+			break
+		else
+			p.pos += 1
+		end
+	end
+	if p.pos == start and byte ~= 41 then
+		return nil
+	end
+	if depth ~= 0 then
+		return nil
+	end
+	return MarkdownText.normalizeUri(MarkdownText.unescape(string.sub(s, start, p.pos - 1)))
+end
+
+local function parseLinkTitle(p: Parser): string?
+	local s = p.subject
+	local open = string.byte(s, p.pos)
+	local close = if open == 34 then 34 elseif open == 39 then 39 elseif open == 40 then 41 else nil
+	if not close then
+		return nil
+	end
+	local i = p.pos + 1
+	while true do
+		local byte = string.byte(s, i)
+		if byte == nil then
+			return nil
+		elseif byte == close then
+			break
+		elseif byte == 92 and string.byte(s, i + 1) ~= nil then
+			i += 2
+		elseif open == 40 and byte == 40 then
+			return nil
+		else
+			i += 1
+		end
+	end
+	local title = string.sub(s, p.pos + 1, i - 1)
+	p.pos = i + 1
+	return MarkdownText.unescape(title)
+end
+
+local function addBracket(p: Parser, n: Node, index: number, image: boolean)
+	local top = p.brackets
+	if top then
+		top.bracketAfter = true
+	end
+	p.brackets = {
+		node = n,
+		previous = p.brackets,
+		previousDelimiter = p.delimiters,
+		index = index,
+		image = image,
+		active = true,
+		bracketAfter = false,
+	}
+end
+
+local function removeBracket(p: Parser)
+	local top = p.brackets
+	if top then
+		p.brackets = top.previous
+	end
+end
+
+local function parseOpenBracket(p: Parser, block: Node)
+	local start = p.pos
+	p.pos += 1
+	local n = text("[")
+	append(block, n)
+	addBracket(p, n, start, false)
+end
+
+local function parseBang(p: Parser, block: Node)
+	local start = p.pos
+	p.pos += 1
+	if peek(p) == 91 then
+		p.pos += 1
+		local n = text("![")
+		append(block, n)
+		addBracket(p, n, start + 1, true)
+	else
+		append(block, text("!"))
+	end
+end
+
+local function footnoteReference(p: Parser, label: string): Node?
+	local context = p.context
+	if not context.gfm then
+		return nil
+	end
+	local normal = MarkdownText.normalizeLabel(label)
+	if not context.footnotes[normal] then
+		return nil
+	end
+	local known = context.referred[normal]
+	if not known then
+		table.insert(context.order, normal)
+		known = { index = #context.order, refs = 0, label = string.sub(label, 3, -2) }
+		context.referred[normal] = known
+	end
+	known.refs += 1
+	local mark = node("footnoteReference")
+	mark.label = known.label
+	mark.index = known.index
+	mark.ref = known.refs
+	return mark
+end
+
+local function parseCloseBracket(p: Parser, block: Node)
+	local s = p.subject
+	p.pos += 1
+	local start = p.pos
+	local opener = p.brackets
+	if not opener then
+		append(block, text("]"))
+		return
+	end
+	if not opener.active then
+		append(block, text("]"))
+		removeBracket(p)
+		return
+	end
+	local image = opener.image
+	if not image and string.byte(s, opener.index + 1) == 94 then
+		local label = string.sub(s, opener.index, start - 1)
+		if not string.find(label, "%s") then
+			local mark = footnoteReference(p, label)
+			if mark then
+				local child = opener.node.next
+				while child do
+					local following = child.next
+					unlink(child)
+					child = following
+				end
+				local delimiter = p.delimiters
+				while delimiter and delimiter ~= opener.previousDelimiter do
+					local below = delimiter.previous
+					removeDelimiter(p, delimiter)
+					delimiter = below
+				end
+				unlink(opener.node)
+				removeBracket(p)
+				append(block, mark)
+				return
+			end
+		end
+	end
+	local saved = p.pos
+	local matched = false
+	local destination: string? = nil
+	local title: string? = nil
+	if peek(p) == 40 then
+		p.pos += 1
+		spnl(p)
+		destination = parseLinkDestination(p)
+		if destination then
+			local beforeTitle = p.pos
+			spnl(p)
+			if p.pos ~= beforeTitle and MarkdownText.asciiSpace(string.byte(s, p.pos - 1)) then
+				title = parseLinkTitle(p)
+			end
+			spnl(p)
+			if peek(p) == 41 then
+				p.pos += 1
+				matched = true
+			end
+		end
+		if not matched then
+			p.pos = saved
+			destination = nil
+			title = nil
+		end
+	end
+	if not matched then
+		local beforeLabel = p.pos
+		local length = linkLabelLength(s, p.pos)
+		local label: string? = nil
+		if length > 2 then
+			label = string.sub(s, beforeLabel, beforeLabel + length - 1)
+			p.pos += length
+		elseif not opener.bracketAfter then
+			label = string.sub(s, opener.index, start - 1)
+			if length == 2 then
+				p.pos += length
+			end
+		end
+		if length == 0 then
+			p.pos = saved
+		end
+		if label then
+			local reference = p.context.references[MarkdownText.normalizeLabel(label)]
+			if reference then
+				destination = reference.destination
+				title = reference.title
+				matched = true
+			elseif length > 0 then
+				p.pos = saved
+			end
+		end
+	end
+	if matched then
+		local link = node(if image then "image" else "link")
+		link.destination = destination or ""
+		link.title = title or ""
+		local child = opener.node.next
+		while child do
+			local following = child.next
+			append(link, child)
+			child = following
+		end
+		append(block, link)
+		processEmphasis(p, opener.previousDelimiter)
+		removeBracket(p)
+		unlink(opener.node)
+		if not image then
+			local earlier = p.brackets
+			while earlier do
+				if not earlier.image then
+					earlier.active = false
+				end
+				earlier = earlier.previous
+			end
+		end
+	else
+		removeBracket(p)
+		p.pos = start
+		append(block, text("]"))
+	end
+end
+
+local EMAIL_LOCAL = "^[%w%.!#%$%%&'%*%+/=%?%^_`{|}~%-]+"
+
+local function emailDomain(s: string, i: number): number?
+	local at = i
+	while true do
+		local label = string.match(s, "^%w[%w%-]*", at)
+		if not label or #label > 63 or string.sub(label, -1) == "-" then
+			return nil
+		end
+		at += #label
+		if string.byte(s, at) == 46 and string.match(s, "^%w", at + 1) then
+			at += 1
+		else
+			return at
+		end
+	end
+end
+
+local function parseAutolink(p: Parser, block: Node): boolean
+	local s = p.subject
+	local local_ = string.match(s, EMAIL_LOCAL, p.pos + 1)
+	if local_ and string.byte(s, p.pos + 1 + #local_) == 64 then
+		local finish = emailDomain(s, p.pos + 2 + #local_)
+		if finish and string.byte(s, finish) == 62 then
+			local address = string.sub(s, p.pos + 1, finish - 1)
+			local link = node("link")
+			link.destination = MarkdownText.normalizeUri("mailto:" .. address)
+			append(link, text(address))
+			append(block, link)
+			p.pos = finish + 1
+			return true
+		end
+	end
+	local scheme = string.match(s, "^%a[%w%.%+%-]+:", p.pos + 1)
+	if scheme and #scheme >= 3 and #scheme <= 33 then
+		local i = p.pos + 1 + #scheme
+		while true do
+			local byte = string.byte(s, i)
+			if byte == nil or byte <= 32 or byte == 60 then
+				return false
+			elseif byte == 62 then
+				break
+			end
+			i += 1
+		end
+		local uri = string.sub(s, p.pos + 1, i - 1)
+		local link = node("link")
+		link.destination = MarkdownText.normalizeUri(uri)
+		append(link, text(uri))
+		append(block, link)
+		p.pos = i + 1
+		return true
+	end
+	return false
+end
+
+local parseInlines: (subject: string, context: Context, into: Node) -> ()
+
+local function parseComponent(p: Parser, block: Node): boolean
+	local s = p.subject
+	local after, name, props, closed = MarkdownText.componentTag(s, p.pos)
+	if not after or not name or not p.context.components[name] then
+		return false
+	end
+	local component = node("component")
+	component.label = name
+	component.props = table.freeze(props)
+	if closed then
+		append(block, component)
+		p.pos = after
+		return true
+	end
+	local depth = 1
+	local i = after
+	while true do
+		local open = string.find(s, "<", i, true)
+		if not open then
+			return false
+		end
+		local closeAfter, closeName = MarkdownText.closeTag(s, open)
+		if closeAfter and closeName == name then
+			depth -= 1
+			if depth == 0 then
+				parseInlines(string.sub(s, after, open - 1), p.context, component)
+				append(block, component)
+				p.pos = closeAfter
+				return true
+			end
+			i = closeAfter
+		else
+			local openAfter, openName, _, selfClosed = MarkdownText.componentTag(s, open)
+			if openAfter and openName == name and not selfClosed then
+				depth += 1
+				i = openAfter
+			else
+				i = open + 1
+			end
+		end
+	end
+end
+
+local function parseHtml(p: Parser, block: Node): boolean
+	local after = MarkdownText.htmlAt(p.subject, p.pos)
+	if not after then
+		return false
+	end
+	append(block, node("html", string.sub(p.subject, p.pos, after - 1)))
+	p.pos = after
+	return true
+end
+
+local function parseString(p: Parser, block: Node)
+	local s = p.subject
+	local i = p.pos
+	local n = #s
+	while i <= n do
+		local byte = string.byte(s, i)
+		if byte and SPECIAL[byte] then
+			break
+		end
+		i += 1
+	end
+	if i == p.pos then
+		i += 1
+	end
+	append(block, text(string.sub(s, p.pos, i - 1)))
+	p.pos = i
+end
+
+local function parseOne(p: Parser, block: Node)
+	local byte = peek(p) or 0
+	if byte == 10 then
+		parseNewline(p, block)
+	elseif byte == 92 then
+		parseBackslash(p, block)
+	elseif byte == 96 then
+		parseBackticks(p, block)
+	elseif byte == 42 or byte == 95 or byte == 126 then
+		handleDelimiter(p, block, byte)
+	elseif byte == 91 then
+		parseOpenBracket(p, block)
+	elseif byte == 33 then
+		parseBang(p, block)
+	elseif byte == 93 then
+		parseCloseBracket(p, block)
+	elseif byte == 60 then
+		if not (parseAutolink(p, block) or parseComponent(p, block) or parseHtml(p, block)) then
+			p.pos += 1
+			append(block, text("<"))
+		end
+	elseif byte == 38 then
+		parseEntity(p, block)
+	else
+		parseString(p, block)
+	end
+end
+
+local function trimLink(s: string, first: number, last: number): number
+	local opening, closing = 0, 0
+	for i = first, last do
+		local byte = string.byte(s, i)
+		if byte == 60 then
+			last = i - 1
+			break
+		elseif byte == 40 then
+			opening += 1
+		elseif byte == 41 then
+			closing += 1
+		end
+	end
+	while last >= first do
+		local byte = string.byte(s, last)
+		if byte == 41 then
+			if closing <= opening then
+				return last
+			end
+			closing -= 1
+			last -= 1
+		elseif byte and string.find("?!.,:*_~'\"", string.char(byte), 1, true) then
+			last -= 1
+		elseif byte == 59 then
+			local j = last - 1
+			while j >= first and string.match(string.sub(s, j, j), "%w") do
+				j -= 1
+			end
+			if j < last - 1 and string.byte(s, j) == 38 then
+				last = j - 1
+			else
+				last -= 1
+			end
+		else
+			return last
+		end
+	end
+	return last
+end
+
+local function domain(s: string, i: number, short: boolean): number?
+	local at = i
+	local periods = 0
+	local underscores, previousUnderscores = 0, 0
+	while true do
+		local code, next = MarkdownText.codepointAt(s, at)
+		if code == nil then
+			break
+		end
+		if code == 95 then
+			underscores += 1
+		elseif code == 46 then
+			previousUnderscores = underscores
+			underscores = 0
+			periods += 1
+		elseif code ~= 45 and (MarkdownText.whitespace(code) or MarkdownText.punctuation(code)) then
+			break
+		end
+		at = next
+	end
+	if at == i or underscores > 0 or previousUnderscores > 0 then
+		return nil
+	end
+	if not short and periods == 0 then
+		return nil
+	end
+	return at
+end
+
+local function mayStart(s: string, i: number, atStart: boolean): boolean
+	if i == 1 then
+		return atStart
+	end
+	local before = string.byte(s, i - 1)
+	return MarkdownText.asciiSpace(before) or before == 42 or before == 95 or before == 126 or before == 40
+end
+
+local function findLink(s: string, from: number, atStart: boolean): (number?, number, string)
+	local i = from
+	while i <= #s do
+		local byte = string.byte(s, i)
+		if (byte == 119 or byte == 87) and string.lower(string.sub(s, i, i + 3)) == "www." and mayStart(s, i, atStart) then
+			local after = domain(s, i + 4, false)
+			if after then
+				local last = after - 1
+				while last + 1 <= #s and not MarkdownText.asciiSpace(string.byte(s, last + 1)) and string.byte(s, last + 1) ~= 60 do
+					last += 1
+				end
+				last = trimLink(s, i, last)
+				return i, last, "http://" .. string.sub(s, i, last)
+			end
+		elseif byte == 58 and string.sub(s, i, i + 2) == "://" then
+			local scheme = string.match(string.sub(s, 1, i - 1), "(%a+)$")
+			if scheme then
+				local lower = string.lower(scheme)
+				local first = i - #scheme
+				if (lower == "http" or lower == "https" or lower == "ftp") and mayStart(s, first, atStart) then
+					local after = domain(s, i + 3, true)
+					if after then
+						local last = after - 1
+						while last + 1 <= #s and not MarkdownText.asciiSpace(string.byte(s, last + 1)) and string.byte(s, last + 1) ~= 60 do
+							last += 1
+						end
+						last = trimLink(s, first, last)
+						return first, last, string.sub(s, first, last)
+					end
+				end
+			end
+		elseif byte == 64 then
+			local first = i
+			while first > from and string.match(string.sub(s, first - 1, first - 1), "[%w%.%+%-_]") do
+				first -= 1
+			end
+			if first < i then
+				local last = i
+				local periods = 0
+				local j = i + 1
+				while j <= #s do
+					local c = string.sub(s, j, j)
+					if string.match(c, "%w") then
+						last = j
+					elseif c == "." and j < #s and string.match(string.sub(s, j + 1, j + 1), "%w") then
+						periods += 1
+						last = j
+					elseif c == "-" or c == "_" then
+						last = j
+					else
+						break
+					end
+					j += 1
+				end
+				local tail = string.sub(s, last, last)
+				if periods > 0 and last > i and string.match(tail, "%a") then
+					return first, last, "mailto:" .. string.sub(s, first, last)
+				end
+			end
+		end
+		i += 1
+	end
+	return nil, 0, ""
+end
+
+local function autolink(parent: Node)
+	local child = parent.first
+	while child do
+		local following = child.next
+		if child.kind == "text" then
+			while following and following.kind == "text" do
+				child.text ..= following.text
+				local after = following.next
+				unlink(following)
+				following = after
+			end
+			local s = child.text
+			local at = child
+			local from = 1
+			local atStart = true
+			local previous = child.previous
+			if previous then
+				atStart = previous.kind ~= "text"
+			end
+			local rest = s
+			local first, last, href = findLink(rest, from, atStart)
+			if first then
+				child.text = string.sub(s, 1, first - 1)
+				while first do
+					local link = node("link")
+					link.destination = MarkdownText.normalizeUri(href)
+					append(link, text(string.sub(rest, first, last)))
+					insertAfter(at, link)
+					at = link
+					rest = string.sub(rest, last + 1)
+					first, last, href = findLink(rest, 1, false)
+					local before = if first then string.sub(rest, 1, first - 1) else rest
+					if before ~= "" then
+						local plain = text(before)
+						insertAfter(at, plain)
+						at = plain
+					end
+				end
+				if child.text == "" then
+					unlink(child)
+				end
+			end
+		elseif child.kind ~= "link" and child.kind ~= "image" then
+			autolink(child)
+		end
+		child = following
+	end
+end
+
+local function freeze(parent: Node): { Inline }
+	local out: { Inline } = {}
+	local child = parent.first
+	while child do
+		local kind = child.kind
+		local made: Inline? = nil
+		if kind == "text" then
+			if child.text ~= "" then
+				local last = out[#out]
+				if last and last.kind == "text" then
+					out[#out] = table.freeze({ kind = "text", text = last.text .. child.text })
+				else
+					made = { kind = "text", text = child.text }
+				end
+			end
+		elseif kind == "softBreak" then
+			made = { kind = "softBreak" }
+		elseif kind == "lineBreak" then
+			made = { kind = "lineBreak" }
+		elseif kind == "code" then
+			made = { kind = "code", text = child.text }
+		elseif kind == "html" then
+			made = { kind = "html", text = child.text }
+		elseif kind == "emphasis" then
+			made = { kind = "emphasis", children = freeze(child) }
+		elseif kind == "strong" then
+			made = { kind = "strong", children = freeze(child) }
+		elseif kind == "strikethrough" then
+			made = { kind = "strikethrough", children = freeze(child) }
+		elseif kind == "link" then
+			made = { kind = "link", destination = child.destination, title = child.title, children = freeze(child) }
+		elseif kind == "image" then
+			made = { kind = "image", destination = child.destination, title = child.title, children = freeze(child) }
+		elseif kind == "footnoteReference" then
+			made = { kind = "footnoteReference", label = child.label, index = child.index, ref = child.ref }
+		elseif kind == "component" then
+			made = { kind = "component", name = child.label, props = child.props, children = freeze(child) }
+		end
+		if made then
+			table.insert(out, table.freeze(made))
+		end
+		child = child.next
+	end
+	return table.freeze(out)
+end
+
+parseInlines = function(subject: string, context: Context, into: Node)
+	local p: Parser = { subject = subject, pos = 1, delimiters = nil, brackets = nil, context = context }
+	local n = #subject
+	while p.pos <= n do
+		parseOne(p, into)
+	end
+	processEmphasis(p, nil)
+end
+
+function MarkdownInlines.parse(subject: string, context: Context): { Inline }
+	local root = node("root")
+	parseInlines(subject, context, root)
+	if context.gfm then
+		autolink(root)
+	end
+	return freeze(root)
+end
+
+function MarkdownInlines.parseReference(s: string, references: { [string]: Reference }): number
+	local p: Parser = {
+		subject = s,
+		pos = 1,
+		delimiters = nil,
+		brackets = nil,
+		context = {
+			references = references,
+			footnotes = {},
+			referred = {},
+			order = {},
+			gfm = false,
+			components = {},
+		},
+	}
+	local length = linkLabelLength(s, 1)
+	if length == 0 then
+		return 0
+	end
+	local raw = string.sub(s, 1, length)
+	p.pos = length + 1
+	if peek(p) ~= 58 then
+		return 0
+	end
+	p.pos += 1
+	spnl(p)
+	local destination = parseLinkDestination(p)
+	if destination == nil then
+		return 0
+	end
+	local beforeTitle = p.pos
+	spnl(p)
+	local title: string? = nil
+	if p.pos ~= beforeTitle then
+		title = parseLinkTitle(p)
+	end
+	if title == nil then
+		p.pos = beforeTitle
+	end
+	local function atLineEnd(): boolean
+		local i = p.pos
+		while string.byte(s, i) == 32 or string.byte(s, i) == 9 do
+			i += 1
+		end
+		local byte = string.byte(s, i)
+		if byte == nil then
+			p.pos = i
+			return true
+		elseif byte == 10 then
+			p.pos = i + 1
+			return true
+		end
+		return false
+	end
+	if not atLineEnd() then
+		if title == nil then
+			return 0
+		end
+		title = nil
+		p.pos = beforeTitle
+		if not atLineEnd() then
+			return 0
+		end
+	end
+	local label = MarkdownText.normalizeLabel(raw)
+	if label == "" then
+		return 0
+	end
+	if references[label] == nil then
+		references[label] = table.freeze({ destination = destination, title = title or "" })
+	end
+	return p.pos - 1
+end
+
+return table.freeze(MarkdownInlines)

@@ -1,0 +1,335 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local PreferenceState = require("./PreferenceState")
+local PreferencesCommands = require("./PreferencesCommands")
+local PreferencesLook = require("./PreferencesLook")
+local PreferencesOptions = require("./PreferencesOptions")
+local PreferencesState = require("./PreferencesState")
+local PreferencesView = require("./PreferencesView")
+local Runtime = require("@asterune/runtime")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local Layer = Runtime.Layer
+local Result = Runtime.Result
+
+local Preferences = {}
+
+export type State = PreferencesState.Snapshot
+
+export type Shell = {
+	read touchDocument: () -> (),
+	read commands: { read rebind: () -> () },
+	read console: { read restoreProblems: (unknown) -> () },
+	read editor: { read redraw: () -> () },
+	read layout: { read restore: (unknown) -> (), read restoreSaved: (unknown) -> () },
+	read output: { read applyLimit: () -> () },
+	read profiler: { read restore: (unknown) -> () },
+	read search: { read restore: (unknown) -> () },
+	read tools: { read restore: (unknown) -> () },
+	read viewport: { read restore: (unknown) -> () },
+	read terrain: { read restore: (unknown) -> () },
+	read relocalize: () -> (),
+	read repaint: () -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read host: SettingsHost.Client,
+	read regions: PreferencesState.Regions,
+	read commands: Commands.Registry,
+}
+
+export type Failure = PreferenceState.Failure
+
+export type Preferences = {
+	read state: PreferencesState.Reader,
+	read setGrid: (visible: boolean) -> (),
+	read toggleGrid: () -> (),
+	read setMarkers: (visible: boolean) -> (),
+	read toggleMarkers: () -> (),
+	read setGuis: (visible: boolean) -> (),
+	read toggleGuis: () -> (),
+	read setGuiGrid: (step: number) -> (),
+	read cycleGuiGrid: () -> (),
+	read setColliders: (visible: boolean) -> (),
+	read setPoints: (visible: boolean) -> (),
+	read toggleColliders: () -> (),
+	read setExplorerComponents: (mode: string) -> (),
+	read setSelectGroups: (groups: boolean) -> (),
+	read toggleGroups: () -> (),
+	read setSurfaceSnap: (on: boolean) -> (),
+	read toggleSurfaceSnap: () -> (),
+	read setCollisions: (on: boolean) -> (),
+	read toggleCollisions: () -> (),
+	read setSnap: (tool: string, step: number) -> (),
+	read toggleOutput: (which: string) -> (),
+	read setAssetOption: (name: string, value: unknown) -> (),
+	read flag: (key: SettingsHost.BooleanKey) -> boolean?,
+	read write: (edit: SettingsHost.Edit) -> Runtime.Result<Runtime.Unit, Failure>,
+	read writeValue: (scope: SettingsHost.PreferenceScope, name: string, value: unknown) -> Runtime.Result<Runtime.Unit, Failure>,
+	read followSystem: () -> (),
+	read setRenderView: (number) -> (),
+	read suggestRenderView: (owner: string, view: number) -> (),
+	read releaseRenderView: (owner: string) -> (),
+	read descriptors: () -> { [string]: SettingsHost.StoredKind },
+	read seed: () -> Runtime.Result<Runtime.Unit, SettingsHost.Failure>,
+	read adopt: (settings: SettingsHost.State) -> (),
+	read refuse: (problem: string) -> (),
+	read applyBindings: (value: unknown) -> (),
+}
+
+export type Service = Preferences
+
+function Preferences.message(failure: Failure): string
+	if failure.kind == "UnknownPreference" then
+		return "Unknown preference " .. failure.key
+	elseif failure.kind == "WrongValueKind" then
+		return "Wrong value for " .. failure.key
+	elseif failure.kind == "Unseeded" then
+		return "Preferences have not been loaded"
+	else
+		return Transport.message(failure)
+	end
+end
+
+local function create(shell: Shell, host: SettingsHost.Client, regions: PreferencesState.Regions): Service
+	local prefs = PreferencesState.create(regions)
+	local function now(): State
+		return prefs.reader.get()
+	end
+
+	local descriptors: { [string]: SettingsHost.Descriptor } = {}
+	local storedKinds: { [string]: SettingsHost.StoredKind } = {}
+
+	local function loadDescriptors(): Runtime.Result<Runtime.Unit, SettingsHost.Failure>
+		local entries = try host.descriptors()
+		for _, descriptor in entries do
+			descriptors[descriptor.key.name] = descriptor
+			storedKinds[descriptor.key.name] = descriptor.stored
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function persist(edit: SettingsHost.Edit): Runtime.Result<Runtime.Unit, Failure>
+		local current = now().settings
+		if not current then
+			return Result.err({ kind = "Unseeded" })
+		end
+		local delta = try host.write(edit)
+		prefs.update(function(next)
+			next.settings = PreferenceState.merge(current, delta)
+			next.settingsProblem = nil
+		end)
+		return Result.ok(Result.unit)
+	end
+
+	local function remember(name: string, value: unknown)
+		local settings = now().settings
+		local studio = if settings then settings.studio else nil
+		if studio and studio[name] == value then
+			return
+		end
+		local edit = PreferenceState.edit(descriptors[name], "studio", name, value)
+		if edit.ok then
+			local answer = persist(edit.value)
+			if not answer.ok then
+				prefs.update(function(next) next.settingsProblem = Preferences.message(answer.error) end)
+			end
+		end
+	end
+
+	local context: PreferencesState.Context = table.freeze({ slice = prefs, now = now, remember = remember })
+	local view = PreferencesView.create(context, shell.touchDocument)
+	local options = PreferencesOptions.create(context, {
+		redrawEditor = shell.editor.redraw,
+		applyOutputLimit = shell.output.applyLimit,
+	})
+	local look = PreferencesLook.create(context, {
+		repaint = shell.repaint,
+		relocalize = shell.relocalize,
+		rebind = shell.commands.rebind,
+	})
+
+	local function flag(set: (boolean) -> ()): (string, unknown) -> ()
+		return function(_: string, value: unknown) set(value == true) end
+	end
+	local function snap(tool: string): (string, unknown) -> ()
+		return function(_: string, value: unknown) view.setSnap(tool, tonumber(value) or 0) end
+	end
+
+	local APPLY: { [string]: (name: string, value: unknown) -> () } = {
+		["editor.grid"] = flag(view.setGrid),
+		["editor.markers"] = flag(view.setMarkers),
+		["editor.guis"] = flag(view.setGuis),
+		["editor.guiGrid"] = function(_, value: unknown)
+			view.setGuiGrid(if type(value) == "number" and value >= 0 then value else 0)
+		end,
+		["editor.points"] = flag(view.setPoints),
+		["editor.colliders"] = flag(view.setColliders),
+		["explorer.components"] = function(_, value: unknown)
+			view.setExplorerComponents(if type(value) == "string" then value else "all")
+		end,
+		["editor.selectGroups"] = flag(view.setSelectGroups),
+		["editor.surfaceSnap"] = flag(view.setSurfaceSnap),
+		["editor.collisions"] = flag(view.setCollisions),
+		["editor.snapMove"] = snap("Move"),
+		["editor.snapRotate"] = snap("Rotate"),
+		["editor.snapScale"] = snap("Scale"),
+		["appearance.scale"] = look.setScale,
+		["appearance.language"] = look.setLanguage,
+		["keys.bindings"] = look.setBindings,
+		["experiments.overrides"] = look.setExperiments,
+		["output.fontSize"] = options.setOutputOption,
+		["output.maxLines"] = options.setOutputOption,
+		["output.timestamps"] = options.setOutputOption,
+		["output.collapse"] = options.setOutputOption,
+		["assets.listView"] = options.setAssetOption,
+		["assets.tileSize"] = options.setAssetOption,
+		["script.fontSize"] = options.setScriptOption,
+		["script.lineNumbers"] = options.setScriptOption,
+	}
+	for _, name in { "speed", "turnRate", "invertY", "boost", "crawl", "zoomToPointer", "fov", "near", "far" } do
+		APPLY[`camera.{name}`] = options.setCameraFeel
+	end
+	for _, name in { "accent", "theme", "customTheme", "density", "corners", "panels", "labels", "viewportBars" } do
+		APPLY[`appearance.{name}`] = look.setLook
+	end
+	for name in PreferencesOptions.EDITOR do
+		APPLY[name] = options.setScriptOption
+	end
+	for name in PreferencesOptions.OUTPUT do
+		APPLY[name] = options.setOutputOption
+	end
+
+	local CLIENT_APPLY: { [string]: (name: string, value: unknown) -> () } = {
+		reduceMotion = look.setReduceMotion,
+	}
+
+	local function writePreference(edit: SettingsHost.Edit): Runtime.Result<Runtime.Unit, Failure>
+		local name = edit.key
+		local descriptor = descriptors[name]
+		local apply = if not descriptor
+			then nil
+			elseif descriptor.scope == "studio" then APPLY[name]
+			else CLIENT_APPLY[name]
+		local _ = try persist(edit)
+		if apply then
+			apply(name, edit.value)
+		end
+		return Result.ok(Result.unit)
+	end
+
+	local function shownValue(name: string): unknown
+		local state = now()
+		if name == "editor.snapMove" then return state.snaps.Move end
+		if name == "editor.snapRotate" then return state.snaps.Rotate end
+		if name == "editor.snapScale" then return state.snaps.Scale end
+		if name == "script.fontSize" then return state.scriptFontSize end
+		if name == "script.lineNumbers" then return state.scriptLineNumbers end
+		if string.sub(name, 1, 7) == "script." then return (state.editorSettings or {})[PreferencesOptions.EDITOR[name] or ""] end
+		if name == "output.fontSize" then return state.outputFontSize end
+		if name == "output.maxLines" then return state.outputMaxLines end
+		if name == "output.timestamps" then return state.outputTimestamps end
+		if name == "output.collapse" then return state.outputCollapse end
+		local kind = PreferencesOptions.OUTPUT[name]
+		if kind then return state.outputShow[kind] end
+		if name == "assets.listView" then return state.assetView == "list" end
+		if name == "assets.tileSize" then return state.assetTile end
+		if name == "editor.grid" then return state.grid ~= false end
+		if name == "editor.markers" then return state.markers ~= false end
+		if name == "editor.guis" then return state.guis ~= false end
+		if name == "editor.selectGroups" then return state.selectGroups ~= false end
+		if name == "editor.surfaceSnap" then return state.surfaceSnap ~= false end
+		if name == "editor.collisions" then return state.collisions ~= false end
+		if name == "editor.colliders" then return state.colliders == true end
+		if name == "editor.points" then return state.points == true end
+		return true
+	end
+
+	local function seed(): Runtime.Result<Runtime.Unit, SettingsHost.Failure>
+		local _ = try loadDescriptors()
+		local settings = try host.state()
+		prefs.update(function(next) next.settings = settings end)
+		local studio = settings.studio
+		for name, value in studio do
+			local apply = APPLY[name]
+			if not apply then
+				continue
+			end
+			if string.sub(name, 1, 7) == "camera." then
+				apply(name, value)
+			elseif (type(value) == "boolean" or type(value) == "number") and value ~= shownValue(name) then
+				apply(name, value)
+			end
+		end
+		look.seed(studio, settings.client)
+		shell.layout.restore(studio["workspace.layout"])
+		shell.layout.restoreSaved(studio["workspace.layouts"])
+		shell.search.restore(studio["search.recent"])
+		shell.tools.restore(studio["tools.settings"])
+		shell.viewport.restore(studio["viewport.settings"])
+		shell.profiler.restore(studio["profiler.settings"])
+		shell.terrain.restore(studio["terrain.settings"])
+		shell.console.restoreProblems(studio["problems.settings"])
+		return Result.ok(Result.unit)
+	end
+
+	return table.freeze({
+		state = prefs.reader,
+		followSystem = look.followSystem,
+		descriptors = function() return storedKinds end,
+		setGrid = view.setGrid,
+		setRenderView = view.setRenderView,
+		suggestRenderView = view.suggestRenderView,
+		releaseRenderView = view.releaseRenderView,
+		toggleGrid = view.toggleGrid,
+		setMarkers = view.setMarkers,
+		toggleMarkers = view.toggleMarkers,
+		setGuis = view.setGuis,
+		toggleGuis = view.toggleGuis,
+		setGuiGrid = view.setGuiGrid,
+		cycleGuiGrid = view.cycleGuiGrid,
+		setColliders = view.setColliders,
+		toggleColliders = view.toggleColliders,
+		setExplorerComponents = view.setExplorerComponents,
+		setPoints = view.setPoints,
+		setSelectGroups = view.setSelectGroups,
+		toggleGroups = view.toggleGroups,
+		setSurfaceSnap = view.setSurfaceSnap,
+		toggleSurfaceSnap = view.toggleSurfaceSnap,
+		setCollisions = view.setCollisions,
+		toggleCollisions = view.toggleCollisions,
+		setSnap = view.setSnap,
+		toggleOutput = options.toggleOutput,
+		setAssetOption = options.setAssetOption,
+		flag = function(key: SettingsHost.BooleanKey): boolean?
+			return PreferenceState.boolean(now().settings, key)
+		end,
+		write = writePreference,
+		writeValue = function(scope: SettingsHost.PreferenceScope, name: string, value: unknown): Runtime.Result<Runtime.Unit, Failure>
+			local edit = try PreferenceState.edit(descriptors[name], scope, name, value)
+			return writePreference(edit)
+		end,
+		seed = seed,
+		adopt = function(settings: SettingsHost.State)
+			prefs.update(function(next)
+				next.settings = settings
+				next.settingsProblem = nil
+			end)
+		end,
+		refuse = function(problem: string)
+			prefs.update(function(next) next.settingsProblem = problem end)
+		end,
+		applyBindings = look.applyBindings,
+	})
+end
+
+Preferences.layer = Layer.make("preferences", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local service = create(deps.shell, deps.host, deps.regions)
+	PreferencesCommands.register(deps.commands, scope, service)
+	return { service = service }
+end)
+
+return table.freeze(Preferences)

@@ -1,0 +1,180 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Kit = require("@studio-internal/features/settings/SettingsKit")
+local ExportHost = require("@studio-internal/host/generated/ExportHost")
+local Model = require("./ExportDialogModel")
+local ExportViewParts = require("./ExportViewParts")
+
+local tr = UI.tr
+
+local severityIcon = ExportViewParts.severityIcon
+local badges = ExportViewParts.badges
+local targetLabel = ExportViewParts.targetLabel
+local line = ExportViewParts.line
+local sections = ExportViewParts.sections
+local tool = ExportViewParts.tool
+local order = ExportViewParts.order
+local custom = ExportViewParts.custom
+
+export type Props = Model.Props
+
+export type Finding = { severity: string, text: string, repair: string?, targets: { string } }
+
+local function readiness(props: Props): ({ Finding }, number, number)
+	local state = props.state
+	local signing = state.build.signing
+	local findings: { Finding } = {}
+	local byKey: { [string]: Finding } = {}
+	local errors, warnings = 0, 0
+	local function add(severity: string, message: string, repair: string?, target: string?)
+		local key = `{severity}\0{message}\0{repair or ""}`
+		local known = byKey[key]
+		if known then
+			if target and not table.find(known.targets, target) then
+				table.insert(known.targets, target)
+			end
+			return
+		end
+		if severity == "error" then
+			errors += 1
+		elseif severity == "warning" then
+			warnings += 1
+		end
+		local finding = { severity = severity, text = message, repair = repair, targets = if target then { target } else {} }
+		byKey[key] = finding
+		findings[#findings + 1] = finding
+	end
+	if props.error then
+		add("error", props.error, nil, nil)
+	end
+	if state.profilesProblem then
+		add("error", `{state.profilesFile}: {state.profilesProblem}`, nil, nil)
+	end
+	for _, warning in state.profileWarnings or {} do
+		add("warning", warning, nil, nil)
+	end
+	if signing and not signing.defined then
+		add("error", tr("export.messages.signing_configuration_name_not_defined_file", { name = signing.name, file = state.profilesFile }), nil, nil)
+	end
+	local preflight = props.preflight
+	if preflight then
+		for _, finding in preflight.findings or {} do
+			add(finding.severity, finding.message, if finding.repair ~= "" then finding.repair else nil, finding.target)
+		end
+	end
+	return findings, errors, warnings
+end
+
+local function findingRow(key: string, order: number, state: ExportHost.State, finding: Finding): Astrux.Element
+	local icon, colour = severityIcon(finding.severity)
+	local trailing: { Astrux.Element? } = {}
+	if #finding.targets > 0 then
+		local tags: { ExportViewParts.Tag } = {}
+		for _, target in finding.targets do
+			tags[#tags + 1] = { label = targetLabel(state, target), tone = "neutral" }
+		end
+		trailing[1] = badges("targets", 1, tags)
+	end
+	return line(key, order, finding.text, finding.repair, trailing, {
+		Name = "ExportFinding",
+		icon = icon,
+		iconColor = colour,
+		wrap = true,
+	})
+end
+
+local function findingsCard(key: string, order: number, state: ExportHost.State, findings: { Finding }): Astrux.Element
+	local rows: { Astrux.Element? } = {}
+	for index, finding in findings do
+		rows[#rows + 1] = findingRow(`f{index}`, index, state, finding)
+	end
+	return Kit.card(key, order, rows, { Name = "ExportStatus" })
+end
+
+local function chosenKeys(props: Props): { string }
+	local keys = {}
+	for _, target in (props.state).targets or {} do
+		if target.available and (props.chosen)[target.key] then
+			keys[#keys + 1] = target.key
+		end
+	end
+	return keys
+end
+
+local function checksPage(props: Props): { Astrux.Element? }
+	local state = props.state
+	local findings, errors, warnings = readiness(props)
+	local body, push = sections()
+	local checking = props.checking == true
+	local count = #chosenKeys(props)
+	local title, detail, icon
+	if checking and count > 0 then
+		title, detail, icon = tr("export.labels.checking"), tr("export.messages.checking_detail"), "spinner"
+	elseif errors > 0 then
+		title = tr("export.labels.must_fix_count", { count = errors })
+		detail = tr("export.messages.checks_block_export")
+		icon = "error"
+	elseif count == 0 then
+		title = tr("export.labels.choose_platform")
+		detail = tr("export.messages.choose_platform_hint")
+		icon = "info"
+	elseif not props.preflight then
+		title = tr("export.labels.not_checked")
+		detail = tr("export.messages.run_checks_hint")
+		icon = "info"
+	elseif warnings > 0 then
+		title = tr("export.labels.ready_with_warnings", { count = warnings })
+		detail = tr("export.messages.checks_warn_export")
+		icon = "warning"
+	else
+		title = tr("export.labels.ready_to_export")
+		detail = tr("export.messages.checks_clear_detail", { count = count })
+		icon = "success"
+	end
+	push(Kit.hero({
+		key = "checks",
+		name = "ExportChecksTitle",
+		icon = icon,
+		title = title,
+		detail = detail,
+		trailing = {
+			tool("ExportCheckAgain", tr("common.labels.check_again"), "reset", props.onCheck, checking),
+		},
+	}, order(body)))
+	local groups = {
+		{ severity = "error", title = tr("export.labels.must_fix") },
+		{ severity = "warning", title = tr("export.labels.warnings") },
+		{ severity = "info", title = tr("export.labels.notes") },
+	}
+	if #findings == 0 and not (checking and not props.preflight) then
+		push(Kit.section({
+			id = "covered",
+			title = tr("export.labels.what_is_checked"),
+			note = tr("export.messages.what_is_checked"),
+		}, order(body), {})[1])
+	end
+	for _, group in groups do
+		local list: { Finding } = {}
+		for _, finding in findings do
+			local severity = if finding.severity == "error" or finding.severity == "warning" then finding.severity else "info"
+			if severity == group.severity then
+				list[#list + 1] = finding
+			end
+		end
+		if #list > 0 then
+			push(custom(`group-{group.severity}`, order(body), group.title, tostring(#list), function()
+				return findingsCard("list", 1, state, list)
+			end))
+		end
+	end
+	return body
+end
+
+return table.freeze({
+	readiness = readiness,
+	findingsCard = findingsCard,
+	chosenKeys = chosenKeys,
+	checksPage = checksPage,
+})

@@ -1,0 +1,420 @@
+--!strict
+
+local AssetMenuRows = require("./AssetMenuRows")
+local AssetsHost = require("@studio-internal/host/generated/AssetsHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Search = require("@studio-internal/ui/Search")
+local AssetCatalog = require("./AssetCatalog")
+local SceneMenus = require("@studio-internal/shell/SceneMenus")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local AssetItem = require("./AssetItem")
+local AssetLocation = require("./AssetLocation")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local AssetsCommands = require("./AssetsCommands")
+local AssetsState = require("./AssetsState")
+
+local tr = I18n.tr
+local AssetsMenus = {}
+
+export type Shell = {
+	read screen: Instance,
+	read scenes: () -> ProjectHost.Scenes?,
+	read revision: () -> number,
+	read show: ({ MenuEntry.Entry }, Instance?, Vector2?) -> (),
+	read subjectRows: (subject: string) -> { MenuEntry.Entry },
+}
+
+local function menuItem(item: AssetItem.Library): AssetMenuRows.LibraryItem
+	return {
+		path = item.path, name = item.name,
+		isFolder = item.kind == "Folder",
+		kind = if item.kind == "File" then item.asset.kind else nil,
+		contentId = if item.kind == "File" then item.asset.contentId else nil,
+	}
+end
+
+function AssetsMenus.create(shell: Shell, state: AssetsState.Reader, actions: AssetsCommands.Service,
+	listing: () -> AssetsHost.Listing?, changed: () -> (), registry: Commands.Registry)
+	local menus = {}
+
+	local function playing(path: string): boolean
+		local preview = state.get().preview
+		return preview.kind == "Playing" and preview.path == path
+	end
+
+	function menus.searchMenu(anchor: Instance?)
+		local text: string = state.get().query
+		local held = listing()
+		local kinds = AssetCatalog.kinds(held)
+		local entries: { MenuEntry.Entry } = {}
+		for _, id in AssetLooks.KIND_ORDER do
+			if (id == "scene" or id == "prefab") and shell.scenes() == nil then
+				continue
+			end
+			local kind = AssetLooks.kind(id)
+			local token = Search.token("kind", id)
+			entries[#entries + 1] = {
+				id = `assets-kind-{id}`,
+				label = kind.label,
+				icon = kind.icon,
+				tint = kind.color,
+				shortcut = if kinds[id] then tostring(kinds[id]) else nil,
+				checked = if Search.holds(text, token) then true else nil,
+				run = function()
+					actions.search(Search.toggle(text, token))
+				end,
+			}
+		end
+		entries[#entries + 1] = { id = "assets-sep-is" }
+		for _, entry in AssetCatalog.STATES do
+			local token = Search.token("is", entry.id)
+			entries[#entries + 1] = {
+				id = `assets-is-{entry.id}`,
+				label = entry.label,
+				icon = entry.icon,
+				checked = if Search.holds(text, token) then true else nil,
+				run = function()
+					actions.search(Search.toggle(text, token))
+				end,
+			}
+		end
+		if string.find(text, "%a+:") then
+			entries[#entries + 1] = { id = "assets-sep-clear" }
+			entries[#entries + 1] = {
+				id = "assets-clear-filters",
+				label = tr("document.actions.clear_filters"),
+				icon = "close",
+				run = function()
+					actions.search(Search.strip(text, AssetCatalog.KEYS))
+				end,
+			}
+		end
+		shell.show(entries, anchor or shell.screen:FindFirstChild("AssetsSearchMenu", true))
+	end
+
+
+	local function moveEntries(item: AssetItem.Item): { MenuEntry.Entry }
+		local held = listing()
+		local here = AssetCatalog.parent(item.path)
+		local entries: { MenuEntry.Entry } = {}
+		local folders = table.clone(AssetCatalog.folders(held))
+		table.insert(folders, 1, "")
+		for _, folder in folders do
+			local inside = item.kind == "Folder" and AssetCatalog.within(folder, item.path)
+			if inside or AssetCatalog.readOnly(folder) then
+				continue
+			end
+			local depth = AssetCatalog.depth(folder)
+			local look = if folder == "" then { icon = "assets" } else AssetCatalog.look(held, folder)
+			entries[#entries + 1] = {
+				id = `move:{folder}`,
+				label = string.rep("   ", depth) .. AssetCatalog.label(folder),
+				icon = look.icon,
+				checked = folder == here,
+				disabled = folder == here,
+				run = function()
+					actions.move({ path = item.path, folder = folder, follow = true })
+				end,
+			}
+		end
+		return entries
+	end
+
+
+	function menus.context(item: AssetItem.Item, anchor: Instance)
+		actions.choose(item.path)
+		if item.kind == "Scene" then
+			shell.show(SceneMenus.scene(registry, item.scene, {
+				place = true,
+				moveTo = if item.package then nil else moveEntries(item),
+			}), anchor)
+			return
+		end
+		if item.kind == "Folder" and item.readOnly then
+			shell.show(AssetMenuRows.library({
+				item = menuItem(item),
+				icon = AssetCatalog.look(listing(), item.path).icon,
+				open = function()
+					actions.libraryGo(item.path)
+				end,
+			}), anchor)
+			return
+		end
+		local onDisk = AssetCatalog.inLibrary(listing(), item.path)
+		shell.show(
+			AssetMenuRows.library({
+				item = menuItem(item),
+				open = if item.kind == "Folder"
+					then function()
+						actions.libraryGo(item.path)
+					end
+					else nil,
+				use = if item.kind == "Folder"
+					then nil
+					else function()
+						actions.use(item.path)
+					end,
+				play = if item.kind == "File" and item.asset.kind == "audio" and not item.asset.problem
+					then function()
+						actions.play(item.path)
+					end
+					else nil,
+				playing = playing(item.path),
+				subject = if item.kind == "File" then shell.subjectRows(item.asset.contentId) else nil,
+				again = if item.kind == "File" and item.asset.kind == "bake"
+					then MenuEntry.command(registry, "bake.run", item.asset.contentId, { key = "bake-again" })
+					else nil,
+				copyReference = if item.kind == "File"
+					then function()
+						actions.copy(item.asset.contentId)
+					end
+					else nil,
+				reveal = if onDisk
+					then function()
+						actions.revealFiles(item.path)
+					end
+					else nil,
+				moveTo = moveEntries(item),
+				tune = if item.kind == "File" and item.asset.kind == "material"
+					then function()
+						actions.tune(item.path)
+					end
+					else nil,
+				rename = function()
+					actions.rename(item.path)
+				end,
+				delete = function()
+					actions.delete(item.path)
+				end,
+			}),
+			anchor
+		)
+	end
+
+	function menus.folderContext(folder: string, anchor: Instance)
+		local root = folder == ""
+		local here = folder == state.get().location.path
+		local held = listing()
+		local item = AssetCatalog.folderItem(held, folder)
+		if not root and not here then
+			actions.choose(folder)
+		end
+		local changes = root or not AssetCatalog.readOnly(folder)
+		local onDisk = root or AssetCatalog.inLibrary(held, folder)
+		shell.show(
+			AssetMenuRows.library({
+				item = menuItem(item),
+				icon = if root then "assets" else AssetCatalog.look(held, folder).icon,
+				open = if here
+					then nil
+					else function()
+						actions.libraryGo(folder)
+					end,
+				newFolder = if changes
+					then function()
+						actions.libraryNewFolder(folder)
+					end
+					else nil,
+				importFiles = if changes
+					then function()
+						actions.libraryImport({ path = folder })
+					end
+					else nil,
+				style = if root or not changes
+					then nil
+					else function()
+						actions.styleFolder(folder)
+					end,
+				reveal = if onDisk
+					then function()
+						actions.revealFiles(folder)
+					end
+					else nil,
+				moveTo = if root or not changes then nil else moveEntries(item),
+				rename = if root or not changes
+					then nil
+					else function()
+						actions.rename(item.path)
+					end,
+				delete = if root or not changes
+					then nil
+					else function()
+						actions.delete(item.path)
+					end,
+			}),
+			anchor
+		)
+	end
+
+
+	local function sortEntries(): { MenuEntry.Entry }
+		local entries: { MenuEntry.Entry } = {}
+		for _, entry in AssetCatalog.SORTS do
+			entries[#entries + 1] = {
+				id = `sort:{entry.id}`,
+				label = entry.label,
+				checked = (state.get().sort) == entry.id,
+				run = function()
+					actions.setSort({ path = entry.id, option = state.get().down })
+				end,
+			}
+		end
+		entries[#entries + 1] = { id = "sort-sep" }
+		entries[#entries + 1] = {
+			id = "sort:ascending",
+			label = tr("assets.labels.ascending"),
+			checked = not state.get().down,
+			run = function()
+				actions.setSort({ path = state.get().sort, option = false })
+			end,
+		}
+		entries[#entries + 1] = {
+			id = "sort:descending",
+			label = tr("assets.labels.descending"),
+			checked = state.get().down,
+			run = function()
+				actions.setSort({ path = state.get().sort, option = true })
+			end,
+		}
+		return entries
+	end
+
+	function menus.sortMenu(anchor: Instance?)
+		shell.show(sortEntries(), anchor or shell.screen:FindFirstChild("AssetsSort", true))
+	end
+
+	local function viewEntries(): { MenuEntry.Entry }
+		local list = state.get().view == "list"
+		return {
+			{
+				id = "view:grid",
+				label = tr("common.labels.tiles"),
+				icon = "grid",
+				checked = not list,
+				run = function()
+					actions.setView("grid")
+				end,
+			},
+			{
+				id = "view:list",
+				label = tr("common.labels.list"),
+				icon = "class/list",
+				checked = list,
+				run = function()
+					actions.setView("list")
+				end,
+			},
+			{ id = "view-sep-size" },
+			{
+				id = "view:small",
+				label = tr("assets.labels.small_tiles"),
+				checked = not list and (state.get().tile) <= 80,
+				disabled = list,
+				run = function()
+					actions.setTile(72)
+				end,
+			},
+			{
+				id = "view:medium",
+				label = tr("assets.labels.medium_tiles"),
+				checked = not list and (state.get().tile) > 80 and (state.get().tile) < 136,
+				disabled = list,
+				run = function()
+					actions.setTile(104)
+				end,
+			},
+			{
+				id = "view:large",
+				label = tr("assets.labels.large_tiles"),
+				checked = not list and (state.get().tile) >= 136,
+				disabled = list,
+				run = function()
+					actions.setTile(160)
+				end,
+			},
+			{ id = "view-sep" },
+			{
+				id = "view:details",
+				label = tr("assets.actions.show_in_inspector"),
+				icon = "info",
+				run = actions.toggleDetails,
+			},
+		}
+	end
+
+	function menus.backgroundContext(at: Vector2, folder: string)
+		actions.clearChoice()
+		local changes = not AssetCatalog.readOnly(folder)
+		local held = listing()
+		local entries = AssetMenuRows.assetSpace({
+			folderLabel = AssetCatalog.label(folder),
+			newScene = if changes and shell.scenes() ~= nil
+				then MenuEntry.command(registry, "scenes.new", if folder == "" then nil else folder, {
+					key = "space:new-scene", label = tr("project.actions.new_place_label"),
+				})
+				else nil,
+			newFolder = if changes
+				then function()
+					actions.libraryNewFolder(folder)
+				end
+				else nil,
+			importFiles = if changes
+				then function()
+					actions.libraryImport({ path = folder })
+				end
+				else nil,
+			style = if folder == "" or not changes
+				then nil
+				else function()
+					actions.styleFolder(folder)
+				end,
+			view = viewEntries(),
+			sort = sortEntries(),
+			reveal = if folder == "" or AssetCatalog.inLibrary(held, folder)
+				then function()
+					actions.revealFiles(folder)
+				end
+				else nil,
+			refresh = changed,
+		})
+		shell.show(entries, nil, at)
+	end
+
+
+	function menus.browse(anchor: Instance?, path: string)
+		local entries: { MenuEntry.Entry } = {}
+		local held = listing()
+		for _, child in AssetCatalog.children(held, path) do
+			entries[#entries + 1] = {
+				id = `browse:{child}`,
+				label = AssetCatalog.leaf(child),
+				icon = AssetCatalog.look(held, child).icon,
+				run = function()
+					actions.libraryGo(child)
+				end,
+			}
+		end
+		shell.show(entries, anchor)
+	end
+
+	function menus.hiddenPath(anchor: Instance?, steps: { AssetLocation.Step })
+		local entries: { MenuEntry.Entry } = {}
+		for _, step in steps do
+			entries[#entries + 1] = {
+				id = `path:{step.path}`,
+				label = step.label,
+				icon = step.look.icon,
+				run = function()
+					actions.libraryGo(step.path)
+				end,
+			}
+		end
+		shell.show(entries, anchor)
+	end
+
+	return table.freeze(menus)
+end
+
+return table.freeze(AssetsMenus)

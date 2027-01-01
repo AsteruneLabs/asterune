@@ -1,0 +1,275 @@
+--!strict
+
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local PluginCommands = require("./PluginCommands")
+local PluginExecution = require("./PluginExecution")
+local PluginToolCommands = require("./PluginToolCommands")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioShortcuts = require("@studio-internal/catalogs/StudioShortcuts")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Ribbon = require("@studio-internal/ui/Ribbon")
+local Api = require("@studio-internal/plugins/PluginApi")
+local Registrations = require("@studio-internal/plugins/PluginRegistrationTypes")
+local Commands = require("@studio-internal/shell/Commands")
+local Kit = require("@studio-internal/plugins/PluginKit")
+local Runtime = require("@asterune/runtime")
+
+local PluginSurfaces = {}
+
+type Generation = PluginExecution.Generation
+export type HitTarget = PluginCommands.HitTarget
+
+export type Requires = {
+	read running: () -> { [string]: Generation? },
+	read ordered: () -> { Generation },
+	read registry: Commands.Registry,
+	read runRegistered: (PluginCommands.Owner, PluginCommands.Command, Commands.Source, PluginCommands.MenuTarget?) -> (),
+	read exportEntries: (Registrations.MenuSurface) -> { MenuEntry.Entry },
+	read isToolActive: (Api.Runtime, Registrations.Tool) -> boolean,
+	read toolCommands: PluginToolCommands.Service,
+}
+
+local BUILT_IN_TABS: { [string]: boolean } = {
+	Home = true,
+	Model = true,
+	Terrain = true,
+	Animate = true,
+	Test = true,
+	View = true,
+	Script = true,
+	Plugins = true,
+}
+
+function PluginSurfaces.create(deps: Requires)
+	local tr = I18n.tr
+	local running, ordered = deps.running, deps.ordered
+	local registry, runRegistered = deps.registry, deps.runRegistered
+	local toolCommands = deps.toolCommands
+	local function hitAt(x: number, y: number): HitTarget?
+		local wanted = false
+		for _, runtime in running() do
+			if not runtime then continue end
+			for _, menu in runtime.registry.menus do
+				if menu.targets.viewport then
+					wanted = true
+				end
+			end
+		end
+		if not wanted then
+			return nil
+		end
+		local ray = DocumentView.ray(x, y)
+		if not ray then
+			return nil
+		end
+		local direction = Api.toVector(ray.direction)
+		if not direction then
+			return nil
+		end
+		local answer = DocumentView.raycast(ray.origin, { direction.X * 10000, direction.Y * 10000, direction.Z * 10000 }, nil, nil)
+		if answer == nil then
+			return nil
+		end
+		return { raw = answer, origin = Api.toVector(ray.origin) }
+	end
+
+	local function contextItems(target: Registrations.MenuSurface, hit: HitTarget?): { MenuEntry.Entry }
+		local entries: { MenuEntry.Entry } = {}
+		local exports = deps.exportEntries(target)
+		if #exports > 0 then
+			entries[#entries + 1] = { id = "plugins-separator" }
+			entries[#entries + 1] = {
+				id = "plugin-exports",
+				label = tr("common.actions.export"),
+				icon = Kit.icon("export"),
+				submenu = true,
+				items = exports,
+			}
+		end
+		for _, runtime in ordered() do
+			for _, menu in runtime.registry.menus do
+				if not menu.targets[target] then
+					continue
+				end
+				local made: { MenuEntry.Entry } = {}
+				for _, item in menu.items do
+					if item.kind == "separator" then
+						made[#made + 1] = { id = `plugin-{runtime.id}-{menu.id}-{item.id}` }
+						continue
+					end
+					local command = item.command
+					local commandId = PluginCommands.id(runtime.id, command.id)
+					local bound = PluginCommands.target(command, { surface = target, hit = hit })
+					local availability = registry.available(commandId, "menu", bound)
+					local combo = command.combo
+					made[#made + 1] = MenuEntry.bind(registry, {
+						id = `plugin-{runtime.id}-{menu.id}-{item.id}`,
+						label = command.label or command.title,
+						icon = Kit.icon(command.icon),
+						shortcut = if combo then StudioShortcuts.readable(combo) else nil,
+						disabled = availability.kind == "blocked",
+					}, commandId, bound)
+				end
+				if #made == 0 then
+					continue
+				end
+				if #entries == 0 then
+					entries[1] = { id = "plugins-separator" }
+				end
+				if menu.label then
+					entries[#entries + 1] = {
+						id = `plugin-{runtime.id}-{menu.id}`,
+						label = menu.label,
+						icon = Kit.icon(menu.icon),
+						submenu = true,
+						items = made,
+					}
+				else
+					for _, entry in made do
+						entries[#entries + 1] = entry
+					end
+				end
+			end
+		end
+		return entries
+	end
+
+
+	local function ribbonTabs(): { string }
+		local tabs: { string } = {}
+		local seen: { [string]: boolean } = {}
+		for _, runtime in ordered() do
+			for _, group in runtime.registry.ribbons do
+				if not BUILT_IN_TABS[group.tab] and not seen[group.tab] then
+					seen[group.tab] = true
+					tabs[#tabs + 1] = group.tab
+				end
+			end
+		end
+		return tabs
+	end
+
+	local function slug(text: string): string
+		local dashed = string.gsub(string.lower(text), "[^%w]+", "-")
+		return (string.gsub(dashed, "^%-*(.-)%-*$", "%1"))
+	end
+
+	local function ribbonGroups(tab: string): { Ribbon.Group }
+		local groups: { Ribbon.Group } = {}
+		for _, runtime in ordered() do
+			for _, group in runtime.registry.ribbons do
+				if group.tab ~= tab then
+					continue
+				end
+				local items: { Ribbon.Item } = {}
+				for _, item in group.items do
+					local id = `plugin-{slug(runtime.id)}-{slug(item.id)}`
+					if item.kind == "tool" then
+						local tool = item.tool
+						items[#items + 1] = {
+							id = id,
+							label = tool.title,
+							icon = Kit.icon(tool.icon),
+							hint = tool.hint,
+							shortcut = if tool.combo then StudioShortcuts.readable(tool.combo) else nil,
+							tone = "mode",
+							active = deps.isToolActive(runtime, tool),
+							run = function()
+								toolCommands.toggle(runtime, tool, "ribbon")
+							end,
+						}
+					else
+						local command = item.command
+						local commandId = PluginCommands.id(runtime.id, command.id)
+						local availability = registry.available(commandId, "ribbon", PluginCommands.target(command))
+						local active = if item.kind == "button" then item.active else nil
+						items[#items + 1] = {
+							id = id,
+							command = commandId,
+							label = command.label or command.title,
+							icon = Kit.icon(command.icon),
+							hint = command.description,
+							why = if availability.kind == "blocked" then tr(availability.reason) else nil,
+							shortcut = if command.combo then StudioShortcuts.readable(command.combo) else nil,
+							kind = if item.kind == "button" and item.size == "small" then "small" else nil,
+							tone = if active then "mode" else nil,
+							active = if active then active() == true else nil,
+							disabled = availability.kind == "blocked",
+							run = function()
+								runRegistered(runtime, command, "ribbon")
+							end,
+						}
+					end
+				end
+				groups[#groups + 1] = {
+					id = `plugin-{slug(runtime.id)}-{slug(group.group)}`,
+					label = group.group,
+					items = items,
+				}
+			end
+		end
+		return groups
+	end
+
+	local function onShortcut(combo: string): boolean
+		for _, runtime in ordered() do
+			for _, command in runtime.registry.commands do
+				if not command then continue end
+				if command.combo == combo then
+					runRegistered(runtime, command, "shortcut")
+					return true
+				end
+			end
+			for _, tool in runtime.registry.tools do
+				if not tool then continue end
+				if tool.combo == combo then
+					return toolCommands.toggle(runtime, tool, "shortcut")
+				end
+			end
+		end
+		return false
+	end
+
+	local function clashes(id: string): { string }
+		local runtime = running()[id]
+		local list = {}
+		if not runtime then
+			return list
+		end
+		local taken: { [string]: string } = {}
+		for _, shortcut in StudioShortcuts.LIST do
+			taken[shortcut.combo] = shortcut.label
+		end
+		for _, command in runtime.registry.commands do
+			if not command then continue end
+			if command.combo and taken[command.combo] then
+				list[#list + 1] = tr("plugins.messages.studio_shortcut_key_command", { key = I18n.keys(command.shortcut), command = taken[command.combo] })
+			end
+		end
+		return list
+	end
+
+	local function openers(): { Registrations.Opener }
+		local list: { Registrations.Opener } = {}
+		for _, runtime in ordered() do
+			for _, opener in runtime.registry.openers do
+				if opener then
+					table.insert(list, opener)
+				end
+			end
+		end
+		return list
+	end
+
+	return table.freeze({
+		hitAt = hitAt,
+		openers = openers,
+		contextItems = contextItems,
+		ribbonTabs = ribbonTabs,
+		ribbonGroups = ribbonGroups,
+		onShortcut = onShortcut,
+		clashes = clashes,
+	})
+end
+
+return table.freeze(PluginSurfaces)

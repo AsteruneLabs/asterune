@@ -1,0 +1,2207 @@
+--!strict
+
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+local ChromeProps = require("@studio-internal/features/chrome/ChromeProps")
+local StudioRibbon = require("@studio-internal/catalogs/ribbon/StudioRibbon")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local SettingsCatalog = require("@studio-internal/features/settings/SettingsCatalog")
+local Problems = require("@studio-internal/features/console/Problems")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local Import = require("@studio-internal/features/import/Import")
+local ImportHost = require("@studio-internal/host/generated/ImportHost")
+local Runtime = require("@asterune/runtime")
+local Document = require("@studio-internal/shell/Document")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local Project = require("@studio-internal/shell/Project")
+local AsteruneUI = require("@asterune/ui")
+local Layout = require("@studio-internal/features/layout/Layout")
+local Scenes = require("@studio-internal/features/scenes/Scenes")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local DocModel = require("@studio-internal/shell/DocModel")
+local Code = require("@studio-internal/features/code/Code")
+local Commands = require("@studio-internal/shell/Commands")
+local Shortcuts = require("@studio-internal/features/shortcuts/Shortcuts")
+local Editor = require("@studio-internal/features/editor/Editor")
+local EditorTabs = require("@studio-internal/features/editor/EditorTabs")
+local Explorer = require("@studio-internal/features/explorer/Explorer")
+local AgentsHost = require("@studio-internal/host/generated/AgentsHost")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Subject = require("@studio-internal/shell/Subject")
+local ShellState = require("@studio-internal/shell/ShellState")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local ProjectMenuHost = require("@studio-internal/host/generated/ProjectMenuHost")
+local Session = require("@studio-internal/features/session/Session")
+local SessionHost = require("@studio-internal/host/generated/SessionHost")
+local Lighting = require("@studio-internal/features/lighting/Lighting")
+local Live = require("@studio-internal/features/live/Live")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local CollaborateMenus = require("@studio-internal/features/collaborate/CollaborateMenus")
+local ImageView = require("@studio-internal/features/imageview/ImageView")
+local ImageSourcePicker = require("@studio-internal/features/imageview/ImageSourcePicker")
+
+local MenuList = require("@studio-internal/ui/MenuList")
+local CanvasKit = require("@studio-internal/ui/canvas/CanvasKit")
+local Readouts = require("@studio-internal/shell/ShellReadouts")
+local Notice = require("@studio-internal/shell/Notice")
+local I18n = require("@studio-internal/i18n/I18n")
+local Profiler = require("@studio-internal/features/profiler/Profiler")
+local Debugger = require("@studio-internal/features/debugger/Debugger")
+local Desktop = require("@studio-internal/shell/Desktop")
+local SaveWorkflow = require("@studio-internal/features/save/SaveWorkflow")
+local Transport = require("@studio-internal/host/Transport")
+local Viewport = require("@studio-internal/features/viewport/Viewport")
+local PreferenceStore = require("@studio-internal/features/preferences/PreferenceStore")
+local ViewportMenus = require("@studio-internal/features/viewport/ViewportMenus")
+local SelectionPresentation = require("@studio-internal/shell/SelectionPresentation")
+local StudioRoot = require("@studio-internal/shell/StudioRoot")
+local Services = require("@studio-internal/shell/Services")
+local DocumentState = require("@studio-internal/shell/DocumentState")
+local PreferencesState = require("@studio-internal/features/preferences/PreferencesState")
+local Preferences = require("@studio-internal/features/preferences/Preferences")
+local Specs = require("@studio-internal/features/settings/SettingsSpecs")
+local Tasks = require("@studio-internal/features/tasks/Tasks")
+local Plugin = require("@studio-internal/features/plugin/Plugin")
+local PluginDocumentView = require("@studio-internal/shell/DocumentView")
+local PluginOutputHost = require("@studio-internal/host/generated/OutputHost")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local CollaborateFlyouts = require("@studio-internal/features/collaborate/CollaborateFlyouts")
+
+local RootPorts = {}
+
+local NO_SCENES: { ProjectHost.Scene } = table.freeze({})
+
+export type Window = {
+	read screen: ScreenGui,
+	read layer: string,
+	read held: { ctrl: boolean, shift: boolean, alt: boolean },
+	read state: ShellState.Slice,
+	read ribbonContext: () -> StudioRibbon.Context,
+	read collaborateFlyouts: CollaborateFlyouts.Flyouts,
+}
+
+function RootPorts.make(window: Window, services: Services.Services, invalidate: Invalidate.Coordinator, popover: Inbox.Popover): StudioRoot.Ports
+	local transport = Transport.studio()
+	local shellRegion = invalidate.region("shell")
+	local shellState = window.state.reader
+	local held = window.held
+	local function tabs(): EditorTabs.Snapshot
+		return services.scripts().state.get()
+	end
+	local function dialogName(): string?
+		return services.dialogs().showing()
+	end
+	local function relocalize()
+		local readouts = I18n.state().readouts
+		if readouts then
+			services.document().relabel(readouts.properties, readouts.insertRefused)
+		end
+		local settings = services.preferences().state.get().settings
+		local project = if settings then settings.project else nil
+		if project then
+			window.state.setTitle(I18n.tr("shell.messages.project_asterune_studio", { project = project.name }))
+		end
+		shellRegion.mark()
+	end
+	local function repaint()
+		shellRegion.mark()
+		services.editor().redraw()
+	end
+	local function doc(): DocumentState.Snapshot
+		return services.document().reader.get()
+	end
+	local function shownScenes(): ProjectHost.Scenes?
+		return services.scenes().list()
+	end
+	local function prefs(): PreferencesState.Snapshot
+		return services.preferences().state.get()
+	end
+	local lazyPreferences: PreferencesState.Reader = table.freeze({
+		get = prefs,
+		subscribe = function(scope: Runtime.Scope, listener: (PreferencesState.Snapshot) -> ())
+			services.preferences().state.subscribe(scope, listener)
+		end,
+	})
+	local selectionView: SelectionPresentation.Reader
+	local function selected(): { number }
+		return selectionView.selected()
+	end
+	local function selectionLabel(): string
+		return Readouts.selectionLabel({ selection = selected(), properties = doc().properties })
+	end
+
+	local function preference(key: SettingsHost.BooleanKey): boolean
+		return services.preferences().flag(key) ~= false
+	end
+
+	local function profilerView(name: string): Profiler.View?
+		if name == "frames" or name == "systems" or name == "entities" then
+			return name
+		end
+		return nil
+	end
+
+	local ribbonContext = window.ribbonContext
+
+	return {
+		transport = transport,
+		bindSelection = function(reader) selectionView = reader end,
+		modalView = {
+			layer = window.layer,
+			size = function(): Vector2
+				local size = window.screen.AbsoluteSize
+				return if size.X > 0 then size else Vector2.new(1600, 900)
+			end,
+		},
+		newSceneView = {
+			game = function(): string?
+				return doc().game
+			end,
+			existing = function() return Readouts.sceneKeys(shownScenes()) end,
+			readDraft = function()
+				local function field(id: string): string?
+					local box: unknown = window.screen:FindFirstChild(id, true)
+					return if typeof(box) == "Instance" and box:IsA("TextBox") then box.Text else nil
+				end
+				local name = field("NewSceneNameBox")
+				local summary = field("NewSceneSummaryBox")
+				local tags = field("NewSceneTagsBox")
+				return if name and summary and tags then { name = name, summary = summary, tags = tags } else nil
+			end,
+		},
+		notify = function(notice: Tasks.Notice)
+			services.output().say({ text = notice.text, severity = notice.severity, source = "Studio" })
+		end,
+		animationNotice = function(message: string)
+			services.output().say({ text = message, severity = "error", source = "Studio" })
+		end,
+		preferences = {
+			toasts = function(): boolean
+				return preference("tasks.toasts")
+			end,
+			taskbar = function(): boolean
+				return preference("tasks.taskbar")
+			end,
+			quiet = function(): boolean
+				return services.preferences().flag("notifications.doNotDisturb") == true
+			end,
+			setQuiet = function(quiet: boolean)
+				local written = services.preferences().write({ kind = "boolean", key = "notifications.doNotDisturb", value = quiet })
+				if not written.ok then
+					services.output().say({ text = Preferences.message(written.error), severity = "warning", source = "Studio" })
+				end
+			end,
+		},
+		buffers = function()
+			services.scripts().save()
+		end,
+		saveProject = function()
+			return Project.saveInBackground()
+		end,
+		explorer = {
+			document = {
+				ancestors = function(ids: { number }): { number }
+					return Document.ancestors(ids)
+				end,
+				children = function(id: number): { { read id: number } }
+					return Document.children(id)
+				end,
+				path = function(id: number): string?
+					return Document.path(id)
+				end,
+				selectable = function(): { number }
+					return Document.selectable()
+				end,
+				command = function(command: Document.Command)
+					services.edit().command(command)
+				end,
+			},
+			held = function(): { read ctrl: boolean, read shift: boolean }
+				return held
+			end,
+			referencePick = {
+				armed = function(): boolean
+					return services.properties().state.get().referencePick ~= nil
+				end,
+				clicked = function(id: number)
+					services.properties().pickClicked(id)
+				end,
+			},
+			opens = {
+				sequence = function(id: number): boolean
+					return services.animation().openFrom(id)
+				end,
+				script = function(id: number): boolean
+					return services.scripts().open(id)
+				end,
+			},
+			moveModule = function(module: number, side: string)
+				services.code().moveTo(module, side)
+			end,
+			insertInto = function(entry: unknown, id: number)
+				if type(entry) == "table" then
+					local kind, entryId = entry.kind, entry.id
+					if type(kind) == "string" and type(entryId) == "string" then
+						services.edit().insertEntryInto({ kind = kind, id = entryId }, id)
+					end
+				end
+			end,
+			useAsset = function(contentId: string, ids: { number })
+				services.assets().drop(contentId, ids)
+			end,
+			revealPanel = function(name: string)
+				services.layout().reveal(name)
+			end,
+			showMenu = function(entries: { Explorer.MenuEntry }, anchor: Instance?)
+				services.menus().show(entries, anchor, nil)
+			end,
+			searchAnchor = function(): Instance?
+				return window.screen:FindFirstChild("ExplorerSearchMenu", true)
+			end,
+		},
+		editor = {
+			tabs = tabs,
+			covered = function(): boolean
+				return dialogName() ~= nil or services.search().isOpen()
+			end,
+			preferences = prefs,
+			held = held,
+			problemsChanged = function()
+				services.console().problemsChanged()
+			end,
+			showProblems = function()
+				services.console().showProblems()
+			end,
+			debugger = {
+				breakpointsFor = function(id: number): { [number]: Editor.Mark }
+					return services.debugger().breakpointsFor(id)
+				end,
+				linesShifted = function(id: number, from: number, delta: number)
+					services.debugger().linesShifted(id, from, delta)
+				end,
+				pausedIn = function(id: number): number?
+					return services.debugger().pausedIn(id)
+				end,
+				canPause = function(): boolean
+					return services.debugger().canPause()
+				end,
+				evaluate = function(expression: string): Runtime.Result<Editor.Evaluated, Editor.EvaluationError>
+					local value = services.debugger().evaluate(expression)
+					if value.ok then
+						return Runtime.Result.ok(value.value)
+					elseif value.error.kind == "NotPaused" then
+						return Runtime.Result.err({ kind = "Resumed" })
+					end
+					return Runtime.Result.err({ kind = "EvaluationFailed", message = Debugger.message(value.error) })
+				end,
+				toggle = function(id: number, line: number)
+					services.debugger().run("debugger.toggleBreakpoint", { id = id, line = line })
+				end,
+				setBreakpoint = function(id: number, line: number, options: Editor.Mark)
+					services.debugger().run("debugger.setBreakpoint", {
+						id = id, line = line,
+						edit = { condition = options.condition, hitCount = options.hitCount, log = options.log, enabled = options.enabled },
+					})
+				end,
+				doneEditing = function()
+					services.debugger().doneEditing()
+				end,
+				enableBreakpoint = function(id: number, line: number, on: boolean)
+					services.debugger().run("debugger.enableBreakpoint", { id = id, line = line, enabled = on })
+				end,
+				removeBreakpoint = function(id: number, line: number?)
+					services.debugger().run("debugger.removeBreakpoint", { id = id, line = line })
+				end,
+			},
+			reveal = function(ids: { number })
+				services.selection().reveal(ids)
+			end,
+			scripts = {
+				open = function(id: number): Runtime.Result<Runtime.Unit, Editor.NavigationError>
+					if services.scripts().open(id) then
+						return Runtime.Result.ok(Runtime.Result.unit)
+					end
+					return Runtime.Result.err({ kind = "DestinationUnavailable" })
+				end,
+				openBuiltin = function(file: string): Runtime.Result<Runtime.Unit, Editor.NavigationError>
+					if services.scripts().openBuiltin(file) then
+						return Runtime.Result.ok(Runtime.Result.unit)
+					end
+					return Runtime.Result.err({ kind = "DestinationUnavailable" })
+				end,
+				openPackage = function(id: number, name: string?): Runtime.Result<Runtime.Unit, Editor.NavigationError>
+					if services.scripts().openPackage(id, name) then
+						return Runtime.Result.ok(Runtime.Result.unit)
+					end
+					return Runtime.Result.err({ kind = "DestinationUnavailable" })
+				end,
+				select = function(tab: string)
+					services.scripts().select(tab)
+				end,
+				caretMoved = function(tab: string)
+					services.scripts().caretMoved(tab)
+				end,
+			},
+			say = function(event: Notice.Notice)
+				services.output().say({ text = event.text, severity = event.severity, source = "Studio" })
+			end,
+			showMenu = function(entries: { MenuList.Entry }, anchor: Instance?, at: Vector2?)
+				services.menus().show(entries, anchor, at)
+			end,
+			setFontSize = function(value: number): Runtime.Result<Runtime.Unit, Editor.PreferenceError>
+				local result: Runtime.Result<Runtime.Unit, Editor.PreferenceFailure> =
+					services.preferences().write({ kind = "number", key = "script.fontSize", value = value })
+				if not result.ok then
+					return Runtime.Result.err({ kind = "PreferenceFailed", cause = result.error })
+				end
+				return Runtime.Result.ok(Runtime.Result.unit)
+			end,
+			setTabMovesFocus = function(on: boolean): Runtime.Result<Runtime.Unit, Editor.PreferenceError>
+				local result: Runtime.Result<Runtime.Unit, Editor.PreferenceFailure> =
+					services.preferences().write({ kind = "boolean", key = "script.tabMovesFocus", value = on })
+				if not result.ok then
+					return Runtime.Result.err({ kind = "PreferenceFailed", cause = result.error })
+				end
+				return Runtime.Result.ok(Runtime.Result.unit)
+			end,
+			openSearch = function(mode: string)
+				services.search().open(mode)
+			end,
+			code = {
+				runTests = function(filter: string?, roles: { string }?)
+					services.code().runTests(filter, roles)
+				end,
+				crumbs = function(id: number): { Editor.Crumb }?
+					return services.code().crumbs(id)
+				end,
+				modeLabel = function(): string
+					return services.code().modeLabel()
+				end,
+				roleMenu = function(anchor: Instance?)
+					services.code().roleMenu(anchor)
+				end,
+			},
+			packages = {
+				crumbs = function(id: number): { Editor.Crumb }?
+					return services.packages().crumbs(id)
+				end,
+				bar = function(id: number)
+					return services.packages().bar(id)
+				end,
+			},
+		},
+		tabs = {
+			preferences = prefs,
+			safety = SessionHost.client(transport),
+			toast = function(text: string, tone: string?)
+				services.inbox().say(text, tone)
+			end,
+			say = function(event: { text: string, severity: string, source: string })
+				services.output().say(event)
+			end,
+			confirmCloseTab = function(tab: string)
+				services.session().confirmCloseTab(tab)
+			end,
+			viewClosed = function(tab: string)
+				services.assetWorkspace().closed(tab)
+			end,
+			reveal = function(ids: { number })
+				services.selection().reveal(ids)
+			end,
+			code = {
+				reveal = function(id: number)
+					services.code().reveal(id)
+				end,
+				path = function(id: number): string?
+					local row: unknown = services.code().row(id)
+					return if type(row) == "table" and type(row.path) == "string" then row.path else nil
+				end,
+			},
+			layout = {
+				splitDoc = function(tab: string, side: DocModel.Side)
+					services.layout().splitDoc(tab, side)
+				end,
+				floatDoc = function(tab: string)
+					services.layout().floatDoc(tab)
+				end,
+				dockDocWindow = function(group: string)
+					services.layout().dockDocWindow(group)
+				end,
+			},
+			runCommand = function(id: string, source: Commands.Source): boolean
+				return services.commands().run(id, source)
+			end,
+			showMenu = function(entries: { MenuList.Entry }, anchor: Instance?)
+				services.menus().show(entries, anchor, nil)
+			end,
+		},
+		animationWorkspace = {
+			edit = function(command: Document.Command)
+				services.edit().command(command)
+			end,
+			moveSnap = function() return prefs().snaps.Move end,
+			documentRevision = function() return doc().revision end,
+			held = held,
+			layout = {
+				showing = function(name: string): boolean
+					return services.layout().showing(name)
+				end,
+				reveal = function(name: string)
+					services.layout().reveal(name)
+				end,
+				ensure = function(name: string, axis: "x" | "y", dock: number)
+					services.layout().ensure(name, axis, dock)
+				end,
+				isOpen = function(name: string): boolean
+					return services.layout().isOpen(name)
+				end,
+			},
+			select = function(ids: { number })
+				services.selection().set(ids)
+			end,
+			openDialog = function(name: string)
+				services.dialogs().open(name)
+			end,
+			showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?)
+				services.menus().show(entries, anchor, at)
+			end,
+		},
+		viewport = {
+			commitAssetDrop = function(path, ids) services.assets().drop(path, ids) end,
+			selection = function() return selected() end,
+			card = function() return doc().card end,
+			isPickingReference = function() return services.properties().state.get().referencePick ~= nil end,
+			snapStep = function(tool: string) return PreferencesState.snapFor(prefs().snaps, tool) end,
+			renderView = function(): number return prefs().renderView end,
+			placement = function()
+				local current = prefs()
+				return {
+					surfaceSnap = current.surfaceSnap ~= false,
+					collisions = current.collisions ~= false,
+					selectGroups = current.selectGroups ~= false,
+				}
+			end,
+			showMeshStats = function(): boolean
+				return preference("editor.meshStats") and services.modes().active() == nil
+			end,
+			showSelectionHud = function(): boolean
+				return preference("editor.selectionHud")
+			end,
+			showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?)
+				services.menus().show(entries, anchor, at)
+			end,
+			openInsert = function(anchor: Instance?)
+				services.menus().openInsert(anchor)
+			end,
+			terrain = {
+				putDown = function()
+					services.terrain().putDown()
+				end,
+				model = function(): { read armed: boolean }
+					return services.terrain().model()
+				end,
+			},
+			plugins = {
+				putDownTool = function()
+					services.plugins().putDownTool()
+				end,
+				activeTool = function(): Plugin.Tool?
+					return services.plugins().activeTool()
+				end,
+			},
+			setSnap = function(tool: string, step: number)
+				services.preferences().setSnap(tool, step)
+			end,
+			overlay = function(name: string): boolean
+				local camera = services.viewport().state.get().camera
+				if name == "grid" then return camera.grid
+				elseif name == "markers" then return camera.markers
+				elseif name == "guis" then return camera.guis
+				elseif name == "colliders" then return prefs().colliders == true
+				elseif name == "points" then return prefs().points == true
+				elseif name == "stale" then return services.lineage().showing()
+				end
+				return false
+			end,
+			setOverlay = function(name: string, on: boolean)
+				local preferences = services.preferences()
+				if name == "grid" then preferences.setGrid(on)
+				elseif name == "markers" then preferences.setMarkers(on)
+				elseif name == "guis" then preferences.setGuis(on)
+				elseif name == "colliders" then preferences.setColliders(on)
+				elseif name == "points" then preferences.setPoints(on)
+				elseif name == "stale" then services.lineage().show(on)
+				end
+			end,
+			setCameraSetting = function(name: string, value: number)
+				local written = services.preferences().writeValue("studio", name, value)
+				if not written.ok then
+					services.output().say({ text = Preferences.message(written.error), severity = "warning" })
+				end
+			end,
+			cameraSetting = function(name: string): number?
+				local settings = prefs().settings
+				local value = if settings then settings.studio[name] else nil
+				return if type(value) == "number" then value else nil
+			end,
+			saveSettings = function(value: { [string]: unknown })
+				local saved = PreferenceStore.write("viewport.settings", value)
+				if not saved.ok then
+					services.output().say({ text = Transport.message(saved.error), severity = "warning" })
+				end
+			end,
+			sceneKey = function(): string
+				local places = shownScenes()
+				return if places and places.current then places.current else ""
+			end,
+			skies = function(): { ViewportMenus.Sky }
+				local skies: { ViewportMenus.Sky } = {}
+				local listing = services.assets().list()
+				if listing then
+					for _, asset in listing.assets do
+						if string.lower(string.sub(asset.path, -4)) == ".hdr" then
+							table.insert(skies, { name = asset.name, contentId = asset.contentId })
+						end
+					end
+				end
+				return skies
+			end,
+			lightingStatus = function(id: number, component: Lighting.BakeComponent): Lighting.BakeStatus?
+				return services.lighting().statusOf(id, component)
+			end,
+			lightingSummary = function(): Lighting.Summary
+				return services.lighting().summary()
+			end,
+			command = function(command: Document.Command): Document.Outcome?
+				return services.edit().command(command)
+			end,
+			properties = {
+				setOnSelection = function(name: string, value: unknown)
+					services.properties().setOnSelection(name, value)
+				end,
+				pickColour = function(name: string, anchor: Instance?)
+					services.properties().pickColour(name, anchor)
+				end,
+				pickMaterial = function(anchor: Instance?)
+					services.properties().pickMaterial(anchor)
+				end,
+			},
+		},
+		shells = {
+			preferences = {
+				touchDocument = function() services.document().touch() end,
+				commands = {
+					rebind = function(...: unknown)
+						return services.commands().rebind(...)
+					end,
+				},
+				console = {
+					restoreProblems = function(...: unknown)
+						return services.console().restoreProblems(...)
+					end,
+				},
+				editor = {
+					redraw = function(...: unknown)
+						return services.editor().redraw(...)
+					end,
+				},
+				layout = {
+					restore = function(...: unknown)
+						return services.layout().restore(...)
+					end,
+					restoreSaved = function(...: unknown)
+						return services.layout().restoreSaved(...)
+					end,
+				},
+				output = {
+					applyLimit = function(...: unknown)
+						return services.output().applyLimit(...)
+					end,
+				},
+				profiler = {
+					restore = function(...: unknown)
+						return services.profiler().restore(...)
+					end,
+				},
+				search = {
+					restore = function(...: unknown)
+						return services.search().restore(...)
+					end,
+				},
+				tools = {
+					restore = function(value: unknown)
+						services.tools().restore(value)
+					end,
+				},
+				viewport = {
+					restore = function(value: unknown)
+						services.viewport().restore(value)
+					end,
+				},
+				terrain = {
+					restore = function(...: unknown)
+						return services.terrain().restore(...)
+					end,
+				},
+				relocalize = relocalize,
+				repaint = repaint,
+			},
+			debugger = {
+				now = os.clock,
+				running = function(): boolean
+					return services.playtest().running()
+				end,
+				building = function(): boolean
+					return services.playtest().building()
+				end,
+				breakpointsChanged = function()
+					services.editor().breakpointsChanged()
+				end,
+				editBreakpoint = function(line: number, mark: Debugger.Mark?)
+					services.editor().editBreakpoint(line, mark)
+				end,
+				setPaused = function(id: number?, line: number?, top: boolean?)
+					services.editor().setPaused(id, line, top)
+				end,
+				reveal = function()
+					services.layout().reveal("Debugger")
+				end,
+				say = function(notice: Notice.Notice)
+					services.output().say({ text = notice.text, severity = notice.severity, source = "Debugger" })
+				end,
+				startPlaytest = function(debug: boolean)
+					services.playtest().start({ debug = debug })
+				end,
+				stopPlaytest = function()
+					services.playtest().stop()
+				end,
+				goTo = function(id: number, line: number)
+					services.scripts().go(id, line)
+				end,
+				toast = function(text: string)
+					services.inbox().say(text, "info")
+				end,
+				copy = function(text: string)
+					Desktop.setClipboardText(text)
+				end,
+			},
+			layout = {
+				isRust = function(): boolean return services.code().isRust() end,
+				resetAssetPath = function() services.assets().showAll() end,
+				screen = window.screen,
+				documents = function(): DocModel.Docs
+					return tabs().docs
+				end,
+				currentTab = function(): string
+					return tabs().tab
+				end,
+				publish = function(_: Layout.Snapshot)
+					shellRegion.mark()
+				end,
+				setAnimationGraph = function()
+					services.animation().setView("graph")
+				end,
+				refreshProblems = function()
+					services.console().refreshProblems()
+				end,
+				askToSave = function()
+					services.dialogs().open("saveLayout")
+				end,
+				focusEditor = function()
+					services.editor().focus()
+				end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?)
+					services.menus().show(entries, anchor)
+				end,
+				showScenes = function()
+					services.assets().showScenes()
+				end,
+				commitDocs = function(docs: DocModel.Docs)
+					services.scripts().commit({}, docs)
+				end,
+				focusGroup = function(group: string)
+					services.scripts().focusGroup(group)
+				end,
+			},
+			gesture = {
+				edit = function(command: Document.Command)
+					services.edit().command(command)
+				end,
+				held = held,
+				input = function()
+					local view: Viewport.State = services.viewport().state.get()
+					return {
+						gizmo = view.gizmo.gizmo,
+						tool = view.tool.name,
+						localAxes = view.tool.localAxes,
+						collisions = prefs().collisions,
+						surfaceSnap = prefs().surfaceSnap,
+						snap = PreferencesState.snapFor(prefs().snaps, view.tool.name),
+						referencePick = services.properties().state.get().referencePick ~= nil,
+						meshEditing = services.modelling().editing(),
+						selection = selected(),
+						viewport = view.camera.rect,
+					}
+				end,
+				setGizmo = function(handle: string?, readout: string?)
+					services.viewport().dragGizmo(handle, readout)
+				end,
+				setReadout = function(text: string?) services.viewport().setGizmoReadout(text) end,
+				setMarquee = function(box) services.viewport().setMarquee(box) end,
+				pickMeshElement = function(x: number, y: number, extend: boolean): boolean
+					return services.modelling().pickMeshElement(x, y, extend) == true
+				end,
+				plugin = {
+					moved = function(x: number, y: number): boolean return services.plugins().toolMoved(x, y) == true end,
+					pressed = function(x: number, y: number): boolean return services.plugins().toolPressed(x, y) == true end,
+					released = function(): boolean return services.plugins().toolReleased() == true end,
+				},
+				curve = {
+					moved = function(x: number, y: number): boolean return services.curveEdit().moved(x, y) end,
+					pressed = function(x: number, y: number): boolean return services.curveEdit().pressed(x, y) end,
+					released = function(): boolean return services.curveEdit().released() end,
+				},
+				fracture = {
+					moved = function(x: number, y: number): boolean return services.fracture().moved(x, y) end,
+					pressed = function(x: number, y: number): boolean return services.fracture().pressed(x, y) end,
+					released = function(): boolean return services.fracture().released() end,
+				},
+				terrain = {
+					moved = function(x: number, y: number): boolean return services.terrain().moved(x, y) == true end,
+					pressed = function(x: number, y: number): boolean return services.terrain().pressed(x, y) == true end,
+					released = function(): boolean return services.terrain().released() == true end,
+				},
+				select = function(ids: { number }) services.selection().set(ids) end,
+			},
+			properties = {
+				selected = selected,
+				rows = function() return doc().properties end,
+				documentRevision = function() return doc().revision end,
+				canPaste = function() return doc().canPaste end,
+				enablePaste = function() services.document().setCanPaste(true) end,
+				currentTab = function() return tabs().tab end,
+				focusedComponents = function() return selectionView.components() end,
+				viewportRect = function() return services.viewport().state.get().camera.rect end,
+				layer = window.layer,
+				screen = window.screen,
+				listAssets = function() return services.assets().list() end,
+				dropAsset = function(path, ids) services.assets().drop(path, ids) end,
+				revealAsset = function(path) services.assets().landed(path) end,
+				notify = function(text: string) services.inbox().say(text, "error") end,
+				animgraph = {
+					openFrom = function(...: unknown)
+						return services.animgraph().openFrom(...)
+					end,
+				},
+				dialogs = {
+					open = function(...: unknown)
+						return services.dialogs().open(...)
+					end,
+				},
+				edit = {
+					command = function(command: Document.Command): Document.Outcome?
+						return services.edit().command(command)
+					end,
+					insertClass = function(...: unknown)
+						return services.edit().insertClass(...)
+					end,
+				},
+				layout = {
+					reveal = function(...: unknown)
+						return services.layout().reveal(...)
+					end,
+					showing = function(...: unknown)
+						return services.layout().showing(...)
+					end,
+				},
+				lighting = {
+					bake = function(...: unknown)
+						return services.lighting().bake(...)
+					end,
+					clear = function(...: unknown)
+						return services.lighting().clear(...)
+					end,
+				},
+				menus = {
+					lastAnchor = function(...: unknown)
+						return services.menus().lastAnchor(...)
+					end,
+					openInsert = function(...: unknown)
+						return services.menus().openInsert(...)
+					end,
+					show = function(...: unknown)
+						return services.menus().show(...)
+					end,
+				},
+				modelling = {
+					pushMeshSelection = function(...: unknown)
+						return services.modelling().pushMeshSelection(...)
+					end,
+					refreshGeometry = function(...: unknown)
+						return services.modelling().refreshGeometry(...)
+					end,
+					refreshMeshElements = function(...: unknown)
+						return services.modelling().refreshMeshElements(...)
+					end,
+				},
+				rig = {
+					setTab = function(...: unknown)
+						return services.rig().setTab(...)
+					end,
+					show = function(...: unknown)
+						return services.rig().show(...)
+					end,
+				},
+				scripts = {
+					open = function(...: unknown)
+						return services.scripts().open(...)
+					end,
+					select = function(...: unknown)
+						return services.scripts().select(...)
+					end,
+				},
+				selection = {
+					reveal = function(...: unknown)
+						return services.selection().reveal(...)
+					end,
+					set = function(...: unknown)
+						return services.selection().set(...)
+					end,
+				},
+			},
+			scenes = {
+				sceneState = function()
+					local open = tabs()
+					local view = PluginDocumentView.state()
+					return table.freeze({
+						tabs = open.tabs, scripts = open.scripts,
+						tab = open.tab, docs = open.docs, explorer = services.selection().park(),
+						camera = {
+							eye = { view.camera.x, view.camera.y, view.camera.z },
+							focus = { view.focus.x, view.focus.y, view.focus.z },
+						},
+					})
+				end,
+				restore = function(parked, arrival)
+					services.scripts().replace({ tabs = parked.tabs, scripts = parked.scripts, tab = parked.tab, docs = parked.docs })
+					if arrival.title then
+						window.state.setTitle(I18n.tr("shell.messages.project_asterune_studio", { project = arrival.title }))
+					end
+					services.document().open({
+						name = arrival.title or doc().name,
+						place = arrival.key,
+						sceneName = arrival.name,
+						game = doc().game,
+					})
+					services.viewport().setMarquee(nil)
+					services.viewport().dragGizmo(nil, nil)
+					services.modelling().reset()
+					services.selection().restore(parked.explorer)
+					local camera = parked.camera
+					if camera then
+						PluginDocumentView.lookAt(camera.eye, camera.focus, true)
+					end
+				end,
+				showMenu = function(entries, anchor) services.menus().show(entries, anchor, nil) end,
+			},
+			code = {
+				open = function(id: number): boolean return services.scripts().open(id) end,
+				close = function(tab: string) services.scripts().close(tab) end,
+				save = function(): Runtime.Result<Runtime.Unit, Code.Error>
+					if services.scripts().saveCode() then
+						return Runtime.Result.ok(Runtime.Result.unit)
+					end
+					return Runtime.Result.err({ kind = "SaveFailed" })
+				end,
+				go = function(id: number, line: number, column: number?) services.scripts().go(id, line, column) end,
+				selection = function(): { number } return selected() end,
+				clearSelection = function() services.selection().set({}) end,
+				revealPanel = function(panel: string) services.layout().reveal(panel) end,
+				showDialog = function(dialog: string) services.dialogs().open(dialog) end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?) services.menus().show(entries, anchor, nil) end,
+				output = function(notice: Notice.Notice)
+					services.output().say({ text = notice.text, severity = notice.severity, source = "Code" })
+				end,
+				notify = function(notice: Notice.Notice) services.inbox().say(notice.text, notice.severity) end,
+			},
+			packages = {
+				clearInstances = function()
+					services.selection().set({})
+					services.code().clearSelection()
+				end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?) services.menus().show(entries, anchor, nil) end,
+				openScript = function(id: number): boolean return services.scripts().open(id) end,
+				closeTab = function(tab: string) services.scripts().close(tab) end,
+				isOpen = function(tab: string): boolean return services.scripts().state.get().scripts[tab] ~= nil end,
+				unsavedText = function(id: number): string? return services.scripts().unsavedBuffers()[tostring(id)] end,
+				say = function(notice: Notice.Notice)
+					services.output().say({ text = notice.text, severity = notice.severity, source = "Packages" })
+				end,
+				notify = function(notice: Notice.Notice) services.inbox().say(notice.text, notice.severity) end,
+				revealOutput = function() services.layout().reveal("Output") end,
+				openScene = function(key: string) services.scenes().openScene(key) end,
+				openWindow = function(scope: "project" | "studio")
+					services.settings().setPage(if scope == "studio" then "plugins" else "packages")
+					services.dialogs().open(if scope == "studio" then "settings" else "projectSettings")
+				end,
+			},
+			live = {
+				running = function(): boolean
+					return services.playtest().running()
+				end,
+				layout = {
+					reveal = function(name: string)
+						services.layout().reveal(name)
+					end,
+					showing = function(name: string): boolean
+						return services.layout().showing(name)
+					end,
+				},
+				menus = {
+					show = function(entries: { MenuEntry.Entry }, anchor: Instance?)
+						services.menus().show(entries, anchor)
+					end,
+				},
+				output = {
+					say = function(notice: { read source: string, read severity: string, read text: string })
+						services.output().say(notice)
+					end,
+				},
+				playtest = { stop = function() services.playtest().stop() end },
+				scripts = { focusWorld = function() services.scripts().focusWorld() end },
+			},
+			profiler = {
+				now = os.clock,
+				running = function(): boolean
+					return services.playtest().running()
+				end,
+				building = function(): boolean
+					return services.playtest().building()
+				end,
+				reveal = function()
+					services.layout().reveal("Profiler")
+				end,
+				showing = function(): boolean
+					return services.layout().showing("Profiler") == true
+				end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?)
+					services.menus().show(entries, anchor, at)
+				end,
+				goTo = function(chunk: string, line: number)
+					services.output().goTo(chunk, line)
+				end,
+				say = function(notice: Notice.Notice)
+					services.output().say({ text = notice.text, severity = notice.severity })
+				end,
+				togglePlaytest = function()
+					services.playtest().toggle()
+				end,
+				toast = function(toast: Profiler.Toast)
+					services.inbox().post(toast)
+				end,
+				save = function(settings: Profiler.Settings)
+					local saved = PreferenceStore.write("profiler.settings", settings)
+					if not saved.ok then
+						services.output().say({ text = Transport.message(saved.error), severity = "warning" })
+					end
+				end,
+			},
+			terrain = {
+				held = held,
+				layer = window.layer,
+				command = function() return services.chrome().state.get().command end,
+				currentTab = function() return tabs().tab end,
+				selected = selected,
+				clearSelection = function() services.selection().set({}) end,
+				setCommand = function(command: string) services.chrome().setCommand(command) end,
+				closePanel = function() services.layout().close("Terrain") end,
+				revealPanel = function() services.layout().reveal("Terrain") end,
+				panelShowing = function() return services.layout().showing("Terrain") end,
+				showMenu = function(entries, anchor) services.menus().show(entries, anchor, nil) end,
+				select = function(ids: { number }) services.selection().set(ids) end,
+				objectMenu = function(id: number, anchor: Instance)
+					services.menus().openSelectionMenu(id, anchor)
+				end,
+				documentRevision = function() return doc().revision + doc().transformRevision end,
+				say = function(text: string) services.inbox().say(text, "info", { key = "terrain" }) end,
+			},
+			foliage = {
+				layer = window.layer,
+				panelShowing = function()
+					return services.terrain().view() == "foliage" and services.layout().showing("Terrain")
+				end,
+				showPanel = function()
+					services.terrain().setView("foliage")
+				end,
+				command = function() return services.chrome().state.get().command end,
+				setCommand = function(command: string) services.chrome().setCommand(command) end,
+				hasSelection = function() return #selected() > 0 end,
+				select = function(ids: { number }) services.selection().set(ids) end,
+				documentRevision = function() return doc().revision end,
+				showMenu = function(entries, anchor, at) services.menus().show(entries, anchor, at) end,
+				undo = function() services.edit().undo() end,
+				showRemoved = function(text: string, undo: () -> ())
+					services.inbox().say(text, "info", {
+						key = "foliage-type-deleted",
+						actions = { { label = I18n.tr("common.actions.undo"), run = undo } },
+					})
+				end,
+				showEntities = function()
+					if not services.profiler().viewing("entities") then
+						services.profiler().showView("entities")
+					end
+				end,
+				setPicked = function() invalidate.region("shell").mark() end,
+				brushKind = function() return services.terrain().model().foliage.kind end,
+				setBrushKind = function(index: number) services.terrain().setFoliage("kind", index) end,
+				armPaint = function() services.terrain().arm("FoliagePaint") end,
+				onTypesChanged = function() services.terrain().refreshFoliage() end,
+			},
+			assets = {
+				layer = window.layer,
+				screen = window.screen,
+				scenes = shownScenes,
+				openScene = function(key: string) services.scenes().openScene(key) end,
+				placeScene = function(key: string) services.edit().insertEntry({ kind = "scene", id = key }) end,
+				renameScenes = function(moves, quiet) return services.scenes().flows.rename(moves, quiet) end,
+				whenSaved = function(run) services.scenes().flows.whenSaved(run) end,
+				revision = function() return doc().contentRevision end,
+				revealPanel = function() services.layout().showConsole("Assets") end,
+				show = function(entries, anchor, at) services.menus().show(entries, anchor, at) end,
+				subjectRows = function(subject: string) return services.open().rows(subject) end,
+				import = function(folder, material) services.import().open({ folder = folder, material = material }) end,
+				reveal = function(ids) services.selection().reveal(ids) end,
+				select = function(ids) services.selection().set(ids) end,
+				saveView = function(view) services.preferences().setAssetOption("assets.listView", view == "list") end,
+				saveTile = function(tile) services.preferences().setAssetOption("assets.tileSize", tile) end,
+			},
+			import = {
+				screen = window.screen,
+				snapMove = function(): number
+					return prefs().snaps.Move
+				end,
+				landed = function(path: string)
+					services.assets().landed(path)
+				end,
+				importers = function(): { ImportHost.Filter }
+					local filters: { ImportHost.Filter } = {}
+					for _, found in services.plugins().importers() do
+						table.insert(filters, { label = found.importer.label, extensions = table.clone(found.importer.extensions) })
+					end
+					return filters
+				end,
+				importerFor = function(extension: string): Import.Importer?
+					local found = services.plugins().importerFor(extension)
+					if not found then
+						return nil
+					end
+					local runtime, importer = found.runtime, found.importer
+					return {
+						label = importer.label,
+						plugin = runtime.name,
+						apply = function(path: string): Runtime.Result<Runtime.Unit, Import.Error>
+							local outcome = services.plugins().importPath(runtime, importer, path)
+							return outcome |> Runtime.Result.mapError(function(failure: Plugin.Error): Import.Error
+								return { kind = "Plugin", detail = Plugin.errorMessage(failure) }
+							end)
+						end,
+					}
+				end,
+			},
+			menus = {
+				layer = window.layer,
+				screen = window.screen,
+				selected = function(): { number } return selected() end,
+				hasScenes = function(): boolean return shownScenes() ~= nil end,
+				canPaste = function(): boolean return doc().canPaste end,
+				componentFocused = function(id: number, name: string): boolean
+					local rows: { { read id: number, read name: string } } = selectionView.components()
+					for _, row in rows do
+						if row.id == id and row.name == name then
+							return true
+						end
+					end
+					return false
+				end,
+				openDialog = function(name) services.dialogs().open(name) end,
+				openImport = function() services.import().open() end,
+				insertEntry = function(entry) services.edit().insertEntry(entry) end,
+				codeChosen = function(): boolean return services.code().isRust() and services.code().chosen() ~= nil end,
+				dropToFloor = function() services.edit().dropToFloor() end,
+				resetRotation = function() services.edit().resetRotation() end,
+				snapToGrid = function() services.edit().snapToGrid() end,
+				edit = function(command: Document.Command) services.edit().command(command) end,
+				say = function(event) services.output().say(event) end,
+				contextItems = function(target, extra) return services.plugins().contextItems(target, extra) end,
+				subjectRows = function(subject: string) return services.open().rows(subject) end,
+				hitAt = function(x: number, y: number) return services.plugins().hitAt(x, y) end,
+				openScene = function(key: string) services.scenes().openScene(key) end,
+				unlink = function() services.edit().command({ command = "unlink" }) end,
+				openSelected = function() services.selection().openSelected() end,
+				selectChildren = function() services.selection().selectChildren() end,
+				selectComponent = function(id: number, name: string) services.selection().selectComponent(id, name) end,
+				select = function(ids: { number }) services.selection().set(ids) end,
+				ribbonContext = ribbonContext,
+				collaborateRows = function(surface: "viewport" | "explorer", ids: { number }, hit: boolean): { MenuEntry.Entry }
+					return CollaborateMenus.rows({ collaborate = services.collaborate(), presence = services.collaboratePresence(), social = services.collaborateSocial() }, surface, ids, hit)
+				end,
+				peopleAt = function(x: number, y: number): { number }?
+					return services.collaboratePresence().peopleAt(x, y)
+				end,
+				openPeopleMenu = function(ids: { number }, at: Vector2)
+					services.collaborate().openPeopleMenu(ids, nil, at)
+				end,
+			},
+			settings = {
+				listAssets = function() return services.assets().list() end,
+				agents = AgentsHost.client(transport),
+				devicesService = function()
+					return services.devices()
+				end,
+				dialog = dialogName,
+				busy = function(): boolean
+					return services.playtest().running() or shellState.get().loading ~= nil
+				end,
+				publishProjectTitle = function(title, document)
+					window.state.setTitle(title)
+					local current = doc()
+					services.document().open({ name = document, place = current.place, sceneName = current.sceneName, game = current.game })
+				end,
+				layer = window.layer,
+				screen = window.screen,
+				devices = {
+					model = function(): Specs.DeviceModel
+						local model = services.devices().model()
+						return { state = model.state, notice = model.notice, orientation = model.orientation, debug = model.debug }
+					end,
+					setNetwork = function(enabled: boolean)
+						services.devices().setNetwork(enabled)
+					end,
+				},
+				dialogs = {
+					close = function(...: unknown)
+						return services.dialogs().close(...)
+					end,
+					open = function(...: unknown)
+						return services.dialogs().open(...)
+					end,
+				},
+				layout = {
+					reset = function(...: unknown)
+						return services.layout().reset(...)
+					end,
+				},
+				preferences = {
+					state = lazyPreferences,
+					followSystem = function(...: unknown)
+						return services.preferences().followSystem(...)
+					end,
+					descriptors = function()
+						return services.preferences().descriptors()
+					end,
+					write = function(...: unknown)
+						return services.preferences().write(...)
+					end,
+					writeValue = function(...: unknown)
+						return services.preferences().writeValue(...)
+					end,
+					adopt = function(settings: SettingsHost.State)
+						services.preferences().adopt(settings)
+					end,
+					refuse = function(problem: string)
+						services.preferences().refuse(problem)
+					end,
+				},
+				search = {
+					restore = function(...: unknown)
+						return services.search().restore(...)
+					end,
+				},
+				tools = {
+					restore = function(value: unknown)
+						services.tools().restore(value)
+					end,
+				},
+				session = {
+					snapshotInBackground = function(...: unknown)
+						return services.session().snapshotInBackground(...)
+					end,
+					unsaved = function(...: unknown)
+						return services.session().unsaved(...)
+					end,
+				},
+				relocalize = relocalize,
+			},
+			session = {
+				safety = SessionHost.client(transport),
+				menu = ProjectMenuHost.client(transport),
+				documentDirty = function(): boolean return doc().dirty end,
+				otherPlaceDirty = function(): boolean
+					local places = shownScenes()
+					if places then
+						for _, place in places.scenes do
+							if place.dirty and not place.current then return true end
+						end
+					end
+					return false
+				end,
+				openScripts = function(): { [string]: Session.Script }
+					return tabs().scripts
+				end,
+				dialogs = {
+					close = function() services.dialogs().close() end,
+					open = function(name: string) services.dialogs().open(name) end,
+				},
+				output = {
+					say = function(event: { text: string, severity: string?, source: string })
+						services.output().say(event)
+					end,
+				},
+				scripts = {
+					apply = function(id: string) services.scripts().apply(id) end,
+					close = function(id: string, force: boolean) services.scripts().close(id, force) end,
+					closeQueued = function() services.scripts().closeQueued() end,
+					isDirty = function(id: string): boolean return services.scripts().isDirty(id) == true end,
+					unsavedBuffers = function(): { [string]: string } return services.scripts().unsavedBuffers() end,
+				},
+				tasks = {
+					cancelAll = function(): Runtime.Result<number, Tasks.Failure> return services.tasks().cancelAll() end,
+					stopWaiting = function() services.tasks().stopWaiting() end,
+					unfinished = function(): Runtime.Result<{ Tasks.Unfinished }, Tasks.Failure> return services.tasks().unfinished() end,
+					whenIdle = function(essential: boolean, done: () -> ()) services.tasks().whenIdle(essential, done) end,
+				},
+			},
+			search = {
+				held = held,
+				screen = window.screen,
+				selected = function(): { number }
+					return selected()
+				end,
+				game = function(): ProjectHost.Scenes?
+					return shownScenes()
+				end,
+				listAssets = function() return services.assets().list() end,
+				chooseAsset = function(path: string, folder: string)
+					services.assets().libraryGo(folder)
+					services.assets().libraryPick(path)
+					services.layout().reveal("Assets")
+				end,
+				ribbonContext = ribbonContext,
+				assets = {
+					use = function(path: string)
+						services.assets().use(path)
+					end,
+				},
+				dialogs = {
+					openSettings = function(page: string?)
+						services.dialogs().openSettings(page)
+					end,
+				},
+				edit = {
+					insertEntry = function(entry: InsertCatalog.Entry)
+						services.edit().insertEntry(entry)
+					end,
+				},
+				editor = {
+					goTo = function(line: number, column: number?)
+						services.editor().goTo(line, column or 1)
+					end,
+				},
+				layout = {
+					layoutEntries = function(): { MenuEntry.Entry }
+						return services.layout().layoutEntries()
+					end,
+					panelEntries = function(): { MenuEntry.Entry }
+						return services.layout().panelEntries()
+					end,
+					reveal = function(panel: string)
+						services.layout().reveal(panel)
+					end,
+				},
+				scenes = {
+					openScene = function(key: string)
+						services.scenes().openScene(key)
+					end,
+				},
+				scripts = {
+					current = function(): EditorTabs.Current?
+						return services.scripts().current()
+					end,
+					go = function(id: number, line: number?, column: number?)
+						services.scripts().go(id, line, column)
+					end,
+					goToLine = function(line: number)
+						services.scripts().goToLine(line)
+					end,
+				},
+				selection = {
+					activate = function(id: number)
+						services.selection().activate(id)
+					end,
+					filter = function(query: string)
+						services.selection().filter(query)
+					end,
+					reveal = function(ids: { number })
+						services.selection().reveal(ids)
+					end,
+					search = function(query: string)
+						services.selection().search(query)
+					end,
+					selectLike = function(kind: string, value: string)
+						services.selection().selectLike(kind, value)
+					end,
+					set = function(ids: { number })
+						services.selection().set(ids)
+					end,
+					view = function(): { read query: string }
+						return services.selection().view()
+					end,
+					collapseAll = function()
+						return services.selection().collapseAll
+					end,
+				},
+				settings = {
+					context = function(): SettingsCatalog.Context
+						return services.settings().context()
+					end,
+					inspect = function(subject: string)
+						services.focus().set({ subject }, "Search")
+					end,
+				},
+				viewport = {
+					frameSelection = function()
+						services.viewport().frameSelection()
+					end,
+				},
+			},
+			shortcuts = {
+				input = {
+					modifiers = function(ctrl: boolean, shift: boolean, alt: boolean)
+						held.ctrl = ctrl
+						held.shift = shift
+						held.alt = alt
+					end,
+					capture = function(event: Shortcuts.KeyEvent): boolean
+						return services.settings().onKey(event)
+					end,
+					preEditor = {
+						function(event: Shortcuts.KeyEvent): boolean return services.search().onKey(event) end,
+						function(event: Shortcuts.KeyEvent): boolean return services.debugger().onKey(event) end,
+					},
+					cancelDrag = function(): boolean
+						return services.layout().cancelDrag() or CanvasKit.cancel()
+					end,
+					editor = function(event: Shortcuts.KeyEvent): boolean
+						return services.editor().onKey(event)
+					end,
+					preWorkspace = {
+						function(event: Shortcuts.KeyEvent): boolean return services.profiler().onKey(event) end,
+						function(event: Shortcuts.KeyEvent): boolean return services.animgraph().onKey(event) end,
+						function(event: Shortcuts.KeyEvent): boolean return services.plugins().toolKey(event) end,
+						function(event: Shortcuts.KeyEvent): boolean return services.terrain().onKey(event) end,
+					},
+					escape = function()
+						if not services.layout().cancelDrag() and not services.properties().cancelPick() and not services.plugins().escape()
+							and not services.modes().exit()
+						then
+							services.dialogs().escape()
+						end
+					end,
+					pluginShortcut = function(combo: string)
+						services.plugins().onShortcut(combo)
+					end,
+				},
+				actions = {
+					hasSelection = function(): boolean
+						return #selected() > 0
+					end,
+					editingFaces = function(): boolean
+						return services.modelling().state.get().mode == "Face"
+					end,
+					chrome = {
+						fullscreen = function(): ()
+							services.chrome().fullscreen()
+						end,
+						toggleRibbon = function(): ()
+							services.chrome().toggleRibbon()
+						end,
+					},
+					debugger = {
+						clearBreakpoints = function(): ()
+							services.debugger().run("debugger.clearBreakpoints")
+						end,
+						continue = function(): ()
+							services.debugger().run("debugger.continue")
+						end,
+						isPaused = function(): boolean
+							return services.debugger().isPaused()
+						end,
+						pause = function(): ()
+							services.debugger().run("debugger.pause")
+						end,
+						runWithoutDebugging = function(): ()
+							services.debugger().run("debugger.runWithoutDebugging")
+						end,
+						stepInto = function(): ()
+							services.debugger().run("debugger.stepInto")
+						end,
+						stepOut = function(): ()
+							services.debugger().run("debugger.stepOut")
+						end,
+						stepOver = function(): ()
+							services.debugger().run("debugger.stepOver")
+						end,
+						stop = function(): ()
+							services.debugger().run("debugger.stop")
+						end,
+					},
+					dialogs = {
+						open = function(value: string): ()
+							services.dialogs().open(value)
+						end,
+					},
+					edit = {
+						command = function(command: Document.Command): ()
+							services.edit().command(command)
+						end,
+						dropSelectionToFloor = function(): ()
+							services.edit().dropSelectionToFloor()
+						end,
+						paste = function(): ()
+							services.edit().paste()
+						end,
+						redo = function(): ()
+							services.edit().redo()
+						end,
+						undo = function(): ()
+							services.edit().undo()
+						end,
+					},
+					foliage = {
+						deletePicked = function(): ()
+							services.foliage().deletePicked()
+						end,
+						picked = function(): boolean
+							return services.foliage().picked() ~= nil
+						end,
+					},
+					import = {
+						open = function(): ()
+							services.import().open()
+						end,
+					},
+					live = {
+						inspected = function(): boolean
+							return services.live().inspected()
+						end,
+						paused = function(): boolean
+							return services.live().paused()
+						end,
+						resume = function(): ()
+							services.live().resume()
+						end,
+						step = function(value: number): ()
+							services.live().step(value)
+						end,
+						togglePause = function(): ()
+							services.live().togglePause()
+						end,
+					},
+					menus = {
+						openInsertHere = function(): ()
+							services.menus().openInsertHere()
+						end,
+					},
+					modelling = {
+						applyTool = function(value: string): ()
+							services.modelling().applyTool(value)
+						end,
+						editing = function(): boolean
+							return services.modelling().editing()
+						end,
+						meshPickedCount = function(): number
+							return services.modelling().meshPickedCount()
+						end,
+						selectAllElements = function(): ()
+							services.modelling().selectAllElements()
+						end,
+					},
+					output = {
+						clear = function(): ()
+							services.output().clear()
+						end,
+					},
+					scenes = {
+						openSwitcher = function(): ()
+							services.search().open("scenes")
+						end,
+					},
+					playtest = {
+						playHere = function(): ()
+							services.playtest().playHere()
+						end,
+						toggle = function(): ()
+							services.playtest().toggle()
+						end,
+					},
+					preferences = {
+						toggleCollisions = function(): ()
+							services.preferences().toggleCollisions()
+						end,
+						toggleGrid = function(): ()
+							services.preferences().setGrid(not services.viewport().state.get().camera.grid)
+						end,
+						toggleGroups = function(): ()
+							services.preferences().toggleGroups()
+						end,
+						toggleSurfaceSnap = function(): ()
+							services.preferences().toggleSurfaceSnap()
+						end,
+					},
+					profiler = {
+						toggleRecording = function(): ()
+							services.profiler().toggleRecording()
+						end,
+					},
+					projects = {
+						goHome = function(): ()
+							services.projects().goHome()
+						end,
+						newProject = function(): ()
+							services.projects().newProject()
+						end,
+						openProject = function(): ()
+							services.projects().openProject()
+						end,
+					},
+					scripts = {
+						closeCurrent = function(): ()
+							services.scripts().closeCurrent()
+						end,
+						cycle = function(value: number): ()
+							services.scripts().cycle(value)
+						end,
+						reopenClosed = function(): ()
+							services.scripts().reopenClosed()
+						end,
+					},
+					search = {
+						toggle = function(value: string): ()
+							services.search().toggle(value)
+						end,
+					},
+					selection = {
+						openSelected = function(): ()
+							services.selection().openSelected()
+						end,
+						selectAll = function(): ()
+							services.selection().selectAll()
+						end,
+					},
+					session = {
+						openHistory = function(): ()
+							services.session().openHistory()
+						end,
+						requestClose = function(reason: Session.CloseReason): ()
+							services.session().requestClose(reason)
+						end,
+					},
+					terrain = {
+						show = function(): ()
+							services.terrain().show()
+						end,
+					},
+					viewport = {
+						cycleSnap = function(): ()
+							services.viewport().cycleSnap()
+						end,
+						frameAll = function(): ()
+							services.viewport().frameAll()
+						end,
+						frameSelection = function(): ()
+							services.viewport().frameSelection()
+						end,
+						setTool = function(value: string): ()
+							services.viewport().setTool(value)
+						end,
+						setView = function(value: string): ()
+							services.viewport().setView(value)
+						end,
+						toggleAxes = function(): ()
+							services.viewport().toggleAxes()
+						end,
+						toggleProjection = function(): ()
+							services.viewport().toggleProjection()
+						end,
+					},
+				},
+			},
+			nativeMenu = {
+				screen = window.screen,
+				selected = function(): boolean return #selected() > 0 end,
+				fullscreen = function() services.chrome().fullscreen() end,
+				openProjectSettings = function() services.dialogs().openProjectSettings() end,
+				openSettings = function(page: string?) services.dialogs().openSettings(page) end,
+				openInsertHere = function() services.menus().openInsertHere() end,
+				ribbonContext = function() return services.menus().ribbonContext() end,
+				hasDocument = function(): boolean return services.scripts().current() ~= nil end,
+			},
+			plugin = {
+				viewportRect = function(): PluginDocumentView.Rect
+					return services.viewport().state.get().camera.rect
+				end,
+				snapStep = function(): number
+					return prefs().snaps.Move
+				end,
+				playing = function(): boolean
+					return services.playtest().running()
+				end,
+				settingsOpen = function(): boolean
+					return dialogName() == "settings" and services.settings().state.get().page == "plugins"
+				end,
+				openSettings = function()
+					services.settings().setPage("plugins")
+					services.dialogs().open("settings")
+				end,
+				revisionChanged = function()
+					shellRegion.mark()
+				end,
+				held = held,
+				screen = window.screen,
+				layout = {
+					close = function(panel: string)
+						services.layout().close(panel)
+					end,
+					isOpen = function(panel: string): boolean
+						return services.layout().isOpen(panel)
+					end,
+					refresh = function()
+						services.layout().refresh()
+					end,
+					reveal = function(panel: string)
+						services.layout().reveal(panel)
+					end,
+					toggle = function(panel: string)
+						services.layout().toggle(panel)
+					end,
+				},
+				say = function(event: PluginOutputHost.Message)
+					services.output().say(event)
+				end,
+				scriptEditorOpen = function(): boolean
+					return services.scripts().editor() ~= nil
+				end,
+				tasks = {
+					track = function(job: Tasks.Job)
+						services.tasks().plugins.track(job)
+					end,
+					report = function(job: Tasks.Job)
+						services.tasks().plugins.report(job)
+					end,
+					finish = function(job: Tasks.Job, ending: Tasks.Ending)
+						services.tasks().plugins.finish(job, ending)
+					end,
+				},
+				terrain = {
+					armed = function(): boolean
+						return services.terrain().model().armed == true
+					end,
+					putDown = function()
+						services.terrain().putDown()
+					end,
+				},
+				notify = function(spec: Inbox.Spec)
+					services.inbox().post(spec)
+				end,
+			},
+			inspector = {
+				label = function(subject: string): (string?, string?)
+					local id = Subject.instanceId(subject)
+					if not id then
+						return nil, nil
+					end
+					local card = doc().card
+					if card and card.id == id and card.name then
+						return card.name, card.icon
+					end
+					local path = DocumentHost.client(transport).path(id)
+					if path.ok and path.value then
+						return string.match(path.value, "([^%.]+)$") or path.value, nil
+					end
+					return nil, nil
+				end,
+				reveal = function(panel: string) services.layout().reveal(panel) end,
+				locks = function() return services.layout().locks() end,
+				setLock = function(panel: string, subjects: { string }?) services.layout().setLock(panel, subjects) end,
+				openSecond = function() services.layout().openBeside("Inspector2", "Properties", "bottom") end,
+			},
+			open = {
+				showMenu = function(entries, at: Vector2?)
+					if at then
+						services.menus().show(entries, nil, at)
+					else
+						local anchor, last = services.menus().lastAnchor()
+						services.menus().show(entries, anchor, last)
+					end
+				end,
+			},
+			tools = {
+				card = function() return doc().card end,
+				reveal = function() services.layout().reveal("Tools") end,
+				agentsOn = function(): boolean return preference("mcp.enabled") end,
+				agents = AgentsHost.client(transport),
+			},
+			fracture = {
+				edit = function(command: Document.Command): boolean
+					return services.edit().command(command) ~= nil
+				end,
+				card = function() return doc().card end,
+				selection = function() return selected() end,
+				hitAt = function(x: number, y: number)
+					local ray = DocumentView.ray(x, y)
+					local reach = if ray then { ray.direction[1] * 10000, ray.direction[2] * 10000, ray.direction[3] * 10000 } else nil
+					local hit = if ray and reach then DocumentView.raycast(ray.origin, reach, {}, false) else nil
+					if not hit or hit.id == nil then
+						return nil
+					end
+					return { id = hit.id, point = hit.point, normal = hit.normal }
+				end,
+				try = function(command: Document.Command): boolean
+					return Document.command(command).ok
+				end,
+				beginStroke = function(label: string) Document.beginTransform(label) end,
+				endStroke = function() Document.endTransform() end,
+			},
+			curveEdit = {
+				edit = function(command: Document.Command): boolean
+					return services.edit().command(command) ~= nil
+				end,
+				make = function(command: Document.Command): number?
+					local made = services.edit().command(command)
+					return if made and made.kind == "made" then made.id else nil
+				end,
+				select = function(ids: { number }) services.selection().set(ids) end,
+				selection = function() return selected() end,
+				viewport = function() return services.viewport().state.get().camera.rect end,
+				held = held,
+			},
+			textureGraph = {
+				graphs = function(): { { source: string, label: string } }
+					local graphs: { { source: string, label: string } } = {}
+					local listing = services.assets().list()
+					if listing then
+						for _, asset in listing.assets do
+							if asset.kind == "textureGraph" then
+								table.insert(graphs, { source = asset.contentId, label = asset.path })
+							end
+						end
+					end
+					return graphs
+				end,
+				images = function(): { { source: string, label: string } }
+					local images: { { source: string, label: string } } = {}
+					local listing = services.assets().list()
+					if listing then
+						for _, asset in listing.assets do
+							if asset.kind == "image" or asset.kind == "textureGraph" then
+								table.insert(images, { source = asset.contentId, label = asset.path })
+							end
+						end
+					end
+					return images
+				end,
+				openImage = function(source: string, label: string)
+					services.imageView().open({ source = source, label = label })
+					services.layout().reveal("Image")
+				end,
+				reveal = function() services.layout().reveal("TextureGraph") end,
+				held = function() return { shift = held.shift, ctrl = held.ctrl } end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) services.menus().show(entries, anchor, at) end,
+				subjectRows = function(subject: string) return services.open().rows(subject) end,
+			},
+			collaborate = {
+				reveal = function(panel: string) services.layout().reveal(panel) end,
+				showing = function(panel: string): boolean return services.layout().showing(panel) end,
+				hide = function(panel: string) services.layout().close(panel) end,
+				flyout = function(kind, anchor) window.collaborateFlyouts.show(kind, anchor) end,
+				toggleFlyout = function(kind, anchor) window.collaborateFlyouts.toggle(kind, anchor) end,
+				openSettings = function() services.dialogs().openSettings("collaborate") end,
+				copy = function(text: string) Desktop.setClipboardText(text) end,
+				openProject = function(path: string)
+					services.projects().chosen({ path = path, project = true })
+				end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) services.menus().show(entries, anchor, at) end,
+				projectName = function(): string? return doc().game end,
+			},
+			bakes = {
+				selection = function() return selected() end,
+				revision = function(): string return tostring(doc().revision) end,
+				showing = function(): boolean return services.layout().showing("Bakes") end,
+				reveal = function() services.layout().reveal("Bakes") end,
+				openImage = function(source: string, label: string)
+					services.imageView().open({ source = source, label = label })
+					services.layout().reveal("Image")
+				end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) services.menus().show(entries, anchor, at) end,
+			},
+			assetWorkspace = {
+				openTab = function(tab: string, label: string, icon: string)
+					services.scripts().openView(tab, label, icon)
+				end,
+				closeTab = function(tab: string)
+					services.scripts().close(tab)
+				end,
+				visible = function(): { [string]: boolean }
+					local shown: { [string]: boolean } = {}
+					for _, tab in DocModel.visible(services.scripts().state.get().docs) do
+						shown[tab] = true
+					end
+					return shown
+				end,
+				openImage = function(source: string, label: string)
+					services.imageView().open({ source = source, label = label })
+				end,
+				openGraph = function(path: string)
+					services.textureGraph().open(path)
+				end,
+				selectObject = function(id: number)
+					services.selection().set({ id })
+				end,
+				selected = function(): number?
+					local card = doc().card
+					return if card then card.id else nil
+				end,
+				held = function() return { shift = held.shift, ctrl = held.ctrl } end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?) services.menus().show(entries, anchor, nil) end,
+			},
+			imageView = {
+				selected = function(): (number?, boolean)
+					local card = doc().card
+					return if card then card.id else nil, card ~= nil and card.mesh
+				end,
+				editing = function(): ImageView.Editing?
+					local snapshot = services.modelling().state.get()
+					local part = snapshot.part
+					if not part then
+						return nil
+					end
+					local mode = snapshot.mode
+					return {
+						part = part, mode = mode,
+						faces = if mode == "Face" then snapshot.faces else {},
+						edges = if mode == "Edge" then snapshot.edges else {},
+						vertices = if mode == "Vertex" then snapshot.vertices else {},
+					}
+				end,
+				selectElement = function(mode: string, element: { number }, additive: boolean)
+					services.modelling().selectElement(mode, element, additive)
+				end,
+				edit = function(command: Document.Command): boolean
+					return services.edit().command(command) ~= nil
+				end,
+				selection = function() return selected() end,
+				held = function() return held end,
+				additive = function(): boolean return held.shift or held.ctrl end,
+				revision = function(): string return tostring(doc().revision) end,
+				images = function(): { ImageView.Source }
+					local images: { ImageView.Source } = {}
+					local listing = services.assets().list()
+					if listing then
+						for _, asset in listing.assets do
+							if asset.kind == "image" or asset.kind == "textureGraph" then
+								table.insert(images, { source = asset.contentId, label = asset.path, kind = asset.kind })
+							end
+						end
+					end
+					return images
+				end,
+				reveal = function() services.layout().reveal("Image") end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?) services.menus().show(entries, anchor, nil) end,
+				pickImage = function(pick: ImageView.Pick) ImageSourcePicker.open(window.layer, pick) end,
+				copy = function(text: string) Desktop.setClipboardText(text) end,
+			},
+			activity = {
+				agents = AgentsHost.client(transport),
+				loading = function(): boolean
+					return shellState.get().loading ~= nil
+				end,
+				tasksBusy = function(): boolean
+					return services.tasks().state.busy()
+				end,
+				importReading = function(): boolean
+					return services.import().reading()
+				end,
+				pluginsWorking = function(): boolean
+					return services.plugins().working()
+				end,
+				showSubjects = function(subjects: { string })
+					services.focus().set(subjects, "Agent")
+				end,
+				followAgents = function(): boolean
+					return preference("agents.follow")
+				end,
+			},
+			output = {
+				display = function()
+					local state = prefs()
+					return {
+						collapse = state.outputCollapse,
+						timestamps = state.outputTimestamps,
+						show = state.outputShow,
+						fontSize = state.outputFontSize,
+						limit = state.outputMaxLines,
+					}
+				end,
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?)
+					services.menus().show(entries, anchor, at)
+				end,
+				scripts = {
+					go = function(id: number, line: number?, column: number?)
+						services.scripts().go(id, line, column)
+					end,
+					open = function(id: number): boolean
+						return services.scripts().open(id)
+					end,
+					goToLine = function(line: number)
+						services.scripts().goToLine(line)
+					end,
+				},
+				openPluginSource = function(chunk: string, line: number?): boolean
+					return services.plugins().openSource(chunk, line)
+				end,
+				toggleOutput = function(name: string)
+					services.preferences().toggleOutput(name)
+				end,
+			},
+			dialogs = {
+				closeMenus = function() services.menus().close() end,
+				selectSettingsPage = function(page: string) services.settings().setPage(page) end,
+				settingsWindowOf = SettingsCatalog.windowOf,
+			},
+			editDialogs = {
+				layer = window.layer,
+				subject = function() return selectionLabel() end,
+				selected = function() return selected() end,
+				attributes = function()
+					local existing: { [string]: boolean } = {}
+					for _, row in services.properties().state.get().attributes do existing[row.name] = true end
+					return existing
+				end,
+				material = function()
+					local subject: Readouts.Selection = { selection = selected(), properties = doc().properties }
+					local row = Readouts.propertyRow(subject, "Renderable.Material") or Readouts.propertyRow(subject, "Material")
+					local assetRow = Readouts.propertyRow(subject, "Renderable.MaterialAsset") or Readouts.propertyRow(subject, "MaterialAsset")
+					local colour = Readouts.colourRow(subject)
+					local material = if row then row.value else nil
+					local materialAsset = if assetRow then assetRow.value else nil
+					return {
+						materials = if row then row.options else nil,
+						current = if type(material) == "string" then material else nil,
+						currentAsset = if type(materialAsset) == "string" then materialAsset else nil,
+						color = if colour then Readouts.channelColor(colour.value) else nil,
+						subject = Readouts.selectionLabel(subject),
+					}
+				end,
+				materialSession = function() return services.properties().materialSession(nil) end,
+				openColour = function() services.properties().pickColour(nil, nil) end,
+				openMaterial = function() services.properties().pickMaterial(nil) end,
+				openScript = function(id) services.scripts().open(id) end,
+			},
+			layoutDialogs = {
+				suggestedName = function() return services.layout().suggestedName() end,
+				saveAs = function(name) services.layout().saveAs(name) end,
+			},
+			codeDialogs = {
+				target = function() return services.code().target() end,
+				finishNew = function(name) services.code().finishNew(name) end,
+				finishNewFolder = function(name) services.code().finishNewFolder(name) end,
+				finishRename = function(name) services.code().finishRename(name) end,
+				confirmRename = function() services.code().confirmRename() end,
+			},
+			sessionDialogs = {
+				tasks = function(): Tasks.Service? return services.tasks() end,
+				saveAndClose = function() services.session().saveAndClose() end,
+				discardAndClose = function() services.session().discardAndClose() end,
+				finishThenClose = function() services.session().finishThenClose() end,
+				quitNow = function() services.session().quitNow() end,
+				closing = function() return services.session().closing() end,
+				cancelClose = function() services.session().cancelClose() end,
+				dismissed = function() services.session().dismissed() end,
+				applyAndCloseTab = function() services.session().applyAndCloseTab() end,
+				discardTab = function() services.session().discardTab() end,
+				restoreRecovery = function() services.session().restoreRecovery() end,
+				discardRecovery = function() services.session().discardRecovery() end,
+				toggleDiskFile = function(file) services.session().toggleDiskFile(file) end,
+				applyDiskChoices = function() services.session().applyDiskChoices() end,
+				reloadFromDisk = function() services.session().reloadFromDisk() end,
+				keepMine = function() services.session().keepMine() end,
+				chooseVersion = function(id) services.session().chooseVersion(id) end,
+				restoreVersion = function() services.session().restoreVersion() end,
+			},
+			edit = {
+				selection = function(): { number } return selected() end,
+				moveStep = function(): number? return prefs().snaps.Move end,
+				toast = function(message, tone, action)
+					services.inbox().say(message, tone, if action then { key = "composition-refused", actions = { action } } else nil)
+				end,
+				openDialog = function(name: string) services.dialogs().open(name) end,
+				code = {
+					isRust = function(): boolean return services.code().isRust() end,
+					chosen = function(): Code.Row? return services.code().chosen() end,
+					newFolder = function(id: number) services.code().newFolder(id) end,
+					insertModule = function(path: string?) services.code().insertModule(path) end,
+				},
+			},
+			modelling = {
+				edit = function(command: Document.Command)
+					services.edit().command(command)
+				end,
+				selected = selected,
+				documentRevision = function() return doc().revision end,
+				enterMode = function()
+					services.modes().enter("mesh")
+				end,
+			},
+			playtest = {
+				preference = function(key: SettingsHost.BooleanKey): boolean?
+					return services.preferences().flag(key)
+				end,
+				say = function(event: { text: string, severity: string, source: string? })
+					services.output().say(event)
+				end,
+				writePreference = function(edit: SettingsHost.Edit)
+					local written = services.preferences().write(edit)
+					if not written.ok then
+						services.output().say({ text = Preferences.message(written.error), severity = "warning", source = "Studio" })
+					end
+				end,
+				clearOutput = function()
+					services.output().clear()
+				end,
+				scripts = {
+					saveCode = function(): boolean
+						return services.scripts().saveCode()
+					end,
+					unsavedBuffers = function(): { [string]: string }
+						return services.scripts().unsavedBuffers()
+					end,
+				},
+			},
+			devices = {
+				managing = function(): boolean
+					return dialogName() == "settings" and services.settings().state.get().page == "devices"
+				end,
+				redrawSettings = function()
+					shellRegion.mark()
+				end,
+				emulation = function(): string
+					return services.playtest().state.get().emulation
+				end,
+				running = function(): boolean
+					return services.playtest().running()
+				end,
+				building = function(): boolean
+					return services.playtest().building()
+				end,
+				setRunning = function(running: boolean)
+					services.playtest().onProcess({ running = running })
+				end,
+				panel = {
+					showing = function(): boolean
+						return services.layout().showing("Devices") == true
+					end,
+					reveal = function()
+						services.layout().reveal("Devices")
+					end,
+				},
+				dialogs = {
+					openSettings = function(page: string)
+						services.dialogs().openSettings(page)
+					end,
+					close = function()
+						services.dialogs().close()
+					end,
+				},
+				playtest = {
+					emulate = function(shape: string)
+						services.playtest().emulate(shape)
+					end,
+					start = function()
+						services.playtest().start()
+					end,
+					stop = function()
+						services.playtest().stop()
+					end,
+					launchTools = function(): { [string]: unknown }
+						return services.playtest().launchTools()
+					end,
+				},
+			},
+			console = {
+				contentRevision = function(): number
+					return doc().contentRevision
+				end,
+				goToProblem = function(entry: Problems.Entry)
+					local id, line, column = entry.group.id, entry.problem.line, entry.problem.column
+					if line == 0 then
+						services.selection().reveal({ id })
+						services.layout().reveal("Properties")
+					else
+						services.scripts().go(id, line, column)
+					end
+				end,
+				documentRevision = function(): number
+					return doc().revision
+				end,
+				goToMatch = function(location: { read id: number, read line: number, read column: number? })
+					services.scripts().go(location.id, location.line, location.column)
+				end,
+				revealPanel = function(name: string)
+					services.layout().reveal(name)
+				end,
+				running = function(): boolean
+					return services.playtest().running()
+				end,
+				reveal = function(ids: { number })
+					services.selection().reveal(ids)
+				end,
+				runTests = function(filter: string?, roles: { string }?)
+					services.code().runTests(filter, roles)
+				end,
+				openFailure = function(file: string, line: number, column: number?)
+					services.code().goToFailure(file, line, column)
+				end,
+				networkShowing = function(): boolean
+					return services.layout().showing("Network") == true
+				end,
+				profilerViewing = function(view: string): boolean
+					local known = profilerView(view)
+					return known ~= nil and services.profiler().viewing(known)
+				end,
+			},
+			projects = {
+				menu = ProjectMenuHost.client(transport),
+				showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?)
+					services.menus().show(entries, anchor, at)
+				end,
+				session = {
+					closing = function(): boolean
+						return services.session().closing() ~= nil
+					end,
+					requestClose = function(reason: Session.CloseReason)
+						services.session().requestClose(reason)
+					end,
+				},
+				say = function(event: { text: string, severity: string, source: string })
+					services.output().say(event)
+				end,
+				openProjectSettings = function()
+					services.dialogs().openProjectSettings()
+				end,
+			},
+		},
+		popover = popover,
+	}
+end
+
+return table.freeze(RootPorts)

@@ -1,0 +1,468 @@
+--!strict
+
+-- Generated from crates/studio/src/host/session.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Manages recovery copies, save history, external file changes and project ownership across Studio sessions.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local InstanceId = require("../ids/InstanceId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type InstanceId = InstanceId.InstanceId
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- Conflict resolution policy for files changed both locally and on disk.
+export type PullChoice = "mine" | "theirs"
+
+-- Project recovery and save status.
+export type SafetyState = {
+	read dirty: boolean,
+	read dirtyScenes: { string },
+	read name: string,
+	-- Recovery copies are kept.
+	read recovery: boolean,
+	-- This Studio holds the project's lock.
+	read locked: boolean,
+	-- Files changed outside Studio, waiting for a choice.
+	read changedOnDisk: { string },
+}
+
+-- Recovery copies written.
+export type Written = {
+	-- The places written (none yet when it is written in the background).
+	read written: { string },
+	read pending: boolean,
+}
+
+-- A recovery copy a Studio that stopped left behind.
+export type RecoveryOffer = {
+	read place: string,
+	read name: string,
+	read savedAt: number,
+	-- Seconds since.
+	read ago: number,
+	read reason: string,
+	-- Scripts with unsaved text in it.
+	read scripts: number,
+}
+
+-- A recovery copy restored.
+export type Restored = {
+	read scripts: number,
+}
+
+-- The place's saved versions, newest first.
+export type Versions = {
+	read versions: { Version },
+	-- Unsaved changes would be lost by restoring one.
+	read dirty: boolean,
+}
+
+-- One saved version of the place.
+export type Version = {
+	read id: string,
+	read savedAt: number,
+	read ago: number,
+	read files: { string },
+	read reason: string,
+}
+
+-- A version restored: how many files it wrote.
+export type RestoredVersion = {
+	read files: number,
+}
+
+-- Files changed outside Studio, brought in.
+export type Pulled = {
+	read applied: { string },
+	-- Files edited here too, waiting for a choice.
+	read conflicts: { string },
+}
+
+export type Client = {
+	-- Project recovery and save status.
+	read state: () -> Runtime.Result<SafetyState, Failure>,
+	-- Writes recovery copies (with unsaved editor text): the places written.
+	read snapshot: (buffers: { [string]: string }, reason: string?, background: boolean) -> Runtime.Result<Written, Failure>,
+	-- The recovery copy a stopped Studio left for this place.
+	read recovery: () -> Runtime.Result<RecoveryOffer?, Failure>,
+	-- Restores the recovery copy.
+	read restoreRecovery: () -> Runtime.Result<Restored, Failure>,
+	-- Lets the recovery copy go.
+	read discardRecovery: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Ends the session (refused while files are being written).
+	read finish: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The place's saved versions.
+	read versions: () -> Runtime.Result<Versions, Failure>,
+	-- Restores a saved version.
+	read restoreVersion: (id: string) -> Runtime.Result<RestoredVersion, Failure>,
+	-- Reads the place again from its files.
+	read reloadFromDisk: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The scripts with unsaved editor text.
+	read unsavedScripts: (ids: { InstanceId }) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Imports external changes and resolves conflicts with local edits.
+	read pull: (choices: { [string]: PullChoice }) -> Runtime.Result<Pulled, Failure>,
+	-- Keeps the project when another Studio asks for it.
+	read refuseTakeover: () -> Runtime.Result<Runtime.Unit, Failure>,
+}
+
+local SessionHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodePullChoice: (value: unknown) -> Decoded<PullChoice>
+local decodeSafetyState: (value: unknown) -> Decoded<SafetyState>
+local decodeWritten: (value: unknown) -> Decoded<Written>
+local decodeRecoveryOffer: (value: unknown) -> Decoded<RecoveryOffer>
+local decodeRestored: (value: unknown) -> Decoded<Restored>
+local decodeVersions: (value: unknown) -> Decoded<Versions>
+local decodeVersion: (value: unknown) -> Decoded<Version>
+local decodeRestoredVersion: (value: unknown) -> Decoded<RestoredVersion>
+local decodePulled: (value: unknown) -> Decoded<Pulled>
+
+local PullChoiceValues: { [string]: PullChoice } = table.freeze({ ["mine"] = "mine", ["theirs"] = "theirs" })
+decodePullChoice = function(value: unknown): Decoded<PullChoice>
+	local found = if type(value) == "string" then PullChoiceValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeSafetyState = function(value: unknown): Decoded<SafetyState>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_dirty = value.dirty
+	if type(f_dirty) ~= "boolean" then
+		return invalid(".dirty", "expected a boolean")
+	end
+	local f_dirtyScenes = try within(texts(value.dirtyScenes), ".dirtyScenes")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_recovery = value.recovery
+	if type(f_recovery) ~= "boolean" then
+		return invalid(".recovery", "expected a boolean")
+	end
+	local f_locked = value.locked
+	if type(f_locked) ~= "boolean" then
+		return invalid(".locked", "expected a boolean")
+	end
+	local f_changedOnDisk = try within(texts(value.changedOnDisk), ".changedOnDisk")
+	return Result.ok(table.freeze({ dirty = f_dirty, dirtyScenes = f_dirtyScenes, name = f_name, recovery = f_recovery, locked = f_locked, changedOnDisk = f_changedOnDisk }))
+end
+
+decodeWritten = function(value: unknown): Decoded<Written>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_written = try within(texts(value.written), ".written")
+	local f_pending = value.pending
+	if type(f_pending) ~= "boolean" then
+		return invalid(".pending", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ written = f_written, pending = f_pending }))
+end
+
+decodeRecoveryOffer = function(value: unknown): Decoded<RecoveryOffer>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_place = value.place
+	if type(f_place) ~= "string" then
+		return invalid(".place", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_savedAt = value.savedAt
+	if type(f_savedAt) ~= "number" then
+		return invalid(".savedAt", "expected a number")
+	end
+	local f_ago = value.ago
+	if type(f_ago) ~= "number" then
+		return invalid(".ago", "expected a number")
+	end
+	local f_reason = value.reason
+	if type(f_reason) ~= "string" then
+		return invalid(".reason", "expected a string")
+	end
+	local f_scripts = value.scripts
+	if type(f_scripts) ~= "number" then
+		return invalid(".scripts", "expected a number")
+	end
+	return Result.ok(table.freeze({ place = f_place, name = f_name, savedAt = f_savedAt, ago = f_ago, reason = f_reason, scripts = f_scripts }))
+end
+
+decodeRestored = function(value: unknown): Decoded<Restored>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_scripts = value.scripts
+	if type(f_scripts) ~= "number" then
+		return invalid(".scripts", "expected a number")
+	end
+	return Result.ok(table.freeze({ scripts = f_scripts }))
+end
+
+decodeVersions = function(value: unknown): Decoded<Versions>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_versions = try within(list(value.versions, decodeVersion), ".versions")
+	local f_dirty = value.dirty
+	if type(f_dirty) ~= "boolean" then
+		return invalid(".dirty", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ versions = f_versions, dirty = f_dirty }))
+end
+
+decodeVersion = function(value: unknown): Decoded<Version>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_savedAt = value.savedAt
+	if type(f_savedAt) ~= "number" then
+		return invalid(".savedAt", "expected a number")
+	end
+	local f_ago = value.ago
+	if type(f_ago) ~= "number" then
+		return invalid(".ago", "expected a number")
+	end
+	local f_files = try within(texts(value.files), ".files")
+	local f_reason = value.reason
+	if type(f_reason) ~= "string" then
+		return invalid(".reason", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, savedAt = f_savedAt, ago = f_ago, files = f_files, reason = f_reason }))
+end
+
+decodeRestoredVersion = function(value: unknown): Decoded<RestoredVersion>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_files = value.files
+	if type(f_files) ~= "number" then
+		return invalid(".files", "expected a number")
+	end
+	return Result.ok(table.freeze({ files = f_files }))
+end
+
+decodePulled = function(value: unknown): Decoded<Pulled>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_applied = try within(texts(value.applied), ".applied")
+	local f_conflicts = try within(texts(value.conflicts), ".conflicts")
+	return Result.ok(table.freeze({ applied = f_applied, conflicts = f_conflicts }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+SessionHost.schema = table.freeze({
+	PullChoice = Runtime.Schema.make(function(value: unknown, at: string): Decoded<PullChoice>
+		return within(decodePullChoice(value), at)
+	end),
+	SafetyState = Runtime.Schema.make(function(value: unknown, at: string): Decoded<SafetyState>
+		return within(decodeSafetyState(value), at)
+	end),
+	Written = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Written>
+		return within(decodeWritten(value), at)
+	end),
+	RecoveryOffer = Runtime.Schema.make(function(value: unknown, at: string): Decoded<RecoveryOffer>
+		return within(decodeRecoveryOffer(value), at)
+	end),
+	Restored = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Restored>
+		return within(decodeRestored(value), at)
+	end),
+	Versions = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Versions>
+		return within(decodeVersions(value), at)
+	end),
+	Version = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Version>
+		return within(decodeVersion(value), at)
+	end),
+	RestoredVersion = Runtime.Schema.make(function(value: unknown, at: string): Decoded<RestoredVersion>
+		return within(decodeRestoredVersion(value), at)
+	end),
+	Pulled = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Pulled>
+		return within(decodePulled(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function SessionHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<SafetyState, Failure>
+			local answer = transport.call("session.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<SafetyState> = within(decodeSafetyState(answer.value), "session.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		snapshot = function(buffers: { [string]: string }, reason: string?, background: boolean): Runtime.Result<Written, Failure>
+			local answer = transport.call("session.snapshot", { buffers = buffers, reason = reason, background = background })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Written> = within(decodeWritten(answer.value), "session.snapshot")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		recovery = function(): Runtime.Result<RecoveryOffer?, Failure>
+			local answer = transport.call("session.recovery", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<RecoveryOffer?> = within(optional(answer.value, decodeRecoveryOffer), "session.recovery")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		restoreRecovery = function(): Runtime.Result<Restored, Failure>
+			local answer = transport.call("session.restoreRecovery", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Restored> = within(decodeRestored(answer.value), "session.restoreRecovery")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		discardRecovery = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("session.discardRecovery", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "session.discardRecovery")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		finish = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("session.finish", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "session.finish")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		versions = function(): Runtime.Result<Versions, Failure>
+			local answer = transport.call("session.versions", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Versions> = within(decodeVersions(answer.value), "session.versions")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		restoreVersion = function(id: string): Runtime.Result<RestoredVersion, Failure>
+			local answer = transport.call("session.restoreVersion", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<RestoredVersion> = within(decodeRestoredVersion(answer.value), "session.restoreVersion")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		reloadFromDisk = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("session.reloadFromDisk", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "session.reloadFromDisk")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		unsavedScripts = function(ids: { InstanceId }): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("session.unsavedScripts", { ids = ids })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "session.unsavedScripts")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		pull = function(choices: { [string]: PullChoice }): Runtime.Result<Pulled, Failure>
+			local answer = transport.call("session.pull", { choices = choices })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Pulled> = within(decodePulled(answer.value), "session.pull")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		refuseTakeover = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("session.refuseTakeover", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "session.refuseTakeover")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(SessionHost)

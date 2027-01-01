@@ -1,0 +1,160 @@
+--!strict
+
+local DebuggerHost = require("@studio-internal/host/generated/DebuggerHost")
+local DebuggerState = require("./DebuggerState")
+
+local DebuggerRows = {}
+
+type State = DebuggerState.State
+
+export type Row = {
+	read key: string,
+	read depth: number,
+	read name: string,
+	read type: string?,
+	read value: string?,
+	read reference: number,
+	read expanded: boolean,
+	read error: string?,
+	read kind: "scope" | "variable" | "watch" | "more",
+	read index: number?,
+}
+
+export type ConsoleRows = { { read entry: DebuggerState.ConsoleEntry, read rows: { Row } } }
+
+export type Panel = {
+	read host: DebuggerHost.DebugState,
+	read paused: DebuggerState.Paused?,
+	read process: string?,
+	read frame: number,
+	read tab: DebuggerState.Tab,
+	read variables: { Row },
+	read watches: { Row },
+	read console: ConsoleRows,
+	read history: { string },
+}
+
+export type Ribbon = {
+	read running: boolean,
+	read debugging: boolean,
+	read paused: boolean,
+	read pausing: boolean,
+	read enabled: boolean,
+	read canPause: boolean,
+	read exceptions: DebuggerHost.ExceptionMode,
+	read breakpoints: number,
+}
+
+local CHILD_LIMIT = 400
+
+local function grow(state: State, out: { Row }, reference: number, depth: number, prefix: string)
+	local list = state.values.children[reference]
+	if list == nil then
+		return
+	end
+	local problem = state.values.problems[reference]
+	if problem then
+		table.insert(out, { key = `{prefix}!`, depth = depth, name = problem, reference = 0, expanded = false, kind = "more" })
+		return
+	end
+	for index, variable in list do
+		if index > CHILD_LIMIT then
+			table.insert(out, {
+				key = `{prefix}…`, depth = depth, name = `{#list - CHILD_LIMIT} more`,
+				reference = 0, expanded = false, kind = "more",
+			})
+			break
+		end
+		local key = `{prefix}/{variable.name}`
+		local open = state.expanded[key] == true and variable.reference > 0
+		table.insert(out, {
+			key = key, depth = depth, name = variable.name, type = variable.type, value = variable.value,
+			reference = variable.reference, expanded = open, kind = "variable",
+		})
+		if open then
+			grow(state, out, variable.reference, depth + 1, key)
+		end
+	end
+end
+
+function DebuggerRows.variables(state: State): { Row }
+	local out: { Row } = {}
+	for _, scope in state.values.scopes do
+		local key = `scope:{scope.name}`
+		local open = state.expanded[key] == true
+		table.insert(out, {
+			key = key, depth = 0, name = scope.name, value = `{scope.count}`,
+			reference = scope.reference, expanded = open, kind = "scope",
+		})
+		if open then
+			grow(state, out, scope.reference, 1, key)
+		end
+	end
+	return out
+end
+
+function DebuggerRows.watches(state: State): { Row }
+	local out: { Row } = {}
+	for index, expression in state.host.watches do
+		local key = `watch:{index}:{expression}`
+		local evaluated = state.values.watches[index]
+		local result = if evaluated then evaluated.result else nil
+		local reference = if result then result.reference else 0
+		local open = state.expanded[key] == true and reference > 0
+		table.insert(out, {
+			key = key, depth = 0, name = expression,
+			type = if result then result.type else nil,
+			value = if result then result.value else nil,
+			error = if evaluated then evaluated.error else nil,
+			reference = reference, expanded = open, kind = "watch", index = index,
+		})
+		if open then
+			grow(state, out, reference, 1, key)
+		end
+	end
+	return out
+end
+
+function DebuggerRows.console(state: State): ConsoleRows
+	local out: ConsoleRows = {}
+	for _, entry in state.console do
+		local rows: { Row } = {}
+		local reference = if entry.result then entry.result.reference else 0
+		local key = `console:{entry.key}`
+		if reference > 0 and state.expanded[key] then
+			grow(state, rows, reference, 1, key)
+		end
+		table.insert(out, { entry = entry, rows = rows })
+	end
+	return out
+end
+
+function DebuggerRows.panel(state: State, paused: DebuggerState.Paused?): Panel
+	return {
+		host = state.host,
+		paused = paused,
+		process = if paused then paused.process else state.process,
+		frame = state.frame,
+		tab = state.tab,
+		variables = DebuggerRows.variables(state),
+		watches = DebuggerRows.watches(state),
+		console = DebuggerRows.console(state),
+		history = state.history,
+	}
+end
+
+function DebuggerRows.ribbon(state: State, paused: boolean): Ribbon
+	local host = state.host
+	return {
+		running = host.running,
+		debugging = host.debugging,
+		paused = paused,
+		pausing = #host.pausing > 0,
+		enabled = host.enabled,
+		canPause = host.canPause,
+		exceptions = host.exceptions,
+		breakpoints = #host.breakpoints,
+	}
+end
+
+return table.freeze(DebuggerRows)

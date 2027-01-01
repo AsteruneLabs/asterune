@@ -1,0 +1,120 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local I18n = require("@studio-internal/i18n/I18n")
+local PluginWhen = require("@studio-internal/plugins/PluginWhen")
+
+local PluginAvailability = {}
+local tr = I18n.tr
+
+export type Requires = {
+	read count: () -> number,
+	read playing: () -> boolean,
+	read facts: () -> { PluginsHost.SelectionFact },
+	read isA: (string, string) -> boolean,
+	read frame: () -> number,
+}
+
+type Cached = { read frame: number, read answer: Commands.Availability }
+
+local function selection(rule: PluginWhen.Selection?, count: number): Commands.Availability
+	if rule == "none" and count > 0 then
+		return Commands.blocked(tr("plugins.actions.clear_selection_first"))
+	elseif rule == "any" and count == 0 then
+		return Commands.blocked(tr("plugins.actions.select_object_first"))
+	elseif rule == "single" and count ~= 1 then
+		return Commands.blocked(tr("plugins.actions.select_one_object_first"))
+	elseif rule == "multiple" and count < 2 then
+		return Commands.blocked(tr("plugins.actions.select_least_two_objects"))
+	end
+	return Commands.ready
+end
+
+local function mode(rule: PluginWhen.Mode?, playing: boolean): Commands.Availability
+	if rule == "edit" and playing then
+		return Commands.blocked(tr("plugins.actions.stop_game_first"))
+	elseif rule == "play" and not playing then
+		return Commands.blocked(tr("plugins.actions.run_game_first"))
+	end
+	return Commands.ready
+end
+
+function PluginAvailability.create(deps: Requires): (PluginWhen.Rule?, () -> unknown) -> Commands.Availability
+	local cache: { [PluginWhen.Rule]: Cached? } = setmetatable({}, { __mode = "k" })
+
+	local function all(test: (PluginsHost.SelectionFact) -> boolean): boolean
+		local facts = deps.facts()
+		for _, fact in facts do
+			if not test(fact) then
+				return false
+			end
+		end
+		return #facts == deps.count()
+	end
+
+	return function(rule: PluginWhen.Rule?, context: () -> unknown): Commands.Availability
+		local count = deps.count()
+		if not rule then
+			return Commands.ready
+		elseif rule.kind == "preset" then
+			local preset = rule.preset
+			if preset == "always" then
+				return Commands.ready
+			elseif preset == "selection" then
+				return selection("any", count)
+			elseif preset == "single" then
+				return selection("single", count)
+			elseif preset == "none" then
+				return selection("none", count)
+			elseif preset == "edit" then
+				return mode("edit", deps.playing())
+			end
+			return mode(preset, deps.playing())
+		elseif rule.kind == "predicate" then
+			local frame = deps.frame()
+			local previous = cache[rule]
+			if previous and previous.frame == frame then
+				return previous.answer
+			end
+			local ok, why = rule.test(context())
+			local answer = if ok then Commands.ready
+				else Commands.blocked(why or tr("plugins.labels.currently_unavailable"))
+			cache[rule] = table.freeze({ frame = frame, answer = answer })
+			return answer
+		elseif rule.kind == "condition" then
+			local plays = mode(rule.mode, deps.playing())
+			if plays.kind == "blocked" then
+				return plays
+			end
+			local selected = selection(rule.selection, count)
+			if selected.kind == "blocked" then
+				return selected
+			end
+			local class, attribute, tag = rule.class, rule.attribute, rule.tag
+			if (class or attribute or tag) and count == 0 then
+				return selection("any", count)
+			end
+			if class and not all(function(fact: PluginsHost.SelectionFact): boolean
+				return fact.class == class or deps.isA(fact.class, class)
+			end) then
+				return Commands.blocked(tr("plugins.actions.select_only_class_objects", { class = class }))
+			end
+			if attribute and not all(function(fact: PluginsHost.SelectionFact): boolean
+				return table.find(fact.attributes, attribute) ~= nil
+			end) then
+				return Commands.blocked(tr("plugins.actions.select_objects_attribute_attribute", { attribute = attribute }))
+			end
+			if tag and not all(function(fact: PluginsHost.SelectionFact): boolean
+				return table.find(fact.tags, tag) ~= nil
+			end) then
+				return Commands.blocked(tr("plugins.actions.select_objects_tagged_tag", { tag = tag }))
+			end
+			return Commands.ready
+		end
+		return Runtime.absurd(rule)
+	end
+end
+
+return table.freeze(PluginAvailability)

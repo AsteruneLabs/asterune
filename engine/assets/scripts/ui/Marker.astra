@@ -1,0 +1,176 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local LayoutReads = require(script.Parent:WaitForChild("LayoutReads"))
+local Motion = require(script.Parent:WaitForChild("Motion"))
+local Types = require(script.Parent:WaitForChild("Types"))
+
+type MotionInfo = Types.MotionInfo
+
+local Marker = {}
+
+export type Config = {
+	fit: ("box" | "center" | "lead")?,
+	lead: number?,
+	ease: (Motion.PresetName | MotionInfo)?,
+	stretch: boolean?,
+}
+
+Marker.stretching = false
+
+local STRETCH = TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local SETTLE = TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+export type Marker = {
+	read ref: (Instance?) -> (),
+	read anchor: (id: string) -> (Instance?) -> (),
+	read select: (id: string?) -> (),
+	read stop: () -> (),
+}
+
+function Marker.create(config: Config?): Marker
+	local settings: Config = config or {}
+	local fit = settings.fit or "box"
+	local easing = settings.ease
+	local ease: MotionInfo = if type(easing) == "string" then Motion.preset[easing] else easing or Motion.preset.responsive
+
+	local mover: GuiObject? = nil
+	local anchors: { [string]: GuiObject? } = {}
+	local refs: { [string]: (Instance?) -> () } = {}
+	local selected: string? = nil
+	local sent: (Vector2 | nil), sentSize: Vector2? = nil, nil
+	local placed = false
+	local lifetime = Runtime.Scope.new("marker")
+	local reached: string? = nil
+	local stretching: Runtime.Scope? = nil
+	local function stopStretch()
+		local active = stretching
+		stretching = nil
+		if active then
+			active:close()
+		end
+	end
+
+	local function step(): (() -> ())?
+		local target = if selected then anchors[selected] else nil
+		local element = mover
+		local parent = if element then element.Parent else nil
+		if not element or not target or not parent or not parent:IsA("GuiObject") then
+			return nil
+		end
+		local position = target.AbsolutePosition - parent.AbsolutePosition
+		local size = target.AbsoluteSize
+		local own = element.AbsoluteSize
+		local goalPosition: Vector2, goalSize: Vector2
+		if fit == "box" then
+			goalPosition, goalSize = position, size
+		elseif fit == "lead" then
+			goalPosition = Vector2.new(position.X + (settings.lead or 10), position.Y + (size.Y - own.Y) * 0.5)
+			goalSize = own
+		else
+			goalPosition = Vector2.new(
+				position.X + (size.X - own.X) * 0.5,
+				position.Y + size.Y - own.Y
+			)
+			goalSize = own
+		end
+		if goalSize.X <= 0 or goalSize.Y <= 0 then
+			return nil
+		end
+		if sent and sentSize and (sent - goalPosition).Magnitude < 0.5 and (sentSize - goalSize).Magnitude < 0.5 then
+			return nil
+		end
+		sent, sentSize = goalPosition, goalSize
+
+		local goals: Types.MotionGoals = {
+			Position = UDim2.fromOffset(goalPosition.X, goalPosition.Y),
+		}
+		if fit == "box" then
+			goals.Size = UDim2.fromOffset(goalSize.X, goalSize.Y)
+		end
+		if not placed or LayoutReads.settling() then
+			placed = true
+			reached = selected
+			return function()
+				Motion.stop(element)
+				element.Position = UDim2.fromOffset(goalPosition.X, goalPosition.Y)
+				if fit == "box" then
+					element.Size = UDim2.fromOffset(goalSize.X, goalSize.Y)
+				end
+				element.Visible = true
+			end
+		end
+		if settings.stretch and Marker.stretching and fit == "box" and reached ~= selected then
+			reached = selected
+			local here = element.AbsolutePosition - parent.AbsolutePosition
+			local left = math.min(here.X, goalPosition.X)
+			local right = math.max(here.X + own.X, goalPosition.X + goalSize.X)
+			return function()
+				stopStretch()
+				local reach = Motion.to(element, {
+					Position = UDim2.fromOffset(left, goalPosition.Y),
+					Size = UDim2.fromOffset(right - left, goalSize.Y),
+				}, STRETCH)
+				if reach then
+					local completion = lifetime:child("Marker stretch")
+					stretching = completion
+					completion:connect(reach.Completed, function(playback)
+						stopStretch()
+						if playback.Name == "Completed" then
+							Motion.to(element, goals, SETTLE)
+						end
+					end)
+				end
+			end
+		end
+		reached = selected
+		return function()
+			stopStretch()
+			Motion.to(element, goals, ease)
+		end
+	end
+
+	local marker: Marker
+	marker = {
+		ref = function(instance: Instance?)
+			local gui = if instance and instance:IsA("GuiObject") then instance else nil
+			mover = gui
+			if gui then
+				gui.Visible = placed
+			end
+		end,
+		anchor = function(id: string)
+			local existing = refs[id]
+			if existing then
+				return existing
+			end
+			local ref = function(instance: Instance?)
+				anchors[id] = if instance and instance:IsA("GuiObject") then instance else nil
+			end
+			refs[id] = ref
+			return ref
+		end,
+		select = function(id: string?)
+			selected = id
+		end,
+		stop = function()
+			stopStretch()
+			lifetime:close()
+			if mover then
+				Motion.stop(mover)
+			end
+		end,
+	}
+
+	LayoutReads.watch(lifetime, step)
+	return marker
+end
+
+function Marker.scoped(scope: Runtime.Scope, config: Config?): Marker
+	local marker = Marker.create(config)
+	scope:add(marker.stop)
+	return marker
+end
+
+return Marker

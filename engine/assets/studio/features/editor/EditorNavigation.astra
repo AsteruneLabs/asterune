@@ -1,0 +1,162 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local EditorError = require("./EditorError")
+local EditorSessions = require("./EditorSessions")
+local EditorBuffer = require("./EditorBuffer")
+local CodeView = require("./CodeView")
+local Language = require("@studio-internal/shell/Language")
+
+local EditorNavigation = {}
+
+type Session = EditorSessions.Session
+
+function EditorNavigation.rowsOf(session: Session): ({ number }, { [number]: number })
+	local stamp = `{#session.buffer.lines}`
+	for start, stop in session.viewport.folded do
+		stamp ..= `:{start}-{stop}`
+	end
+	if session.viewport.rows and session.viewport.rowIndex and session.viewport.rowsStamp == stamp then
+		return session.viewport.rows, session.viewport.rowIndex
+	end
+	local rows: { number } = {}
+	local index: { [number]: number } = {}
+	local line = 1
+	local count = #session.buffer.lines
+	while line <= count do
+		rows[#rows + 1] = line
+		index[line] = #rows
+		local stop = session.viewport.folded[line]
+		if stop and stop > line then
+			line = stop + 1
+		else
+			line += 1
+		end
+	end
+	session.viewport.rows = rows
+	session.viewport.rowIndex = index
+	session.viewport.rowsStamp = stamp
+	return rows, index
+end
+
+function EditorNavigation.reveal(session: Session, line: number)
+	local changed = false
+	for start, stop in session.viewport.folded do
+		if line > start and line <= stop then
+			session.viewport.folded[start] = nil
+			changed = true
+		end
+	end
+	if changed then
+		session.viewport.rows = nil
+	end
+end
+
+
+
+local OPEN: { [string]: string } = { ["("] = ")", ["["] = "]", ["{"] = "}" }
+local CLOSE: { [string]: string } = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
+
+local function isCode(session: Session, line: number, col: number): boolean
+	local tokens = session.analysis.highlights[line]
+	if not tokens or session.analysis.highlightText[line] ~= session.buffer.lines[line] then
+		return true
+	end
+	for _, token in tokens do
+		if col >= token.column and col < token.column + token.length then
+			local kind = token.kind
+			return kind ~= "string" and kind ~= "comment" and kind ~= "docComment"
+		end
+	end
+	return true
+end
+
+function EditorNavigation.matchBracket(session: Session): { CodeView.Bracket }?
+	local caret = EditorBuffer.primary(session.buffer)
+	local lines = session.buffer.lines
+	local text = lines[caret.line]
+	local candidates = { caret.col - 1, caret.col }
+	for _, col in candidates do
+		local char = string.sub(text, col, col)
+		if (OPEN[char] or CLOSE[char]) and isCode(session, caret.line, col) then
+			local forward = OPEN[char] ~= nil
+			local target = if forward then OPEN[char] else CLOSE[char]
+			local depth = 0
+			local line, at = caret.line, col
+			local steps = 0
+			while line >= 1 and line <= #lines and steps < 20000 do
+				local row = lines[line]
+				while at >= 1 and at <= #row do
+					local here = string.sub(row, at, at)
+					if isCode(session, line, at) then
+						if here == char then
+							depth += 1
+						elseif here == target then
+							depth -= 1
+							if depth == 0 then
+								return { { line = caret.line, col = col }, { line = line, col = at } }
+							end
+						end
+					end
+					at += if forward then 1 else -1
+					steps += 1
+				end
+				line += if forward then 1 else -1
+				if line >= 1 and line <= #lines then
+					at = if forward then 1 else #lines[line]
+				end
+			end
+			return nil
+		end
+	end
+	return nil
+end
+
+
+export type Destinations = {
+	read current: () -> Session?,
+	read revealInstance: ({ number }) -> (),
+	read open: (number) -> Runtime.Result<Runtime.Unit, EditorError.Navigation>,
+	read openBuiltin: (string) -> Runtime.Result<Runtime.Unit, EditorError.Navigation>,
+	read openPackage: (number, string?) -> Runtime.Result<Runtime.Unit, EditorError.Navigation>,
+	read arrived: (Session, number) -> (),
+}
+
+function EditorNavigation.openTarget(ports: Destinations): (Language.Definition) -> Runtime.Result<Runtime.Unit, EditorError.Navigation>
+	local function arrive(target: Language.Range)
+		local session = ports.current()
+		if session then
+			EditorBuffer.select(session.buffer, {
+				fromLine = target.line,
+				fromCol = target.column,
+				toLine = target.endLine,
+				toCol = if target.endLine == target.line then target.endColumn else target.column,
+			})
+			EditorNavigation.reveal(session, target.line)
+			ports.arrived(session, target.line)
+		end
+	end
+	return function(target: Language.Definition): Runtime.Result<Runtime.Unit, EditorError.Navigation>
+		if target.kind == "instance" then
+			ports.revealInstance({ target.id })
+		elseif target.kind == "builtin" then
+			try ports.openBuiltin(target.file)
+			arrive(target)
+		elseif target.kind == "source" then
+			if target.readOnly then
+				try ports.openPackage(target.id, target.script)
+			else
+				local session = ports.current()
+				if not session or target.id ~= session.id then
+					try ports.open(target.id)
+				end
+			end
+			arrive(target)
+		else
+			return Runtime.absurd(target)
+		end
+		return Runtime.Result.ok(Runtime.Result.unit)
+	end
+end
+
+return table.freeze(EditorNavigation)

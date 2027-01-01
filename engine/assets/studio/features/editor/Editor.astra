@@ -1,0 +1,272 @@
+--!strict
+
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Language = require("@studio-internal/shell/Language")
+local CodeView = require("./CodeView")
+local AstraSyntax = require("./AstraSyntax")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorRequest = require("./EditorRequest")
+local EditorNotice = require("./EditorNotice")
+local EditorCompletion = require("./EditorCompletion")
+local EditorSignature = require("./EditorSignature")
+local EditorHover = require("./EditorHover")
+local EditorOccurrences = require("./EditorOccurrences")
+local EditorFind = require("./EditorFind")
+local EditorRename = require("./EditorRename")
+local EditorEdits = require("./EditorEdits")
+local EditorBreakpoints = require("./EditorBreakpoints")
+local EditorFolding = require("./EditorFolding")
+local EditorCommands = require("./EditorCommands")
+local EditorActions = require("./EditorActions")
+local EditorPointer = require("./EditorPointer")
+local EditorModel = require("./EditorModel")
+local EditorBuffer = require("./EditorBuffer")
+local EditorFrame = require("./EditorFrame")
+local EditorKeysInput = require("./EditorKeysInput")
+local EditorNavigationRequests = require("./EditorNavigationRequests")
+local EditorDocuments = require("./EditorDocuments")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorInput = require("./EditorInput")
+local EditorError = require("./EditorError")
+local Preferences = require("@studio-internal/features/preferences/Preferences")
+local EditorPorts = require("./EditorPorts")
+local EditorTheme = require("./EditorTheme")
+local EditorCollaborate = require("./EditorCollaborate")
+local CollaborateTextHost = require("@studio-internal/host/generated/CollaborateTextHost")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+
+local Editor = {
+	Island = CodeView.Island,
+	Theme = EditorTheme,
+	Syntax = AstraSyntax,
+}
+
+export type EditorSettings = EditorPorts.EditorSettings
+export type Shell = EditorPorts.Shell
+export type Mark = CodeView.Breakpoint
+export type Crumb = CodeView.Crumb
+export type Error = EditorError.Error
+Editor.errorMessage = EditorError.message
+
+export type NavigationError = EditorError.Navigation
+export type EvaluationError = EditorError.Evaluation
+export type PreferenceError = EditorError.Preference
+export type PreferenceFailure = Preferences.Failure
+export type Evaluated = EditorPorts.Evaluated
+export type Session = EditorSessions.Session
+export type KeyEvent = EditorInput.KeyEvent
+export type Requires = {
+	read shell: Shell,
+	read language: Language.Service,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read collaborateText: CollaborateTextHost.Client?,
+	read collaborate: CollaborateHost.Client?,
+}
+
+export type Service = {
+	read view: (id: string) -> CodeView.Controller,
+	read open: (tab: string, id: number, name: string, class: string, source: string, language: string?, readOnly: boolean?) -> Session,
+	read openBuiltin: (tab: string, file: string, source: string) -> Session,
+	read close: (tab: string) -> (),
+	read session: (tab: string) -> Session?,
+	read text: (tab: string) -> string?,
+	read isDirty: (tab: string) -> boolean,
+	read isCollaborate: (tab: string) -> boolean,
+	read markSaved: (tab: string) -> (),
+	read reload: (tab: string, source: string) -> (),
+	read recover: (tab: string, source: string) -> (),
+	read caret: (tab: string?) -> (number, number),
+	read focus: () -> (),
+	read blur: () -> (),
+	read focused: () -> boolean,
+	read goTo: (line: number, col: number) -> (),
+	read formatNow: (tab: string) -> Runtime.Result<Runtime.Unit, EditorError.Error>,
+	read breakpointsChanged: (id: number?) -> (),
+	read setPaused: (id: number?, line: number?, top: boolean?) -> (),
+	read editBreakpoint: (line: number, mark: Mark?) -> (),
+	read run: (id: string, source: Commands.Source?) -> boolean,
+	read onKey: (event: KeyEvent) -> boolean,
+	read model: (tab: string?) -> CodeView.Model?,
+	read languageChanged: () -> (),
+	read tick: (delta: number?) -> (),
+	read pointerDown: (x: number, y: number) -> (),
+	read current: () -> Session?,
+	read setOthers: (byScript: { [number]: { EditorModel.OtherCaret } }) -> (),
+	read collaborateCaret: () -> (number?, number?, number?),
+	read setCommentLines: (lines: (script: number) -> { [number]: number }?) -> (),
+	read setBlameLines: (lines: (script: number) -> { [number]: EditorModel.BlameMark }?) -> (),
+	read shownScript: () -> number?,
+	read redraw: () -> (),
+	read redrawAll: () -> (),
+}
+
+Editor.layer = Runtime.Layer.make("editor", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell, language, registry = deps.shell, deps.language, deps.commands
+	local sessions = EditorState.create(scope, deps.region, language.close, function(cause)
+		shell.say(Notice.make(EditorError.message(EditorError.language(cause)), "warning"))
+	end)
+	local viewport = EditorViewport.create(shell, sessions)
+	local commands = EditorCommands.create(scope, registry, viewport.current)
+	local focus = EditorFocus.create(shell, viewport, scope)
+	local documents = EditorDocuments.create(shell, sessions, viewport, focus)
+	local guard = EditorRequest.create(viewport, focus.revision)
+	local analysis = EditorLanguage.create(language)
+	local notices = EditorNotice.create(viewport)
+	local signature = EditorSignature.create(viewport, guard, language, analysis, commands)
+	local completion = EditorCompletion.create(viewport, guard, focus, language, analysis, signature, notices, commands)
+	local breakpoints = EditorBreakpoints.create(shell, sessions, viewport, focus, commands)
+	local hover = EditorHover.create(viewport, guard, language, analysis, shell, breakpoints.expressionAt)
+	local occurrences = EditorOccurrences.create(viewport, guard, language, analysis)
+	local folding = EditorFolding.create(viewport, language, analysis, commands)
+	local find = EditorFind.create(shell, viewport, focus, commands)
+	local navigation = EditorNavigationRequests.create(viewport, focus, guard, shell, language, analysis, notices, commands)
+	local edits = EditorEdits.create(shell, sessions, viewport, focus, guard, language, analysis, notices, commands)
+	local rename = EditorRename.create(shell, sessions, viewport, focus, guard, language, analysis, notices, commands)
+	local collaborateText, collaborateHost = deps.collaborateText, deps.collaborate
+	local collaborate = if collaborateText and collaborateHost
+		then EditorCollaborate.create(shell.say, collaborateText, function(collaborateScope: Runtime.Scope, handler: () -> ())
+			collaborateHost.onChanged(collaborateScope, function()
+				handler()
+			end)
+		end, viewport.redraw, scope)
+		else nil
+	local actions = EditorActions.create(shell, sessions, viewport, focus, analysis, completion, signature, hover,
+		navigation, edits, rename, folding, find, breakpoints, notices, commands, collaborate)
+	local input = EditorKeysInput.create(shell, viewport, focus, actions, completion, signature, find,
+		breakpoints, rename, navigation, commands)
+	local pointer = EditorPointer.create(shell, sessions, viewport, focus, folding, hover, completion,
+		rename, breakpoints, edits, commands)
+	local frame = EditorFrame.create(shell, sessions, viewport, focus, analysis, folding, occurrences, find,
+		pointer, breakpoints, rename, notices)
+	local othersByScript: { [number]: { EditorModel.OtherCaret } } = {}
+	local commentLinesOf: (script: number) -> { [number]: number }? = function(_: number): { [number]: number }?
+		return nil
+	end
+	local blameLinesOf: (script: number) -> { [number]: EditorModel.BlameMark }? = function(_: number): { [number]: EditorModel.BlameMark }?
+		return nil
+	end
+	local model = EditorModel.create(shell, sessions, viewport, focus, frame, pointer, find, breakpoints,
+		edits, completion, signature, hover, rename, navigation, notices, commands, function(id: number)
+			return othersByScript[id]
+		end, function(id: number): { [number]: number }?
+			return commentLinesOf(id)
+		end, function(id: number): { [number]: EditorModel.BlameMark }?
+			return blameLinesOf(id)
+		end)
+
+	scope:connect(game:GetService("UI"):GetPropertyChangedSignal("ScreenReaderActive"), viewport.redrawAll)
+
+	focus.onDismiss(scope, function(reason)
+		hover.clear()
+		notices.clear()
+		if reason ~= "edit" then
+			completion.clear()
+		end
+		if reason ~= "move" then
+			navigation.clear()
+		end
+		if reason == "all" then
+			signature.clear()
+		end
+	end)
+
+	local service: Service = table.freeze({
+		view = viewport.view,
+		open = function(tab: string, id: number, name: string, class: string, source: string, language: string?, readOnly: boolean?): Session
+			local session = documents.open(tab, id, name, class, source, language, readOnly)
+			if collaborate then
+				collaborate.attach(session)
+			end
+			return session
+		end,
+		openBuiltin = documents.openBuiltin,
+		close = function(tab: string)
+			local session = documents.session(tab)
+			if collaborate and session then
+				collaborate.detach(session)
+			end
+			documents.close(tab)
+			rename.clear()
+		end,
+		session = documents.session,
+		text = documents.text,
+		isDirty = function(tab: string): boolean
+			if collaborate and collaborate.flush(tab) then
+				return false
+			end
+			return documents.isDirty(tab)
+		end,
+		isCollaborate = function(tab: string): boolean
+			return collaborate ~= nil and collaborate.isCollaborate(tab)
+		end,
+		markSaved = documents.markSaved,
+		reload = documents.reload,
+		recover = documents.recover,
+		caret = documents.caret,
+		focus = focus.focus,
+		blur = focus.blur,
+		focused = focus.focused,
+		goTo = navigation.goTo,
+		formatNow = edits.formatNow,
+		breakpointsChanged = breakpoints.changed,
+		setPaused = function(id: number?, line: number?, top: boolean?)
+			local card = hover.card()
+			if card and card.live then
+				hover.clear()
+			end
+			breakpoints.setPaused(id, line, top)
+		end,
+		editBreakpoint = breakpoints.edit,
+		run = commands.run,
+		onKey = input.onKey,
+		model = model.model,
+		languageChanged = frame.languageChanged,
+		tick = function(delta: number?)
+			if collaborate then
+				collaborate.tick()
+			end
+			frame.tick(delta)
+		end,
+		pointerDown = focus.pointerDown,
+		current = viewport.current,
+		setCommentLines = function(lines: (script: number) -> { [number]: number }?)
+			commentLinesOf = lines
+			viewport.redrawAll()
+		end,
+		setBlameLines = function(lines: (script: number) -> { [number]: EditorModel.BlameMark }?)
+			blameLinesOf = lines
+			viewport.redrawAll()
+		end,
+		shownScript = function(): number?
+			local session = viewport.current()
+			return if session then session.id else nil
+		end,
+		setOthers = function(byScript: { [number]: { EditorModel.OtherCaret } })
+			othersByScript = byScript
+			viewport.redrawAll()
+		end,
+		collaborateCaret = function(): (number?, number?, number?)
+			local session = viewport.current()
+			if not session or not collaborate or not collaborate.isCollaborate(session.tab) then
+				return nil
+			end
+			local lines = session.buffer.lines
+			local caret = EditorBuffer.primary(session.buffer)
+			local head = EditorModel.byteAt(lines, caret)
+			local anchor = EditorModel.byteAt(lines, { line = caret.aline, col = caret.acol })
+			return session.id, anchor, head
+		end,
+		redraw = viewport.redraw,
+		redrawAll = viewport.redrawAll,
+	})
+	return { service = service }
+end)
+
+return table.freeze(Editor)

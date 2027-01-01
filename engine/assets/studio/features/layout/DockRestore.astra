@@ -1,0 +1,514 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local DockTree = require("./DockTree")
+local DockRestore = {}
+
+type Layout = DockTree.Layout
+type Node = DockTree.Node
+type Rect = DockTree.Rect
+type Side = DockTree.Side
+type Home = DockTree.Home
+type Axis = DockTree.Axis
+type Serial = { value: number }
+
+local DOCUMENT = DockTree.DOCUMENT
+local EXTENT = DockTree.EXTENT
+local FLOAT_MIN = DockTree.FLOAT_MIN
+local FLOAT_SIZE = { w = 340, h = 400 }
+local number = DockTree.number
+
+local function fresh(serial: Serial, prefix: string, seen: { [string]: boolean }): string
+	repeat
+		serial.value += 1
+		local id = `{prefix}{serial.value}`
+		if not seen["#" .. id] then
+			return id
+		end
+	until false
+end
+
+local function rectOf(value: unknown): Rect?
+	if type(value) ~= "table" then
+		return nil
+	end
+	local w, h = number(value.w, 0), number(value.h, 0)
+	if w <= 0 or h <= 0 then
+		return nil
+	end
+	return table.freeze({ x = number(value.x, 0), y = number(value.y, 0), w = w, h = h })
+end
+
+local function sideOf(value: unknown): Side?
+	return if value == "left" or value == "right" or value == "top" or value == "bottom" then value else nil
+end
+
+local function besideOf(value: unknown): DockTree.Beside?
+	if type(value) ~= "table" or type(value.node) ~= "string" then
+		return nil
+	end
+	local side = sideOf(value.side)
+	local extent = number(value.extent, 0)
+	if not side or extent <= 0 then
+		return nil
+	end
+	return table.freeze({ node = value.node, side = side, extent = extent })
+end
+
+local function sanitizeHome(value: unknown, fallback: Side): Home
+	if type(value) ~= "table" then
+		return table.freeze({ side = fallback })
+	end
+	return table.freeze({
+		stack = if type(value.stack) == "string" then value.stack else nil,
+		index = if type(value.index) == "number" then math.max(math.floor(value.index), 1) else nil,
+		side = sideOf(value.side) or fallback,
+		float = rectOf(value.float),
+		beside = besideOf(value.beside),
+	})
+end
+
+
+local function normalizeNode(serial: Serial, node: unknown, seen: { [string]: boolean }): Node?
+	if type(node) ~= "table" then
+		return nil
+	end
+	if node.kind == "document" or (node.kind == "panel" and node.id == DOCUMENT) then
+		if seen[DOCUMENT] then
+			return nil
+		end
+		seen[DOCUMENT] = true
+		local document: DockTree.PanelLeaf = { kind = "panel", id = "@document" }
+		return table.freeze(document)
+	end
+	if node.kind == "stack" then
+		local panels: { DockTree.PanelLeaf } = {}
+		local active: string? = nil
+		local givenPanels: { unknown } = if type(node.panels) == "table" then node.panels else {}
+		for _, given in givenPanels do
+			local id = if type(given) == "table" and given.kind == "panel" then given.id else given
+			if type(id) == "string" and DockTree.panel(id) and not seen[id] then
+				seen[id] = true
+				local panel: DockTree.PanelLeaf = { kind = "panel", id = id }
+				table.insert(panels, table.freeze(panel))
+				if id == node.active then
+					active = id
+				end
+			end
+		end
+		if #panels == 0 then
+			return nil
+		end
+		local id = if type(node.id) == "string" and node.id ~= "" and not seen["#" .. node.id]
+			then node.id
+			else fresh(serial, "s", seen)
+		seen["#" .. id] = true
+		local stack: DockTree.Stack = {
+			kind = "stack",
+			id = id,
+			panels = table.freeze(panels),
+			active = active or panels[1].id,
+		}
+		return table.freeze(stack)
+	end
+	if node.kind ~= "split" then
+		return nil
+	end
+	local axis: Axis = if node.axis == "y" then "y" else "x"
+	local given: { unknown } = if type(node.children) == "table" then node.children else {}
+	local givenSizes: { unknown } = if type(node.sizes) == "table" then node.sizes else {}
+	local children: { Node } = {}
+	local sizes: { number } = {}
+	for index, child in given do
+		if type(index) ~= "number" then
+			continue
+		end
+		local kept = normalizeNode(serial, child, seen)
+		if not kept then
+			continue
+		end
+		local size = math.max(number(givenSizes[index], 0), 0)
+		if kept.kind == "split" and kept.axis == axis then
+			for inner, grandchild in kept.children do
+				children[#children + 1] = grandchild
+				sizes[#sizes + 1] = kept.sizes[inner]
+			end
+		else
+			children[#children + 1] = kept
+			sizes[#sizes + 1] = size
+		end
+	end
+	if #children == 0 then
+		return nil
+	end
+	if #children == 1 then
+		return children[1]
+	end
+	local id = if type(node.id) == "string" and node.id ~= "" and not seen["#" .. node.id]
+		then node.id
+		else fresh(serial, "p", seen)
+	seen["#" .. id] = true
+	local split: DockTree.Split = { kind = "split", id = id, axis = axis, children = table.freeze(children), sizes = table.freeze(sizes) }
+	return table.freeze(split)
+end
+
+local LOCK_LIMIT = 256
+
+function DockRestore.decode(given: unknown): Layout
+	local source = if type(given) == "table" then given else {}
+	local serial = { value = math.max(math.floor(number(source.serial, 0)), 0) }
+	local seen: { [string]: boolean } = {}
+	local root = normalizeNode(serial, source.root, seen)
+	if not root or not seen[DOCUMENT] then
+		return DockRestore.default()
+	end
+	local floating: { DockTree.Floating } = {}
+	local givenWindows: { unknown } = if type(source.floating) == "table" then source.floating else {}
+	for _, window in givenWindows do
+		if type(window) ~= "table" then
+			continue
+		end
+		local stack = window.stack
+		if type(stack) ~= "table" or stack.kind ~= "stack" then
+			continue
+		end
+		local kept = normalizeNode(serial, stack, seen)
+		if kept and kept.kind == "stack" then
+			local anchor = DockTree.panel(kept.panels[1].id)
+			assert(anchor, "a restored stack holds a registered panel")
+			local placement: DockTree.Floating = {
+				stack = kept,
+				x = number(window.x, 80),
+				y = number(window.y, 60),
+				w = math.max(number(window.w, FLOAT_SIZE.w), FLOAT_MIN.w),
+				h = math.max(number(window.h, FLOAT_SIZE.h), FLOAT_MIN.h),
+				home = if type(window.home) == "table" then sanitizeHome(window.home, anchor.side) else nil,
+			}
+			table.insert(floating, table.freeze(placement))
+		end
+	end
+	local homes: { [string]: DockTree.Home } = {}
+	local closed: { [string]: unknown } = if type(source.closed) == "table" then source.closed else {}
+	for id, home in closed do
+		if type(id) == "string" and DockTree.isPluginPanel(id) and not DockTree.panel(id) and not seen[id] then
+			homes[id] = sanitizeHome(home, "right")
+		end
+	end
+	for _, panel in DockTree.PANELS do
+		if not seen[panel.id] then
+			homes[panel.id] = sanitizeHome(closed[panel.id], panel.side)
+		end
+	end
+	local locks: { [string]: { string } } = {}
+	local givenLocks: { [unknown]: unknown } = if type(source.locks) == "table" then source.locks else {}
+	for panel, subjects in givenLocks do
+		local given: { unknown } = if type(subjects) == "table" then subjects else {}
+		if type(panel) ~= "string" then
+			continue
+		end
+		local kept: { string } = {}
+		for _, subject in given do
+			if type(subject) == "string" and #kept < LOCK_LIMIT then
+				table.insert(kept, subject)
+			end
+		end
+		if #kept > 0 then
+			locks[panel] = table.freeze(kept)
+		end
+	end
+	return table.freeze({
+		version = DockTree.VERSION,
+		serial = serial.value,
+		root = root,
+		floating = table.freeze(floating),
+		closed = table.freeze(homes),
+		focus = source.focus == true,
+		locks = table.freeze(locks),
+	})
+end
+
+
+type SavedStack = { read kind: "stack", read id: string, read panels: { string }, read active: string }
+
+type SavedNode =
+	{ read kind: "document" }
+	| SavedStack
+	| { read kind: "split", read id: string, read axis: Axis, read children: { SavedNode }, read sizes: { number } }
+
+local function stackNode(id: string, panels: { string }, active: string?): SavedStack
+	return { kind = "stack", id = id, panels = panels, active = active or panels[1] }
+end
+
+local function encodeNode(node: Node): SavedNode
+	if node.kind == "panel" then
+		return { kind = "document" }
+	elseif node.kind == "stack" then
+		return stackNode(node.id, DockTree.panelIds(node), node.active)
+	end
+	local children: { SavedNode } = {}
+	for index, child in node.children do
+		children[index] = encodeNode(child)
+	end
+	return { kind = "split", id = node.id, axis = node.axis, children = children, sizes = node.sizes }
+end
+
+function DockRestore.encode(layout: Layout): unknown
+	local floating: { Rect & { read stack: SavedStack, read home: Home? } } = {}
+	for index, window in layout.floating do
+		local stack = window.stack
+		floating[index] = {
+			x = window.x, y = window.y, w = window.w, h = window.h, home = window.home,
+			stack = stackNode(stack.id, DockTree.panelIds(stack), stack.active),
+		}
+	end
+	return {
+		version = layout.version,
+		serial = layout.serial,
+		root = encodeNode(layout.root),
+		floating = floating,
+		closed = layout.closed,
+		focus = layout.focus,
+		locks = layout.locks,
+	}
+end
+
+local LEFT = { "Explorer" }
+local RIGHT = { "Properties" }
+local TOOLS = { "Tools", "Terrain", "Rig" }
+local CONSOLE = { "Output", "Problems", "Find", "Tests", "Debugger", "Profiler" }
+local ASSETS = { "Assets", "Animation" }
+
+local function join(...: { string }): { string }
+	local joined: { string } = {}
+	for _, group in { ... } do
+		table.move(group, 1, #group, #joined + 1, joined)
+	end
+	return joined
+end
+
+local function without(group: { string }, panel: string): { string }
+	local kept: { string } = {}
+	for _, id in group do
+		if id ~= panel then
+			table.insert(kept, id)
+		end
+	end
+	return kept
+end
+
+local function inspectorColumn(sizes: { number }): SavedNode
+	return {
+		kind = "split",
+		id = "east",
+		axis = "y",
+		children = { stackNode("right", join(RIGHT)), stackNode("tools", join(TOOLS)) },
+		sizes = sizes,
+	}
+end
+
+function DockRestore.default(): Layout
+	return DockRestore.decode({
+		serial = 0,
+		root = {
+			kind = "split",
+			id = "main",
+			axis = "x",
+			children = {
+				stackNode("left", join(LEFT)),
+				{
+					kind = "split",
+					id = "centre",
+					axis = "y",
+					children = {
+						{ kind = "document" },
+						{
+							kind = "split",
+							id = "under",
+							axis = "x",
+							children = { stackNode("bottom", join(CONSOLE)), stackNode("assets", join(ASSETS)) },
+							sizes = { 470, 570 },
+						},
+					},
+					sizes = { 0, EXTENT.bottom },
+				},
+				inspectorColumn({ 580, 190 }),
+			},
+			sizes = { EXTENT.left, 0, EXTENT.right },
+		},
+	})
+end
+
+export type Preset = {
+	id: string,
+	label: string,
+	detail: string,
+	build: () -> Layout,
+}
+
+local presets: { Preset } = {
+	{
+		id = "default",
+		label = I18n.mark("common.labels.standard"),
+		detail = I18n.mark("shell.messages.explorer_left_properties_right_console_below_viewport"),
+		build = DockRestore.default,
+	},
+	{
+		id = "wide",
+		label = I18n.mark("shell.labels.wide_view"),
+		detail = I18n.mark("shell.messages.explorer_above_properties_right_viewport_alongside"),
+		build = function(): Layout
+			return DockRestore.decode({
+				root = {
+					kind = "split",
+					id = "main",
+					axis = "x",
+					children = {
+						{
+							kind = "split",
+							id = "centre",
+							axis = "y",
+							children = { { kind = "document" }, stackNode("bottom", join(CONSOLE, ASSETS)) },
+							sizes = { 0, 212 },
+						},
+						{
+							kind = "split",
+							id = "column",
+							axis = "y",
+							children = { stackNode("left", join(LEFT)), stackNode("right", join(RIGHT, TOOLS)) },
+							sizes = { 420, 440 },
+						},
+					},
+					sizes = { 0, 320 },
+				},
+			})
+		end,
+	},
+	{
+		id = "scripting",
+		label = I18n.mark("shell.labels.scripting"),
+		detail = I18n.mark("shell.messages.output_problems_column_beside_editor"),
+		build = function(): Layout
+			return DockRestore.decode({
+				root = {
+					kind = "split",
+					id = "main",
+					axis = "x",
+					children = {
+						stackNode("left", join(LEFT)),
+						{
+							kind = "split",
+							id = "centre",
+							axis = "y",
+							children = {
+								{ kind = "document" },
+								stackNode("bottom", { "Assets", "Animation", "Profiler" }),
+							},
+							sizes = { 0, 200 },
+						},
+						{
+							kind = "split",
+							id = "column",
+							axis = "y",
+							children = {
+								stackNode("console", { "Output", "Problems", "Find", "Tests", "Debugger" }),
+								stackNode("right", join(RIGHT, TOOLS)),
+							},
+							sizes = { 460, 360 },
+						},
+					},
+					sizes = { EXTENT.left, 0, 380 },
+				},
+			})
+		end,
+	},
+	{
+		id = "animation",
+		label = I18n.mark("common.labels.animating"),
+		detail = I18n.mark("shell.messages.graph_timeline_below_viewport_rig_panel_alongside"),
+		build = function(): Layout
+			return DockRestore.decode({
+				root = {
+					kind = "split",
+					id = "outer",
+					axis = "y",
+					children = {
+						{
+							kind = "split",
+							id = "main",
+							axis = "x",
+							children = {
+								stackNode("left", join(LEFT)),
+								{ kind = "document" },
+								stackNode("right", join(RIGHT, TOOLS), "Rig"),
+							},
+							sizes = { EXTENT.left, 0, EXTENT.right + 20 },
+						},
+						{
+							kind = "split",
+							id = "under",
+							axis = "x",
+							children = {
+								stackNode("animation", { "Animation" }),
+								stackNode("bottom", join(CONSOLE, without(ASSETS, "Animation")), "Output"),
+							},
+							sizes = { 1040, 560 },
+						},
+					},
+					sizes = { 0, 400 },
+				},
+			})
+		end,
+	},
+	{
+		id = "profiling",
+		label = I18n.mark("shell.labels.profiling"),
+		detail = I18n.mark("shell.messages.profiler_below_viewport_output_alongside"),
+		build = function(): Layout
+			return DockRestore.decode({
+				root = {
+					kind = "split",
+					id = "outer",
+					axis = "y",
+					children = {
+						{
+							kind = "split",
+							id = "main",
+							axis = "x",
+							children = {
+								stackNode("left", join(LEFT)),
+								{ kind = "document" },
+								inspectorColumn({ 260, 160 }),
+							},
+							sizes = { EXTENT.left, 0, EXTENT.right },
+						},
+						{
+							kind = "split",
+							id = "under",
+							axis = "x",
+							children = {
+								stackNode("bottom", join(without(CONSOLE, "Output"), ASSETS), "Profiler"),
+								stackNode("console", { "Output" }),
+							},
+							sizes = { 1100, 420 },
+						},
+					},
+					sizes = { 0, 460 },
+				},
+			})
+		end,
+	},
+}
+
+I18n.lazy(presets, { "label", "detail" })
+DockRestore.PRESETS = table.freeze(presets)
+
+function DockRestore.preset(id: string): Layout?
+	for _, preset in presets do
+		if preset.id == id then
+			return preset.build()
+		end
+	end
+	return nil
+end
+
+return table.freeze(DockRestore)

@@ -1,0 +1,285 @@
+--!strict
+
+local PanelBar = require("@studio-internal/ui/PanelBar")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+
+type Item = PanelBar.Item
+type Entry = MenuEntry.Entry
+
+local cases: { [string]: () -> () } = {}
+
+local ran: { string } = {}
+local function action(id: string, group: string, priority: number?): Item
+	return {
+		id = id,
+		icon = "gear",
+		label = `Label {id}`,
+		group = group,
+		priority = priority,
+		onActivated = function()
+			table.insert(ran, id)
+		end,
+	}
+end
+
+local function consoleItems(): { Item }
+	return {
+		action("clear", "edit", 30),
+		{ id = "wrap", kind = "toggle", icon = "wrap", label = "Wrap", group = "view", priority = 40, active = true, onActivated = function() end },
+		{ id = "filter", kind = "search", search = { placeholder = "Filter" } },
+		{ id = "errors", kind = "filter", zone = "end", group = "kinds", icon = "error", label = "Errors", count = 12, active = false, onActivated = function() end },
+		{ id = "lines", kind = "readout", zone = "end", group = "info", label = "1,204 lines" },
+	}
+end
+
+local function folded(plan: PanelBar.Plan): { string }
+	local ids: { string } = {}
+	for _, item in plan.folded do
+		table.insert(ids, item.id)
+	end
+	return ids
+end
+
+local function full(items: { Item }): number
+	return PanelBar.plan(items, math.huge).total
+end
+
+cases["a bar with room shows every item with its words"] = function()
+	local items = consoleItems()
+	local plan = PanelBar.plan(items, full(items))
+	assert(#plan.folded == 0, "nothing folds")
+	assert(plan.search == "field", "the search stays a field")
+	for _, item in items do
+		local shape = plan.shapes[item.id]
+		assert(shape, `{item.id} is drawn`)
+		assert(shape.labelled or item.kind == "search", `{item.id} keeps its words`)
+	end
+end
+
+cases["a readout leaves before anything loses its words"] = function()
+	local items = consoleItems()
+	local plan = PanelBar.plan(items, full(items) - 1)
+	assert(plan.shapes.lines == nil, "the readout went")
+	assert(plan.shapes.clear.labelled and plan.shapes.wrap.labelled, "the actions keep their words")
+	assert(#plan.folded == 0, "a readout is dropped, not folded")
+end
+
+cases["labels drop lowest priority first, then items fold"] = function()
+	local items = consoleItems()
+	local withoutReadout = table.clone(items)
+	table.remove(withoutReadout, 5)
+	local plan = PanelBar.plan(items, full(withoutReadout) - 1)
+	assert(not plan.shapes.clear.labelled, "clear (priority 30) loses its words first")
+	assert(plan.shapes.wrap.labelled, "wrap (priority 40) keeps them")
+
+	local narrow = PanelBar.plan(items, 200)
+	assert(not narrow.shapes.wrap or not narrow.shapes.wrap.labelled, "wrap lost its words before folding")
+	local gone = folded(narrow)
+	assert(gone[1] == "clear", `clear folds first, got {table.concat(gone, ",")}`)
+	assert(narrow.total <= 200, `the plan fits: {narrow.total}`)
+end
+
+cases["a readout that matters outlasts a label that does not"] = function()
+	local items: { Item } = {
+		{ id = "count", kind = "readout", label = "12 of 340 match", priority = 90 },
+		{ id = "select", icon = "gear", label = "Select all", zone = "end", priority = 50, onActivated = function() end },
+	}
+	local plan = PanelBar.plan(items, full(items) - 1)
+	assert(plan.shapes.count, "the count stays")
+	assert(not plan.shapes.select.labelled, "the action dropped its words first")
+end
+
+cases["a filter keeps its count and never loses its words"] = function()
+	local items = consoleItems()
+	local seen = false
+	for width = math.ceil(full(items)), 40, -2 do
+		local plan = PanelBar.plan(items, width)
+		local wrap, errors = plan.shapes.wrap, plan.shapes.errors
+		if wrap and not wrap.labelled and errors then
+			seen = true
+			assert(errors.labelled, `at {width} the filter lost its count`)
+		end
+	end
+	assert(seen, "some width drops the toggle's words while the filter stays")
+end
+
+cases["the search becomes a glyph only when nothing else can give"] = function()
+	local items = consoleItems()
+	local tiny = PanelBar.plan(items, 60)
+	assert(tiny.search == "glyph", "too narrow for the field")
+	for _, id in { "clear", "wrap", "errors" } do
+		assert(tiny.shapes[id] == nil, `{id} folded before the search gave way`)
+	end
+	local roomy = PanelBar.plan(items, 320)
+	assert(roomy.search == "field", "the field fits at 320")
+end
+
+cases["narrowing never brings a folded item back"] = function()
+	local items = consoleItems()
+	local last = 0
+	for width = math.ceil(full(items)), 40, -4 do
+		local count = #PanelBar.plan(items, width).folded
+		assert(count >= last, `width {width} folded {count} after {last}`)
+		last = count
+	end
+end
+
+cases["a pinned item and a passive status never fold"] = function()
+	local items: { Item } = {
+		{ id = "record", icon = "record", label = "Record", pinned = true, onActivated = function() end },
+		{ id = "state", kind = "status", label = "Running", color = Color.new(0, 1, 0) },
+		action("a", "rest"),
+		action("b", "rest"),
+	}
+	local plan = PanelBar.plan(items, 10)
+	local gone = folded(plan)
+	table.sort(gone)
+	assert(table.concat(gone, ",") == "a,b", `folded {table.concat(gone, ",")}`)
+	assert(plan.shapes.record and plan.shapes.state, "the pinned and the status stay")
+end
+
+local function choice(id: string, icons: boolean): Item
+	return {
+		id = id,
+		kind = "choice",
+		label = "Channel",
+		value = "rgb",
+		choices = {
+			{ id = "rgb", label = "RGB", icon = if icons then "eye" else nil },
+			{ id = "red", label = "Red", icon = if icons then "eye" else nil },
+			{ id = "green", label = "Green", icon = if icons then "eye" else nil },
+		},
+		onChoose = function() end,
+	}
+end
+
+cases["a choice without glyphs becomes a picker before it folds"] = function()
+	local items: { Item } = { choice("channel", false), action("save", "file", 80) }
+	local wide = PanelBar.plan(items, full(items))
+	local picker = PanelBar.plan(items, full(items) - 1)
+	assert(#picker.folded == 0, "nothing folds yet")
+	assert(picker.shapes.channel and not picker.shapes.channel.labelled, "the track gave way to a picker")
+	assert(picker.shapes.channel.width < wide.shapes.channel.width, "which is narrower than the track")
+end
+
+cases["a choice with glyphs keeps its track as glyphs"] = function()
+	local items: { Item } = { choice("view", true), action("save", "file", 80) }
+	local wide = PanelBar.plan(items, full(items))
+	local plan = PanelBar.plan(items, full(items) - 1)
+	assert(plan.shapes.view and not plan.shapes.view.labelled, "the words went")
+	local glyphs = PanelBar.width(items[1], PanelBar.control(), false)
+	assert(plan.shapes.view.width == glyphs and glyphs < wide.shapes.view.width, "three glyph cells remain")
+end
+
+cases["a droppable field leaves by priority among the folds, never to the overflow"] = function()
+	local field: Item = { id = "weight", kind = "custom", droppable = true, width = 100, priority = 45 }
+	local items: { Item } = { action("low", "a", 40), field, action("high", "a", 60) }
+	local tight = PanelBar.plan(items, full(items) - 1)
+	assert(tight.shapes.weight, "a field stays while words can still go")
+	local narrow = PanelBar.plan(items, 120)
+	assert(narrow.shapes.weight == nil, "the field left the bar")
+	local gone = folded(narrow)
+	assert(table.find(gone, "weight") == nil, "and is not in the overflow")
+	assert(gone[1] == "low", `the action below it folded first, got {table.concat(gone, ",")}`)
+	for width = full(items), 40, -1 do
+		local plan = PanelBar.plan(items, width)
+		if plan.shapes.weight == nil then
+			assert(plan.shapes.low == nil, "the lower action went first")
+			assert(plan.shapes.high ~= nil, "the higher action outlasts the field")
+			break
+		end
+	end
+end
+
+cases["a readout ranked with the actions leaves only as they fold"] = function()
+	local items: { Item } = {
+		{ id = "count", kind = "readout", label = "12 keyframes selected", priority = 90 },
+		action("duplicate", "edit", 50),
+		action("delete", "edit", 50),
+	}
+	for width = full(items), 40, -1 do
+		local plan = PanelBar.plan(items, width)
+		if plan.shapes.count == nil then
+			assert(#plan.folded == 2, `both actions folded before the count went, got {#plan.folded}`)
+			break
+		end
+	end
+end
+
+local function find(entries: { Entry }, id: string): Entry?
+	for _, entry in entries do
+		if entry.id == id then
+			return entry
+		end
+	end
+	return nil
+end
+
+cases["the overflow menu says what each folded item is"] = function()
+	local chosen: string? = nil
+	local items: { Item } = {
+		action("save", "file"),
+		{ id = "wrap", kind = "toggle", icon = "wrap", label = "Wrap", group = "view", active = true, onActivated = function() end },
+		{ id = "errors", kind = "filter", group = "view", icon = "error", label = "Errors", count = 3, onActivated = function() end },
+		{
+			id = "metric",
+			kind = "choice",
+			label = "Metric",
+			group = "view",
+			value = "cpu",
+			choices = { { id = "cpu", label = "CPU" }, { id = "gpu", label = "GPU" } },
+			onChoose = function(id: string)
+				chosen = id
+			end,
+		},
+		{ id = "export", label = "Export", group = "file2", menu = function(): { Entry }
+			return { { id = "png", label = "PNG", run = function() end } }
+		end },
+	}
+	local entries = PanelBar.overflow(items, function(): Instance? return nil end)
+
+	local save = assert(find(entries, "save"), "save")
+	assert(save.label == "Label save", "an action reads as its label")
+	local run = assert(save.run, "save runs")
+	table.clear(ran)
+	run()
+	assert(ran[1] == "save", "and runs the item's action")
+
+	local wrap = assert(find(entries, "wrap"), "wrap")
+	assert(wrap.checked == true, "a toggle that is on is checked")
+	local errors = assert(find(entries, "errors"), "errors")
+	assert(errors.checked == false and errors.label == "Errors · 3", `a filter shows its count: {errors.label}`)
+
+	local metric = assert(find(entries, "metric"), "metric")
+	local choices = assert(metric.items, "a choice is a submenu")
+	assert(choices[1].checked == true and choices[2].checked == false, "with the chosen one checked")
+	local pick = assert(choices[2].run, "a choice runs")
+	pick()
+	assert(chosen == "gpu", "choosing reports the id")
+
+	local export = assert(find(entries, "export"), "export")
+	assert(export.items and export.items[1].label == "PNG", "a menu item folds to its submenu")
+
+	local rules = 0
+	for _, entry in entries do
+		if not entry.label then
+			rules += 1
+		end
+	end
+	assert(rules == 2, `a rule between each group, got {rules}`)
+end
+
+local names: { string } = {}
+for name in cases do
+	table.insert(names, name)
+end
+table.sort(names)
+local failures: { string } = {}
+for _, name in names do
+	local ok, problem = pcall(cases[name])
+	if not ok then
+		table.insert(failures, `{name}: {problem}`)
+	end
+end
+assert(#failures == 0, table.concat(failures, "\n"))
+print(`panel bar feature: {#names} cases passed`)

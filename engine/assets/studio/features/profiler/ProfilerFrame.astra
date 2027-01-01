@@ -1,0 +1,592 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Canvas = require("@studio-internal/ui/Canvas")
+local ProfilerHost = require("@studio-internal/host/generated/ProfilerHost")
+local ProfilerModel = require("./ProfilerModel")
+local UI = require("@studio-internal/ui/StudioUI")
+local Looks = require("./ProfilerLooks")
+local Table = require("./ProfilerTable")
+local tr = UI.tr
+
+type Element = Astrux.Element
+type FrameDetail = ProfilerHost.FrameDetail
+type FunctionRow = ProfilerHost.FunctionRow
+type Settings = ProfilerModel.Settings
+type Service = ProfilerModel.Service
+
+export type Props = {
+	key: string,
+	detail: FrameDetail?,
+	settings: Settings,
+	profiler: Service,
+	width: number,
+	height: number,
+}
+
+export type HeaderProps = { key: string, detail: FrameDetail, settings: Settings }
+
+local t = UI.tokens
+
+local ProfilerFrame = {}
+
+local HEADER = 30
+local RULER = 20
+local LANE_LABEL = 64
+local ROW = 18
+local LANE_GAP = 8
+local SIDE = 300
+local INK = Color.fromHex("#0E1016")
+
+type LaneId = "cpu" | "scopes" | "gpu"
+
+type Span = {
+	id: string?,
+	label: string,
+	category: string,
+	start: number,
+	dur: number,
+	depth: number,
+	lane: LaneId,
+	parent: boolean?,
+	shade: number?,
+}
+
+type Zoom = { start: number, span: number, seq: number }
+
+type Drag = { x: number, y: number, start: number, moved: boolean }
+
+local function niceStep(span: number, width: number): number
+	local target = span / math.max(width / 90, 1)
+	local steps = { 0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100 }
+	for _, step in steps do
+		if step >= target then
+			return step
+		end
+	end
+	return 100
+end
+
+local function lanes(detail: FrameDetail): ({ Span }, { [string]: number }, number)
+	local spans: { Span } = {}
+	local depth: { [string]: number } = { cpu = 0, scopes = 0, gpu = 0 }
+	for _, entry in detail.cpu do
+		table.insert(spans, {
+			id = entry.id,
+			label = entry.label,
+			category = entry.category,
+			start = entry.start,
+			dur = entry.ms,
+			depth = entry.depth,
+			lane = "cpu",
+		})
+		depth.cpu = math.max(depth.cpu, entry.depth + 1)
+	end
+	for index = 1, #spans - 1 do
+		spans[index].parent = spans[index + 1].depth > spans[index].depth
+	end
+	for _, entry in detail.scopes do
+		table.insert(spans, {
+			label = entry.label,
+			category = "scripts",
+			start = entry.start,
+			dur = entry.ms,
+			depth = entry.depth,
+			lane = "scopes",
+		})
+		depth.scopes = math.max(depth.scopes, entry.depth + 1)
+	end
+	for index, entry in detail.gpu do
+		table.insert(spans, {
+			label = entry.label,
+			category = "rendering",
+			start = entry.start,
+			dur = entry.ms,
+			depth = 0,
+			lane = "gpu",
+			shade = index % 2,
+		})
+		depth.gpu = 1
+	end
+	local finish = math.max(detail.dt, detail.cpuMs, detail.gpuMs or 0, detail.budget)
+	return spans, depth, finish
+end
+
+local LANES: { { id: LaneId, label: string } } = {
+	{ id = "cpu", label = UI.mark("profiler.labels.cpu_label") },
+	{ id = "scopes", label = UI.mark("profiler.labels.scopes") },
+	{ id = "gpu", label = UI.mark("profiler.labels.gpu") },
+}
+UI.I18n.lazy(LANES, { "label" })
+
+type Geometry = {
+	x0: number,
+	width: number,
+	top: { [string]: number },
+	start: number,
+	span: number,
+	height: number,
+}
+
+local function geometry(width: number, depth: { [string]: number }, view: Zoom): Geometry
+	local top: { [string]: number } = {}
+	local y = RULER + 4
+	for _, lane in LANES do
+		local rows = depth[lane.id] or 0
+		if rows > 0 then
+			top[lane.id] = y
+			y += rows * ROW + LANE_GAP
+		end
+	end
+	return {
+		x0 = LANE_LABEL,
+		width = math.max(width - LANE_LABEL - 8, 40),
+		top = top,
+		start = view.start,
+		span = math.max(view.span, 0.001),
+		height = y,
+	}
+end
+
+local function xOf(geo: Geometry, ms: number): number
+	return geo.x0 + (ms - geo.start) / geo.span * geo.width
+end
+
+local function spanAt(spans: { Span }, geo: Geometry, x: number, y: number): Span?
+	for index = #spans, 1, -1 do
+		local span = spans[index]
+		local top = geo.top[span.lane]
+		if top then
+			local rowY = top + span.depth * ROW
+			local left, right = xOf(geo, span.start), xOf(geo, span.start + span.dur)
+			if y >= rowY and y < rowY + ROW - 1 and x >= left - 1 and x <= math.max(right, left + 2) + 1 then
+				return span
+			end
+		end
+	end
+	return nil
+end
+
+local function paint(brush: Canvas.Brush, detail: FrameDetail, settings: Settings, spans: { Span }, geo: Geometry)
+	local palette = Looks.palette(settings.palette)
+	local budget = detail.budget
+	local right = geo.x0 + geo.width
+
+	brush:rect(geo.x0, RULER - 1, geo.width, 1, t.color.border, 0.3)
+	local step = niceStep(geo.span, geo.width)
+	local tick = math.ceil(geo.start / step) * step
+	while tick <= geo.start + geo.span + 1e-6 do
+		local x = xOf(geo, tick)
+		brush:rect(x, RULER - 5, 1, 5, t.color.borderStrong, 0.2)
+		brush:rect(x, RULER, 1, geo.height - RULER, t.color.border, 0.75)
+		local label = if step < 1 then string.format("%.2f", tick) else string.format("%g", tick)
+		brush:text(x + 3, 2, 60, 14, `{label} ms`, t.color.textSubtle, 10, "left", true)
+		tick += step
+	end
+
+	local cpu = detail.cpuMs
+	local dt = detail.dt
+	if dt > cpu then
+		local left = math.max(xOf(geo, cpu), geo.x0)
+		local width = math.min(xOf(geo, dt), right) - left
+		if width > 0 then
+			brush:rect(left, RULER, width, geo.height - RULER, Looks.color(palette, "idle"), 0.55)
+			if width > 60 then
+				brush:text(left + 4, RULER + 2, width - 8, 14, `idle {Looks.ms(dt - cpu)}`, t.color.textSubtle, 10, "left")
+			end
+		end
+	end
+	local budgetX = xOf(geo, budget)
+	if budgetX >= geo.x0 and budgetX <= right then
+		brush:rect(budgetX, RULER - 6, 1, geo.height - RULER + 6, Looks.FAIR, 0.1)
+		brush:text(budgetX + 3, RULER + 2, 90, 12, `budget {Looks.ms(budget)}`, Looks.FAIR, 10, "left", false, t.font.semibold)
+	end
+	local endX = xOf(geo, dt)
+	if endX >= geo.x0 and endX <= right then
+		brush:rect(endX, RULER - 6, 1, geo.height - RULER + 6, t.color.textMuted, 0.3)
+	end
+
+	for _, lane in LANES do
+		local top = geo.top[lane.id]
+		if top then
+			local rows = 0
+			for _, span in spans do
+				if span.lane == lane.id then
+					rows = math.max(rows, span.depth + 1)
+				end
+			end
+			brush:rect(geo.x0, top, geo.width, rows * ROW, t.color.surface, 0.7, 3)
+			brush:text(8, top, LANE_LABEL - 12, ROW, lane.label, t.color.textMuted, 11, "left", false, t.font.semibold)
+		end
+	end
+
+	for _, span in spans do
+		local top = geo.top[span.lane]
+		if not top then
+			continue
+		end
+		local left = xOf(geo, span.start)
+		local width = span.dur / geo.span * geo.width
+		if left + width < geo.x0 or left > right then
+			continue
+		end
+		if left < geo.x0 then
+			width -= geo.x0 - left
+			left = geo.x0
+		end
+		width = math.min(width, right - left)
+		local y = top + span.depth * ROW
+		local color = Looks.color(palette, span.category)
+		if span.lane == "gpu" and span.shade == 1 then
+			color = color:Lerp(Color.new(1, 1, 1), 0.18)
+		end
+		local parent = span.parent == true
+		brush:rect(left, y, math.max(width - 1, 1), ROW - 2, color, if parent then 0.45 else 0, 3)
+		if width > 36 then
+			local text = if width > 110 then `{span.label} {Looks.ms(span.dur)}` else span.label
+			brush:text(left + 5, y, width - 8, ROW - 2, text, if parent then t.color.text else INK, 11, "left", false, t.font.medium)
+		end
+	end
+end
+
+local function paintHover(pool: Canvas.Pool, span: Span?, x: number, y: number, width: number)
+	UI.paintCanvas(pool, function(brush: Canvas.Brush)
+		if not span then
+			return
+		end
+		local card = 220
+		local left = if x + 14 + card > width then x - 14 - card else x + 14
+		local top = math.max(y - 10, 2)
+		brush:rect(left + 2, top + 3, card, 58, t.color.black, 0.6, 8)
+		brush:rect(left, top, card, 58, t.color.surfaceRaised, 0.02, 8)
+		brush:text(left + 10, top + 6, card - 20, 16, span.label, t.color.text, 12, "left", false, t.font.semibold)
+		brush:text(left + 10, top + 23, card - 20, 14, Looks.ms(span.dur), t.color.textSoft, 12, "left", true)
+		local kind = if span.lane == "gpu"
+			then tr("profiler.labels.gpu_pass")
+			elseif span.lane == "scopes" then "debug.profilebegin"
+			else Looks.category(span.category).label
+		local where = tr("profiler.messages.kind_starts_time", { kind = kind, time = Looks.ms(span.start) })
+		brush:text(left + 10, top + 39, card - 20, 14, where, t.color.textMuted, 11, "left")
+	end)
+end
+
+local function ancestors(spans: { Span }, target: Span): { string }
+	local chain: { string } = {}
+	local found = table.find(spans, target)
+	if not found then
+		return chain
+	end
+	local depth = target.depth
+	for index = found - 1, 1, -1 do
+		local span = spans[index]
+		local id = span.id
+		if span.lane == "cpu" and span.depth < depth and id then
+			table.insert(chain, 1, id)
+			depth = span.depth
+			if depth == 0 then
+				break
+			end
+		end
+	end
+	return chain
+end
+
+local Header = Astrux.view<<HeaderProps>>("ProfilerFrame.Header", function(props: HeaderProps)
+	local detail = props.detail
+	local settings = props.settings
+	local palette = Looks.palette(settings.palette)
+	local budget = detail.budget
+	local dt = detail.dt
+	local tone = Looks.toneColor(Looks.tone(dt, budget))
+	local children: { Element } = {
+		UI.stack({ gap = t.space.sm, align = "center" }),
+		UI.inset({ x = t.space.md }),
+		UI.Text({
+			key = "title",
+			Name = "FrameTitle",
+			LayoutOrder = 1,
+			Text = tr("profiler.messages.frame_seq", { seq = detail.seq }),
+			TextSize = t.type.caption,
+			FontWeight = t.font.semibold,
+			TextColor = t.color.text,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+		UI.Text({
+			key = "time",
+			Name = "FrameTime",
+			LayoutOrder = 2,
+			Text = tr("profiler.messages.time_fps_fps", { time = Looks.ms(dt), fps = Looks.fps(dt) }),
+			TextSize = t.type.caption,
+			FontWeight = t.font.medium,
+			TextColor = tone,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+		UI.Text({
+			key = "split",
+			LayoutOrder = 3,
+			Text = if detail.gpuMs
+				then tr("profiler.messages.cpu_cpu_gpu_gpu", { cpu = Looks.ms(detail.cpuMs), gpu = Looks.ms(detail.gpuMs) })
+				else tr("profiler.messages.cpu_cpu", { cpu = Looks.ms(detail.cpuMs) }),
+			TextSize = t.type.micro,
+			TextColor = t.color.textMuted,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+	}
+	local total = 0
+	for _, value in detail.cats do
+		total += value
+	end
+	if total > 0 then
+		local segments: { Element } = {}
+		local x = 0
+		local barWidth = 180
+		for slot, category in Looks.CATEGORIES do
+			local value = detail.cats[slot] or 0
+			local width = math.floor(value / total * barWidth + 0.5)
+			if width >= 1 then
+				segments[#segments + 1] = UI.Frame({
+					key = category.id,
+					Position = UDim2.fromOffset(x, 0),
+					Size = UDim2.fromOffset(width, 8),
+					BackgroundColor = Looks.color(palette, category.id),
+					BackgroundTransparency = 0,
+				})
+				x += width
+			end
+		end
+		children[#children + 1] = UI.Frame({
+			key = "cats",
+			Name = "FrameCategories",
+			LayoutOrder = 4,
+			Size = UDim2.fromOffset(barWidth, 8),
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0,
+			CornerRadius = 4,
+			ClipsDescendants = true,
+			children = { segments },
+		})
+	end
+	return UI.Frame({
+		Name = "FrameHeader",
+		Size = UDim2.new(1, 0, 0, HEADER),
+		children = { children },
+	})
+end)
+
+ProfilerFrame.Frame = Astrux.component<<Props>>("ProfilerFrame.Frame", function(self)
+	local zoomState = self.state<<Zoom?>>(nil)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local overlayRef = Astrux.ref<<GuiObject>>()
+	local poolRef = Astrux.ref<<Canvas.Pool>>()
+	local drag = Astrux.ref<<Drag>>()
+
+	return function(props: Props)
+		local detail = props.detail
+		local settings = props.settings
+		local profiler = props.profiler
+		local width = props.width
+		local height = props.height
+		local zoom = zoomState.get()
+
+		if not detail then
+			return UI.emptyState({
+				icon = "class/crosshair",
+				title = tr("profiler.actions.select_frame"),
+				text = tr("profiler.messages.select_timeline_bar_inspect_slowest_visible_frame"),
+				density = "compact",
+				actions = {
+					{ name = "ProfilerInspectWorst", label = tr("profiler.labels.inspect_slowest_frame"), icon = "class/crosshair", run = profiler.worst },
+				},
+			}, { key = "empty", Name = "ProfilerFrameEmpty" })
+		end
+
+		local wide = width >= 980
+		local laneWidth = if wide then width - SIDE - 8 else width
+		local spans, depth, finish = lanes(detail)
+		local view: Zoom = if zoom and zoom.seq == detail.seq then zoom else { start = 0, span = finish * 1.02, seq = detail.seq }
+		local geo = geometry(laneWidth, depth, view)
+		local latest = { spans = spans, geo = geo }
+
+		local function pool(): Canvas.Pool?
+			local layer = overlayRef.current
+			if not layer then
+				return nil
+			end
+			local kept = poolRef.current
+			if kept and kept.layer == layer then
+				return kept
+			end
+			local made = UI.canvasPool(layer)
+			poolRef.current = made
+			return made
+		end
+		local function localPoint(x: number, y: number): (number, number)
+			local host = hostRef.current
+			if not host then
+				return x, y
+			end
+			return x - host.AbsolutePosition.X, y - host.AbsolutePosition.Y
+		end
+		local function zoomAt(x: number, factor: number)
+			local current = latest.geo
+			local anchor = current.start + (x - current.x0) / current.width * current.span
+			local span = math.clamp(current.span * factor, 0.02, finish * 1.02)
+			local start = math.clamp(anchor - (anchor - current.start) * factor, 0, math.max(finish * 1.02 - span, 0))
+			zoomState.set({ start = start, span = span, seq = detail.seq })
+		end
+
+		local lanesCanvas = UI.Canvas({
+			key = "lanes",
+			Name = "ProfilerFrameLanes",
+			Position = UDim2.fromOffset(0, HEADER),
+			Size = UDim2.new(0, laneWidth, 1, -HEADER),
+			width = laneWidth,
+			height = math.max(height - HEADER, geo.height),
+			CatchesPointer = true,
+			[Astrux.Ref] = hostRef,
+			paint = function(brush: Canvas.Brush)
+				paint(brush, detail, settings, spans, geo)
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				profiler.setHover(true)
+				local lx, ly = localPoint(x, y)
+				local held = drag.current
+				if held then
+					local current = latest.geo
+					local delta = (held.x - lx) / current.width * current.span
+					if math.abs(held.x - lx) > 2 then
+						held.moved = true
+					end
+					local start = math.clamp(held.start + delta, 0, math.max(finish * 1.02 - current.span, 0))
+					zoomState.set({ start = start, span = current.span, seq = detail.seq })
+					return
+				end
+				local layer = pool()
+				if layer then
+					paintHover(layer, spanAt(latest.spans, latest.geo, lx, ly), lx, ly, laneWidth)
+				end
+			end,
+			[Astrux.Event.PointerExited] = function()
+				profiler.setHover(false)
+				local layer = pool()
+				if layer then
+					paintHover(layer, nil, 0, 0, laneWidth)
+				end
+			end,
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				drag.current = { x = lx, y = ly, start = latest.geo.start, moved = false }
+			end,
+			[Astrux.Event.Released] = function()
+				local held = drag.current
+				drag.current = nil
+				if not held or held.moved then
+					return
+				end
+				local span = spanAt(latest.spans, latest.geo, held.x, held.y)
+				if span and span.lane == "cpu" and span.id then
+					local chain = ancestors(latest.spans, span)
+					profiler.setOpen(chain, true)
+					profiler.setDetail("breakdown")
+				elseif span and span.lane == "gpu" then
+					profiler.setOpen({ "gpu" }, true)
+					profiler.setDetail("breakdown")
+				end
+			end,
+			[Astrux.Event.MouseWheelForward] = function(x: number, _y: number)
+				zoomAt(localPoint(x, 0), 0.8)
+			end,
+			[Astrux.Event.MouseWheelBackward] = function(x: number, _y: number)
+				zoomAt(localPoint(x, 0), 1.25)
+			end,
+			children = {
+				UI.Frame({
+					key = "overlay",
+					Name = "ProfilerFrameOverlay",
+					Size = UDim2.fromScale(1, 1),
+					ZIndex = 4,
+					[Astrux.Ref] = overlayRef,
+				}),
+			},
+		})
+
+		local children: { Element } = {
+			Header({ key = "header", detail = detail, settings = settings }),
+			lanesCanvas,
+		}
+		if zoom and zoom.seq == detail.seq then
+			children[#children + 1] = UI.ToolButton({
+				key = "reset",
+				Name = "ProfilerFrameZoomReset",
+				kind = "secondary",
+				AnchorPoint = Vector2.new(1, 0),
+				Position = UDim2.new(0, laneWidth - 6, 0, 3),
+				size = 24,
+				icon = "fullscreen",
+				label = tr("profiler.labels.whole_frame"),
+				onActivated = function()
+					zoomState.set(nil)
+				end,
+			})
+		end
+		if wide then
+			children[#children + 1] = UI.Frame({
+				key = "rule",
+				Position = UDim2.fromOffset(laneWidth + 3, 6),
+				Size = UDim2.new(0, t.size.hairline, 1, -12),
+				BackgroundColor = t.color.border,
+				BackgroundTransparency = 0.3,
+			})
+			local functions = detail.functions
+			local functionTable: Table.Props<FunctionRow> = {
+				key = "functions",
+				Name = "ProfilerFrameFunctions",
+				rowName = "FrameFunction",
+				nameLabel = tr("profiler.labels.astra_frame"),
+				Position = UDim2.fromOffset(laneWidth + 8, 0),
+				Size = UDim2.new(0, SIDE, 1, 0),
+				rows = functions,
+				columns = {
+					{ id = "own", label = tr("profiler.labels.self"), width = 70 },
+					{ id = "total", label = tr("profiler.labels.total"), width = 70 },
+				},
+				rowKey = function(row: FunctionRow): string
+					return `{row.name}\0{row.source}\0{row.line}\0{row.kind}`
+				end,
+				name = function(row: FunctionRow): Table.Name
+					local glyph, tint = Looks.functionGlyph(row)
+					return { text = Looks.functionName(row), icon = glyph, iconColor = tint }
+				end,
+				cell = function(row: FunctionRow, column: Table.Column): (string?, Color?)
+					if column.id == "own" then
+						return Looks.ms(row.own), t.color.text
+					end
+					return Looks.ms(row.total), nil
+				end,
+				onSelect = function(row: FunctionRow)
+					profiler.openScript(row.source, row.line)
+				end,
+				empty = {
+					icon = "class/code",
+					title = tr("profiler.labels.no_astra_sampled"),
+					text = if settings.astra then tr("profiler.messages.script_execution_too_brief_sample") else tr("profiler.labels.astra_sampling_disabled_description"),
+					density = "inline",
+				},
+			}
+			children[#children + 1] = Table.Table(functionTable)
+		end
+		return UI.Frame({
+			Name = "ProfilerFrameView",
+			Size = UDim2.fromScale(1, 1),
+			children = { children },
+		})
+	end
+end)
+
+return table.freeze(ProfilerFrame)

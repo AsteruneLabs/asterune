@@ -1,0 +1,493 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Astrux = require("@asterune/astrux")
+local AsteruneUI = require("@asterune/ui")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Subject = require("@studio-internal/shell/Subject")
+local ToolCatalog = require("@studio-internal/catalogs/ToolCatalog")
+local Focus = require("@studio-internal/features/focus/Focus")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark = I18n.mark
+
+local Inspector = {}
+
+export type Subject = Subject.Subject
+export type Cards = unknown
+
+export type Area = { read width: number, read height: number, read report: AsteruneUI.Report? }
+
+export type Block = {
+	read height: (width: number) -> number,
+	read draw: (width: number) -> Astrux.Element,
+}
+
+export type Page = {
+	read subject: Subject,
+	read title: string,
+	read kind: string,
+	read icon: string?,
+	read tint: Color?,
+	read picture: string?,
+	read badge: Astrux.Element?,
+	read groups: Cards?,
+	read body: ((area: Area) -> Astrux.Element)?,
+	read lead: Block?,
+	read tail: Block?,
+	read onChange: ((name: string, value: unknown) -> ())?,
+	read onAction: ((name: string, action: string) -> ())?,
+	read onRename: ((name: string) -> ())?,
+	read tools: ToolCatalog.Kind?,
+	read detail: string?,
+	read facets: boolean?,
+}
+
+export type Provider = (subject: Subject, focused: { Subject }) -> Page?
+
+export type Action = {
+	read key: string,
+	read label: string,
+	read icon: string?,
+	read run: () -> (),
+}
+export type ActionSource = (subject: Subject, page: Page?) -> { Action }?
+
+export type Facet = {
+	read key: string,
+	read cards: (subject: Subject) -> Cards?,
+	read onAction: ((subject: Subject, name: string, action: string) -> ())?,
+	read onChange: ((subject: Subject, name: string, value: unknown) -> ())?,
+}
+
+export type Crumb = { read subject: Subject, read label: string, read icon: string? }
+
+export type Shell = {
+	read label: (subject: Subject) -> (string?, string?),
+	read reveal: (panel: string) -> (),
+	read locks: () -> { [string]: { Subject } },
+	read setLock: (panel: string, subjects: { Subject }?) -> (),
+	read openSecond: () -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read focus: Focus.Service,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read content: Invalidate.Region?,
+}
+
+export type View = {
+	read subjects: { Subject },
+	read page: Page?,
+	read trail: { Crumb },
+	read locked: boolean,
+	read canBack: boolean,
+	read canForward: boolean,
+	read away: { Subject }?,
+}
+
+export type Service = {
+	read register: (scope: Runtime.Scope, kind: Subject.Kind, provider: Provider) -> (),
+	read registerFacet: (scope: Runtime.Scope, facet: Facet) -> (),
+	read registerActions: (scope: Runtime.Scope, source: ActionSource) -> (),
+	read actions: (subject: Subject, page: Page?) -> { Action },
+	read view: (panel: string?) -> View,
+	read page: (subject: Subject) -> Page?,
+	read facets: (subject: Subject) -> { Cards },
+	read facetAction: (subject: Subject, name: string, action: string) -> boolean,
+	read facetChange: (subject: Subject, name: string, value: unknown) -> boolean,
+	read follow: (subject: Subject) -> (),
+	read toggleLock: (panel: string?) -> (),
+	read openSecond: () -> (),
+	read changed: () -> (),
+	read redraws: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read seek: (text: string) -> (),
+	read sought: () -> Seek?,
+}
+
+export type Seek = { read serial: number, read text: string }
+
+local KIND_LABELS: { [string]: string } = {
+	instance = mark("inspector.kinds.instance"),
+	component = mark("inspector.kinds.component"),
+	asset = mark("inspector.kinds.asset"),
+	node = mark("inspector.kinds.node"),
+	output = mark("inspector.kinds.output"),
+	generated = mark("inspector.kinds.generated"),
+	bake = mark("inspector.kinds.bake"),
+	problem = mark("inspector.kinds.problem"),
+	task = mark("inspector.kinds.task"),
+	code = mark("inspector.kinds.code"),
+	package = mark("inspector.kinds.package"),
+	setting = mark("inspector.kinds.setting"),
+	place = mark("inspector.kinds.place"),
+	other = mark("inspector.kinds.other"),
+}
+
+Inspector.ACTIONS = 4
+Inspector.MAIN = "Properties"
+Inspector.SECOND = "Inspector2"
+
+local function sameList(a: { Subject }?, b: { Subject }?): boolean
+	if a == nil or b == nil then
+		return a == b
+	end
+	return Subject.same(a, b)
+end
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local providers: { [string]: { Provider } } = {}
+	local facets: { Facet } = {}
+	local actionSources: { ActionSource } = {}
+	local trail: { Crumb } = {}
+
+	local function page(subject: Subject): Page?
+		local kind = Subject.kind(subject)
+		local chain = if kind then providers[kind] else nil
+		if not chain then
+			return nil
+		end
+		local focused = deps.focus.subjects()
+		for index = #chain, 1, -1 do
+			local ok, made = pcall(chain[index], subject, focused)
+			if not ok then
+				warn(`Inspector: the {kind} page failed: {made}`)
+			elseif made then
+				return made
+			end
+		end
+		return nil
+	end
+
+	local function facetOf(name: string): Facet?
+		local key = string.match(name, "^([^.]+)%.")
+		for _, facet in facets do
+			if facet.key == key then
+				return facet
+			end
+		end
+		return nil
+	end
+
+	local function crumb(subject: Subject): Crumb
+		local kind = Subject.kind(subject)
+		if kind ~= "instance" then
+			local made = page(subject)
+			if made then
+				return table.freeze({ subject = subject, label = made.title, icon = made.icon })
+			end
+		end
+		local label, icon = deps.shell.label(subject)
+		return table.freeze({ subject = subject, label = label or subject, icon = icon })
+	end
+
+	local function retrace(subjects: { Subject }, origin: string)
+		if #subjects ~= 1 then
+			table.clear(trail)
+			return
+		end
+		local subject = subjects[1]
+		for index, step in trail do
+			if step.subject == subject then
+				for _ = #trail, index + 1, -1 do
+					table.remove(trail)
+				end
+				return
+			end
+		end
+		local parsed = Subject.parse(subject)
+		local owner = if parsed then parsed.owner else nil
+		for index = #trail, 1, -1 do
+			if owner and trail[index].subject == owner then
+				for _ = #trail, index + 1, -1 do
+					table.remove(trail)
+				end
+				table.insert(trail, crumb(subject))
+				return
+			end
+		end
+		if origin ~= "Inspector" then
+			table.clear(trail)
+		end
+		table.insert(trail, crumb(subject))
+	end
+	retrace(deps.focus.subjects(), "selection")
+
+	deps.focus.onChanged(scope, function(change: Focus.Change)
+		retrace(change.state.subjects, change.state.origin)
+		deps.region.mark()
+	end)
+
+	local function summary(shown: { Subject }): Page
+		local order: { string } = {}
+		local byKind: { [string]: { Subject } } = {}
+		for _, subject in shown do
+			local kind = Subject.kind(subject) or "other"
+			if not byKind[kind] then
+				byKind[kind] = {}
+				table.insert(order, kind)
+			end
+			table.insert(byKind[kind], subject)
+		end
+		local groups: { { [string]: unknown } } = {}
+		local counts: { string } = {}
+		for _, kind in order do
+			local subjects = byKind[kind]
+			local label = I18n.tr(KIND_LABELS[kind] or mark("inspector.kinds.other"), { count = #subjects })
+			table.insert(counts, label)
+			local rows: { { [string]: unknown } } = {}
+			if #order > 1 then
+				table.insert(rows, {
+					name = `kind:{kind}`, label = "", kind = "text", readOnly = true, value = label,
+					action = { id = "narrow", label = I18n.tr("inspector.actions.only_these") },
+				})
+			end
+			for index, subject in subjects do
+				local step = crumb(subject)
+				local id = Subject.instanceId(subject)
+				table.insert(rows, if id and kind == "instance"
+					then {
+						name = `{kind}:{index}`, label = "", kind = "ref", readOnly = true,
+						value = { id = id }, target = { id = id, name = step.label },
+					}
+					else {
+						name = `{kind}:{index}`, label = "", kind = "content", readOnly = true, value = subject,
+						target = { source = "project", name = step.label, contentId = subject },
+					})
+			end
+			table.insert(groups, { name = `Mixed_{kind}`, label = label, properties = rows })
+		end
+		return {
+			subject = shown[1],
+			title = table.concat(counts, " · "),
+			kind = I18n.tr("inspector.labels.several"),
+			icon = "class/folder",
+			facets = false,
+			groups = groups,
+			onAction = function(name: string, action: string)
+				local kind = string.match(name, "^kind:(.+)$")
+				if action == "narrow" and kind and byKind[kind] then
+					deps.focus.set(byKind[kind], "Inspector")
+				end
+			end,
+		}
+	end
+
+	local function mixedScan(shown: { Subject }): boolean
+		if #shown < 2 then
+			return false
+		end
+		local first = Subject.kind(shown[1])
+		if first == "instance" then
+			for _, subject in shown do
+				if Subject.kind(subject) ~= "instance" then
+					return true
+				end
+			end
+			return false
+		end
+		return true
+	end
+
+	local mixedOf: { [{ Subject }]: boolean } = {}
+	setmetatable(mixedOf, { __mode = "k" })
+	local function mixed(shown: { Subject }): boolean
+		if not table.isfrozen(shown) then
+			return mixedScan(shown)
+		end
+		local known = mixedOf[shown]
+		if known == nil then
+			known = mixedScan(shown)
+			mixedOf[shown] = known
+		end
+		return known
+	end
+
+	local function view(panel: string?): View
+		local focus = deps.focus.state()
+		local locked = deps.shell.locks()[panel or Inspector.MAIN]
+		local shown = locked or focus.subjects
+		local first = shown[1]
+		local made: Page? = nil
+		if first == nil then
+			made = page(Subject.SCENE)
+		elseif mixed(shown) then
+			made = summary(shown)
+		elseif #shown == 1 then
+			made = page(first)
+		end
+		return table.freeze({
+			subjects = shown,
+			page = made,
+			trail = trail,
+			locked = locked ~= nil,
+			canBack = focus.canBack,
+			canForward = focus.canForward,
+			away = if locked and not sameList(locked, focus.subjects) then focus.subjects else nil,
+		})
+	end
+
+	local seeking: Seek? = nil
+	local service: Service = {
+		register = function(lifetime: Runtime.Scope, kind: Subject.Kind, provider: Provider)
+			local chain = providers[kind] or {}
+			providers[kind] = chain
+			table.insert(chain, provider)
+			deps.region.mark()
+			lifetime:add(function()
+				local at = table.find(chain, provider)
+				if at then
+					table.remove(chain, at)
+				end
+			end)
+		end,
+		registerFacet = function(lifetime: Runtime.Scope, facet: Facet)
+			table.insert(facets, facet)
+			deps.region.mark()
+			lifetime:add(function()
+				local index = table.find(facets, facet)
+				if index then
+					table.remove(facets, index)
+				end
+			end)
+		end,
+		registerActions = function(lifetime: Runtime.Scope, source: ActionSource)
+			table.insert(actionSources, source)
+			deps.region.mark()
+			lifetime:add(function()
+				local index = table.find(actionSources, source)
+				if index then
+					table.remove(actionSources, index)
+				end
+			end)
+		end,
+		actions = function(subject: Subject, shown: Page?): { Action }
+			local found: { Action } = {}
+			for _, source in actionSources do
+				local ok, made = pcall(source, subject, shown)
+				if not ok then
+					warn(`Inspector: an action source failed: {made}`)
+				elseif made then
+					for _, action in made do
+						if #found >= Inspector.ACTIONS then
+							return found
+						end
+						table.insert(found, action)
+					end
+				end
+			end
+			return found
+		end,
+		view = view,
+		page = page,
+		facets = function(subject: Subject): { Cards }
+			local groups: { Cards } = {}
+			for _, facet in facets do
+				local ok, group = pcall(facet.cards, subject)
+				if not ok then
+					warn(`Inspector: the {facet.key} facet failed: {group}`)
+				elseif group then
+					table.insert(groups, group)
+				end
+			end
+			return groups
+		end,
+		facetAction = function(subject: Subject, name: string, action: string): boolean
+			local facet = facetOf(name)
+			local handle = if facet then facet.onAction else nil
+			if not handle then
+				return false
+			end
+			handle(subject, name, action)
+			return true
+		end,
+		facetChange = function(subject: Subject, name: string, value: unknown): boolean
+			local facet = facetOf(name)
+			local handle = if facet then facet.onChange else nil
+			if not handle then
+				return false
+			end
+			handle(subject, name, value)
+			return true
+		end,
+		follow = function(subject: Subject)
+			deps.focus.set({ subject }, "Inspector")
+		end,
+		toggleLock = function(panel: string?)
+			local id = panel or Inspector.MAIN
+			local locked = deps.shell.locks()[id]
+			deps.shell.setLock(id, if locked then nil else deps.focus.subjects())
+			deps.region.mark()
+		end,
+		openSecond = function()
+			local subjects = deps.focus.subjects()
+			deps.shell.setLock(Inspector.SECOND, if #subjects > 0 then subjects else { Subject.SCENE })
+			deps.shell.openSecond()
+			deps.region.mark()
+		end,
+		changed = function()
+			local region = deps.content or deps.region
+			local hearing = region.hearing
+			if not (hearing and hearing()) then
+				region.mark()
+			end
+		end,
+		redraws = function(lifetime: Runtime.Scope, listener: () -> ())
+			local content = deps.content
+			if content then
+				content.subscribe(lifetime, listener)
+			end
+		end,
+		seek = function(text: string)
+			seeking = { serial = (if seeking then seeking.serial else 0) + 1, text = text }
+			deps.shell.reveal(Inspector.MAIN)
+			deps.region.mark()
+		end,
+		sought = function(): Seek?
+			return seeking
+		end,
+	}
+
+	Commands.action(deps.commands, scope, {
+		id = "inspector.lock", title = mark("inspector.actions.lock"), icon = "lock",
+	}, function()
+		service.toggleLock(Inspector.MAIN)
+	end)
+	Commands.action(deps.commands, scope, {
+		id = "inspector.new", title = mark("inspector.actions.new"), icon = "sliders",
+	}, service.openSecond)
+	deps.commands.register(scope, {
+		id = "inspector.show", title = mark("inspector.actions.show"), icon = "sliders",
+		run = function(context: Commands.Context<string?>)
+			local subject = context.target
+			if subject and Subject.parse(subject) then
+				deps.focus.set({ subject }, "Inspector")
+			end
+			deps.shell.reveal(Inspector.MAIN)
+		end,
+	}, function(value: unknown): Runtime.Result<string?, Runtime.Unit>
+		if value == nil or type(value) == "string" then
+			return Runtime.Result.ok(value)
+		end
+		return Runtime.Result.err(Runtime.Result.unit)
+	end)
+	Commands.choice(deps.commands, scope, {
+		id = "inspector.follow", title = mark("inspector.actions.follow"), icon = "chevron",
+	}, Schema.string(), function(subject: string)
+		if Subject.parse(subject) then
+			service.follow(subject)
+		end
+	end)
+	return table.freeze(service)
+end
+
+Inspector.layer = Layer.make("inspector", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Inspector)

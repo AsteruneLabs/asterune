@@ -1,0 +1,237 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Pickers = require("@studio-internal/features/pickers/Pickers")
+local ColorPicker = require("@studio-internal/features/pickers/ColorPicker")
+local MaterialFlyout = require("@studio-internal/features/pickers/MaterialFlyout")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local DragDrop = require("@studio-internal/ui/DragDrop")
+local Readouts = require("@studio-internal/shell/ShellReadouts")
+local I18n = require("@studio-internal/i18n/I18n")
+local PropertyModel = require("./PropertyModel")
+local tr = I18n.tr
+
+local PropertiesFlyouts = {}
+
+type Property = PropertyModel.Property
+
+export type Requires = {
+	read shell: {
+		read selected: () -> { number },
+		read layer: string,
+		read screen: Instance,
+		read menus: { read lastAnchor: () -> (Instance?, Vector2?) },
+		read dialogs: { read open: (string) -> () },
+		read dropAsset: (string, { number }) -> (),
+	},
+	read rows: () -> { PropertyModel.Group }?,
+	read setOnSelection: (string, unknown) -> (),
+	read document: DocumentHost.Client,
+	read pickers: Pickers.Service,
+}
+
+export type Flyouts = {
+	read applyMaterial: (string, string) -> (),
+	read materialSession: (string?) -> Pickers.Session<Pickers.Material>,
+	read dropMaterial: (DragDrop.Payload) -> (),
+	read pickMaterial: (Instance?, string?) -> (),
+	read pickColour: (string?, Instance?) -> (),
+	read pickColourAt: (Instance?) -> (),
+}
+
+function PropertiesFlyouts.create(deps: Requires): Flyouts
+	local shell = deps.shell
+	local Result = Runtime.Result
+
+	local function flyoutAt(anchor: Instance?, fallback: string): (Instance?, Vector2?)
+		local remembered, rememberedAt = shell.menus.lastAnchor()
+		local host = anchor or remembered
+		if host and not host.Parent then
+			host = nil
+		end
+		local at = if host == anchor and anchor then nil else rememberedAt
+		if not host and not at then
+			host = shell.screen:FindFirstChild(fallback, true)
+		end
+		return host, at
+	end
+
+	local function materialRows(property: string?): (Property?, Property?)
+		if property and property ~= "Material" and property ~= "Renderable.Material" then
+			return PropertyModel.findRow(deps.rows(), property), nil
+		end
+		local row = PropertyModel.findRow(deps.rows(), "Renderable.Material") or PropertyModel.findRow(deps.rows(), "Material")
+		local assetRow = PropertyModel.findRow(deps.rows(), "Renderable.MaterialAsset")
+			or PropertyModel.findRow(deps.rows(), "MaterialAsset")
+		return row, assetRow
+	end
+
+	local function applyTo(property: string?): (string, string) -> ()
+		return function(material: string, asset: string)
+			local row, assetRow = materialRows(property)
+			deps.setOnSelection(if row then row.name else (property or "Renderable.Material"), material)
+			if assetRow or not property then
+				deps.setOnSelection(if assetRow then assetRow.name else "Renderable.MaterialAsset", asset)
+			end
+		end
+	end
+	
+	local function dropMaterial(payload: DragDrop.Payload)
+		if payload.contentId then
+			shell.dropAsset(payload.contentId, shell.selected())
+		end
+	end
+
+	local function materialSession(property: string?): Pickers.Session<Pickers.Material>
+		local selected = table.clone(shell.selected())
+		local tried: Pickers.Material? = nil
+		local function untry(keep: boolean): boolean
+			if tried == nil then return false end
+			tried = nil
+			return deps.document.command({ command = "tryOff", keep = keep }).ok
+		end
+		local function tryOn(choice: Pickers.Material?)
+			if choice == nil or not Runtime.Equal.deep(selected, shell.selected()) then
+				local _ = untry(false)
+				return
+			end
+			if tried and tried.material == choice.material and tried.asset == choice.asset then return end
+			local row, assetRow = materialRows(property)
+			local sets = { { name = if row then row.name else property or "Renderable.Material", value = choice.material } }
+			if assetRow or not property then
+				table.insert(sets, { name = if assetRow then assetRow.name else "Renderable.MaterialAsset", value = choice.asset })
+			end
+			local answer = deps.document.command({ command = "tryProperties", sets = sets })
+			tried = if answer.ok then choice else nil
+		end
+		local function apply(choice: Pickers.Material): Runtime.Result<Runtime.Unit, Pickers.Error>
+			if not Runtime.Equal.deep(selected, shell.selected()) then return Result.err({ kind = "TargetChanged" }) end
+			if tried and tried.material == choice.material and tried.asset == choice.asset and untry(true) then
+				return Result.ok(Result.unit)
+			end
+			local _ = untry(false)
+			local row, assetRow = materialRows(property)
+			local answer = deps.document.command({
+				command = "setSelectionProperty",
+				name = if row then row.name else property or "Renderable.Material", value = choice.material,
+			})
+			if not answer.ok then return Result.err({ kind = "Host", failure = answer.error }) end
+			if assetRow or not property then
+				local changed = deps.document.command({
+					command = "setSelectionProperty",
+					name = if assetRow then assetRow.name else "Renderable.MaterialAsset", value = choice.asset,
+				})
+				if not changed.ok then return Result.err({ kind = "Host", failure = changed.error }) end
+			end
+			return Result.ok(Result.unit)
+		end
+		return deps.pickers.material(apply, tryOn)
+	end
+
+	local function pickMaterial(anchor: Instance?, property: string?)
+		local host, at = flyoutAt(anchor, "MaterialField")
+		if not host and not at then
+			shell.dialogs.open("materialBrowser")
+			return
+		end
+		local session = materialSession(property)
+		StudioUI.openPopover(shell.layer, {
+			anchor = host,
+			at = at,
+			size = MaterialFlyout.size(),
+			placement = "below",
+			alignEnd = true,
+			onDismiss = session.close,
+			render = function()
+				local row, assetRow = materialRows(property)
+				local colour = PropertyModel.findColour(deps.rows())
+				local value = if row then row.value else nil
+				local asset = if assetRow then assetRow.value else nil
+				local props: MaterialFlyout.Props = {
+					materials = if row then row.options else nil,
+					current = if type(value) == "string" then value else nil,
+					currentAsset = if type(asset) == "string" then asset else nil,
+					color = if colour then Readouts.channelColor(colour.value) else nil,
+					subject = `{Readouts.selectionLabel({ selection = shell.selected(), properties = deps.rows() })} · {tr("common.labels.material")}`,
+					layer = shell.layer,
+					onChoose = function(material: string, asset: string) session.choose({ material = material, asset = asset }) end,
+					onTry = function(material: string?, asset: string?)
+						session.try(if material then { material = material, asset = asset or "" } else nil)
+					end,
+					onDropAsset = if property and property ~= "Material" and property ~= "Renderable.Material"
+						then nil
+						else dropMaterial,
+					onBrowse = function()
+						StudioUI.closePopover(shell.layer)
+						shell.dialogs.open("materialBrowser")
+					end,
+					onDismiss = function()
+						StudioUI.closePopover(shell.layer)
+					end,
+				}
+				return MaterialFlyout.MaterialFlyout(props)
+			end,
+		})
+	end
+
+	local function defaultColourProperty(): string
+		local row = PropertyModel.findColour(deps.rows())
+		return if row then row.name else "Color"
+	end
+
+	local function pickColour(name: string?, anchor: Instance?)
+		local property = name or defaultColourProperty()
+		local remembered, rememberedAt = shell.menus.lastAnchor()
+		local host = anchor or remembered
+		if host and not host.Parent then
+			host = nil
+		end
+		local at = if host == anchor and anchor then nil else rememberedAt
+		if not host and not at then
+			host = shell.screen:FindFirstChild("Swatch", true)
+		end
+		if not host and not at then
+			return
+		end
+		local row = PropertyModel.findRow(deps.rows(), property)
+		local start = if row then Readouts.channelColor(row.value) else nil
+		local subject = if property == defaultColourProperty()
+			then Readouts.selectionLabel({ selection = shell.selected(), properties = deps.rows() })
+			else `{Readouts.selectionLabel({ selection = shell.selected(), properties = deps.rows() })} · {property}`
+		StudioUI.openPopover(shell.layer, {
+			anchor = host,
+			at = at,
+			size = ColorPicker.size(),
+			placement = "below",
+			alignEnd = true,
+			render = function()
+				return ColorPicker.ColorPicker({
+					color = start,
+					subject = subject,
+					onChange = function(channels: { number })
+						deps.setOnSelection(property, channels)
+					end,
+					onDismiss = function()
+						StudioUI.closePopover(shell.layer)
+					end,
+				})
+			end,
+		})
+	end
+
+	local function pickColourAt(anchor: Instance?)
+		pickColour(nil, anchor)
+	end
+
+	return table.freeze({
+		applyMaterial = applyTo(nil),
+		materialSession = materialSession,
+		dropMaterial = dropMaterial,
+		pickMaterial = pickMaterial,
+		pickColour = pickColour,
+		pickColourAt = pickColourAt,
+	})
+end
+
+return table.freeze(PropertiesFlyouts)

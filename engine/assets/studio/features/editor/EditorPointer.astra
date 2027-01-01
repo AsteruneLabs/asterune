@@ -1,0 +1,518 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local CodeView = require("./CodeView")
+local EditorBuffer = require("./EditorBuffer")
+local EditorTheme = require("./EditorTheme")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorFolding = require("./EditorFolding")
+local EditorInput = require("./EditorInput")
+local EditorNavigation = require("./EditorNavigation")
+local EditorCommands = require("./EditorCommands")
+local MenuList = require("@studio-internal/ui/MenuList")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorCompletion = require("./EditorCompletion")
+local EditorHover = require("./EditorHover")
+local EditorRename = require("./EditorRename")
+local EditorEdits = require("./EditorEdits")
+local EditorBreakpoints = require("./EditorBreakpoints")
+local TabsState = require("./TabsState")
+local tr = I18n.tr
+
+type Session = EditorSessions.Session
+
+local EditorPointer = {}
+
+local DOUBLE_CLICK = 0.4
+local HOVER_DELAY = 0.55
+local WHEEL_LINES = 3
+
+export type Service = {
+	read forTab: (string) -> CodeView.Handlers,
+	read gutterIsHot: () -> boolean,
+	read rulerIsHot: () -> boolean,
+	read breakpointUnderPointer: () -> number?,
+	read tick: (Session, number) -> (),
+}
+
+function EditorPointer.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	folding: EditorFolding.Service,
+	hover: EditorHover.Service,
+	completion: EditorCompletion.Service,
+	rename: EditorRename.Service,
+	breakpoints: EditorBreakpoints.Service,
+	edits: EditorEdits.Service,
+	registry: EditorCommands.Registry
+): Service
+	local function tabs(): TabsState.Snapshot
+		return shell.tabs()
+	end
+	local held = shell.held
+	local current = viewport.current
+	local hit = viewport.hit
+	local geometry = viewport.geometry
+	local grid = viewport.grid
+	local redraw = viewport.redraw
+	local hostFrame = viewport.hostFrame
+	local touch = focus.touch
+	local closePopups = focus.closePopups
+	local showHover = hover.show
+	local gutterMenu = breakpoints.menu
+	local testLines = edits.testLines
+	local bulbLine = edits.bulbLine
+	local initialMode: "char" | "word" | "line" = "char"
+	local drag: "idle" | "selection" | "ruler" | "horizontal" = "idle"
+	local pointer = {
+		mode = initialMode,
+		anchorLine = 1,
+		anchorCol = 1,
+		anchorEndCol = 1,
+		lastPress = 0,
+		clicks = 0,
+		lastX = 0,
+		lastY = 0,
+		moveX = 0,
+		moveY = 0,
+		movedAt = 0,
+		dragStartX = 0,
+		dragStartScroll = 0,
+	}
+	local gutterHot = false
+	local rulerHot = false
+	local hoverBreakpointLine: number? = nil
+
+	local function pressText(x: number, y: number)
+		local session = current()
+		if not session then
+			return
+		end
+		focus.focus()
+		closePopups()
+		local line, col = hit(session, x, y)
+		local now = os.clock()
+		local near = math.abs(x - pointer.lastX) < 4 and math.abs(y - pointer.lastY) < 4
+		if now - pointer.lastPress < DOUBLE_CLICK and near then
+			pointer.clicks = math.min(pointer.clicks + 1, 3)
+		else
+			pointer.clicks = 1
+		end
+		pointer.lastPress = now
+		pointer.lastX, pointer.lastY = x, y
+		drag = "selection"
+		local buffer = session.buffer
+		if held.ctrl and pointer.clicks == 1 then
+			EditorBuffer.placeCaret(buffer, line, col)
+			drag = "idle"
+			touch(session)
+			registry.runFor(session, "definition", "view")
+			return
+		end
+		if held.alt and pointer.clicks == 1 then
+			EditorBuffer.addCaret(buffer, line, col)
+			pointer.mode = "char"
+			drag = "idle"
+			touch(session)
+			return
+		end
+		if pointer.clicks == 1 then
+			EditorBuffer.placeCaret(buffer, line, col, held.shift)
+			pointer.mode = "char"
+			local primary = EditorBuffer.primary(buffer)
+			pointer.anchorLine, pointer.anchorCol, pointer.anchorEndCol = primary.aline, primary.acol, primary.acol
+		elseif pointer.clicks == 2 then
+			EditorBuffer.placeCaret(buffer, line, col)
+			local from, to = EditorBuffer.wordAt(buffer, line, col)
+			if from and to then
+				EditorBuffer.select(buffer, { fromLine = line, fromCol = from, toLine = line, toCol = to })
+				pointer.anchorLine, pointer.anchorCol, pointer.anchorEndCol = line, from, to
+			else
+				pointer.anchorLine, pointer.anchorCol, pointer.anchorEndCol = line, col, col
+			end
+			pointer.mode = "word"
+		else
+			local lastLine = #buffer.lines
+			if line < lastLine then
+				EditorBuffer.select(buffer, { fromLine = line, fromCol = 1, toLine = line + 1, toCol = 1 })
+			else
+				EditorBuffer.select(buffer, { fromLine = line, fromCol = 1, toLine = line, toCol = #buffer.lines[line] + 1 })
+			end
+			pointer.anchorLine, pointer.anchorCol = line, 1
+			pointer.mode = "line"
+		end
+		touch(session)
+	end
+
+	local function dragTo(x: number, y: number)
+		local session = current()
+		if not session or drag ~= "selection" then
+			return
+		end
+		local line, col = hit(session, x, y)
+		local buffer = session.buffer
+		if pointer.mode == "word" then
+			local from, to = EditorBuffer.wordAt(buffer, line, col)
+			if EditorBuffer.before(line, col, pointer.anchorLine, pointer.anchorCol) then
+				EditorBuffer.select(buffer, {
+					fromLine = pointer.anchorLine,
+					fromCol = pointer.anchorEndCol,
+					toLine = line,
+					toCol = from or col,
+				})
+			else
+				EditorBuffer.select(buffer, {
+					fromLine = pointer.anchorLine,
+					fromCol = pointer.anchorCol,
+					toLine = line,
+					toCol = to or col,
+				})
+			end
+		elseif pointer.mode == "line" then
+			if line >= pointer.anchorLine then
+				local toLine = math.min(line + 1, #buffer.lines)
+				local toCol = if line + 1 <= #buffer.lines then 1 else #buffer.lines[line] + 1
+				EditorBuffer.select(buffer, { fromLine = pointer.anchorLine, fromCol = 1, toLine = toLine, toCol = toCol })
+			else
+				local anchorEnd = math.min(pointer.anchorLine + 1, #buffer.lines)
+				EditorBuffer.select(buffer, { fromLine = anchorEnd, fromCol = if anchorEnd > pointer.anchorLine then 1 else #buffer.lines[anchorEnd] + 1, toLine = line, toCol = 1 })
+			end
+		else
+			EditorBuffer.select(buffer, { fromLine = pointer.anchorLine, fromCol = pointer.anchorCol, toLine = line, toCol = col })
+		end
+		touch(session)
+	end
+
+	local function wheel(delta: number, horizontal: boolean)
+		local session = current()
+		if not session then
+			return
+		end
+		hover.clear()
+		local scroll = session.viewport
+		if horizontal then
+			viewport.scrollTo(session, scroll.scrollX - delta * grid().cell * 8, scroll.scrollY)
+		else
+			viewport.scrollTo(session, scroll.scrollX, scroll.scrollY - delta * grid().pitch * WHEEL_LINES)
+		end
+	end
+
+	local function contextMenu(x: number, y: number)
+		local session = current()
+		if not session then
+			return
+		end
+		focus.focus()
+		local line, col = hit(session, x, y)
+		local caret = EditorBuffer.primary(session.buffer)
+		local range = EditorBuffer.range(caret)
+		local inside = EditorBuffer.hasSelection(caret)
+			and not EditorBuffer.before(line, col, range.fromLine, range.fromCol)
+			and EditorBuffer.before(line, col, range.toLine, range.toCol + 1)
+		if not inside then
+			EditorBuffer.placeCaret(session.buffer, line, col)
+		end
+		touch(session)
+		local script = EditorSessions.hasLanguage(session)
+		local function run(id: string): () -> ()
+			return function()
+				registry.runFor(session, id, "menu")
+			end
+		end
+
+		local entries: { MenuList.Entry } = {
+			{ id = "definition", label = tr("editor.actions.go_definition"), icon = "arrow-left", shortcut = "F12", disabled = not script, run = run("definition") },
+			{ id = "references", label = tr("editor.actions.find_references"), icon = "link", shortcut = "Shift+F12", disabled = not script, run = run("references") },
+			{ id = "rename", label = tr("editor.actions.rename_symbol"), icon = "rename", shortcut = "F2", disabled = not script or session.readOnly, run = run("rename") },
+			{ id = "quickFix", label = tr("editor.actions.quick_fix"), icon = "sparkle", shortcut = "Ctrl+.", disabled = not script or session.readOnly, run = run("quickFix") },
+			{ id = "format", label = tr("editor.actions.format_document"), icon = "text-format", shortcut = "Shift+Alt+F", disabled = not script or session.readOnly, run = run("format") },
+			{ id = "organizeImports", label = tr("editor.actions.organize_imports"), icon = "class/list", shortcut = "Shift+Alt+O", disabled = not script or session.readOnly, run = run("organizeImports") },
+			{ id = "sep1" },
+			{ id = "cut", label = tr("common.actions.cut"), icon = "cut", shortcut = "Ctrl+X", disabled = session.readOnly, run = run("cut") },
+			{ id = "copy", label = tr("common.actions.copy"), icon = "copy", shortcut = "Ctrl+C", run = run("copy") },
+			{ id = "paste", label = tr("common.actions.paste"), icon = "clipboard", shortcut = "Ctrl+V", disabled = session.readOnly, run = run("paste") },
+			{ id = "sep2" },
+			{ id = "comment", label = tr("editor.actions.toggle_comment"), icon = "class/chat-centered-text", shortcut = "Ctrl+/", disabled = session.readOnly, run = run("toggleComment") },
+			{ id = "breakpoint", label = if session.breakpoints[line] then tr("editor.actions.remove_breakpoint") else tr("editor.actions.add_breakpoint"), icon = "target", shortcut = "F9", disabled = not script, run = function()
+				registry.runAt(session, "toggleBreakpointAt", line, "menu")
+			end },
+			{ id = "sep3" },
+			{ id = "find", label = tr("common.actions.find"), icon = "search", shortcut = "Ctrl+F", run = run("find") },
+		}
+		shell.showMenu(entries, nil, Vector2.new(x, y))
+	end
+
+	local handlers = {}
+
+	function handlers.pressed(x: number, y: number)
+		pressText(x, y)
+	end
+
+	function handlers.moved(x: number, y: number)
+		pointer.moveX, pointer.moveY = x, y
+		pointer.movedAt = os.clock()
+		if drag == "selection" then
+			dragTo(x, y)
+		else
+			local card = hover.card()
+			local session = current()
+			if not card then
+				hover.clear()
+			elseif session and not card.fromKeyboard then
+				local line, col = hit(session, x, y)
+				if line ~= card.line or math.abs(col - card.col) > 12 then
+					hover.leave()
+				else
+					hover.stay()
+				end
+			end
+		end
+	end
+
+	function handlers.released()
+		if drag == "selection" then
+			drag = "idle"
+		end
+	end
+
+	function handlers.exited()
+		pointer.movedAt = 0
+		local card = hover.card()
+		if not card then
+			hover.clear()
+		elseif not card.fromKeyboard then
+			hover.leave()
+		end
+	end
+
+	function handlers.inputBegan(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			contextMenu(input.Position.X, input.Position.Y)
+		end
+	end
+
+	function handlers.inputChanged(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseWheel then
+			wheel(input.Position.Z, held.shift == true)
+		end
+	end
+
+	function handlers.gutterPressed(x: number, y: number)
+		local session = current()
+		if not session then
+			return
+		end
+		local line, _, localX = hit(session, x, y)
+		local g = geometry(session)
+		local gutterX = localX + g.gutter
+		if gutterX < EditorTheme.MARKER + 2 then
+			registry.runAt(session, "toggleBreakpointAt", line)
+			return
+		end
+		local tests = testLines(session)
+		if tests and tests[line] and gutterX > g.gutter - 32 and gutterX <= g.gutter - 16 and line ~= bulbLine(session) then
+			registry.runAt(session, "runTestAt", line)
+			return
+		end
+		if gutterX > g.gutter - 32 and gutterX <= g.gutter - 16 and line == bulbLine(session) then
+			registry.runFor(session, "quickFix")
+			return
+		end
+		if gutterX > g.gutter - 16 and (session.viewport.foldable[line] or session.viewport.folded[line]) then
+			registry.runAt(session, "toggleFoldAt", line)
+			return
+		end
+		focus.focus()
+		pointer.clicks = 3
+		drag = "selection"
+		pointer.mode = "line"
+		pointer.anchorLine = line
+		local buffer = session.buffer
+		if line < #buffer.lines then
+			EditorBuffer.select(buffer, { fromLine = line, fromCol = 1, toLine = line + 1, toCol = 1 })
+		else
+			EditorBuffer.select(buffer, { fromLine = line, fromCol = 1, toLine = line, toCol = #buffer.lines[line] + 1 })
+		end
+		touch(session)
+	end
+
+	function handlers.gutterInputBegan(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			gutterMenu(input.Position.X, input.Position.Y)
+		end
+	end
+
+	function handlers.gutterMoved(x: number, y: number)
+		local session = current()
+		if not session then
+			return
+		end
+		if not gutterHot then
+			gutterHot = true
+			folding.refresh(session)
+			redraw()
+		end
+		local line, _, localX = hit(session, x, y)
+		local g = geometry(session)
+		local over = if localX + g.gutter < EditorTheme.MARKER + 2 then line else nil
+		if over ~= hoverBreakpointLine then
+			hoverBreakpointLine = over
+			redraw()
+		end
+		if drag == "selection" then
+			dragTo(x, y)
+		end
+	end
+
+	function handlers.gutterExited()
+		gutterHot = false
+		hoverBreakpointLine = nil
+		redraw()
+	end
+
+	local function rulerJump(y: number, center: boolean)
+		local session = current()
+		local host = hostFrame()
+		if not session or not host then
+			return
+		end
+		local g = geometry(session)
+		local rows = EditorNavigation.rowsOf(session)
+		local localY = y - host.AbsolutePosition.Y - g.header
+		local visibleRows = g.viewHeight / g.pitch
+		local scale = g.viewHeight / math.max(#rows, visibleRows)
+		local row = localY / scale
+		viewport.scrollTo(session, session.viewport.scrollX, (row - (if center then visibleRows / 2 else 0)) * g.pitch)
+	end
+
+	function handlers.rulerPressed(_x: number, y: number)
+		drag = "ruler"
+		rulerJump(y, true)
+	end
+
+	function handlers.rulerMoved(_x: number, y: number)
+		if drag == "ruler" then
+			rulerJump(y, true)
+		end
+	end
+
+	function handlers.rulerReleased()
+		if drag == "ruler" then
+			drag = "idle"
+		end
+	end
+
+	function handlers.rulerEntered()
+		rulerHot = true
+		redraw()
+	end
+
+	function handlers.rulerExited()
+		rulerHot = false
+		redraw()
+	end
+
+	function handlers.hbarPressed(x: number, _y: number)
+		local session = current()
+		if session then
+			drag = "horizontal"
+			pointer.dragStartX = x
+			pointer.dragStartScroll = session.viewport.scrollX
+		end
+	end
+
+	function handlers.hbarMoved(x: number, _y: number)
+		local session = current()
+		if session and drag == "horizontal" then
+			local g = geometry(session)
+			local track = g.textWidth
+			local thumb = math.max(track * track / g.contentWidth, 24)
+			local ratio = (g.contentWidth - track) / math.max(track - thumb, 1)
+			viewport.scrollTo(session, pointer.dragStartScroll + (x - pointer.dragStartX) * ratio, session.viewport.scrollY)
+		end
+	end
+
+	function handlers.hbarReleased()
+		if drag == "horizontal" then
+			drag = "idle"
+		end
+	end
+
+
+	local handlersFor = EditorInput.routeTabs(handlers, function(tab: string): boolean
+		return sessions.find(tab) ~= nil
+	end, function(): string
+		return tabs().tab
+	end, shell.scripts.select, viewport.forTab)
+
+	registry.registerAt({
+		id = "runTestAt",
+		title = I18n.mark("common.actions.run"),
+		icon = "play",
+		language = true,
+		run = function(session: Session, line: number)
+			local tests = testLines(session)
+			if tests and tests[line] then
+				shell.code.runTests(tests[line], nil)
+			end
+		end,
+	})
+
+	local function forTab(tab: string): CodeView.Handlers
+		return handlersFor(tab)
+	end
+
+	local function gutterIsHot(): boolean
+		return gutterHot
+	end
+
+	local function rulerIsHot(): boolean
+		return rulerHot
+	end
+
+	local function breakpointUnderPointer(): number?
+		return hoverBreakpointLine
+	end
+
+	local function tick(session: Session, now: number)
+		if hover.tick(now) then
+			redraw()
+		end
+		if pointer.movedAt > 0 and drag ~= "selection" and not hover.card() and not completion.card() and not rename.card() and now - pointer.movedAt > HOVER_DELAY then
+			local movedAt = pointer.movedAt
+			pointer.movedAt = 0
+			local line, col, localX, localY = hit(session, pointer.moveX, pointer.moveY)
+			local text = session.buffer.lines[line] or ""
+			local onText = localX >= 0 and localY >= 0 and col <= #text
+			if onText and movedAt > 0 then
+				local from = EditorBuffer.wordAt(session.buffer, line, col)
+				local problemHere = false
+				for _, diagnostic in session.analysis.diagnostics do
+					if diagnostic.line == line and diagnostic.column <= col and diagnostic.endColumn >= col then
+						problemHere = true
+					end
+				end
+				if from or problemHere then
+					local host2 = hostFrame()
+					local origin = if host2 then host2.AbsolutePosition else Vector2.new(0, 0)
+					showHover(session, line, col, pointer.moveX - origin.X - 12, nil)
+				end
+			end
+		end
+	end
+
+	return table.freeze({
+		forTab = forTab,
+		gutterIsHot = gutterIsHot,
+		rulerIsHot = rulerIsHot,
+		breakpointUnderPointer = breakpointUnderPointer,
+		tick = tick,
+	})
+end
+
+return table.freeze(EditorPointer)

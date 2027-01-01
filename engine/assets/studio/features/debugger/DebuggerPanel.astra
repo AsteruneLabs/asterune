@@ -1,0 +1,673 @@
+--!strict
+
+
+local LayoutUI = require("@asterune/ui")
+local Astrux = require("@asterune/astrux")
+local Debugger = require("./Debugger")
+local DebuggerPane = require("./DebuggerPane")
+local DebuggerToolbar = require("./DebuggerToolbar")
+local DebuggerValues = require("./DebuggerValues")
+local UI = require("@studio-internal/ui/StudioUI")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local Editor = require("@studio-internal/features/editor/Editor")
+local EditorTheme = Editor.Theme
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+local syntax = EditorTheme.syntax
+
+local DebuggerPanel = {}
+
+type Element = Astrux.Element
+type Panel = Debugger.Panel
+type Service = Debugger.Service
+type Breakpoint = Debugger.BreakpointRow
+type Tab = Debugger.Tab
+
+export type Props = {
+	model: Panel,
+	debugger: Service,
+	onGo: (id: number, line: number) -> (),
+	onRun: () -> (),
+	Size: UDim2?,
+	docked: boolean?,
+	sections: { string }?,
+	section: string?,
+	onSection: ((section: string) -> ())?,
+}
+
+export type PaneProps = {
+	key: string,
+	model: Panel,
+	debugger: Service,
+	Size: UDim2?,
+	header: boolean?,
+	order: number?,
+	onGo: ((id: number, line: number) -> ())?,
+}
+
+export type BreakpointRowProps = {
+	key: string,
+	breakpoint: Breakpoint,
+	debugger: Service,
+	top: number,
+	onGo: (id: number, line: number) -> (),
+}
+
+local TABS: { Tab } = { "variables", "watch", "console", "stack", "breakpoints" }
+
+local function tabOf(id: string): Tab?
+	for _, tab in TABS do
+		if tab == id then
+			return tab
+		end
+	end
+	return nil
+end
+
+local WELL_INSET = DebuggerToolbar.INSET
+local ROW = DebuggerPane.ROW
+local HEADER = 28
+local WIDE = 860
+local STACK_WIDTH = 0.26
+local BREAKPOINTS_WIDTH = 0.28
+
+local function section(
+	key: string,
+	order: number,
+	title: string,
+	icon: string,
+	count: number?,
+	actions: { (order: number) -> Element }?
+): Element
+	local children: { Element } = {
+		UI.stack({ flow = "row", gap = t.space.xs + 2, align = "center" }),
+		UI.inset({ left = t.space.sm, right = t.space.xs }),
+		UI.Icon({
+			key = "icon",
+			LayoutOrder = 1,
+			name = icon,
+			color = t.color.textMuted,
+			Size = UDim2.fromOffset(13, 13),
+		}),
+		UI.Label({
+			key = "title",
+			Name = "SectionTitle",
+			LayoutOrder = 2,
+			Text = title,
+			tone = "strong",
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}),
+	}
+	if count and count > 0 then
+		children[#children + 1] = UI.Text({
+			key = "count",
+			LayoutOrder = 3,
+			Text = UI.I18n.number(count, 0),
+			TextSize = t.type.micro,
+			FontWeight = t.font.semibold,
+			TextColor = t.color.textMuted,
+			BackgroundColor = t.color.surfaceRaised,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.pill,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.fromOffset(0, 16),
+			TextXAlignment = Enum.TextXAlignment.Center,
+			TextYAlignment = Enum.TextYAlignment.Center,
+			children = { UI.inset({ x = 6 }) },
+		})
+	end
+	children[#children + 1] = UI.Frame({ key = "spacer", LayoutOrder = 4, Grow = 1, Size = UDim2.new(0, 0, 1, 0) })
+	for index, action in actions or {} do
+		children[#children + 1] = action(10 + index)
+	end
+	return UI.Frame({
+		key = key,
+		Name = `Section_{title}`,
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, HEADER),
+		children = { children },
+	})
+end
+
+local CallStack = Astrux.view<<PaneProps>>("DebuggerPanel.CallStack", function(props)
+	local model = props.model
+	local paused = model.paused
+	local controller = props.debugger
+	local body: Element
+	local native = model.host.native
+	local install = if native then native.install else nil
+	if not paused and native and not native.available then
+		body = UI.emptyState({
+			icon = "class/bug",
+			title = if native.supported
+				then tr("debugger.labels.rust_needs_gdb")
+				else tr("debugger.labels.rust_debugging_unavailable"),
+			text = if native.supported
+				then tr("debugger.messages.rust_install_gdb", { command = install or "" })
+				else tr("debugger.messages.rust_debugging_unsupported"),
+			actions = if native.supported and install
+				then {
+					{
+						name = "CopyGdbInstall",
+						label = tr("debugger.actions.copy_install_command"),
+						icon = "copy",
+						run = function()
+							controller.run("debugger.copyInstall", install)
+						end,
+					},
+				}
+				else nil,
+		}, { key = "gdb", Name = "Empty_gdb" })
+	elseif not model.host.canPause then
+		body = DebuggerPane.note("stack", "class/stack", tr("debugger.labels.no_call_stack"), tr("debugger.messages.page_cannot_pause"))
+	elseif not paused then
+		body = DebuggerPane.note("stack", "class/stack", tr("debugger.labels.no_call_stack"), if model.host.running then tr("debugger.messages.pause_stop_breakpoint_inspect_call_stack") else tr("debugger.messages.start_playtest_stop_breakpoint"))
+	else
+		local rows: { Element } = {}
+		local y = 0
+		for index, frame in paused.frames do
+			local level = index - 1
+			local chosen = level == model.frame
+			local lua = frame.kind == "lua"
+			local mine = frame.id ~= nil
+			local class = frame.class
+			rows[#rows + 1] = UI.Pressable({
+				key = `frame{level}`,
+				Name = `Frame_{level}`,
+				Position = UDim2.fromOffset(0, y),
+				Size = UDim2.new(1, 0, 0, ROW + 4),
+				CornerRadius = t.radius.tight,
+				onActivated = if lua
+					then function()
+						controller.selectFrame(level)
+					end
+					else nil,
+				paint = function(state)
+					if chosen then
+						return { BackgroundColor = t.color.accentSoft, BackgroundTransparency = 0.35 }
+					end
+					return UI.fill(state)
+				end,
+				deps = { chosen },
+				children = {
+					UI.stack({ flow = "row", gap = t.space.xs + 2, align = "center" }),
+					UI.inset({ left = t.space.xs, right = t.space.sm }),
+					UI.Icon({
+						key = "arrow",
+						LayoutOrder = 1,
+						name = if level == 0 then "play" else "chevron",
+						color = if level == 0 then EditorTheme.colors.paused else t.color.textSubtle,
+						transparency = if level == 0 or chosen then 0 else 0.6,
+						Size = UDim2.fromOffset(10, 10),
+					}),
+					UI.Icon({
+						key = "glyph",
+						LayoutOrder = 2,
+						name = if not lua then "gear" elseif class then InsertCatalog.glyph(class, "code") else "code",
+						color = if not lua then t.color.textSubtle elseif class then InsertCatalog.tint(class) or t.color.icon else t.color.icon,
+						Size = UDim2.fromOffset(13, 13),
+					}),
+					UI.Text({
+						key = "name",
+						Name = "FrameName",
+						LayoutOrder = 3,
+						Text = frame.name,
+						TextSize = t.type.caption,
+						FontMono = true,
+						FontWeight = if chosen then t.font.semibold else t.font.regular,
+						TextColor = if not lua then t.color.textSubtle elseif mine then t.color.text else t.color.textMuted,
+						AutomaticSize = Enum.AutomaticSize.X,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+					UI.Text({
+						key = "where",
+						Name = "FrameWhere",
+						LayoutOrder = 4,
+						Grow = 1,
+						Text = if lua then `{frame.scriptName or frame.chunk or "?"}:{frame.line}` else "",
+						TextSize = t.type.micro,
+						TextColor = t.color.textSubtle,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextXAlignment = Enum.TextXAlignment.Right,
+						TextTruncate = Enum.TextTruncate.AtEnd,
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+				},
+			})
+			y += ROW + 4
+		end
+		body = DebuggerPane.scroller("frames", "CallStackList", rows, y, 2)
+	end
+	return UI.Frame({
+		key = props.key,
+		Name = "CallStack",
+		LayoutOrder = props.order,
+		Size = props.Size,
+		children = {
+			UI.stack({ flow = "column", gap = 0 }),
+			if props.header ~= false then section("head", 1, tr("debugger.labels.call_stack"), "class/stack", if paused then #paused.frames else nil) else nil,
+			if not paused then UI.Frame({ key = "note", LayoutOrder = 2, Grow = 1, Size = UDim2.new(1, 0, 1, 0), children = { body } }) else body,
+		},
+	})
+end)
+
+local BreakpointRow = Astrux.view<<BreakpointRowProps>>("DebuggerPanel.BreakpointRow", function(props)
+	local breakpoint = props.breakpoint
+	local controller = props.debugger
+	local id = breakpoint.id
+	local landed = breakpoint.landed
+	local special = breakpoint.condition or breakpoint.log or breakpoint.hitCount
+	local detail = if breakpoint.log
+		then tr("debugger.messages.log_log", { log = breakpoint.log })
+		elseif breakpoint.condition then tr("debugger.messages.when_condition", { condition = breakpoint.condition })
+		elseif breakpoint.hitCount then tr("debugger.messages.hit_hit_count", { hitCount = breakpoint.hitCount })
+		else breakpoint.path or ""
+	local moved = landed ~= nil and landed ~= breakpoint.line
+	return UI.Pressable({
+		Name = `Breakpoint_{breakpoint.script or "?"}_{breakpoint.line}`,
+		Position = UDim2.fromOffset(0, props.top),
+		Size = UDim2.new(1, 0, 0, ROW + 8),
+		CornerRadius = t.radius.tight,
+		onActivated = function()
+			if id then
+				props.onGo(id, breakpoint.line)
+			end
+		end,
+		paint = function(state)
+			return UI.fill(state)
+		end,
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.inset({ left = t.space.xs, right = t.space.xs }),
+			UI.Pressable({
+				key = "dot",
+				Name = "BreakpointDot",
+				LayoutOrder = 1,
+				Size = UDim2.fromOffset(18, 18),
+				CornerRadius = 9,
+				onActivated = function()
+					if id then
+						controller.run("debugger.enableBreakpoint", { id = id, line = breakpoint.line, enabled = not breakpoint.enabled })
+					end
+				end,
+				paint = function(state)
+					return UI.fill(state)
+				end,
+				children = {
+					UI.Frame({
+						key = "fill",
+						AnchorPoint = Vector2.new(0.5, 0.5),
+						Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.fromOffset(11, 11),
+						CornerRadius = 6,
+						BackgroundColor = if breakpoint.enabled then EditorTheme.colors.breakpoint else EditorTheme.colors.breakpointDisabled,
+						BackgroundTransparency = 0,
+						CatchesPointer = false,
+						children = {
+							if special
+								then UI.Frame({
+									key = "hole",
+									AnchorPoint = Vector2.new(0.5, 0.5),
+									Position = UDim2.fromScale(0.5, 0.5),
+									Size = UDim2.fromOffset(5, 5),
+									CornerRadius = 3,
+									BackgroundColor = t.color.surface,
+									BackgroundTransparency = 0,
+									CatchesPointer = false,
+								})
+								else nil,
+						},
+					}),
+				},
+			}),
+			UI.Frame({
+				key = "text",
+				LayoutOrder = 2,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 1, 0),
+				children = {
+					UI.stack({ flow = "column", gap = 0, justify = "center" }),
+					UI.Frame({
+						key = "top",
+						LayoutOrder = 1,
+						Size = UDim2.new(1, 0, 0, 15),
+						children = {
+							UI.stack({ flow = "row", gap = 0, align = "center" }),
+							UI.Text({
+								key = "script",
+								Name = "BreakpointScript",
+								LayoutOrder = 1,
+								Text = breakpoint.script or tr("debugger.labels.deleted_script"),
+								TextSize = t.type.caption,
+								FontWeight = t.font.medium,
+								TextColor = if breakpoint.enabled then t.color.text else t.color.textSubtle,
+								AutomaticSize = Enum.AutomaticSize.X,
+								Size = UDim2.new(0, 0, 1, 0),
+								TextYAlignment = Enum.TextYAlignment.Center,
+							}),
+							UI.Text({
+								key = "line",
+								Name = "BreakpointLine",
+								LayoutOrder = 2,
+								Text = if moved then tr("debugger.messages.line_landed", { line = breakpoint.line, landed = landed }) else tr("debugger.messages.line", { line = breakpoint.line }),
+								TextSize = t.type.caption,
+								FontMono = true,
+								TextColor = t.color.accentText,
+								AutomaticSize = Enum.AutomaticSize.X,
+								Size = UDim2.new(0, 0, 1, 0),
+								TextYAlignment = Enum.TextYAlignment.Center,
+							}),
+						},
+					}),
+					UI.Text({
+						key = "detail",
+						Name = "BreakpointDetail",
+						LayoutOrder = 2,
+						Text = detail,
+						TextSize = t.type.micro,
+						FontMono = special ~= nil,
+						TextColor = if breakpoint.log then syntax.string elseif breakpoint.condition then syntax.keyword else t.color.textSubtle,
+						Size = UDim2.new(1, 0, 0, 13),
+						TextTruncate = Enum.TextTruncate.AtEnd,
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+				},
+			}),
+			UI.ToolButton({
+				key = "edit",
+				Name = "BreakpointEdit",
+				LayoutOrder = 3,
+				icon = "edit",
+				size = 20,
+				tone = "ghost",
+				hint = { label = tr("debugger.messages.condition_hit_count_log_message") },
+				onActivated = function()
+					if id then
+						props.onGo(id, breakpoint.line)
+						controller.editBreakpoint(id, breakpoint.line)
+					end
+				end,
+			}),
+			UI.ToolButton({
+				key = "remove",
+				Name = "BreakpointRemove",
+				LayoutOrder = 4,
+				icon = "close",
+				size = 20,
+				tone = "ghost",
+				hint = { label = tr("common.actions.remove") },
+				onActivated = function()
+					if id then
+						controller.run("debugger.removeBreakpoint", { id = id, line = breakpoint.line })
+					end
+				end,
+			}),
+		},
+	})
+end)
+
+local Breakpoints = Astrux.view<<PaneProps>>("DebuggerPanel.Breakpoints", function(props)
+	local model = props.model
+	local controller = props.debugger
+	local onGo = props.onGo or function(_id: number, _line: number) end
+	local list = model.host.breakpoints
+	local anyOn = false
+	for _, breakpoint in list do
+		if breakpoint.enabled then
+			anyOn = true
+		end
+	end
+	local body: Element
+	if #list == 0 then
+		body = UI.Frame({
+			key = "note", LayoutOrder = 2, Grow = 1, Size = UDim2.new(1, 0, 1, 0),
+			children = {
+				DebuggerPane.note("breakpoints", "target", tr("debugger.labels.no_breakpoints"), tr("debugger.messages.click_beside_line_number_press_f9_set")),
+			},
+		})
+	else
+		local rows: { Element } = {}
+		local y = 0
+		for index, breakpoint in list do
+			rows[#rows + 1] = BreakpointRow({
+				key = `bp{index}:{breakpoint.uid}:{breakpoint.line}`,
+				breakpoint = breakpoint,
+				debugger = controller,
+				top = y,
+				onGo = onGo,
+			})
+			y += ROW + 8
+		end
+		body = DebuggerPane.scroller("list", "BreakpointList", rows, y, 2)
+	end
+	return UI.Frame({
+		key = props.key,
+		Name = "Breakpoints",
+		LayoutOrder = props.order,
+		Size = props.Size,
+		children = {
+			UI.stack({ flow = "column", gap = 0 }),
+			if props.header ~= false
+				then section("head", 1, tr("common.labels.breakpoints"), "target", #list, {
+					function(order: number): Element
+						return UI.ToolButton({
+						key = "toggleAll",
+						Name = "BreakpointsToggleAll",
+						LayoutOrder = order,
+						icon = if anyOn then "mute" else "check",
+						size = 22,
+						tone = "ghost",
+						disabled = #list == 0,
+						hint = { label = if anyOn then tr("debugger.actions.disable_all_breakpoints") else tr("debugger.actions.enable_all_breakpoints") },
+						onActivated = function()
+							controller.run("debugger.enableAll", not anyOn)
+						end,
+					})
+					end,
+					function(order: number): Element
+						return UI.ToolButton({
+						key = "clear",
+						Name = "BreakpointsClear",
+						LayoutOrder = order,
+						icon = "trash",
+						size = 22,
+						tone = "ghost",
+						disabled = #list == 0,
+						hint = { label = tr("common.actions.remove_every_breakpoint") },
+						onActivated = function() controller.run("debugger.clearBreakpoints") end,
+					})
+					end,
+				})
+				else nil,
+			body,
+		},
+	})
+end)
+
+local function valueTabItems()
+	return {
+		{ id = "variables", label = tr("debugger.labels.variables"), icon = "class/brackets-curly" },
+		{ id = "watch", label = tr("debugger.labels.watch"), icon = "class/magnifying-glass" },
+		{ id = "console", label = tr("common.labels.console"), icon = "terminal" },
+	}
+end
+
+local function narrowTabItems()
+	return {
+		{ id = "variables", label = tr("debugger.labels.variables") },
+		{ id = "watch", label = tr("debugger.labels.watch") },
+		{ id = "stack", label = tr("debugger.labels.call_stack") },
+		{ id = "breakpoints", label = tr("common.labels.breakpoints") },
+		{ id = "console", label = tr("common.labels.console") },
+	}
+end
+
+local function values(model: Panel, debugger: Service, tab: Tab): Element
+	if tab == "watch" then
+		return DebuggerValues.Watch({ key = "watch", model = model, debugger = debugger })
+	elseif tab == "console" then
+		return DebuggerValues.Console({ key = "console", model = model, debugger = debugger })
+	end
+	return DebuggerValues.Variables({ key = "variables", model = model, debugger = debugger })
+end
+
+local function pane(key: string, order: number, grow: number?, size: UDim2, children: { Element }): Element
+	return UI.Frame({
+		key = key,
+		Name = `DebugPane_{key}`,
+		LayoutOrder = order,
+		Grow = grow,
+		Size = size,
+		ClipsDescendants = true,
+		children = { children },
+	})
+end
+
+local function rule(key: string, order: number): Element
+	return UI.Frame({
+		key = key,
+		Name = "DebugRule",
+		LayoutOrder = order,
+		Size = UDim2.new(0, t.size.hairline, 1, 0),
+		BackgroundColor = t.color.border,
+		BackgroundTransparency = 0,
+	})
+end
+
+DebuggerPanel.DebuggerPanel = Astrux.component<<Props>>("DebuggerPanel", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local width = self.state(1000)
+	LayoutUI.LayoutReads.watch(self.scope, function()
+		local root = rootRef.current
+		if root then
+			local now = root.AbsoluteSize.X
+			if math.abs(now - width.get()) >= 8 then
+				return function()
+					width.set(now)
+				end
+			end
+		end
+		return nil
+	end)
+
+	return function(props)
+		local width = width.get()
+		local model = props.model
+		local controller = props.debugger
+		local setTab = function(id: string)
+			local chosen = tabOf(id)
+			if chosen then
+				controller.setTab(chosen)
+			end
+		end
+		local wide = width >= WIDE
+		local top = m.tabStrip
+		local bodyTop = top + UI.metrics.bar
+		local tab = model.tab
+		local body: Element
+		if wide then
+			local valueTab: Tab = if tab == "stack" or tab == "breakpoints" then "variables" else tab
+			body = UI.Frame({
+				key = "body",
+				Name = "DebugBody",
+				Position = UDim2.fromOffset(WELL_INSET, bodyTop),
+				Size = UDim2.new(1, -WELL_INSET * 2, 1, -bodyTop - WELL_INSET),
+				children = {
+					UI.stack({ flow = "row", gap = t.space.sm }),
+					pane("stack", 1, nil, UDim2.new(STACK_WIDTH, -t.space.sm, 1, 0), {
+						CallStack({ key = "stack", model = model, debugger = controller, Size = UDim2.fromScale(1, 1) }),
+					}),
+					rule("stack-rule", 2),
+					pane("values", 3, 1, UDim2.new(0, 0, 1, 0), {
+						UI.Frame({
+							key = "column", Size = UDim2.fromScale(1, 1),
+							children = {
+								UI.stack({ flow = "column", gap = 0 }),
+								UI.Frame({
+									key = "tabs",
+									LayoutOrder = 1,
+									Size = UDim2.new(1, 0, 0, HEADER + 6),
+									children = {
+										UI.stack({ flow = "row", gap = t.space.xs, align = "center" }),
+										UI.inset({ left = t.space.xs, right = t.space.xs }),
+										UI.Segmented({
+											key = "values",
+											Name = "DebugValueTabs",
+											LayoutOrder = 1,
+											value = valueTab,
+											items = valueTabItems(),
+											onChange = setTab,
+										}),
+									},
+								}),
+								UI.Frame({
+									key = "content", LayoutOrder = 2, Grow = 1, Size = UDim2.new(1, 0, 1, 0),
+									children = {
+										values(model, controller, valueTab),
+									},
+								}),
+							},
+						}),
+					}),
+					rule("values-rule", 4),
+					pane("breakpoints", 5, nil, UDim2.new(BREAKPOINTS_WIDTH, -t.space.sm, 1, 0), {
+						Breakpoints({ key = "breakpoints", model = model, debugger = controller, Size = UDim2.fromScale(1, 1), onGo = props.onGo }),
+					}),
+				},
+			})
+		else
+			local content: Element
+			if tab == "stack" then
+				content = CallStack({ key = "stack", model = model, debugger = controller, header = false, Size = UDim2.fromScale(1, 1) })
+			elseif tab == "breakpoints" then
+				content = Breakpoints({ key = "breakpoints", model = model, debugger = controller, header = false, Size = UDim2.fromScale(1, 1), onGo = props.onGo })
+			else
+				content = values(model, controller, tab)
+			end
+			body = UI.Frame({
+				key = "body",
+				Name = "DebugBody",
+				Position = UDim2.fromOffset(WELL_INSET, bodyTop),
+				Size = UDim2.new(1, -WELL_INSET * 2, 1, -bodyTop - WELL_INSET),
+				children = {
+					UI.stack({ flow = "column", gap = t.space.xs }),
+					UI.Segmented({
+						key = "tabs",
+						Name = "DebugTabs",
+						LayoutOrder = 1,
+						value = tab,
+						items = narrowTabItems(),
+						onChange = setTab,
+					}),
+					pane("content", 2, 1, UDim2.new(1, 0, 0, 0), { content }),
+				},
+			})
+		end
+
+		return UI.Frame({
+			Name = "DebuggerPanel",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = props.Size or UDim2.new(1, 0, 0, m.consolePanel),
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = props.sections or { "Debugger" },
+					value = props.section,
+					onChange = props.onSection,
+				}),
+				DebuggerToolbar.Toolbar({ key = "toolbar", model = model, debugger = controller, top = top, onRun = props.onRun }),
+				body,
+			},
+		})
+	end
+end)
+
+return table.freeze(DebuggerPanel)

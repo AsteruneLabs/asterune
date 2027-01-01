@@ -1,0 +1,394 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local SetupIsland = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local ViewportHost = require("@studio-internal/host/generated/ViewportHost")
+local Runtime = require("@asterune/runtime")
+local UI = require("@studio-internal/ui/StudioUI")
+local tr = UI.tr
+
+local t = UI.tokens
+
+local GuiBoxOverlay = {}
+
+export type Model = ViewportHost.OverlayModel
+
+export type Props = { read model: Model? }
+export type Controller = { read guiBox: IslandUI.Feed<Model?> }
+export type IslandProps = { read key: string?, read controller: Controller }
+
+type Outline = { name: string?, z: number?, thickness: number?, opacity: number?, dash: { number }? }
+
+local PADDING = Color.fromHex("#4FBF67")
+local GAP = Color.fromHex("#B57BFF")
+local GUIDE = Color.fromHex("#FF4FA3")
+local HANDLE = 8
+local PILL_LONG = 14
+local PILL_SHORT = 5
+local CHIP_HEIGHT = 18
+local Z = 14
+
+local function frame(key: string, props: { [string]: unknown }, children: { Astrux.Element }?): Astrux.Element
+	props.key = key
+	props.CatchesPointer = false
+	if props.BackgroundTransparency == nil then
+		props.BackgroundTransparency = 1
+	end
+	props.ZIndex = props.ZIndex or Z
+	props.children = children
+	return UI.Frame(props)
+end
+
+local function rectFrame(key: string, rect: { number }, props: { [string]: unknown }, children: { Astrux.Element }?): Astrux.Element
+	props.Position = UDim2.fromOffset(rect[1], rect[2])
+	props.Size = UDim2.fromOffset(math.max(rect[3], 0), math.max(rect[4], 0))
+	props.Rotation = rect[5] or 0
+	return frame(key, props, children)
+end
+
+type Turn = ViewportHost.OverlayTurn
+
+local function turnPoint(turn: Turn?, x: number, y: number): (number, number)
+	if not turn or (turn.rotation or 0) == 0 then
+		return x, y
+	end
+	local radians = math.rad(turn.rotation)
+	local cos, sin = math.cos(radians), math.sin(radians)
+	local px, py = turn.pivot[1], turn.pivot[2]
+	local dx, dy = x - px, y - py
+	return px + dx * cos - dy * sin, py + dx * sin + dy * cos
+end
+
+local function place(turn: Turn?, rect: { number }): { number }
+	if not turn or (turn.rotation or 0) == 0 then
+		return rect
+	end
+	local cx, cy = turnPoint(turn, rect[1] + rect[3] / 2, rect[2] + rect[4] / 2)
+	return { cx - rect[3] / 2, cy - rect[4] / 2, rect[3], rect[4], (rect[5] or 0) + turn.rotation }
+end
+
+local function outline(key: string, rect: { number }, color: Color, options: Outline?): Astrux.Element
+	local given: Outline = options or {}
+	return rectFrame(key, rect, {
+		Name = given.name or "GuiBoxOutline",
+		ZIndex = given.z,
+	}, {
+		UI.stroke({
+			key = "edge",
+			color = color,
+			thickness = given.thickness or 1,
+			opacity = given.opacity or 1,
+			align = "outside",
+			dash = given.dash,
+		}),
+	})
+end
+
+local function band(key: string, rect: { number }, color: Color, transparency: number): Astrux.Element
+	return rectFrame(key, rect, {
+		Name = "GuiBoxBand",
+		BackgroundColor = color,
+		BackgroundTransparency = transparency,
+	})
+end
+
+local function line(key: string, points: { number }, color: Color, thickness: number, transparency: number?): Astrux.Element
+	local x1, y1, x2, y2 = points[1], points[2], points[3], points[4]
+	local dx, dy = x2 - x1, y2 - y1
+	return frame(key, {
+		Name = "GuiBoxGuide",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2),
+		Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy), thickness),
+		Rotation = math.deg(math.atan2(dy, dx)),
+		BackgroundColor = color,
+		BackgroundTransparency = transparency or 0,
+		ZIndex = Z + 2,
+	})
+end
+
+local GRID_REACH = 4
+local MOST_GRID_LINES = 96
+local function grid(out: { Astrux.Element }, model: ViewportHost.OverlayGrid, around: { number })
+	local step, origin, within = model.step, model.origin, model.within
+	if type(step) ~= "number" or step < 2 then
+		return
+	end
+	local left = math.max(within[1], around[1] - step * GRID_REACH)
+	local top = math.max(within[2], around[2] - step * GRID_REACH)
+	local right = math.min(within[1] + within[3], around[1] + around[3] + step * GRID_REACH)
+	local bottom = math.min(within[2] + within[4], around[2] + around[4] + step * GRID_REACH)
+	if right <= left or bottom <= top then
+		return
+	end
+	local count = 0
+	local x = origin[1] + math.ceil((left - origin[1]) / step) * step
+	while x <= right and count < MOST_GRID_LINES do
+		out[#out + 1] = line(`grid-x-{count}`, { x, top, x, bottom }, GUIDE, 1, 0.82)
+		x += step
+		count += 1
+	end
+	local y = origin[2] + math.ceil((top - origin[2]) / step) * step
+	while y <= bottom and count < MOST_GRID_LINES do
+		out[#out + 1] = line(`grid-y-{count}`, { left, y, right, y }, GUIDE, 1, 0.82)
+		y += step
+		count += 1
+	end
+end
+
+local function chip(key: string, x: number, y: number, text: string, anchor: Vector2, tint: Color?): Astrux.Element
+	return frame(key, {
+		Name = "GuiBoxChip",
+		AnchorPoint = anchor,
+		Position = UDim2.fromOffset(math.floor(x + 0.5), math.floor(y + 0.5)),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, CHIP_HEIGHT),
+		CornerRadius = 4,
+		BackgroundColor = tint or t.color.accent,
+		BackgroundTransparency = 0,
+		ZIndex = Z + 3,
+	}, {
+		UI.inset({ x = 5 }),
+		UI.Text({
+			key = "text",
+			Name = "GuiBoxChipText",
+			Text = text,
+			TextSize = t.type.micro,
+			TextColor = if tint then t.color.white else t.color.actionInk,
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextYAlignment = Enum.TextYAlignment.Center,
+			CatchesPointer = false,
+		}),
+	})
+end
+
+local function whole(value: number): string
+	return UI.I18n.plain(value, 0)
+end
+
+function GuiBoxOverlay.readout(readout: ViewportHost.OverlayReadout?): string?
+	if type(readout) ~= "table" then
+		return nil
+	end
+	if readout.kind == "position" then
+		return tr("shell.messages.gui_position", { x = whole(readout.x), y = whole(readout.y) })
+	elseif readout.kind == "size" then
+		return tr("shell.messages.gui_size", { width = whole(readout.width), height = whole(readout.height) })
+	elseif readout.kind == "padding" then
+		local value = whole(readout.value)
+		if readout.side == "Left" then
+			return tr("shell.messages.gui_padding_left", { value = value })
+		elseif readout.side == "Top" then
+			return tr("shell.messages.gui_padding_top", { value = value })
+		elseif readout.side == "Right" then
+			return tr("shell.messages.gui_padding_right", { value = value })
+		elseif readout.side == "Bottom" then
+			return tr("shell.messages.gui_padding_bottom", { value = value })
+		end
+		return tr("shell.messages.gui_padding_all", { value = value })
+	elseif readout.kind == "gap" then
+		return tr("shell.messages.gui_gap", { value = whole(readout.value) })
+	elseif readout.kind == "order" then
+		return tr("shell.messages.gui_order", { index = readout.index, count = readout.count })
+	else
+		return Runtime.absurd(readout)
+	end
+end
+
+local function paddingBands(out: { Astrux.Element }, prefix: string, outer: { number }, inner: { number }, transparency: number, turn: Turn?)
+	local ox, oy, ow, oh = outer[1], outer[2], outer[3], outer[4]
+	local ix, iy, iw, ih = inner[1], inner[2], inner[3], inner[4]
+	local bands = {
+		{ ox, oy, ow, iy - oy },
+		{ ox, iy + ih, ow, oy + oh - (iy + ih) },
+		{ ox, iy, ix - ox, ih },
+		{ ix + iw, iy, ox + ow - (ix + iw), ih },
+	}
+	for index, rect in bands do
+		if rect[3] > 0.5 and rect[4] > 0.5 then
+			out[#out + 1] = band(`{prefix}-pad-{index}`, place(turn, rect), PADDING, transparency)
+		end
+	end
+end
+
+local function bandValue(out: { Astrux.Element }, key: string, rect: { number }, value: number, tint: Color, turn: Turn?)
+	local across = math.min(rect[3], rect[4])
+	if across < 6 then
+		return
+	end
+	local upright = rect[4] > rect[3]
+	local x, y = turnPoint(
+		turn,
+		if upright then rect[1] + rect[3] / 2 else rect[1] + rect[3] / 4,
+		if upright then rect[2] + rect[4] / 4 else rect[2] + rect[4] / 2
+	)
+	out[#out + 1] = chip(key, x, y, whole(value), Vector2.new(0.5, 0.5), tint)
+end
+
+local function boxModel(out: { Astrux.Element }, model: ViewportHost.OverlayBox)
+	local focus = model.focus
+	local turn: Turn? = model.turn
+	local rect, content = model.rect, model.content
+	local strong = focus ~= nil
+	if model.hasPadding then
+		paddingBands(out, "box", rect, content, if focus == "Padding" then 0.6 else 0.84, turn)
+		out[#out + 1] = outline("box-content", place(turn, content), PADDING, { dash = { 4, 3 }, opacity = if strong then 1 else 0.7 })
+	end
+	for index, gap in model.gaps or {} do
+		out[#out + 1] = band(`box-gap-{index}`, place(turn, gap), GAP, if focus == "Layout" then 0.45 else 0.78)
+	end
+	for index, child in model.children or {} do
+		out[#out + 1] = outline(`box-child-{index}`, place(turn, child), GAP, { dash = { 3, 3 }, opacity = if focus == "Layout" then 0.9 else 0.5 })
+	end
+	if focus == "Padding" then
+		local padding = model.padding
+		local ox, oy, ow, oh = rect[1], rect[2], rect[3], rect[4]
+		local ix, iy, iw, ih = content[1], content[2], content[3], content[4]
+		bandValue(out, "box-pad-left", { ox, iy, ix - ox, ih }, padding[1], PADDING, turn)
+		bandValue(out, "box-pad-top", { ix, oy, iw, iy - oy }, padding[2], PADDING, turn)
+		bandValue(out, "box-pad-right", { ix + iw, iy, ox + ow - (ix + iw), ih }, padding[3], PADDING, turn)
+		bandValue(out, "box-pad-bottom", { ix, iy + ih, iw, oy + oh - (iy + ih) }, padding[4], PADDING, turn)
+	elseif focus == "Layout" then
+		local gaps = model.gaps
+		local first: { number }? = if gaps then gaps[1] else nil
+		if first then
+			local x, y = turnPoint(turn, first[1] + first[3] / 2, first[2] + first[4] + 4)
+			out[#out + 1] = chip(
+				"box-gap-value",
+				x,
+				y,
+				tr("shell.messages.gui_gap", { value = whole(model.gap) }),
+				Vector2.new(0.5, 0),
+				GAP
+			)
+		end
+	end
+end
+
+local function handle(out: { Astrux.Element }, entry: ViewportHost.OverlayHandle)
+	local kind = entry.kind
+	local name = `handle-{entry.name}`
+	if kind == "resize" then
+		out[#out + 1] = frame(name, {
+			Name = `GuiHandle_{entry.name}`,
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(entry.x, entry.y),
+			Size = UDim2.fromOffset(HANDLE, HANDLE),
+			Rotation = entry.rotation or 0,
+			CornerRadius = 2,
+			BackgroundColor = t.color.white,
+			BackgroundTransparency = 0,
+			ZIndex = Z + 4,
+		}, {
+			UI.stroke({ key = "edge", color = t.color.accent, thickness = 1.5, align = "inside" }),
+		})
+		return
+	end
+	local tint = if kind == "padding" then PADDING else GAP
+	local upright = if kind == "padding"
+		then entry.name == "PadLeft" or entry.name == "PadRight"
+		else entry.vertical ~= true
+	out[#out + 1] = frame(name, {
+		Name = `GuiHandle_{entry.name}`,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(entry.x, entry.y),
+		Size = if upright then UDim2.fromOffset(PILL_SHORT, PILL_LONG) else UDim2.fromOffset(PILL_LONG, PILL_SHORT),
+		Rotation = entry.rotation or 0,
+		CornerRadius = 3,
+		BackgroundColor = tint,
+		BackgroundTransparency = 0,
+		ZIndex = Z + 4,
+	}, {
+		UI.stroke({ key = "edge", color = t.color.white, thickness = 1, align = "outside" }),
+	})
+end
+
+GuiBoxOverlay.GuiBoxOverlay = Astrux.view<<Props>>("GuiBoxOverlay.GuiBoxOverlay", function(props: Props)
+	local model = props.model
+	if type(model) ~= "table" then
+		return Astrux.createFragment({})
+	end
+	local out: { Astrux.Element } = {}
+	local dragging = model.dragging
+	local parent = model.layoutParent
+	if type(parent) == "table" then
+		out[#out + 1] = outline("layout-parent", place(parent.turn, parent.rect), GAP, { opacity = 0.8 })
+		for index, gap in parent.gaps or {} do
+			out[#out + 1] = band(`layout-gap-{index}`, place(parent.turn, gap), GAP, 0.7)
+		end
+	end
+	if type(model.box) == "table" then
+		boxModel(out, model.box)
+	end
+	local hover = model.hover
+	if type(hover) == "table" and not dragging then
+		out[#out + 1] = outline("hover", hover.rect, t.color.accent, { opacity = 0.6, z = Z + 1 })
+	end
+	local primary: ViewportHost.OverlayItem? = nil
+	for _, item in model.items or {} do
+		out[#out + 1] = outline(`item-{item.id}`, item.rect, t.color.accent, { thickness = if item.primary then 1.5 else 1, z = Z + 1 })
+		if item.primary then
+			primary = item
+		end
+	end
+	for _, entry in model.handles or {} do
+		if not dragging or entry.name == dragging then
+			handle(out, entry)
+		end
+	end
+	if type(model.grid) == "table" and primary then
+		grid(out, model.grid, primary.bounds or primary.rect)
+	end
+	for index, guide in model.guides or {} do
+		out[#out + 1] = line(`guide-{index}`, guide, GUIDE, 1)
+	end
+	if type(model.insert) == "table" then
+		out[#out + 1] = line("insert", model.insert, t.color.accent, 2)
+	end
+	if primary then
+		local rect = primary.bounds or primary.rect
+		local said = if dragging then GuiBoxOverlay.readout(model.readout) else nil
+		if said then
+			out[#out + 1] = chip("readout", rect[1] + rect[3] / 2, rect[2] + rect[4] + 8, said, Vector2.new(0.5, 0))
+		else
+			local size = primary.size or { 0, 0 }
+			out[#out + 1] = chip(
+				"label",
+				rect[1],
+				rect[2] - 4,
+				if primary.placed
+					then tr("shell.messages.gui_element_placed", { name = primary.name or "", width = whole(size[1]), height = whole(size[2]) })
+					else tr("shell.messages.gui_element", { name = primary.name or "", width = whole(size[1]), height = whole(size[2]) }),
+				Vector2.new(0, 1)
+			)
+		end
+	end
+	return frame("host", {
+		Name = "GuiBoxOverlayHost",
+		Size = UDim2.fromScale(1, 1),
+		ClipsDescendants = true,
+		ZIndex = Z,
+	}, out)
+end)
+
+local function drawIsland(_source: IslandProps, model: Model?): Astrux.Element
+	return GuiBoxOverlay.GuiBoxOverlay({ model = model })
+end
+
+local Body = SetupIsland.define<<IslandProps, Model>>("GuiBoxOverlay.Body")
+
+GuiBoxOverlay.Island = Astrux.view<<IslandProps>>("GuiBoxOverlay.Island", function(props: IslandProps)
+	return Body({
+		Name = "GuiBoxIsland",
+		rootName = "GuiBoxRoot",
+		attach = props.controller.guiBox.attach,
+		source = props,
+		render = drawIsland,
+		redraw = false,
+		CatchesPointer = false,
+	})
+end)
+
+return table.freeze(GuiBoxOverlay)

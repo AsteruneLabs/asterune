@@ -1,0 +1,115 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local Desktop = require("@studio-internal/shell/Desktop")
+local I18n = require("@studio-internal/i18n/I18n")
+local HomeLinks = require("@studio-internal/home/HomeLinks")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Runtime = require("@asterune/runtime")
+local WindowHost = require("@studio-internal/host/generated/WindowHost")
+local NativeMenuSpec = require("./NativeMenuSpec")
+local NativeMenuState = require("./NativeMenuState")
+
+local NativeMenu = {}
+
+export type Shell = NativeMenuSpec.Shell & {
+	read fullscreen: () -> (),
+	read openProjectSettings: () -> (),
+	read openSettings: (string?) -> (),
+}
+
+export type Host = {
+	read chrome: () -> Runtime.Result<WindowHost.Chrome, WindowHost.Failure>,
+	read setMenu: (unknown) -> Runtime.Result<boolean, WindowHost.Failure>,
+}
+
+export type Requires = {
+	read shell: Shell,
+	read host: Host,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+}
+
+export type Service = {
+	read changed: () -> (),
+	read tick: (number?) -> (),
+	read choose: (string) -> (),
+}
+
+local REFRESH = 0.25
+
+NativeMenu.layer = Runtime.Layer.make("nativeMenu", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell, commands, host = deps.shell, deps.commands, deps.host
+	local chrome = host.chrome()
+	local supported = chrome.ok and chrome.value.platform == "macos"
+	local state = NativeMenuState.create(deps.region, supported)
+	local installed: Runtime.Scope? = nil
+	local elapsed, serial = 0, 0
+
+	local function define(id: string, title: string, icon: string, run: () -> ())
+		commands.register(scope, {
+			id = id,
+			title = I18n.mark(title),
+			icon = icon,
+			available = function(): Commands.Availability return Commands.ready end,
+			run = run,
+		}, Commands.nothing)
+	end
+
+	if supported then
+		define("native.about", "shell.menubar.about", "info", function() shell.openSettings("about") end)
+		define("native.settings", "shell.menubar.settings", "gear", function() shell.openSettings(nil) end)
+		define("native.projectSettings", "settings.project.project_settings_menu", "gear", shell.openProjectSettings)
+		define("native.fullscreen", "shell.labels.full_screen", "class/arrows-out", shell.fullscreen)
+		for _, link in HomeLinks do
+			local url = link.url
+			if url then
+				define(`native.help.{link.id}`, link.label, "open-external", function() Desktop.openUrl(url) end)
+			end
+		end
+	end
+
+	local function tick(delta: number?)
+		local current = state.reader.get()
+		if current.kind == "Unsupported" then
+			return
+		end
+		elapsed += delta or 0
+		if current.kind ~= "Pending" or elapsed < current.refreshAt then
+			return
+		end
+		serial += 1
+		local attempt = scope:child("native menu contents")
+		local menus, actions = NativeMenuSpec.build(shell, commands, attempt, serial)
+		local shown = host.setMenu(menus)
+		local nextRefresh = elapsed + REFRESH
+		if not shown.ok then
+			attempt:close()
+			state.retry(nextRefresh)
+		elseif shown.value then
+			if installed then installed:close() end
+			installed = attempt
+			state.install(nextRefresh, actions)
+		else
+			attempt:close()
+			if installed then installed:close() end
+			installed = nil
+			state.disable()
+		end
+	end
+
+	local function choose(id: string)
+		local current = state.reader.get()
+		if current.kind ~= "Unsupported" then
+			local invocation = current.actions[id]
+			if invocation then
+				commands.run(invocation.id, "nativeMenu", invocation.target)
+			end
+		end
+	end
+
+	local service: Service = table.freeze({ changed = state.changed, tick = tick, choose = choose })
+	return { service = service }
+end)
+
+return table.freeze(NativeMenu)

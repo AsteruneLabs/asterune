@@ -1,0 +1,176 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Document = require("@studio-internal/shell/Document")
+local Dialogs = require("@studio-internal/features/dialogs/Dialogs")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local MenuState = require("./MenuState")
+
+local Result = Runtime.Result
+local SelectionMenuCommands = {}
+local blocked = Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+
+export type Id =
+	"insert" | "import" | "rename" | "edit" | "cut" | "copy" | "paste" | "duplicate" | "delete"
+	| "group" | "ungroup" | "lock" | "compareCoreDefault" | "resetCoreDefault" | "restoreCoreDefault"
+	| "openScene" | "unlink" | "makeScene" | "editInContext" | "doneInContext" | "discardInContext"
+	| "storeAsFolder" | "storeAsFile"
+	| "physicsStatic" | "physicsDynamic" | "physicsKinematic" | "selectBody" | "material" | "colour"
+	| "snap" | "dropToFloor" | "resetRotation" | "selectChildren" | "focus" | "frameAll"
+
+export type Requires = {
+	read selected: () -> { number },
+	read canPaste: () -> boolean,
+	read subject: () -> Document.Subject,
+	read openInsert: (MenuState.Anchor) -> (),
+	read openDialog: (Dialogs.Name) -> (),
+	read openImport: () -> (),
+	read openSelected: () -> (),
+	read edit: (Document.Command) -> (),
+	read compare: () -> (),
+	read restore: (string) -> (),
+	read openScene: (string) -> (),
+	read unlink: () -> (),
+	read storeAs: ("folder" | "file") -> (),
+	read editInContext: () -> (),
+	read finishInContext: (apply: boolean) -> (),
+	read select: ({ number }) -> (),
+	read snapToGrid: () -> (),
+	read resetRotation: () -> (),
+	read dropToFloor: () -> (),
+	read selectChildren: () -> (),
+	read frameSelection: () -> (),
+	read frameAll: () -> (),
+}
+
+local function readAnchor(raw: unknown): Runtime.Result<MenuState.Anchor, Runtime.Unit>
+	if type(raw) == "table" then
+		local anchor, at = raw.anchor, raw.at
+		if raw.kind == "Instance" and typeof(anchor) == "Instance" and (at == nil or typeof(at) == "Vector2") then
+			return Result.ok(table.freeze({ kind = "Instance", anchor = anchor, at = at }))
+		elseif raw.kind == "Point" and typeof(at) == "Vector2" then
+			return Result.ok(table.freeze({ kind = "Point", at = at }))
+		end
+	end
+	return Result.err(Result.unit)
+end
+
+local function readString(raw: unknown): Runtime.Result<string, Runtime.Unit>
+	if type(raw) == "string" then return Result.ok(raw) end
+	return Result.err(Result.unit)
+end
+
+local function readNumber(raw: unknown): Runtime.Result<number, Runtime.Unit>
+	if type(raw) == "number" then return Result.ok(raw) end
+	return Result.err(Result.unit)
+end
+
+function SelectionMenuCommands.invocation(id: Id, target: unknown): MenuEntry.Invocation
+	return table.freeze({ id = `selection.menu.{id}`, target = target })
+end
+
+function SelectionMenuCommands.register(registry: Commands.Registry, scope: Runtime.Scope, deps: Requires)
+	local function register<T>(
+		id: Id, title: string, icon: string, shortcut: string?,
+		accepts: Commands.Accepts<T>, canRun: (T) -> boolean, run: (T) -> ()
+	)
+		registry.register(scope, {
+			id = SelectionMenuCommands.invocation(id, nil).id,
+			title = I18n.mark(title),
+			icon = icon,
+			shortcut = shortcut,
+			available = function(ctx: Commands.Context<T>): Commands.Availability
+				return if canRun(ctx.target) then Commands.ready else blocked
+			end,
+			run = function(ctx: Commands.Context<T>) run(ctx.target) end,
+		}, accepts)
+	end
+
+	local function plain(id: Id, title: string, icon: string, key: string?, when: () -> boolean, run: () -> ())
+		register(id, title, icon, key, Commands.nothing, when, run)
+	end
+
+	local function always(): boolean
+		return true
+	end
+
+	local function selected(): boolean
+		return #deps.selected() > 0
+	end
+
+	local function part(): boolean
+		return selected() and deps.subject().part == true
+	end
+
+	local function edit(id: Id, title: string, icon: string, key: string?, command: Document.Command)
+		plain(id, title, icon, key, selected, function() deps.edit(command) end)
+	end
+
+	register("insert", "common.actions.insert", "plus", "Ctrl+Shift+I", readAnchor, function(anchor: MenuState.Anchor)
+		return anchor.kind == "Point" or anchor.anchor.Parent ~= nil
+	end, deps.openInsert)
+	plain("import", "assets.import.menu_label", "import", "Ctrl+I", always, deps.openImport)
+	plain("rename", "common.actions.rename_label", "rename", "F2", function()
+		return #deps.selected() == 1
+	end, function() deps.openDialog("rename") end)
+	plain("edit", "document.actions.edit_script", "code", "Enter", function()
+		return selected() and deps.subject().script == true
+	end, deps.openSelected)
+	edit("cut", "common.actions.cut", "cut", "Ctrl+X", { command = "cut" })
+	edit("copy", "common.actions.copy", "copy", "Ctrl+C", { command = "copy" })
+	plain("paste", "common.actions.paste", "clipboard", "Ctrl+V", deps.canPaste, function() deps.edit({ command = "paste" }) end)
+	edit("duplicate", "common.actions.duplicate", "duplicate", "Ctrl+D", { command = "duplicate" })
+	edit("delete", "common.actions.delete", "trash", "Del", { command = "delete" })
+	edit("group", "common.actions.group", "group", "Ctrl+G", { command = "group" })
+	edit("ungroup", "common.actions.ungroup", "ungroup", "Ctrl+Shift+G", { command = "ungroup" })
+	edit("lock", "common.actions.lock", "lock", "Alt+L", { command = "lock" })
+	plain("compareCoreDefault", "document.labels.compare_engine_default", "code", nil, selected, deps.compare)
+	edit("resetCoreDefault", "document.actions.reset_engine_default", "reset", nil, { command = "core.reset" })
+	register("restoreCoreDefault", "document.labels.restore_deleted_interface", "plus", nil, readString, function()
+		return deps.subject().coreTree == true
+	end, deps.restore)
+	local function currentSource(source: string): boolean
+		local instance = deps.subject().prefab
+		return instance ~= nil and not instance.missing and instance.source == source
+	end
+	register("openScene", "common.actions.open_scene", "edit", nil, readString, currentSource, deps.openScene)
+	plain("unlink", "common.labels.unlink", "link", nil, selected, deps.unlink)
+	plain("editInContext", "document.actions.edit_in_context", "edit", nil, function()
+		return deps.subject().linked and deps.subject().editingInContext ~= true
+	end, deps.editInContext)
+	plain("doneInContext", "document.actions.done_in_context", "check", nil, function()
+		return deps.subject().editingInContext == true
+	end, function() deps.finishInContext(true) end)
+	plain("discardInContext", "document.actions.discard_in_context", "close", nil, function()
+		return deps.subject().editingInContext == true
+	end, function() deps.finishInContext(false) end)
+	plain("makeScene", "document.actions.make_scene", "plus", nil, function()
+		return #deps.selected() == 1
+	end, function() deps.openDialog("makeScene") end)
+	plain("storeAsFolder", "document.actions.store_as_folder", "folder", nil, selected, function() deps.storeAs("folder") end)
+	plain("storeAsFile", "document.actions.store_as_file", "code", nil, selected, function() deps.storeAs("file") end)
+	plain("physicsStatic", "shell.labels.physics_static", "class/atom", "Alt+A", part, function()
+		deps.edit({ command = "physics", mode = "Static" })
+	end)
+	plain("physicsDynamic", "shell.labels.physics_dynamic", "class/atom", nil, part, function()
+		deps.edit({ command = "physics", mode = "Dynamic" })
+	end)
+	plain("physicsKinematic", "shell.labels.physics_kinematic", "class/atom", nil, part, function()
+		deps.edit({ command = "physics", mode = "Kinematic" })
+	end)
+	register("selectBody", "shell.actions.select_body", "class/atom", nil, readNumber, function(body: number)
+		return deps.subject().body == body
+	end, function(body: number) deps.select({ body }) end)
+	plain("material", "common.labels.material_label", "material", nil, part, function() deps.openDialog("material") end)
+	plain("colour", "document.labels.colour", "palette", nil, part, function() deps.openDialog("colour") end)
+	plain("snap", "document.labels.align_grid", "grid", nil, part, deps.snapToGrid)
+	plain("dropToFloor", "document.labels.drop_floor", "drop", "Ctrl+↓", part, deps.dropToFloor)
+	plain("resetRotation", "document.actions.reset_rotation", "arrow-rotate", nil, part, deps.resetRotation)
+	plain("selectChildren", "document.actions.select_children", "select-all", nil, selected, deps.selectChildren)
+	plain("focus", "document.labels.zoom_selection", "focus", "F", selected, deps.frameSelection)
+	plain("frameAll", "common.labels.frame_all", "fullscreen", nil, always, deps.frameAll)
+end
+
+return table.freeze(SelectionMenuCommands)

@@ -1,0 +1,113 @@
+--!strict
+
+local Time = game:GetService("Time")
+
+local Runtime = require("@asterune/runtime")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Window = require("@studio-internal/shell/Window")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+
+export type Chrome = {
+	read maximized: boolean,
+	read fullscreen: boolean,
+	read focused: boolean,
+	read revision: number,
+	read onToggleMaximize: () -> (),
+}
+
+export type Requires = {
+	read region: Invalidate.Region,
+	read refresh: () -> (),
+	read close: () -> (),
+}
+
+export type Service = {
+	read get: () -> Chrome,
+	read applyLook: (HomeHost.State) -> (),
+	read tick: () -> (),
+	read closeAfterDraw: () -> (),
+}
+
+local HomeChrome = {}
+local WINDOW_POLL = 0.25
+
+HomeChrome.layer = Runtime.Layer.make("home.chrome", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local window = Window.state()
+	local maximized = window.maximized
+	local revision = 0
+	local polled = os.clock()
+
+	local function toggleMaximize()
+		maximized = Window.toggleMaximize()
+		deps.region.mark()
+	end
+
+	local function tick()
+		local now = os.clock()
+		if now - polled < WINDOW_POLL then
+			return
+		end
+		polled = now
+		local current = Window.state()
+		if current.maximized == maximized and current.fullscreen == window.fullscreen and current.focused == window.focused then
+			return
+		end
+		local returned = current.focused and not window.focused
+		window, maximized = current, current.maximized
+		if returned then
+			if Window.refreshChrome() then
+				revision += 1
+			end
+			deps.refresh()
+		end
+		deps.region.mark()
+	end
+
+	return {
+		service = table.freeze({
+			get = function(): Chrome
+				return table.freeze({
+					maximized = maximized, fullscreen = window.fullscreen, focused = window.focused,
+					revision = revision, onToggleMaximize = toggleMaximize,
+				})
+			end,
+			applyLook = function(data: HomeHost.State)
+				local look = data.look
+				if look.theme == "system" then
+					local dark = Window.systemDark()
+					if dark ~= nil then
+						StudioUI.system.dark = dark
+					end
+				end
+				StudioUI.applyTheme(StudioUI.lookFrom(look))
+				Window.setZoom(look.scale)
+				StudioUI.Motion.reduced = data.reduceMotion
+				StudioUI.Experiments.apply(data.experiments)
+				Window.setBackground(StudioUI.studio.ground)
+				Window.setEdge(StudioUI.tokens.color.border)
+			end,
+			tick = tick,
+			closeAfterDraw = function()
+				local frames = 2
+				local waiting: Runtime.Connection? = nil
+				waiting = scope:connect(Time.Render, function()
+					frames -= 1
+					if frames <= 0 and waiting then
+						waiting:Disconnect()
+						deps.close()
+					end
+				end)
+			end,
+		}),
+	}
+end)
+
+function HomeChrome.followSplash()
+	Window.followSplash(function()
+		return I18n.tr("shell.labels.splash_starting"), nil, true
+	end)
+end
+
+return table.freeze(HomeChrome)

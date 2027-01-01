@@ -1,0 +1,129 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local SettingsHost = require("@studio-internal/host/generated/SettingsHost")
+local DockModel = require("./DockModel")
+local LayoutError = require("./LayoutError")
+
+local LayoutPreferences = {}
+local Result = Runtime.Result
+local SAVED_LIMIT = 12
+local NAME_LIMIT = 48
+
+export type Entry = { read name: string, read layout: DockModel.Layout }
+export type Write = (SettingsHost.Edit) -> Runtime.Result<SettingsHost.Delta, SettingsHost.Failure>
+export type Service = {
+	read persist: (DockModel.Layout) -> Runtime.Result<Runtime.Unit, LayoutError.Error>,
+	read restore: (unknown) -> (),
+	read names: () -> { string },
+	read save: (string, DockModel.Layout) -> Runtime.Result<Runtime.Unit, LayoutError.Error>,
+	read load: (string) -> Runtime.Result<DockModel.Layout, LayoutError.Error>,
+	read delete: (string) -> Runtime.Result<Runtime.Unit, LayoutError.Error>,
+}
+
+local function read(value: unknown): { Entry }
+	local entries: { Entry } = {}
+	if type(value) ~= "table" then
+		return table.freeze(entries)
+	end
+	local layouts: unknown = value.layouts
+	if type(layouts) == "table" then
+		local rows: { unknown } = layouts
+		for _, entry in rows do
+			if #entries >= SAVED_LIMIT then
+				break
+			end
+			if type(entry) == "table" then
+				local name, snapshot = entry.name, entry.layout
+				if type(name) == "string" and name ~= "" and type(snapshot) == "table" then
+					table.insert(entries, table.freeze({
+						name = string.sub(name, 1, NAME_LIMIT),
+						layout = DockModel.normalize(snapshot),
+					}))
+				end
+			end
+		end
+	end
+	return table.freeze(entries)
+end
+
+function LayoutPreferences.create(write: Write, region: Invalidate.Region): Service
+	local entries: { Entry } = table.freeze({})
+
+	local function persist(dock: DockModel.Layout): Runtime.Result<Runtime.Unit, LayoutError.Error>
+		try write({ kind = "object", key = "workspace.layout", value = DockModel.encode(dock) }) |> Result.mapError(LayoutError.preference)
+		return Result.ok(Result.unit)
+	end
+
+	local function replace(next: { Entry }): Runtime.Result<Runtime.Unit, LayoutError.Error>
+		local saved: { { name: string, layout: unknown } } = {}
+		for index, entry in next do
+			saved[index] = { name = entry.name, layout = DockModel.encode(entry.layout) }
+		end
+		try write({ kind = "object", key = "workspace.layouts", value = { layouts = saved } }) |> Result.mapError(LayoutError.preference)
+		entries = table.freeze(next)
+		region.mark()
+		return Result.ok(Result.unit)
+	end
+
+	local function indexOf(name: string): number?
+		for index, entry in entries do
+			if entry.name == name then
+				return index
+			end
+		end
+		return nil
+	end
+
+	return table.freeze({
+		persist = persist,
+		restore = function(value: unknown)
+			entries = read(value)
+			region.mark()
+		end,
+		names = function(): { string }
+			local names: { string } = {}
+			for index, entry in entries do
+				names[index] = entry.name
+			end
+			return table.freeze(names)
+		end,
+		save = function(given: string, dock: DockModel.Layout): Runtime.Result<Runtime.Unit, LayoutError.Error>
+			local name = string.sub(string.gsub(given, "^%s*(.-)%s*$", "%1"), 1, NAME_LIMIT)
+			if name == "" then
+				return Result.err({ kind = "BlankName" })
+			end
+			local next = table.clone(entries)
+			local index = indexOf(name)
+			local entry: Entry = table.freeze({ name = name, layout = try DockModel.setFocus(dock, false) })
+			if index then
+				next[index] = entry
+			else
+				table.insert(next, entry)
+				if #next > SAVED_LIMIT then
+					table.remove(next, 1)
+				end
+			end
+			return replace(next)
+		end,
+		load = function(name: string): Runtime.Result<DockModel.Layout, LayoutError.Error>
+			local index = indexOf(name)
+			if index then
+				return Result.ok(DockModel.normalize(entries[index].layout))
+			end
+			return Result.err({ kind = "MissingLayout", name = name })
+		end,
+		delete = function(name: string): Runtime.Result<Runtime.Unit, LayoutError.Error>
+			local index = indexOf(name)
+			if not index then
+				return Result.err({ kind = "MissingLayout", name = name })
+			end
+			local next = table.clone(entries)
+			table.remove(next, index)
+			return replace(next)
+		end,
+	})
+end
+
+return table.freeze(LayoutPreferences)

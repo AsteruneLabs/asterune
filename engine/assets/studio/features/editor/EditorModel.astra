@@ -1,0 +1,356 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local EditorCommands = require("./EditorCommands")
+local CodeFiles = require("@studio-internal/shell/CodeFiles")
+local Document = require("@studio-internal/shell/Document")
+local Language = require("@studio-internal/shell/Language")
+local CodeView = require("./CodeView")
+local EditorBuffer = require("./EditorBuffer")
+local EditorState = require("./EditorState")
+local EditorSessions = require("./EditorSessions")
+local EditorLanguage = require("./EditorLanguage")
+local EditorNavigation = require("./EditorNavigation")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local EditorPorts = require("./EditorPorts")
+local EditorViewport = require("./EditorViewport")
+local EditorFocus = require("./EditorFocus")
+local EditorNotice = require("./EditorNotice")
+local EditorCompletion = require("./EditorCompletion")
+local EditorSignature = require("./EditorSignature")
+local EditorHover = require("./EditorHover")
+local EditorFind = require("./EditorFind")
+local EditorRename = require("./EditorRename")
+local EditorEdits = require("./EditorEdits")
+local EditorBreakpoints = require("./EditorBreakpoints")
+local EditorPointer = require("./EditorPointer")
+local EditorFrame = require("./EditorFrame")
+local EditorNavigationRequests = require("./EditorNavigationRequests")
+local TabsState = require("./TabsState")
+local EditorSurfaceTypes = require("./EditorSurfaceTypes")
+
+type Session = EditorSessions.Session
+
+local EditorModel = {}
+
+export type Service = {
+	read model: (string?) -> CodeView.Model?,
+}
+
+function EditorModel.byteAt(lines: { string }, caret: { read line: number, read col: number }): number
+	local byte = 0
+	for line = 1, math.min(caret.line, #lines + 1) - 1 do
+		byte += #lines[line] + 1
+	end
+	return byte + caret.col - 1
+end
+
+function EditorModel.lineAt(lines: { string }, byte: number): (number, number)
+	local left = math.max(byte, 0)
+	for line, text in lines do
+		if left <= #text then
+			return line, left + 1
+		end
+		left -= #text + 1
+	end
+	local last = math.max(#lines, 1)
+	return last, #(lines[last] or "") + 1
+end
+
+export type BlameMark = { read text: string, read colour: Color }
+
+export type OtherCaret = {
+	read name: string,
+	read colour: Color,
+	read anchor: number,
+	read head: number,
+	read fresh: boolean,
+}
+
+function EditorModel.create(
+	shell: EditorPorts.Shell,
+	sessions: EditorState.OpenTabs,
+	viewport: EditorViewport.Service,
+	focus: EditorFocus.Service,
+	frame: EditorFrame.Service,
+	pointer: EditorPointer.Service,
+	find: EditorFind.Service,
+	breakpoints: EditorBreakpoints.Service,
+	edits: EditorEdits.Service,
+	completion: EditorCompletion.Service,
+	signature: EditorSignature.Service,
+	hover: EditorHover.Service,
+	rename: EditorRename.Service,
+	navigation: EditorNavigationRequests.Service,
+	notices: EditorNotice.Service,
+	commands: EditorCommands.Registry,
+	others: (id: number) -> { OtherCaret }?,
+	commentLines: ((id: number) -> { [number]: number }?)?,
+	blameLines: ((id: number) -> { [number]: BlameMark }?)?
+): Service
+	local spoken: { buffer: EditorBuffer.Buffer, version: number, text: string }? = nil
+	local function spokenOf(buffer: EditorBuffer.Buffer): string
+		local held = spoken
+		if held and held.buffer == buffer and held.version == buffer.version then
+			return held.text
+		end
+		local text = table.concat(buffer.lines, "\n")
+		spoken = { buffer = buffer, version = buffer.version, text = text }
+		return text
+	end
+	local function remotesOf(session: Session): { EditorSurfaceTypes.Remote }?
+		local list = others(session.id)
+		if not list or #list == 0 then
+			return nil
+		end
+		local lines = session.buffer.lines
+		local out: { EditorSurfaceTypes.Remote } = table.create(#list)
+		for _, other in list do
+			local line, col = EditorModel.lineAt(lines, other.head)
+			local aline, acol = EditorModel.lineAt(lines, other.anchor)
+			table.insert(out, {
+				name = other.name,
+				colour = other.colour,
+				line = line,
+				col = col,
+				aline = aline,
+				acol = acol,
+				flag = other.fresh,
+			})
+		end
+		return out
+	end
+	local function tabs(): TabsState.Snapshot
+		return shell.tabs()
+	end
+	local hostRefOf = viewport.hostRefOf
+	local sizeOf = viewport.sizeOf
+	local grid = viewport.grid
+	local longest = viewport.longest
+	local tabSize = viewport.tabSize
+	local visual = viewport.visual
+	local hostFrame = viewport.hostFrame
+	local handlersFor = pointer.forTab
+	local bulbLine = edits.bulbLine
+	local testLines = edits.testLines
+
+	local function crumbs(session: Session): { CodeView.Crumb }
+		local out: { CodeView.Crumb } = {}
+		if not session.analysis.symbols then
+			return out
+		end
+		local caret = EditorBuffer.primary(session.buffer)
+		local function walk(list: { Language.Symbol })
+			for _, symbol in list do
+				if symbol.startLine <= caret.line and symbol.endLine >= caret.line then
+					out[#out + 1] = {
+						label = symbol.name,
+						icon = if symbol.kind == "function" or symbol.kind == "method" then "code"
+							elseif symbol.kind == "class" then "box"
+							elseif symbol.kind == "module" then "folder"
+							elseif symbol.kind == "type" then "book"
+							else "pin",
+						run = function()
+							commands.runAt(session, "goToPosition", symbol.line, "view", symbol.column)
+						end,
+					}
+					walk(symbol.children or {})
+					return
+				end
+			end
+		end
+		walk(session.analysis.symbols)
+		return out
+	end
+
+	local function path(session: Session): { CodeView.Crumb }
+		if session.builtin then
+			return { { label = session.builtin, icon = "book" } }
+		end
+		local inCode = CodeFiles.isCode(session.id) and shell.code.crumbs(session.id)
+		if inCode then
+			return inCode
+		end
+		local inPackage = shell.packages.crumbs(session.id)
+		if inPackage then
+			return inPackage
+		end
+		local segments = {}
+		local full = Document.path and Document.path(session.id)
+		if type(full) == "string" then
+			local parts = string.split(full, ".")
+			for index, part in parts do
+				if index < #parts and index > #parts - 3 then
+					segments[#segments + 1] = { label = part }
+				end
+			end
+		end
+		segments[#segments + 1] = {
+			label = session.name,
+			icon = InsertCatalog.glyph(session.class, "code"),
+			tint = InsertCatalog.tint(session.class),
+		}
+		return segments
+	end
+
+	local function indentLevel(session: Session, line: number): number
+		local lines = session.buffer.lines
+		local ts = tabSize()
+		local function level(text: string): number?
+			if string.match(text, "^%s*$") then
+				return nil
+			end
+			local indent = EditorBuffer.indentOf(text)
+			return EditorBuffer.visualColumn(indent, #indent + 1, ts) // ts + 1
+		end
+		local own = level(lines[line])
+		if own then
+			return own
+		end
+		local above, below = 1, 1
+		for index = line - 1, math.max(line - 40, 1), -1 do
+			local found = level(lines[index])
+			if found then
+				above = found
+				break
+			end
+		end
+		for index = line + 1, math.min(line + 40, #lines) do
+			local found = level(lines[index])
+			if found then
+				below = found
+				break
+			end
+		end
+		return math.min(above, below)
+	end
+
+	local function model(tab: string?): CodeView.Model?
+		local session = sessions.find(tab or tabs().tab)
+		if not session then
+			return nil
+		end
+		local live = session.tab == tabs().tab
+		local rows, index = EditorNavigation.rowsOf(session)
+		longest(session)
+		local options = shell.preferences().editorSettings
+		local hasFocus = focus.hasFocus() and live
+		local caretOn = live and focus.caretOn(os.clock())
+		if live then
+			focus.drawn(caretOn)
+		end
+		local brackets = if hasFocus and options.matchBrackets ~= false then EditorNavigation.matchBracket(session) else nil
+		local f = if live then find.matches() else nil
+		local pausedAt = breakpoints.paused()
+		local listening = live and game:GetService("UI").ScreenReaderActive
+		local spokenText = if listening then spokenOf(session.buffer) else nil
+		local spokenCaret = if listening
+			then EditorModel.byteAt(session.buffer.lines, EditorBuffer.primary(session.buffer))
+			else nil
+		local model: CodeView.Model = {
+			hostRef = hostRefOf(session.tab),
+			size = sizeOf(session.tab),
+			grid = grid(),
+			lines = session.buffer.lines,
+			carets = session.buffer.carets,
+			primaryCaret = EditorBuffer.primary(session.buffer),
+			caretGlide = if live then frame.offset() else Vector2.zero,
+			rows = rows,
+			rowOfLine = function(line: number): number?
+				return index[line]
+			end,
+			scrollX = session.viewport.scrollX,
+			scrollY = session.viewport.scrollY,
+			lineNumbers = shell.preferences().scriptLineNumbers,
+			tabSize = tabSize(),
+			longest = session.viewport.longest,
+			visual = function(line: number, col: number): number
+				return visual(session, line, col)
+			end,
+			richLine = function(line: number): string
+				return EditorLanguage.richLine(session, line, tabSize(), shell.preferences().editorSettings.inlayHints == true)
+			end,
+			indentGuides = not (shell.preferences().editorSettings.indentGuides == false),
+			whitespace = shell.preferences().editorSettings.whitespace == true,
+			overview = not (shell.preferences().editorSettings.overview == false),
+			indentLevel = function(line: number): number
+				return indentLevel(session, line)
+			end,
+			focused = hasFocus,
+			surfaceKey = focus.surfaceKey,
+			caretOn = caretOn,
+			diagnostics = session.analysis.diagnostics,
+			occurrences = if options.highlightOccurrences == false then nil else session.analysis.occurrences,
+			others = remotesOf(session),
+			commentLines = if commentLines then commentLines(session.id) else nil,
+			blameLines = if blameLines then blameLines(session.id) else nil,
+			findMatches = if f then f.matches else nil,
+			findCurrent = if f then f.current else nil,
+			brackets = brackets,
+			breakpoints = session.breakpoints,
+			pausedLine = if pausedAt and pausedAt.id == session.id then pausedAt.line else nil,
+			pausedTop = if pausedAt then pausedAt.top else nil,
+			folded = session.viewport.folded,
+			foldable = session.viewport.foldable,
+			bulbLine = if live then bulbLine(session) else nil,
+			testLines = testLines(session),
+			gutterHot = live and pointer.gutterIsHot(),
+			rulerHot = live and pointer.rulerIsHot(),
+			hoverBreakpointLine = if live then pointer.breakpointUnderPointer() else nil,
+			handlers = handlersFor(session.tab),
+			spokenText = spokenText,
+			spokenCaret = spokenCaret,
+			readerCaret = if spokenText
+				then function(byte: number)
+					local line, col = EditorModel.lineAt(session.buffer.lines, byte)
+					local caret = EditorBuffer.primary(session.buffer)
+					if caret.line == line and caret.col == col then
+						return
+					end
+					EditorBuffer.placeCaret(session.buffer, line, col)
+					focus.moved(session)
+				end
+				else nil,
+			path = path(session),
+			crumbs = crumbs(session),
+			counts = session.analysis.counts,
+			mode = if session.analysis.mode == "rust" then shell.code.modeLabel() else session.analysis.mode,
+			onMode = if session.analysis.mode == "rust"
+				then function()
+					commands.runFor(session, "scriptRoles")
+				end
+				else nil,
+			readOnly = session.readOnly,
+			package = shell.packages.bar(session.id),
+			onProblems = function()
+				commands.runFor(session, "showProblems")
+			end,
+			completion = if live then completion.card() else nil,
+			hover = if live then hover.card() else nil,
+			signature = if live then signature.card() else nil,
+			rename = if live then rename.card() else nil,
+			breakpointEdit = if live then breakpoints.card() else nil,
+			peek = if live then navigation.card() else nil,
+			notice = if live then notices.card() else nil,
+			find = if live then find.model(session) else nil,
+		}
+		return table.freeze(model)
+	end
+
+	commands.register({
+		id = "showProblems", title = I18n.mark("common.labels.problems"), icon = "warning", run = shell.showProblems,
+	})
+	commands.register({
+		id = "scriptRoles", title = I18n.mark("editor.actions.check_every_role"), icon = "code",
+		run = function()
+			local host = hostFrame()
+			shell.code.roleMenu(if host then host:FindFirstChild("EditorMode", true) else nil)
+		end,
+	})
+
+	return table.freeze({
+		model = model,
+	})
+end
+
+return table.freeze(EditorModel)

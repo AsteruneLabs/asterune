@@ -1,0 +1,353 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Scope = Runtime.Scope
+local activeScope: Runtime.Scope? = nil
+
+local Players = game:GetService("Players")
+local Input = game:GetService("Input")
+local VR = game:GetService("VR")
+local Time = game:GetService("Time")
+
+local ControlModule = {}
+
+local MOVE_BY_KEY: { [number]: Vector3 } = {
+	[Enum.KeyCode.W.Value] = Vector3.new(0, 0, 1),
+	[Enum.KeyCode.Up.Value] = Vector3.new(0, 0, 1),
+	[Enum.KeyCode.S.Value] = Vector3.new(0, 0, -1),
+	[Enum.KeyCode.Down.Value] = Vector3.new(0, 0, -1),
+	[Enum.KeyCode.A.Value] = Vector3.new(-1, 0, 0),
+	[Enum.KeyCode.Left.Value] = Vector3.new(-1, 0, 0),
+	[Enum.KeyCode.D.Value] = Vector3.new(1, 0, 0),
+	[Enum.KeyCode.Right.Value] = Vector3.new(1, 0, 0),
+}
+
+local MOVE = "@asterune/character:Move"
+local JUMP = "@asterune/character:Jump"
+
+local pressed: { [number]: boolean } = {}
+local actionMove = Vector3.new(0, 0, 0)
+local actionJump = false
+local vrMove = Vector3.new(0, 0, 0)
+local vrJump = false
+local padMove = Vector3.new(0, 0, 0)
+local padJump = false
+local keyJump = false
+
+local function localMovement(): Movement?
+	local player = Players.LocalPlayer
+	local body = if player then player.Controlled else nil
+	return if body then body:GetComponent(Movement) else nil
+end
+
+local function controlling(): boolean
+	local player = Players.LocalPlayer
+	return player ~= nil and player.ControlsEnabled
+end
+
+local function primaryHears(input: InputObject): boolean
+	local kind = input.UserInputType.Value
+	local first = Enum.UserInputType.Gamepad1.Value
+	if kind < first or kind > first + 7 then
+		return true
+	end
+	return kind == first or #Players:GetLocalPlayers() <= 1
+end
+
+local function publishMovement()
+	local player = Players.LocalPlayer
+	if not player or not controlling() then
+		return
+	end
+	local direction = Vector3.new(0, 0, 0)
+	for key, isPressed in pressed do
+		if isPressed then
+			direction += MOVE_BY_KEY[key]
+		end
+	end
+	if direction.Magnitude > 1 then
+		direction = direction.Unit
+	end
+	direction += actionMove + vrMove + padMove
+	if direction.Magnitude > 1 then
+		direction = direction.Unit
+	end
+	player:Move(direction, true)
+end
+
+local function publishJump()
+	if not controlling() then
+		return
+	end
+	local movement = localMovement()
+	if movement then
+		movement.Jump = keyJump or actionJump or vrJump or padJump
+	end
+end
+
+local function setJump(active: boolean)
+	keyJump = active
+	publishJump()
+end
+
+local function steerSeat(scope: Runtime.Scope, player: Player)
+	local device = player.Device
+	if not device then
+		return
+	end
+	local stick = Vector3.new(0, 0, 0)
+	local button = false
+	local walk = Vector3.new(0, 0, 0)
+	local held = false
+	local function publish()
+		if not controlling() then
+			return
+		end
+		local direction = walk + stick
+		if direction.Magnitude > 1 then
+			direction = direction.Unit
+		end
+		player:Move(direction, true)
+		local body = player.Controlled
+		local movement = if body then body:GetComponent(Movement) else nil
+		if movement then
+			movement.Jump = held or button
+		end
+	end
+	scope:add(function()
+		stick = Vector3.new(0, 0, 0)
+		button = false
+		walk = Vector3.new(0, 0, 0)
+		held = false
+		if table.find(Players:GetLocalPlayers(), player) then
+			publish()
+		end
+	end)
+	scope:connect(Input.Began, function(input, gameProcessed)
+		if not gameProcessed and input.UserInputType == device and input.KeyCode == Enum.KeyCode.ButtonA then
+			button = true
+			publish()
+		end
+	end)
+	scope:connect(Input.Changed, function(input, gameProcessed)
+		if input.UserInputType == device and input.KeyCode == Enum.KeyCode.Thumbstick1 then
+			local position = input.Position
+			stick = if gameProcessed then Vector3.new(0, 0, 0) else Vector3.new(position.X, 0, position.Y)
+			publish()
+		end
+	end)
+	scope:connect(Input.Ended, function(input)
+		if input.UserInputType == device and input.KeyCode == Enum.KeyCode.ButtonA and button then
+			button = false
+			publish()
+		end
+	end)
+	scope:connect(Input.GamepadDisconnected, function(pad)
+		if pad == device then
+			stick = Vector3.new(0, 0, 0)
+			button = false
+			publish()
+		end
+	end)
+	local hasMove, move = pcall(Input.GetAction, Input, MOVE, player)
+	if hasMove and move then
+		local function walkTo(value: boolean | number | Vector2 | Vector3 | Transform)
+			walk = if typeof(value) == "Vector2" then Vector3.new(value.X, 0, value.Y) else Vector3.new(0, 0, 0)
+			publish()
+		end
+		scope:connect(move.Triggered, walkTo)
+		scope:connect(move.Completed, function()
+			walkTo(Vector2.zero)
+		end)
+		scope:connect(move.Canceled, function()
+			walkTo(Vector2.zero)
+		end)
+	end
+	local hasJump, jump = pcall(Input.GetAction, Input, JUMP, player)
+	if hasJump and jump then
+		local function hold(now: boolean)
+			if held ~= now then
+				held = now
+				publish()
+			end
+		end
+		scope:connect(jump.Started, function()
+			hold(true)
+		end)
+		scope:connect(jump.Triggered, function()
+			hold(true)
+		end)
+		scope:connect(jump.Completed, function()
+			hold(false)
+		end)
+		scope:connect(jump.Canceled, function()
+			hold(false)
+		end)
+	end
+end
+
+function ControlModule.stop()
+	if activeScope then
+		activeScope:close()
+		activeScope = nil
+	end
+end
+
+function ControlModule.start()
+	ControlModule.stop()
+	local scope = Scope.new()
+	activeScope = scope
+	scope:add(function()
+		table.clear(pressed)
+		actionMove = Vector3.new(0, 0, 0)
+		actionJump = false
+		vrMove = Vector3.new(0, 0, 0)
+		vrJump = false
+		padMove = Vector3.new(0, 0, 0)
+		padJump = false
+		publishMovement()
+		setJump(false)
+	end)
+	scope:connect(script.Destroying, ControlModule.stop)
+	scope:connect(Input.Began, function(input, gameProcessed)
+		if gameProcessed or not primaryHears(input) then
+			return
+		end
+		local key = input.KeyCode.Value
+		if MOVE_BY_KEY[key] then
+			pressed[key] = true
+			publishMovement()
+		elseif key == Enum.KeyCode.Space.Value then
+			setJump(true)
+		elseif key == Enum.KeyCode.ButtonA.Value and not VR.VREnabled then
+			padJump = true
+			publishJump()
+		end
+	end)
+
+	scope:connect(Input.Changed, function(input, gameProcessed)
+		if input.KeyCode ~= Enum.KeyCode.Thumbstick1 or VR.VREnabled or not primaryHears(input) then
+			return
+		end
+		local stick = input.Position
+		padMove = if gameProcessed then Vector3.new(0, 0, 0) else Vector3.new(stick.X, 0, stick.Y)
+		publishMovement()
+	end)
+	scope:connect(Input.GamepadDisconnected, function(pad)
+		if pad ~= Enum.UserInputType.Gamepad1 and #Players:GetLocalPlayers() > 1 then
+			return
+		end
+		padMove = Vector3.new(0, 0, 0)
+		padJump = false
+		publishMovement()
+		publishJump()
+	end)
+
+	scope:connect(Input.Ended, function(input)
+		if not primaryHears(input) then
+			return
+		end
+		local key = input.KeyCode.Value
+		if MOVE_BY_KEY[key] then
+			pressed[key] = nil
+			publishMovement()
+		elseif key == Enum.KeyCode.Space.Value then
+			setJump(false)
+		elseif key == Enum.KeyCode.ButtonA.Value and padJump then
+			padJump = false
+			publishJump()
+		end
+	end)
+
+	local hasMove, move = pcall(Input.GetAction, Input, MOVE)
+	if hasMove and move then
+		local function walk(value: boolean | number | Vector2 | Vector3 | Transform)
+			actionMove = if typeof(value) == "Vector2" then Vector3.new(value.X, 0, value.Y) else Vector3.new(0, 0, 0)
+			publishMovement()
+		end
+		scope:connect(move.Triggered, walk)
+		scope:connect(move.Completed, function()
+			walk(Vector2.zero)
+		end)
+		scope:connect(move.Canceled, function()
+			walk(Vector2.zero)
+		end)
+	end
+	local hasJump, jump = pcall(Input.GetAction, Input, JUMP)
+	if hasJump and jump then
+		local function hold(held: boolean)
+			if actionJump ~= held then
+				actionJump = held
+				publishJump()
+			end
+		end
+		scope:connect(jump.Started, function()
+			hold(true)
+		end)
+		scope:connect(jump.Triggered, function()
+			hold(true)
+		end)
+		scope:connect(jump.Completed, function()
+			hold(false)
+		end)
+		scope:connect(jump.Canceled, function()
+			hold(false)
+		end)
+	end
+
+	local function usesVR(): boolean
+		local listed = game:GetService("Settings"):GetAttribute("Packages")
+		return type(listed) ~= "string" or table.find(string.split(listed, "\n"), "@asterune/vr") ~= nil
+	end
+	local vrScope: Runtime.Scope? = nil
+	local function startVR()
+		if not VR.VREnabled and vrScope then
+			vrScope:close()
+			vrScope = nil
+		end
+		local vrModule = script:FindFirstChild("VRControls")
+		if vrScope or not VR.VREnabled or not vrModule or not usesVR() then
+			return
+		end
+		local VRControls = require(vrModule)
+		local child = scope:child()
+		vrScope = child
+		VRControls.start(child, {
+			move = function(direction: Vector3)
+				vrMove = direction
+				publishMovement()
+			end,
+			jump = function(held: boolean)
+				vrJump = held
+				publishJump()
+			end,
+		})
+	end
+	scope:connect(VR:GetPropertyChangedSignal("VREnabled"), startVR)
+	startVR()
+
+	local seats: { [Player]: Runtime.Scope } = {}
+	local function reseat()
+		local players = Players:GetLocalPlayers()
+		for player, child in seats do
+			if not table.find(players, player) then
+				seats[player] = nil
+				child:close()
+			end
+		end
+		for _, player in players do
+			if player ~= Players.LocalPlayer and not seats[player] then
+				local child = scope:child()
+				seats[player] = child
+				steerSeat(child, player)
+			end
+		end
+	end
+	reseat()
+	scope:connect(Time.Update, reseat)
+
+	publishMovement()
+	setJump(false)
+end
+
+return ControlModule

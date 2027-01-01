@@ -1,0 +1,112 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local SaveWorkflow = require("@studio-internal/features/save/SaveWorkflow")
+local State = require("./SessionState")
+local SessionError = require("./SessionError")
+local Ports = require("./SessionPorts")
+local Closing = require("./SessionClosing")
+local Files = require("./SessionFiles")
+
+local Session = {}
+export type Reader = State.Reader
+export type Script = Ports.Script
+export type Shell = Ports.Shell
+export type CloseReason = State.CloseReason
+
+export type Requires = {
+	read shell: Shell,
+	read save: SaveWorkflow.Service,
+	read region: Invalidate.Region,
+}
+
+export type Service = Closing.Service & Files.Service & {
+	read state: Reader,
+	read confirmCloseTab: (string) -> (),
+	read applyAndCloseTab: () -> (),
+	read discardTab: () -> (),
+	read dismissed: () -> (),
+}
+
+Session.layer = Runtime.Layer.make("session", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local shell = deps.shell
+	local state = State.create(deps.region)
+
+	local function report<T>(answer: Runtime.Result<T, SessionError.Error>)
+		if not answer.ok then
+			shell.output.say({ text = SessionError.message(answer.error), severity = "error", source = "Studio" })
+		end
+	end
+
+	local function show(dialog: State.Dialog)
+		shell.dialogs.open(dialog.kind)
+		state.show(dialog)
+	end
+
+	local function answered()
+		state.clear()
+		shell.dialogs.close()
+	end
+
+	local dialogs: Ports.Dialogs = table.freeze({ state = state, show = show, answer = answered })
+	local close = Closing.create(shell, dialogs, deps.save, report, scope)
+	local files = Files.create(shell, dialogs, close.closing, report)
+
+	local function confirmCloseTab(tab: string)
+		local open = shell.openScripts()[tab]
+		if not open then
+			return
+		end
+		show({ kind = "unsavedTab", tab = tab, name = open.name })
+	end
+
+	local function closeTab(apply: boolean)
+		local dialog = state.reader.get()
+		if not dialog or dialog.kind ~= "unsavedTab" then
+			return
+		end
+		local tab = dialog.tab
+		answered()
+		if apply then
+			shell.scripts.apply(tab)
+		end
+		shell.scripts.close(tab, true)
+		shell.scripts.closeQueued()
+	end
+
+	local service: Service = table.freeze({
+		state = state.reader,
+		confirmCloseTab = confirmCloseTab,
+		applyAndCloseTab = function() closeTab(true) end,
+		discardTab = function() closeTab(false) end,
+		dismissed = state.clear,
+		unsaved = close.unsaved,
+		closeNow = close.closeNow,
+		requestClose = close.requestClose,
+		saveAndClose = close.saveAndClose,
+		discardAndClose = close.discardAndClose,
+		finishThenClose = close.finishThenClose,
+		quitNow = close.quitNow,
+		cancelClose = close.cancelClose,
+		onCloseCancelled = close.onCloseCancelled,
+		closing = close.closing,
+		onTakeover = close.onTakeover,
+		snapshot = files.snapshot,
+		snapshotInBackground = files.snapshotInBackground,
+		onRecovery = files.onRecovery,
+		restoreRecovery = files.restoreRecovery,
+		discardRecovery = files.discardRecovery,
+		onDiskChanged = files.onDiskChanged,
+		toggleDiskFile = files.toggleDiskFile,
+		applyDiskChoices = files.applyDiskChoices,
+		reloadFromDisk = files.reloadFromDisk,
+		keepMine = files.keepMine,
+		openHistory = files.openHistory,
+		chooseVersion = files.chooseVersion,
+		restoreVersion = files.restoreVersion,
+	})
+	return { service = service }
+end)
+
+return table.freeze(Session)

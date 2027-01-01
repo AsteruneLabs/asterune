@@ -1,0 +1,540 @@
+--!strict
+
+-- Generated from crates/studio/src/host/agents.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Configures the MCP server, lists supported clients and reports agent activity.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- Studio command available through MCP.
+export type CommandInfo = {
+	read id: string,
+	read title: string,
+	-- True when the command can run.
+	read ready: boolean,
+	-- Reason the command is disabled.
+	read reason: string?,
+}
+
+export type InspectedCard = {
+	read name: string,
+	read label: string,
+	read rows: { InspectedRow },
+}
+
+-- Inspector row exposed to the agent.
+export type InspectedRow = {
+	-- Identifier used by the `set` and `press` actions.
+	read name: string,
+	read label: string,
+	-- Formatted value displayed in the Inspector.
+	read value: string,
+	read kind: string?,
+	read readOnly: boolean,
+	-- Button activated by the `press` action.
+	read action: string?,
+}
+
+-- Primary button invoked with the `action` verb.
+export type InspectedAction = {
+	read key: string,
+	read label: string,
+}
+
+-- MCP server settings and status.
+export type AgentsStatus = {
+	read enabled: boolean,
+	read port: number?,
+	-- Configuration snippet for the MCP client.
+	read snippet: string?,
+	read executable: string?,
+	read clients: { AgentClient },
+	-- Number of calls completed since the bridge started.
+	read served: number,
+	read lastTool: string?,
+	read lastSeconds: number?,
+	-- Currently connected agents.
+	read busy: number,
+}
+
+-- MCP client that Studio can configure.
+export type AgentClient = {
+	read id: string,
+	read label: string,
+	-- True if the client uses this Studio installation.
+	read installed: boolean,
+	-- Launch command configured for the client.
+	read command: string?,
+	-- True if the client is installed locally.
+	read present: boolean,
+	-- Path to the client configuration file.
+	read path: string?,
+}
+
+-- Controls the agent activity indicator in the title bar.
+export type AgentActivity = {
+	read enabled: boolean,
+	read inFlight: number,
+	-- Time since the most recent response.
+	read sinceMillis: number?,
+	-- Completed call count. Fetch `agents.steps` when this increases.
+	read served: number,
+	-- Agents with recorded calls or active tasks.
+	read agents: { AgentPresence },
+}
+
+-- Last call time and active task count for one agent.
+export type AgentPresence = {
+	-- Agent display name used to identify the task owner.
+	read name: string,
+	-- Time since the last call. Omitted for agents with tasks but no calls.
+	read sinceMillis: number?,
+	-- Number of active tasks for this agent.
+	read tasks: number,
+}
+
+-- Recorded MCP call.
+export type AgentStep = {
+	-- Response sequence number, starting at 1.
+	read index: number,
+	-- Display name of the calling agent.
+	read agent: string,
+	read tool: string,
+	-- Edit label or file name associated with the call.
+	read subject: string?,
+	-- Subjects affected by the call. Studio uses these references for activity and navigation.
+	read subjects: { string },
+	read failed: boolean,
+	read agoMillis: number,
+}
+
+export type Client = {
+	-- Returns current MCP server settings and status.
+	read status: () -> Runtime.Result<AgentsStatus, Failure>,
+	-- Reports whether any agent is active.
+	read activity: () -> Runtime.Result<AgentActivity, Failure>,
+	-- Returns recent calls in chronological order.
+	read steps: () -> Runtime.Result<{ AgentStep }, Failure>,
+	-- Lists Studio commands available to agents.
+	read publishCommands: (commands: { CommandInfo }) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Returns the Inspector page for the requested subject.
+	read inspected: (request: number?, subject: string, found: boolean, title: string, kind: string, detail: string?, drawn: boolean, cards: { InspectedCard }, actions: { InspectedAction }, freshness: string, madeFrom: { string }, usedBy: { string }, madeBy: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Returns the result of a command requested by an agent.
+	read commandRan: (request: number, id: string, ran: boolean, reason: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Starts or stops the bridge and returns its new status.
+	read enable: (enabled: boolean) -> Runtime.Result<AgentsStatus, Failure>,
+	-- Configures the client to launch this Studio installation and returns its status.
+	read install: (client: string) -> Runtime.Result<AgentsStatus, Failure>,
+}
+
+local AgentsHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeCommandInfo: (value: unknown) -> Decoded<CommandInfo>
+local decodeInspectedCard: (value: unknown) -> Decoded<InspectedCard>
+local decodeInspectedRow: (value: unknown) -> Decoded<InspectedRow>
+local decodeInspectedAction: (value: unknown) -> Decoded<InspectedAction>
+local decodeAgentsStatus: (value: unknown) -> Decoded<AgentsStatus>
+local decodeAgentClient: (value: unknown) -> Decoded<AgentClient>
+local decodeAgentActivity: (value: unknown) -> Decoded<AgentActivity>
+local decodeAgentPresence: (value: unknown) -> Decoded<AgentPresence>
+local decodeAgentStep: (value: unknown) -> Decoded<AgentStep>
+
+decodeCommandInfo = function(value: unknown): Decoded<CommandInfo>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_title = value.title
+	if type(f_title) ~= "string" then
+		return invalid(".title", "expected a string")
+	end
+	local f_ready = value.ready
+	if type(f_ready) ~= "boolean" then
+		return invalid(".ready", "expected a boolean")
+	end
+	local f_reason = value.reason
+	if f_reason ~= nil and type(f_reason) ~= "string" then
+		return invalid(".reason", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, title = f_title, ready = f_ready, reason = f_reason }))
+end
+
+decodeInspectedCard = function(value: unknown): Decoded<InspectedCard>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_rows = try within(list(value.rows, decodeInspectedRow), ".rows")
+	return Result.ok(table.freeze({ name = f_name, label = f_label, rows = f_rows }))
+end
+
+decodeInspectedRow = function(value: unknown): Decoded<InspectedRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_value = value.value
+	if type(f_value) ~= "string" then
+		return invalid(".value", "expected a string")
+	end
+	local f_kind = value.kind
+	if f_kind ~= nil and type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_readOnly = value.readOnly
+	if type(f_readOnly) ~= "boolean" then
+		return invalid(".readOnly", "expected a boolean")
+	end
+	local f_action = value.action
+	if f_action ~= nil and type(f_action) ~= "string" then
+		return invalid(".action", "expected a string")
+	end
+	return Result.ok(table.freeze({ name = f_name, label = f_label, value = f_value, kind = f_kind, readOnly = f_readOnly, action = f_action }))
+end
+
+decodeInspectedAction = function(value: unknown): Decoded<InspectedAction>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_key = value.key
+	if type(f_key) ~= "string" then
+		return invalid(".key", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	return Result.ok(table.freeze({ key = f_key, label = f_label }))
+end
+
+decodeAgentsStatus = function(value: unknown): Decoded<AgentsStatus>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_enabled = value.enabled
+	if type(f_enabled) ~= "boolean" then
+		return invalid(".enabled", "expected a boolean")
+	end
+	local f_port = value.port
+	if f_port ~= nil and type(f_port) ~= "number" then
+		return invalid(".port", "expected a number")
+	end
+	local f_snippet = value.snippet
+	if f_snippet ~= nil and type(f_snippet) ~= "string" then
+		return invalid(".snippet", "expected a string")
+	end
+	local f_executable = value.executable
+	if f_executable ~= nil and type(f_executable) ~= "string" then
+		return invalid(".executable", "expected a string")
+	end
+	local f_clients = try within(list(value.clients, decodeAgentClient), ".clients")
+	local f_served = value.served
+	if type(f_served) ~= "number" then
+		return invalid(".served", "expected a number")
+	end
+	local f_lastTool = value.lastTool
+	if f_lastTool ~= nil and type(f_lastTool) ~= "string" then
+		return invalid(".lastTool", "expected a string")
+	end
+	local f_lastSeconds = value.lastSeconds
+	if f_lastSeconds ~= nil and type(f_lastSeconds) ~= "number" then
+		return invalid(".lastSeconds", "expected a number")
+	end
+	local f_busy = value.busy
+	if type(f_busy) ~= "number" then
+		return invalid(".busy", "expected a number")
+	end
+	return Result.ok(table.freeze({ enabled = f_enabled, port = f_port, snippet = f_snippet, executable = f_executable, clients = f_clients, served = f_served, lastTool = f_lastTool, lastSeconds = f_lastSeconds, busy = f_busy }))
+end
+
+decodeAgentClient = function(value: unknown): Decoded<AgentClient>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_installed = value.installed
+	if type(f_installed) ~= "boolean" then
+		return invalid(".installed", "expected a boolean")
+	end
+	local f_command = value.command
+	if f_command ~= nil and type(f_command) ~= "string" then
+		return invalid(".command", "expected a string")
+	end
+	local f_present = value.present
+	if type(f_present) ~= "boolean" then
+		return invalid(".present", "expected a boolean")
+	end
+	local f_path = value.path
+	if f_path ~= nil and type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, label = f_label, installed = f_installed, command = f_command, present = f_present, path = f_path }))
+end
+
+decodeAgentActivity = function(value: unknown): Decoded<AgentActivity>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_enabled = value.enabled
+	if type(f_enabled) ~= "boolean" then
+		return invalid(".enabled", "expected a boolean")
+	end
+	local f_inFlight = value.inFlight
+	if type(f_inFlight) ~= "number" then
+		return invalid(".inFlight", "expected a number")
+	end
+	local f_sinceMillis = value.sinceMillis
+	if f_sinceMillis ~= nil and type(f_sinceMillis) ~= "number" then
+		return invalid(".sinceMillis", "expected a number")
+	end
+	local f_served = value.served
+	if type(f_served) ~= "number" then
+		return invalid(".served", "expected a number")
+	end
+	local f_agents = try within(list(value.agents, decodeAgentPresence), ".agents")
+	return Result.ok(table.freeze({ enabled = f_enabled, inFlight = f_inFlight, sinceMillis = f_sinceMillis, served = f_served, agents = f_agents }))
+end
+
+decodeAgentPresence = function(value: unknown): Decoded<AgentPresence>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_sinceMillis = value.sinceMillis
+	if f_sinceMillis ~= nil and type(f_sinceMillis) ~= "number" then
+		return invalid(".sinceMillis", "expected a number")
+	end
+	local f_tasks = value.tasks
+	if type(f_tasks) ~= "number" then
+		return invalid(".tasks", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, sinceMillis = f_sinceMillis, tasks = f_tasks }))
+end
+
+decodeAgentStep = function(value: unknown): Decoded<AgentStep>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	local f_agent = value.agent
+	if type(f_agent) ~= "string" then
+		return invalid(".agent", "expected a string")
+	end
+	local f_tool = value.tool
+	if type(f_tool) ~= "string" then
+		return invalid(".tool", "expected a string")
+	end
+	local f_subject = value.subject
+	if f_subject ~= nil and type(f_subject) ~= "string" then
+		return invalid(".subject", "expected a string")
+	end
+	local f_subjects = try within(texts(value.subjects), ".subjects")
+	local f_failed = value.failed
+	if type(f_failed) ~= "boolean" then
+		return invalid(".failed", "expected a boolean")
+	end
+	local f_agoMillis = value.agoMillis
+	if type(f_agoMillis) ~= "number" then
+		return invalid(".agoMillis", "expected a number")
+	end
+	return Result.ok(table.freeze({ index = f_index, agent = f_agent, tool = f_tool, subject = f_subject, subjects = f_subjects, failed = f_failed, agoMillis = f_agoMillis }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+AgentsHost.schema = table.freeze({
+	CommandInfo = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CommandInfo>
+		return within(decodeCommandInfo(value), at)
+	end),
+	InspectedCard = Runtime.Schema.make(function(value: unknown, at: string): Decoded<InspectedCard>
+		return within(decodeInspectedCard(value), at)
+	end),
+	InspectedRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<InspectedRow>
+		return within(decodeInspectedRow(value), at)
+	end),
+	InspectedAction = Runtime.Schema.make(function(value: unknown, at: string): Decoded<InspectedAction>
+		return within(decodeInspectedAction(value), at)
+	end),
+	AgentsStatus = Runtime.Schema.make(function(value: unknown, at: string): Decoded<AgentsStatus>
+		return within(decodeAgentsStatus(value), at)
+	end),
+	AgentClient = Runtime.Schema.make(function(value: unknown, at: string): Decoded<AgentClient>
+		return within(decodeAgentClient(value), at)
+	end),
+	AgentActivity = Runtime.Schema.make(function(value: unknown, at: string): Decoded<AgentActivity>
+		return within(decodeAgentActivity(value), at)
+	end),
+	AgentPresence = Runtime.Schema.make(function(value: unknown, at: string): Decoded<AgentPresence>
+		return within(decodeAgentPresence(value), at)
+	end),
+	AgentStep = Runtime.Schema.make(function(value: unknown, at: string): Decoded<AgentStep>
+		return within(decodeAgentStep(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function AgentsHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		status = function(): Runtime.Result<AgentsStatus, Failure>
+			local answer = transport.call("agents.status", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<AgentsStatus> = within(decodeAgentsStatus(answer.value), "agents.status")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		activity = function(): Runtime.Result<AgentActivity, Failure>
+			local answer = transport.call("agents.activity", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<AgentActivity> = within(decodeAgentActivity(answer.value), "agents.activity")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		steps = function(): Runtime.Result<{ AgentStep }, Failure>
+			local answer = transport.call("agents.steps", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ AgentStep }> = within(list(answer.value, decodeAgentStep), "agents.steps")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		publishCommands = function(commands: { CommandInfo }): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("agents.publishCommands", { commands = commands })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "agents.publishCommands")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		inspected = function(request: number?, subject: string, found: boolean, title: string, kind: string, detail: string?, drawn: boolean, cards: { InspectedCard }, actions: { InspectedAction }, freshness: string, madeFrom: { string }, usedBy: { string }, madeBy: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("agents.inspected", { request = request, subject = subject, found = found, title = title, kind = kind, detail = detail, drawn = drawn, cards = cards, actions = actions, freshness = freshness, madeFrom = madeFrom, usedBy = usedBy, madeBy = madeBy })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "agents.inspected")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		commandRan = function(request: number, id: string, ran: boolean, reason: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("agents.commandRan", { request = request, id = id, ran = ran, reason = reason })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "agents.commandRan")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		enable = function(enabled: boolean): Runtime.Result<AgentsStatus, Failure>
+			local answer = transport.call("agents.enable", { enabled = enabled })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<AgentsStatus> = within(decodeAgentsStatus(answer.value), "agents.enable")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		install = function(client: string): Runtime.Result<AgentsStatus, Failure>
+			local answer = transport.call("agents.install", { client = client })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<AgentsStatus> = within(decodeAgentsStatus(answer.value), "agents.install")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(AgentsHost)

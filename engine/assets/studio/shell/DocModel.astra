@@ -1,0 +1,326 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local DocError = require("./DocError")
+local DocGeometry = require("./DocGeometry")
+local DocRestore = require("./DocRestore")
+local DocTree = require("./DocTree")
+
+local Result = Runtime.Result
+local WORLD = DocTree.WORLD
+local MIN: { [DocTree.Axis]: number } = { x = 200, y = 120 }
+
+local DocModel = {
+	WORLD = WORLD,
+	FLOAT_MIN = DocTree.FLOAT_MIN,
+	normalize = DocRestore.restore,
+	measure = DocGeometry.measure,
+	target = DocGeometry.target,
+	compass = DocGeometry.compass,
+	clampWindow = DocGeometry.clampWindow,
+	errorMessage = DocError.message,
+}
+
+export type Axis = DocTree.Axis
+export type Side = DocTree.Side
+export type Rect = DocTree.Rect
+export type Group = DocTree.Group
+export type Window = DocTree.Window
+export type Docs = DocTree.Docs
+export type GroupView = DocGeometry.GroupView
+export type Splitter = DocGeometry.Splitter
+export type Measured = DocGeometry.Measured
+export type Target = DocGeometry.Target
+export type Drag = DocGeometry.Drag
+export type TabRect = DocGeometry.TabRect
+export type Metrics = DocGeometry.Metrics
+export type Error = DocError.Error
+
+type Change = Runtime.Result<Docs, Error>
+type Node = DocTree.Node
+
+function DocModel.new(tabs: { string }?, active: string?): Docs
+	local list = if tabs and #tabs > 0 then table.clone(tabs) else { WORLD }
+	local group = DocTree.group("g1", list, active)
+	return DocTree.make(1, group, {}, group.id)
+end
+
+local function locate(docs: Docs, tab: string): (Group?, Window?)
+	return DocTree.groupWhere(docs, function(group: Group): boolean
+		return table.find(group.tabs, tab) ~= nil
+	end)
+end
+
+function DocModel.groupOf(docs: Docs, tab: string): (Group?, boolean)
+	local group, window = locate(docs, tab)
+	return group, window ~= nil
+end
+
+function DocModel.group(docs: Docs, id: string): (Group?, boolean)
+	local group, window = DocTree.groupById(docs, id)
+	return group, window ~= nil
+end
+
+function DocModel.isFloating(docs: Docs, id: string): boolean
+	local _, window = DocTree.groupById(docs, id)
+	return window ~= nil
+end
+
+function DocModel.groups(docs: Docs): { Group }
+	local groups: { Group } = {}
+	local function collect(node: Node)
+		if node.kind == "group" then
+			table.insert(groups, node)
+		elseif node.kind == "split" then
+			for _, child in node.children do
+				collect(child)
+			end
+		end
+	end
+	collect(docs.root)
+	for _, window in docs.floating do
+		table.insert(groups, window.group)
+	end
+	return groups
+end
+
+function DocModel.current(docs: Docs): string
+	local group = DocTree.groupById(docs, docs.focus) or DocTree.first(docs.root)
+	return group.active
+end
+
+function DocModel.visible(docs: Docs): { [string]: string }
+	local visible: { [string]: string } = {}
+	for _, group in DocModel.groups(docs) do
+		visible[group.id] = group.active
+	end
+	return visible
+end
+
+function DocModel.showing(docs: Docs, tab: string): boolean
+	local group = locate(docs, tab)
+	return group ~= nil and group.active == tab
+end
+
+function DocModel.order(docs: Docs): { string }
+	local tabs: { string } = {}
+	for _, group in DocModel.groups(docs) do
+		for _, tab in group.tabs do
+			table.insert(tabs, tab)
+		end
+	end
+	return tabs
+end
+
+local function detached(group: Group, tab: string): Group
+	local at = table.find(group.tabs, tab)
+	assert(at, "the document group owns the tab being removed")
+	local tabs = table.clone(group.tabs)
+	table.remove(tabs, at)
+	return DocTree.group(group.id, tabs, if group.active == tab then tabs[math.min(at, #tabs)] else group.active)
+end
+
+function DocModel.focus(docs: Docs, id: string): Docs
+	if docs.focus == id or DocTree.groupById(docs, id) == nil then
+		return docs
+	end
+	return DocTree.make(docs.serial, docs.root, docs.floating, id)
+end
+
+function DocModel.activate(docs: Docs, tab: string): Docs
+	local group = locate(docs, tab)
+	if not group then
+		return docs
+	end
+	local next = if group.active == tab then docs
+		else DocTree.replaceGroup(docs, DocTree.group(group.id, group.tabs, tab))
+	return DocModel.focus(next, group.id)
+end
+
+function DocModel.add(docs: Docs, tab: string): Docs
+	if locate(docs, tab) then
+		return DocModel.activate(docs, tab)
+	end
+	local group, window = DocTree.groupById(docs, docs.focus)
+	local destination = if group and not (window and tab == WORLD) then group else DocTree.first(docs.root)
+	local tabs = table.clone(destination.tabs)
+	local at = table.find(tabs, destination.active) or #tabs
+	table.insert(tabs, at + 1, tab)
+	return DocModel.focus(DocTree.replaceGroup(docs, DocTree.group(destination.id, tabs, tab)), destination.id)
+end
+
+function DocModel.remove(docs: Docs, tab: string): Docs
+	local group = locate(docs, tab)
+	if not group or tab == WORLD then
+		return docs
+	end
+	local nextGroup = detached(group, tab)
+	local focus = docs.focus
+	if #nextGroup.tabs == 0 and focus == group.id then
+		local ordered = DocModel.groups(docs)
+		for index, candidate in ordered do
+			if candidate.id == group.id then
+				local neighbour = ordered[index - 1] or ordered[index + 1]
+				if neighbour then
+					focus = neighbour.id
+				end
+				break
+			end
+		end
+	end
+	return DocTree.finish(DocTree.replaceGroup(docs, nextGroup), focus)
+end
+
+function DocModel.cycle(docs: Docs, delta: number): string?
+	local group = DocTree.groupById(docs, docs.focus)
+	if not group then
+		return nil
+	end
+	local at = table.find(group.tabs, group.active) or 1
+	return group.tabs[((at - 1 + delta) % #group.tabs) + 1]
+end
+
+function DocModel.move(docs: Docs, tab: string, id: string, before: string?): Change
+	local source = locate(docs, tab)
+	if not source then
+		return Result.err({ kind = "MissingTab", tab = tab })
+	end
+	local destination, window = DocTree.groupById(docs, id)
+	if not destination then
+		return Result.err({ kind = "MissingGroup", group = id })
+	end
+	if window and tab == WORLD then
+		return Result.err({ kind = "WorldMustBeDocked" })
+	end
+	if before == tab then
+		return Result.ok(docs)
+	end
+	local nextSource = detached(source, tab)
+	local tabs = table.clone(if source == destination then nextSource.tabs else destination.tabs)
+	local at = if before then table.find(tabs, before) else nil
+	table.insert(tabs, at or #tabs + 1, tab)
+	local next = if source == destination then docs else DocTree.replaceGroup(docs, nextSource)
+	return Result.ok(DocTree.finish(DocTree.replaceGroup(next, DocTree.group(id, tabs, tab)), id))
+end
+
+function DocModel.split(docs: Docs, tab: string, id: string, side: Side): Change
+	local source = locate(docs, tab)
+	if not source then
+		return Result.err({ kind = "MissingTab", tab = tab })
+	end
+	local destination, window = DocTree.groupById(docs, id)
+	if not destination then
+		return Result.err({ kind = "MissingGroup", group = id })
+	end
+	if window or (source == destination and #source.tabs < 2) then
+		return Result.err({ kind = "CannotSplitGroup", group = id })
+	end
+	local nextSource = detached(source, tab)
+	local next = DocTree.replaceGroup(docs, nextSource)
+	local serial, newId = DocTree.nextId(next, "g")
+	local made = DocTree.group(newId, { tab }, tab)
+	local wrapperSerial, wrapperId = DocTree.nextId(DocTree.make(serial, next.root, next.floating, next.focus), "d")
+	local beside = if source == destination then nextSource else destination
+	local leading = side == "left" or side == "top"
+	local wrapper = DocTree.split(wrapperId, DocTree.AXIS[side], if leading then { made, beside } else { beside, made }, { 1, 1 })
+	local root = DocTree.replace(next.root, id, wrapper)
+	return Result.ok(DocTree.finish(DocTree.make(wrapperSerial, root, next.floating, made.id), made.id))
+end
+
+function DocModel.float(docs: Docs, tab: string, rect: Rect): Change
+	if tab == WORLD then
+		return Result.err({ kind = "WorldMustBeDocked" })
+	end
+	local source = locate(docs, tab)
+	if not source then
+		return Result.err({ kind = "MissingTab", tab = tab })
+	end
+	local next = DocTree.replaceGroup(docs, detached(source, tab))
+	local serial, id = DocTree.nextId(next, "g")
+	local windows = table.clone(next.floating)
+	table.insert(windows, DocTree.window(DocTree.group(id, { tab }, tab), rect))
+	return Result.ok(DocTree.finish(DocTree.make(serial, next.root, windows, id), id))
+end
+
+function DocModel.dock(docs: Docs, id: string): Change
+	local group, window = DocTree.groupById(docs, id)
+	if not group then
+		return Result.err({ kind = "MissingGroup", group = id })
+	end
+	if not window then
+		return Result.err({ kind = "NotFloating", group = id })
+	end
+	local focused, floating = DocTree.groupById(docs, docs.focus)
+	local home = if focused and not floating then focused else DocTree.first(docs.root)
+	local tabs = table.clone(home.tabs)
+	for _, tab in group.tabs do
+		table.insert(tabs, tab)
+	end
+	local windows = table.clone(docs.floating)
+	local index = table.find(windows, window)
+	assert(index, "the document window is in the floating order")
+	table.remove(windows, index)
+	local root = DocTree.replace(docs.root, home.id, DocTree.group(home.id, tabs, group.active))
+	return Result.ok(DocTree.make(docs.serial, root, windows, home.id))
+end
+
+function DocModel.drop(docs: Docs, tab: string, target: Target): Change
+	if target.kind == "tab" then
+		return DocModel.move(docs, tab, target.group, target.before)
+	elseif target.kind == "split" then
+		return DocModel.split(docs, tab, target.group, target.side)
+	elseif target.kind == "float" then
+		return DocModel.float(docs, tab, target.rect)
+	end
+	return Runtime.absurd(target)
+end
+
+function DocModel.placeWindow(docs: Docs, id: string, rect: Rect): Change
+	for index, window in docs.floating do
+		if window.group.id == id then
+			local windows = table.clone(docs.floating)
+			windows[index] = DocTree.window(window.group, rect)
+			return Result.ok(DocTree.make(docs.serial, docs.root, windows, docs.focus))
+		end
+	end
+	return Result.err({ kind = "NotFloating", group = id })
+end
+
+function DocModel.windowRect(docs: Docs, id: string): Rect?
+	local _, window = DocTree.groupById(docs, id)
+	return window
+end
+
+function DocModel.raise(docs: Docs, id: string): Docs
+	for index, window in docs.floating do
+		if window.group.id == id and index < #docs.floating then
+			local windows = table.clone(docs.floating)
+			table.remove(windows, index)
+			table.insert(windows, window)
+			return DocTree.make(docs.serial, docs.root, windows, docs.focus)
+		end
+	end
+	return docs
+end
+
+function DocModel.resize(docs: Docs, splitter: Splitter, delta: number): Change
+	local split = DocTree.find(docs.root, function(node: Node): boolean
+		return node.kind == "split" and node.id == splitter.split
+	end)
+	local a, b = splitter.a, splitter.b
+	if not split or split.kind ~= "split" or not split.children[a] or not split.children[b] then
+		return Result.err({ kind = "MissingSplitter", splitter = splitter.id })
+	end
+	local sizes = table.clone(split.sizes)
+	for index, extent in splitter.extents do
+		sizes[index] = math.max(extent, 1)
+	end
+	local minimum = MIN[split.axis]
+	local moved = math.clamp(delta, -math.max(sizes[a] - minimum, 0), math.max(sizes[b] - minimum, 0))
+	sizes[a] += moved
+	sizes[b] -= moved
+	local root = DocTree.replace(docs.root, split.id, DocTree.split(split.id, split.axis, split.children, sizes))
+	return Result.ok(DocTree.make(docs.serial, root, docs.floating, docs.focus))
+end
+
+return table.freeze(DocModel)

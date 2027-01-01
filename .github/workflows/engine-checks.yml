@@ -1,0 +1,201 @@
+name: Engine Checks
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - ".config/nextest.toml"
+      - "engine/scripts/test.mjs"
+      - "engine/scripts/_run.mjs"
+      - "engine/scripts/_web.mjs"
+      - "engine/scripts/build-player.mjs"
+      - "engine/scripts/build-studio-web.mjs"
+      - "scripts/prune-build-cache.py"
+      - "scripts/test_prune_build_cache.py"
+      - "scripts/test_build_layout.py"
+      - "engine/assets/**"
+      - "crates/**"
+      - "vendor/**"
+      - "tools/engine-bench/entities/**"
+      - "tools/engine-bench/entities-suite.py"
+      - ".github/workflows/engine-checks.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - ".config/nextest.toml"
+      - "engine/scripts/test.mjs"
+      - "engine/scripts/_run.mjs"
+      - "engine/scripts/_web.mjs"
+      - "engine/scripts/build-player.mjs"
+      - "engine/scripts/build-studio-web.mjs"
+      - "scripts/prune-build-cache.py"
+      - "scripts/test_prune_build_cache.py"
+      - "scripts/test_build_layout.py"
+      - "engine/assets/**"
+      - "crates/**"
+      - "vendor/**"
+      - "tools/engine-bench/entities/**"
+      - "tools/engine-bench/entities-suite.py"
+      - ".github/workflows/engine-checks.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy:
+    name: Clippy and CPU tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake clang mold \
+            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
+            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
+            libzstd-dev libvulkan1 libsqlite3-dev libgit2-dev valgrind
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Cache cargo output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features asterune-game-core/examples,asterune-core-scripts/examples,asterune-engine/examples,asterune-studio/examples -- -D warnings
+
+      - name: Check release-only Astra bindings
+        run: |
+          cargo clippy --release --no-deps -p asterune-luau -p asterune-scripting --all-targets -- -D warnings
+          cargo test --release -p asterune-luau
+
+      - name: Check minimal export presets
+        shell: bash
+        run: |
+          for preset in basic-3d standard-3d; do
+            modules=$(cargo run -q -p asterune-cli -- modules template "$preset" --json)
+            features=$(jq -r '.features | join(",")' <<< "$modules")
+            render=$(jq -r '[.features[] | select(startswith("render-") or . == "particles")] | join(",")' <<< "$modules")
+            cargo check -p asterune-player --no-default-features --features "$features"
+            cargo test -p asterune-render --lib --no-default-features --features "$render" every_assembled_source_validates
+          done
+
+      - name: Test build cache scripts
+        run: |
+          python3 scripts/test_prune_build_cache.py
+          python3 scripts/test_build_layout.py
+
+      - name: Test game runtime crates
+        run: >-
+          cargo test -p asterune-game-core -p asterune-runtime -p asterune-scripting
+          -p asterune-physics -p asterune-terrain -p asterune-text -p asterune-core-types
+          -p asterune-navigation -p asterune-foliage -p asterune-models
+          -p asterune-media -p asterune-http
+
+      - name: Test asterune-entities
+        run: cargo test -p asterune-entities
+
+      - name: Check entity benchmark instruction counts
+        run: python3 tools/engine-bench/entities-suite.py --instructions --check
+
+      - name: Test shared utilities
+        run: cargo test -p asterune-env -p asterune-fs -p asterune-platform -p asterune-testkit -p asterune-core-scripts -p asterune-message
+
+      - name: Test studio-document crate and boundary
+        run: |
+          python3 scripts/check_document_boundary.py
+          cargo test -p asterune-studio-document
+
+      - name: Test network transport crates
+        run: cargo test -p asterune-net -p asterune-net-udp -p asterune-net-loopback
+
+      - name: Test player crate
+        run: cargo test -p asterune-player
+
+      - name: Test dedicated server crates
+        run: cargo test -p asterune-server-core -p asterune-server
+
+      - name: Test headless CLI and native server
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY
+          cargo test -p asterune-build -p asterune-cli
+          cargo test -p asterune-server-core --no-default-features --features physics --test native
+          cargo build -p asterune-cli
+          target/debug/asterune new "$RUNNER_TEMP/game" --yes
+          target/debug/asterune check "$RUNNER_TEMP/game"
+          target/debug/asterune run "$RUNNER_TEMP/game" -- --headless --ticks 120 --snapshot "$RUNNER_TEMP/game.snap"
+          target/debug/asterune run "$RUNNER_TEMP/game" -- --headless --ticks 30 --restore "$RUNNER_TEMP/game.snap"
+
+  web:
+    name: Web player and Studio checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake clang llvm mold \
+            libasound2-dev libudev-dev libfontconfig-dev libssl-dev libzstd-dev
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rust-src
+
+      - name: Cache cargo output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check web player
+        run: node engine/scripts/build-player.mjs --web --check
+
+      - name: Check web Studio
+        run: node engine/scripts/build-studio-web.mjs --check
+
+  engine:
+    name: Engine and Studio tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake clang mold \
+            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
+            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
+            libzstd-dev libvulkan1 libsqlite3-dev libgit2-dev
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.146
+
+      - name: Cache cargo output
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run engine and Studio CPU tests
+        run: node engine/scripts/test.mjs --cpu

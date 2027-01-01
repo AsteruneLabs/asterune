@@ -1,0 +1,340 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Geometry = require("@studio-internal/ui/graph/GraphGeometry")
+local CanvasKit = require("@studio-internal/ui/canvas/CanvasKit")
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+local AnimGraphState = require("./AnimGraphState")
+local GraphLooks = require("./GraphLooks")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+
+local AnimGraphNavigation = {}
+
+type Selection = AnimGraphState.Selection
+
+export type Navigation = {
+	read select: (selection: Selection, additive: boolean?) -> (),
+	read selectStates: (names: { string }, additive: boolean?) -> (),
+	read clearSelection: () -> (),
+	read selectedStates: () -> { string },
+	read setLayer: (name: string) -> (),
+	read camera: () -> Geometry.Camera,
+	read measure: (width: number, height: number) -> (),
+	read setCamera: (camera: Geometry.Camera, eased: boolean?) -> (),
+	read frame: () -> (),
+	read zoomBy: (factor: number, sx: number?, sy: number?) -> (),
+	read easeCamera: (dt: number) -> (),
+	read pan: (dx: number, dy: number) -> (),
+	read drill: (layer: string, stateName: string, path: { number }?) -> (),
+	read leaveDrill: () -> (),
+	read drillMotion: () -> AnimGraphHost.Motion?,
+	read selectPoint: (index: number?) -> (),
+	read graph: () -> AnimGraphHost.GraphDef?,
+	read layerDef: (name: string?) -> AnimGraphHost.LayerDef?,
+	read stateDef: (layer: string, name: string) -> AnimGraphHost.StateDef?,
+	read settle: () -> (),
+	read resetCameras: () -> (),
+	read onCamera: (scope: Runtime.Scope, listener: () -> ()) -> (),
+}
+
+function AnimGraphNavigation.create(slice: AnimGraphState.Slice, region: Invalidate.Region): Navigation
+	local view, model = slice.reader.view, slice.reader.model
+	local ag = {}
+	local cameras: { [string]: Geometry.Camera } = {}
+	local goals: { [string]: { camera: Geometry.Camera, anchor: CanvasKit.Anchor? } } = {}
+	local watchers: { () -> () } = {}
+
+	local function moved()
+		for _, watcher in table.clone(watchers) do
+			watcher()
+		end
+	end
+
+	local function graph(): AnimGraphHost.GraphDef?
+		return model().graph
+	end
+
+	local function layerDef(name: string?): AnimGraphHost.LayerDef?
+		local def = graph()
+		if not def then
+			return nil
+		end
+		for _, layer in def.layers or {} do
+			if layer.name == (name or view().layer) then
+				return layer
+			end
+		end
+		return nil
+	end
+
+	local function stateDef(layer: string, name: string): AnimGraphHost.StateDef?
+		local found = layerDef(layer)
+		if not found then
+			return nil
+		end
+		for _, entry in found.machine.states or {} do
+			if entry.name == name then
+				return entry
+			end
+		end
+		return nil
+	end
+
+	local function settle()
+		local def = graph()
+		if not def then
+			slice.setDrill(nil)
+			slice.setSelection({ kind = "graph" })
+			slice.setStates({})
+			return
+		end
+		if not layerDef(view().layer) then
+			slice.setLayer(if def.layers and def.layers[1] then def.layers[1].name else "Base")
+		end
+		local kept: { [string]: boolean } = {}
+		for name in view().states do
+			if stateDef(view().layer, name) then kept[name] = true end
+		end
+		slice.setStates(table.freeze(kept))
+		local selection = view().selection
+		if selection.kind == "state" and not (selection.name and stateDef(view().layer, selection.name)) then
+			slice.setSelection({ kind = "graph" })
+		elseif selection.kind == "transition" then
+			local layer = layerDef(view().layer)
+			if not (layer and selection.index and (layer.machine.transitions or {})[selection.index]) then
+				slice.setSelection({ kind = "graph" })
+			end
+		elseif selection.kind == "parameter" then
+			local found = false
+			for _, param in def.parameters or {} do
+				if param.name == selection.name then
+					found = true
+				end
+			end
+			if not found then
+				slice.setSelection({ kind = "graph" })
+			end
+		elseif selection.kind == "layer" and not layerDef(selection.name) then
+			slice.setSelection({ kind = "graph" })
+		end
+		local drill = view().drill
+		if drill and not stateDef(drill.layer, drill.state) then
+			slice.setDrill(nil)
+			slice.setPoint(nil)
+		end
+	end
+
+	function ag.select(selection: Selection, additive: boolean?)
+		local states: { [string]: boolean } = {}
+		if selection.kind == "state" then
+			if additive then
+				states = table.clone(view().states)
+				states[selection.name] = if states[selection.name] then nil else true
+			else
+				states[selection.name] = true
+			end
+		end
+		slice.setStates(table.freeze(states))
+		slice.setSelection(selection)
+		slice.setPoint(nil)
+	end
+
+	function ag.selectStates(names: { string }, additive: boolean?)
+		local states: { [string]: boolean } = if additive then table.clone(view().states) else {}
+		for _, name in names do states[name] = true end
+		local first = names[1]
+		slice.setStates(table.freeze(states))
+		slice.setSelection(if first then { kind = "state", name = first } else { kind = "graph" })
+	end
+
+	function ag.clearSelection()
+		slice.setStates({})
+		slice.setSelection({ kind = "graph" })
+		slice.setPoint(nil)
+		region.mark()
+	end
+
+	function ag.selectedStates(): { string }
+		local names: { string } = {}
+		for name in view().states do
+			names[#names + 1] = name
+		end
+		table.sort(names)
+		return names
+	end
+
+	function ag.setLayer(name: string)
+		if view().layer == name then
+			ag.select({ kind = "layer", name = name })
+			return
+		end
+		slice.setLayer(name)
+		slice.setStates({})
+		slice.setDrill(nil)
+		slice.setPoint(nil)
+		slice.setSelection({ kind = "layer", name = name })
+		region.mark()
+	end
+
+	local function cameraKey(): string
+		return `{model().open or 0}:{view().layer}`
+	end
+
+	local function points(): { { number } }
+		local layer = layerDef()
+		local out: { { number } } = {}
+		if not layer then
+			return out
+		end
+		for _, entry in layer.machine.states or {} do
+			out[#out + 1] = entry.at or { 0, 0 }
+		end
+		out[#out + 1] = layer.machine.entryAt or { -260, 0 }
+		out[#out + 1] = layer.machine.anyAt or { -260, 120 }
+		return out
+	end
+
+	function ag.camera(): Geometry.Camera
+		local key = cameraKey()
+		local camera = cameras[key]
+		if not camera then
+			camera = GraphLooks.fit(points(), view().size.w, view().size.h)
+			if view().size.w > 0 then
+				cameras[key] = camera
+			end
+		end
+		return camera
+	end
+
+	function ag.measure(width: number, height: number)
+		if math.abs(view().size.w - width) < 1 and math.abs(view().size.h - height) < 1 then
+			return
+		end
+		local first = view().size.w <= 0
+		slice.setSize({ w = width, h = height })
+		if first then
+			cameras = {}
+			region.mark()
+		end
+	end
+
+	local function clamped(camera: Geometry.Camera): Geometry.Camera
+		return { x = camera.x, y = camera.y, zoom = math.clamp(camera.zoom, GraphLooks.MIN_ZOOM, GraphLooks.MAX_ZOOM) }
+	end
+
+	local function easeTo(camera: Geometry.Camera, anchor: CanvasKit.Anchor?)
+		goals[cameraKey()] = { camera = clamped(camera), anchor = anchor }
+	end
+
+	function ag.easeCamera(dt: number)
+		local key = cameraKey()
+		local goal = goals[key]
+		if not goal then
+			return
+		end
+		local camera, arrived = CanvasKit.ease(ag.camera(), goal.camera, dt, goal.anchor)
+		if arrived then
+			goals[key] = nil
+		end
+		cameras[key] = camera
+		moved()
+	end
+
+	function ag.setCamera(camera: Geometry.Camera, eased: boolean?)
+		if eased then
+			easeTo(camera)
+			moved()
+			return
+		end
+		goals[cameraKey()] = nil
+		cameras[cameraKey()] = {
+			x = camera.x, y = camera.y, zoom = math.clamp(camera.zoom, GraphLooks.MIN_ZOOM, GraphLooks.MAX_ZOOM),
+		}
+		moved()
+	end
+
+	function ag.frame()
+		easeTo(GraphLooks.fit(points(), view().size.w, view().size.h))
+		moved()
+	end
+
+	function ag.zoomBy(factor: number, sx: number?, sy: number?)
+		local camera = ag.camera()
+		local goal = goals[cameraKey()]
+		local w, h = view().size.w, view().size.h
+		local px, py = sx or w / 2, sy or h / 2
+		local gx, gy = Geometry.toGraph(camera, w, h, px, py)
+		local from = if goal then goal.camera.zoom else camera.zoom
+		local zoom = math.clamp(from * factor, GraphLooks.MIN_ZOOM, GraphLooks.MAX_ZOOM)
+		local x = gx - (px - w / 2) / zoom
+		local y = gy - (py - h / 2) / zoom
+		easeTo({ x = x, y = y, zoom = zoom }, { gx = gx, gy = gy, sx = px, sy = py, width = w, height = h })
+		moved()
+	end
+
+	function ag.pan(dx: number, dy: number)
+		local camera = ag.camera()
+		ag.setCamera({ x = camera.x - dx / camera.zoom, y = camera.y - dy / camera.zoom, zoom = camera.zoom })
+	end
+
+	function ag.drill(layer: string, stateName: string, path: { number }?)
+		slice.setDrill({ layer = layer, state = stateName, path = path or {} })
+		slice.setPoint(nil)
+		slice.setSelection({ kind = "state", name = stateName })
+		slice.setStates({ [stateName] = true })
+	end
+
+	function ag.leaveDrill()
+		slice.setDrill(nil)
+		slice.setPoint(nil)
+	end
+
+	function ag.drillMotion(): AnimGraphHost.Motion?
+		local drill = view().drill
+		if not drill then
+			return nil
+		end
+		local entry = stateDef(drill.layer, drill.state)
+		if not entry then
+			return nil
+		end
+		local motion = entry.motion
+		for _, step in drill.path do
+			local index = step + 1
+			local child = if motion.kind == "blend1d" then motion.points[index]
+				elseif motion.kind == "blend2d" then motion.points[index]
+				elseif motion.kind == "direct" then motion.children[index]
+				else nil
+			if not child then
+				return nil
+			end
+			motion = child.motion
+		end
+		return motion
+	end
+
+	function ag.selectPoint(index: number?)
+		slice.setPoint(index)
+	end
+
+	ag.graph = graph
+	ag.layerDef = layerDef
+	ag.stateDef = stateDef
+	ag.settle = settle
+	ag.resetCameras = function()
+		table.clear(cameras)
+		table.clear(goals)
+	end
+	ag.onCamera = function(scope: Runtime.Scope, listener: () -> ())
+		table.insert(watchers, listener)
+		scope:add(function()
+			local index = table.find(watchers, listener)
+			if index then
+				table.remove(watchers, index)
+			end
+		end)
+	end
+	return table.freeze(ag)
+end
+
+return table.freeze(AnimGraphNavigation)

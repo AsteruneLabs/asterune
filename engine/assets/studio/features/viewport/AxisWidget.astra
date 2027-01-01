@@ -1,0 +1,305 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local SetupIsland = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local ViewportOverlay = require("./ViewportOverlay")
+local StudioTokens = require("@studio-internal/ui/StudioTokens")
+
+local t = UI.tokens
+local tr = UI.tr
+
+local AxisWidget = {}
+
+export type Direction = { read x: number, read y: number, read z: number }
+
+export type Orientation = {
+	read right: Direction,
+	read up: Direction,
+	read forward: Direction,
+}
+
+export type Axis = {
+	read name: "X" | "Y" | "Z",
+	read positive: boolean,
+	read preset: string,
+	read x: number,
+	read y: number,
+	read depth: number,
+}
+
+export type Controller = { read axes: IslandUI.Feed<Orientation> }
+
+export type Props = {
+	read key: string?,
+	read onView: ((preset: string) -> ())?,
+	read onOrbit: ((dx: number, dy: number) -> ())?,
+}
+
+export type IslandProps = Props & { read controller: Controller }
+
+local function direction(x: number, y: number, z: number): Direction
+	return table.freeze({ x = x, y = y, z = z })
+end
+
+local function dot(a: Direction, b: Direction): number
+	return a.x * b.x + a.y * b.y + a.z * b.z
+end
+
+local function cross(a: Direction, b: Direction): Direction
+	return direction(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+end
+
+local function normalized(a: Direction, fallback: Direction): Direction
+	local length = math.sqrt(dot(a, a))
+	return if length > 1e-6 then direction(a.x / length, a.y / length, a.z / length) else fallback
+end
+
+local ENDS: { { name: "X" | "Y" | "Z", positive: boolean, preset: string, direction: Direction } } = {
+	{ name = "X", positive = true, preset = "Right", direction = direction(1, 0, 0) },
+	{ name = "X", positive = false, preset = "Left", direction = direction(-1, 0, 0) },
+	{ name = "Y", positive = true, preset = "Top", direction = direction(0, 1, 0) },
+	{ name = "Y", positive = false, preset = "Bottom", direction = direction(0, -1, 0) },
+	{ name = "Z", positive = true, preset = "Front", direction = direction(0, 0, 1) },
+	{ name = "Z", positive = false, preset = "Back", direction = direction(0, 0, -1) },
+}
+
+local SIZE = 78
+local RADIUS = 26
+local DISC = 18
+local SMALL_DISC = 11
+local LINE = 2
+local DRAG_SLOP = 3
+
+function AxisWidget.orientation(eye: Direction, focus: Direction): Orientation
+	local forward = normalized(direction(focus.x - eye.x, focus.y - eye.y, focus.z - eye.z), direction(0, 0, -1))
+	local right = normalized(cross(forward, direction(0, 1, 0)), direction(1, 0, 0))
+	local up = normalized(cross(right, forward), direction(0, 1, 0))
+	return table.freeze({ right = right, up = up, forward = forward })
+end
+
+function AxisWidget.axes(orientation: Orientation): { Axis }
+	local axes: { Axis } = {}
+	for _, end_ in ENDS do
+		local d = end_.direction
+		table.insert(axes, table.freeze({
+			name = end_.name,
+			positive = end_.positive,
+			preset = end_.preset,
+			x = dot(d, orientation.right),
+			y = -dot(d, orientation.up),
+			depth = -dot(d, orientation.forward),
+		}))
+	end
+	table.sort(axes, function(a: Axis, b: Axis): boolean
+		return a.depth < b.depth
+	end)
+	return axes
+end
+
+function AxisWidget.same(a: Orientation?, b: Orientation): boolean
+	if not a then
+		return false
+	end
+	local function near(p: Direction, q: Direction): boolean
+		return math.abs(p.x - q.x) + math.abs(p.y - q.y) + math.abs(p.z - q.z) < 1e-3
+	end
+	return near(a.right, b.right) and near(a.up, b.up)
+end
+
+local function presetLabel(preset: string): string
+	if preset == "Front" then
+		return tr("shell.views.front")
+	elseif preset == "Back" then
+		return tr("shell.views.back")
+	elseif preset == "Left" then
+		return tr("shell.views.left")
+	elseif preset == "Right" then
+		return tr("shell.views.right")
+	elseif preset == "Top" then
+		return tr("shell.views.top")
+	end
+	return tr("shell.views.bottom")
+end
+
+type Drawn = Props & { read orientation: Orientation? }
+type Press = { x: number, y: number, dragged: boolean }
+
+local function farFade(depth: number): number
+	return math.clamp((-depth) * 0.3, 0, 0.3)
+end
+
+AxisWidget.AxisWidget = Astrux.component<<Drawn>>("AxisWidget.AxisWidget", function(self)
+	local press: Press? = nil
+
+	return function(props: Drawn)
+		local orientation = props.orientation
+		if not orientation then
+			return UI.Frame({ Name = "AxisWidget", Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1 })
+		end
+		local half = SIZE / 2
+		local disc: { Astrux.Element } = {}
+		for index, axis in AxisWidget.axes(orientation) do
+			local colour: Color = if axis.name == "X" then StudioTokens.axis.X elseif axis.name == "Y" then StudioTokens.axis.Y else StudioTokens.axis.Z
+			local fade = farFade(axis.depth)
+			local cx, cy = half + axis.x * RADIUS, half + axis.y * RADIUS
+			if axis.positive then
+				local length = RADIUS * math.sqrt(axis.x * axis.x + axis.y * axis.y)
+				table.insert(disc, UI.Frame({
+					key = `line-{axis.name}`,
+					Name = `AxisWidget_Line{axis.name}`,
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromOffset((half + cx) / 2, (half + cy) / 2),
+					Size = UDim2.fromOffset(length, LINE),
+					Rotation = math.deg(math.atan2(axis.y, axis.x)),
+					BackgroundColor = colour,
+					BackgroundTransparency = 0.15 + fade,
+					CornerRadius = 1,
+					ZIndex = 2 + index,
+					CatchesPointer = false,
+				}))
+			end
+			local size = if axis.positive then DISC else SMALL_DISC
+			table.insert(disc, UI.Pressable({
+				key = `end-{axis.preset}`,
+				Name = `AxisWidget_{axis.preset}`,
+				AccessibleName = presetLabel(axis.preset),
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromOffset(cx, cy),
+				Size = UDim2.fromOffset(size, size),
+				CornerRadius = t.radius.pill,
+				ZIndex = 3 + index,
+				paint = function(state)
+					local lit = state.hovered or state.pressed
+					return {
+						BackgroundColor = if lit and axis.positive then colour:Lerp(Color.new(1, 1, 1), 0.25) else colour,
+						BackgroundTransparency = if axis.positive then fade
+							elseif lit then 0.1
+							else 0.72 + fade * 0.5,
+					}
+				end,
+				onActivated = function()
+					local onView = props.onView
+					if onView then
+						onView(axis.preset)
+					end
+				end,
+				children = {
+					if axis.positive
+						then UI.Text({
+							key = "letter",
+							Text = axis.name,
+							TextSize = t.type.micro,
+							FontWeight = t.font.bold,
+							TextColor = Color.fromHex("#14151A"),
+							Size = UDim2.fromScale(1, 1),
+							TextXAlignment = Enum.TextXAlignment.Center,
+							TextYAlignment = Enum.TextYAlignment.Center,
+							CatchesPointer = false,
+						})
+						else UI.stroke({
+							key = "ring",
+							color = colour,
+							opacity = 0.9 - fade,
+							thickness = 1.5,
+							align = "inside",
+						}),
+				},
+			}))
+		end
+		table.insert(disc, UI.Frame({
+			key = "centre",
+			Name = "AxisWidget_Centre",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(half, half),
+			Size = UDim2.fromOffset(4, 4),
+			BackgroundColor = t.color.text,
+			BackgroundTransparency = 0.35,
+			CornerRadius = t.radius.pill,
+			ZIndex = 2,
+			CatchesPointer = false,
+		}))
+		table.insert(disc, UI.Pressable({
+			key = "orbit",
+			Name = "AxisWidget_Orbit",
+			AccessibleName = tr("shell.labels.orbit_view"),
+			Size = UDim2.fromScale(1, 1),
+			CornerRadius = t.radius.pill,
+			ZIndex = 1,
+			paint = function(state)
+				return {
+					BackgroundColor = t.color.white,
+					BackgroundTransparency = if state.pressed then 0.9 elseif state.hovered then 0.94 else 1,
+				}
+			end,
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				press = { x = x, y = y, dragged = false }
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				local current = press
+				if not current then
+					return
+				end
+				local dx, dy = x - current.x, y - current.y
+				if not current.dragged and math.abs(dx) + math.abs(dy) < DRAG_SLOP then
+					return
+				end
+				current.dragged = true
+				current.x, current.y = x, y
+				local onOrbit = props.onOrbit
+				if onOrbit then
+					onOrbit(dx, dy)
+				end
+			end,
+			[Astrux.Event.Released] = function()
+				press = nil
+			end,
+		}))
+		return UI.Frame({
+			Name = "AxisWidget",
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -ViewportOverlay.INSET, 0, ViewportOverlay.INSET + ViewportOverlay.STRIP + ViewportOverlay.ROW_GAP),
+			Size = UDim2.fromOffset(SIZE, SIZE),
+			BackgroundTransparency = 1,
+			ZIndex = 25,
+			children = {
+				UI.Glass({
+					key = "disc",
+					Name = "AxisWidgetDisc",
+					Size = UDim2.fromOffset(SIZE, SIZE),
+					CornerRadius = t.radius.pill,
+					ZIndex = 25,
+					children = { disc },
+				}),
+			},
+		})
+	end
+end)
+
+local lastOrientation: Orientation? = nil
+
+local function drawIsland(source: IslandProps, given: Orientation?): Astrux.Element
+	local orientation = given or lastOrientation
+	lastOrientation = orientation
+	return AxisWidget.AxisWidget({
+		key = source.key,
+		onView = source.onView,
+		onOrbit = source.onOrbit,
+		orientation = orientation,
+	})
+end
+
+local Body = SetupIsland.define<<IslandProps, Orientation>>("AxisWidget.Body")
+
+AxisWidget.Island = Astrux.view<<IslandProps>>("AxisWidget.Island", function(props: IslandProps)
+	return Body({
+		Name = "AxisWidgetHost",
+		rootName = "AxisWidgetRoot",
+		attach = props.controller.axes.attach,
+		source = props,
+		render = drawIsland,
+	})
+end)
+
+return table.freeze(AxisWidget)

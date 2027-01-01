@@ -1,0 +1,1087 @@
+--!strict
+
+local Text = game:GetService("Text")
+
+local Astrux = require("@asterune/astrux")
+local AsteruneUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local ImageView = require("./ImageView")
+local Canvas = require("@studio-internal/ui/Canvas")
+local CanvasKit = require("@studio-internal/ui/canvas/CanvasKit")
+local CanvasMinimap = require("@studio-internal/ui/canvas/CanvasMinimap")
+local GraphPaint = require("@studio-internal/ui/graph/GraphPaint")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local SetupIsland = require("@studio-internal/ui/Island")
+
+local tr = UI.tr
+local t = UI.tokens
+local m = UI.metrics
+
+local ImageViewPanel = {}
+
+export type Props = {
+	read key: string?,
+	read state: ImageView.State,
+	read editing: boolean,
+	read onSourceMenu: (anchor: Instance?) -> (),
+	read onCompareMenu: (anchor: Instance?) -> (),
+	read onUvMenu: (anchor: Instance?) -> (),
+	read onChannel: (ImageView.Channel) -> (),
+	read onMip: (number) -> (),
+	read onExposure: (number) -> (),
+	read onTiled: (boolean) -> (),
+	read onSwipe: (number) -> (),
+	read onFit: () -> (),
+	read onZoomTo: (zoom: number) -> (),
+	read onCopyPixel: () -> (),
+	read onShowZoom: (zoom: number) -> (),
+	read onCapture: () -> (),
+	read onZoom: (factor: number, x: number, y: number, from: number) -> (),
+	read onPan: (dx: number, dy: number) -> (),
+	read onHover: (x: number?, y: number?) -> (),
+	read onClick: (x: number, y: number, reach: number) -> (),
+	read onPressUvs: (x: number, y: number, reach: number) -> boolean,
+	read onPressHandle: (handle: ImageView.Drag, x: number, y: number) -> boolean,
+	read onDragUvs: (x: number, y: number) -> (),
+	read onReleaseUvs: () -> (),
+}
+
+local DRAG = CanvasKit.SLOP
+local REACH = 6
+local HANDLE = 9
+local HANDLE_REACH = 7
+local KNOB_RISE = 18
+local FIT_MARGIN = t.space.xl
+local TEXEL_GRID = 12
+local GROUND_STEP = 8
+local SWIPE_REACH = 6
+local GRIP = 22
+local SWATCH = 12
+local BUTTON_ZOOM = 2
+local FOOTER_CONTROL = m.footer - 6
+
+local CHANNELS: { { channel: ImageView.Channel, label: string } } = {
+	{ channel = "rgb", label = "RGB" },
+	{ channel = "rgba", label = "RGBA" },
+	{ channel = "r", label = "R" },
+	{ channel = "g", label = "G" },
+	{ channel = "b", label = "B" },
+	{ channel = "a", label = "A" },
+}
+
+local ZOOMS = { 0.25, 0.5, 1, 2, 4, 8, 16 }
+
+export type Placement = { read left: number, read top: number, read zoom: number, read width: number, read height: number }
+
+local function round(value: number): number
+	return math.floor(value + 0.5)
+end
+
+function ImageViewPanel.fitZoom(width: number, height: number, size: Vector2): number
+	local roomX, roomY = math.max(size.X - 2 * FIT_MARGIN, 1), math.max(size.Y - 2 * FIT_MARGIN, 1)
+	local zoom = math.min(roomX / width, roomY / height)
+	return if zoom >= 1 then math.floor(zoom) else zoom
+end
+
+function ImageViewPanel.place(state: ImageView.State, size: Vector2): Placement?
+	local shown = state.shown
+	if not shown or size.X <= 0 or size.Y <= 0 then
+		return nil
+	end
+	local copies = if state.tiled then 2 else 1
+	local width, height = shown.sourceWidth * copies, shown.sourceHeight * copies
+	local zoom = if state.fit then ImageViewPanel.fitZoom(width, height, size) else state.zoom
+	local pan = if state.fit then { 0, 0 } else state.pan
+	local drawnWidth, drawnHeight = math.max(round(width * zoom), 1), math.max(round(height * zoom), 1)
+	return {
+		left = round(size.X / 2 + pan[1] - drawnWidth / 2),
+		top = round(size.Y / 2 + pan[2] - drawnHeight / 2),
+		zoom = zoom,
+		width = drawnWidth,
+		height = drawnHeight,
+	}
+end
+
+function ImageViewPanel.pixelAt(state: ImageView.State, size: Vector2, x: number, y: number): (number?, number?)
+	local place = ImageViewPanel.place(state, size)
+	local shown = state.shown
+	if not place or not shown then
+		return nil, nil
+	end
+	if x < place.left or y < place.top or x >= place.left + place.width or y >= place.top + place.height then
+		return nil, nil
+	end
+	local px, py = (x - place.left) / place.zoom, (y - place.top) / place.zoom
+	return math.floor(px) % shown.sourceWidth, math.floor(py) % shown.sourceHeight
+end
+
+function ImageViewPanel.imageAt(state: ImageView.State, size: Vector2, x: number, y: number): (number?, number?, number)
+	local place = ImageViewPanel.place(state, size)
+	if not place then
+		return nil, nil, 1
+	end
+	return (x - place.left) / place.zoom, (y - place.top) / place.zoom, REACH / place.zoom
+end
+
+export type Handle = { read name: string, read kind: ImageView.Drag, read x: number, read y: number }
+
+function ImageViewPanel.handles(state: ImageView.State, size: Vector2): ({ number }?, { Handle })
+	local info = state.uvInfo
+	local bounds = if info then info.bounds else nil
+	local shown = state.shown
+	local place = ImageViewPanel.place(state, size)
+	if not bounds or not shown or not place or state.compareMode == "side" then
+		return nil, {}
+	end
+	local function at(u: number, v: number): (number, number)
+		return place.left + math.floor(u * shown.sourceWidth * place.zoom + 1e-6),
+			place.top + math.floor(v * shown.sourceHeight * place.zoom + 1e-6)
+	end
+	local left, top = at(bounds[1], bounds[2])
+	local right, bottom = at(bounds[3], bounds[4])
+	local middleX, middleY = math.floor((left + right) / 2), math.floor((top + bottom) / 2)
+	local upper, lower = math.min(top, bottom), math.max(top, bottom)
+	local clearance = math.ceil(HANDLE / 2) + 1
+	local knobY = if upper - KNOB_RISE >= clearance then upper - KNOB_RISE
+		elseif lower + KNOB_RISE <= size.Y - clearance then lower + KNOB_RISE
+		else math.max(upper, 0) + KNOB_RISE
+	return { left, top, right, bottom }, {
+		{ name = "Move", kind = "move", x = middleX, y = middleY },
+		{ name = "Scale1", kind = "scale", x = left, y = top },
+		{ name = "Scale2", kind = "scale", x = right, y = top },
+		{ name = "Scale3", kind = "scale", x = right, y = bottom },
+		{ name = "Scale4", kind = "scale", x = left, y = bottom },
+		{ name = "Rotate", kind = "rotate", x = middleX, y = knobY },
+	}
+end
+
+function ImageViewPanel.handleAt(state: ImageView.State, size: Vector2, x: number, y: number): Handle?
+	local _, handles = ImageViewPanel.handles(state, size)
+	for _, handle in handles do
+		if math.abs(x - handle.x) <= HANDLE_REACH and math.abs(y - handle.y) <= HANDLE_REACH then
+			return handle
+		end
+	end
+	return nil
+end
+
+function ImageViewPanel.percent(zoom: number): string
+	local value = zoom * 100
+	return if value < 10 and math.abs(value - round(value)) >= 0.05 then string.format("%.1f%%", value) else `{round(value)}%`
+end
+
+type Shot = {
+	name: string,
+	content: string,
+	place: Placement,
+	clip: { number },
+	label: string?,
+}
+
+local function shots(state: ImageView.State, size: Vector2): { Shot }
+	local shown = state.shown
+	if not shown then
+		return {}
+	end
+	local compared = if state.compareMode ~= "off" then state.compared else nil
+	local sourceLabel = if state.source then state.source.label else nil
+	local compareLabel = if state.compare then state.compare.label else nil
+	if compared and state.compareMode == "side" then
+		local half = math.floor(size.X / 2)
+		local list: { Shot } = {}
+		local function side(index: number, name: string, content: string, label: string?)
+			local offset = (index - 1) * half
+			local width = if index == 1 then half else size.X - half
+			local place = ImageViewPanel.place(state, Vector2.new(width, size.Y))
+			if place then
+				table.insert(list, {
+					name = name,
+					content = content,
+					place = { left = place.left + offset, top = place.top, zoom = place.zoom, width = place.width, height = place.height },
+					clip = { offset, width },
+					label = label,
+				})
+			end
+		end
+		side(1, "ImagePicture", shown.content, sourceLabel)
+		side(2, "ImageCompared", compared.content, compareLabel)
+		return list
+	end
+	local place = ImageViewPanel.place(state, size)
+	if not place then
+		return {}
+	end
+	local list: { Shot } = { { name = "ImagePicture", content = shown.content, place = place, clip = { 0, size.X }, label = sourceLabel } }
+	if compared then
+		table.insert(list, {
+			name = "ImageCompared",
+			content = compared.content,
+			place = place,
+			clip = { 0, round(size.X * state.swipe) },
+			label = compareLabel,
+		})
+	end
+	return list
+end
+
+local function paintGround(brush: Canvas.Brush, state: ImageView.State, list: { Shot }, size: Vector2)
+	local first = list[1]
+	if first then
+		local place = first.place
+		GraphPaint.grid(brush, {
+			x = (size.X / 2 - place.left) / place.zoom,
+			y = (size.Y / 2 - place.top) / place.zoom,
+			zoom = place.zoom,
+		}, size.X, size.Y, GROUND_STEP)
+	end
+	brush:z(2)
+	local side = state.compareMode == "side"
+	for index, shot in list do
+		if index == 1 or side then
+			local place = shot.place
+			brush:ring(place.left - 1, place.top - 1, place.width + 2, place.height + 2, t.color.cardEdge, 0, 1, 0)
+		end
+	end
+end
+
+local function paintOver(brush: Canvas.Brush, state: ImageView.State, list: { Shot }, size: Vector2)
+	local shown = state.shown
+	local shot = list[1]
+	if not shown or not shot then
+		return
+	end
+	local place = shot.place
+	local zoom = place.zoom
+	local x0, x1 = math.max(place.left, shot.clip[1]), math.min(place.left + place.width, shot.clip[1] + shot.clip[2])
+	local y0, y1 = math.max(place.top, 0), math.min(place.top + place.height, size.Y)
+	if zoom >= TEXEL_GRID and x1 > x0 and y1 > y0 then
+		local x = place.left + math.ceil((x0 - place.left) / zoom) * zoom
+		while x < x1 do
+			brush:line(x, y0, x, y1, 1, t.color.black, 0.78)
+			x += zoom
+		end
+		local y = place.top + math.ceil((y0 - place.top) / zoom) * zoom
+		while y < y1 do
+			brush:line(x0, y, x1, y, 1, t.color.black, 0.78)
+			y += zoom
+		end
+	end
+	if state.tiled then
+		local w, h = round(shown.sourceWidth * zoom), round(shown.sourceHeight * zoom)
+		local l, tp = place.left, place.top
+		brush:path({ l + 0.5, tp + 0.5, l + w - 0.5, tp + 0.5, l + w - 0.5, tp + h - 0.5, l + 0.5, tp + h - 0.5 }, {
+			thickness = 1, color = t.color.white, alpha = 0.15, closed = true, dash = 4, gap = 4,
+		})
+	end
+end
+
+local function picture(name: string, content: string, shot: Shot, z: number, smooth: boolean?): Astrux.Element
+	local place = shot.place
+	return Astrux.h("ImageLabel", {
+		key = name,
+		Name = name,
+		Image = content,
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(place.left - shot.clip[1], place.top),
+		Size = UDim2.fromOffset(place.width, place.height),
+		ResampleMode = if place.zoom >= 2 and not smooth then Enum.ResamplerMode.Pixelated else Enum.ResamplerMode.Default,
+		ZIndex = z,
+		CatchesPointer = false,
+	})
+end
+
+local function clipped(shot: Shot, overlay: string?, size: Vector2, z: number): Astrux.Element
+	return UI.Frame({
+		key = `clip{shot.name}`,
+		Name = `{shot.name}Clip`,
+		ClipsDescendants = true,
+		CatchesPointer = false,
+		ZIndex = z,
+		Position = UDim2.fromOffset(shot.clip[1], 0),
+		Size = UDim2.fromOffset(shot.clip[2], size.Y),
+		children = {
+			picture(shot.name, shot.content, shot, 1),
+			if overlay then picture("ImageUvs", overlay, shot, 2, true) else nil,
+		},
+	})
+end
+
+local function textWidth(text: string, size: number, weight: Enum.FontWeight?, mono: boolean?): number
+	return math.ceil(Text:GetTextSize(text, size, weight or t.font.regular, Vector2.new(4096, 0), false, mono == true).X)
+end
+
+local function basename(label: string): string
+	return string.match(label, "([^/]+)$") or label
+end
+
+local function tag(name: string, text: string, x: number, fromRight: boolean): Astrux.Element
+	local width = textWidth(text, t.type.micro, t.font.medium) + 2 * t.space.sm
+	return UI.Frame({
+		key = name,
+		Name = name,
+		CatchesPointer = false,
+		ZIndex = 9,
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.pill,
+		Position = UDim2.fromOffset(if fromRight then x - width else x, t.space.sm),
+		Size = UDim2.fromOffset(width, 20),
+		children = {
+			UI.stroke({ key = "edge", color = t.color.border, opacity = 1, thickness = 1, align = "inside" }),
+			UI.Text({
+				key = "text",
+				Name = `{name}Text`,
+				Text = text,
+				TextSize = t.type.micro,
+				FontWeight = t.font.medium,
+				TextColor = t.color.textSoft,
+				Size = UDim2.fromScale(1, 1),
+				TextXAlignment = Enum.TextXAlignment.Center,
+				TextYAlignment = Enum.TextYAlignment.Center,
+			}),
+		},
+	})
+end
+
+local function comparison(state: ImageView.State, list: { Shot }, size: Vector2): { Astrux.Element }
+	if #list < 2 then
+		return {}
+	end
+	local main, other = list[1], list[2]
+	local items: { Astrux.Element } = {}
+	local inset = t.space.sm
+	if state.compareMode == "side" then
+		local half = other.clip[1]
+		table.insert(items, UI.Frame({
+			key = "divider", Name = "ImageDivider", CatchesPointer = false, ZIndex = 8,
+			BackgroundColor = t.color.border, BackgroundTransparency = 0,
+			Position = UDim2.fromOffset(half, 0), Size = UDim2.fromOffset(1, size.Y),
+		}))
+		table.insert(items, tag("ImageTagMain", basename(main.label or ""), inset, false))
+		table.insert(items, tag("ImageTagCompared", basename(other.label or ""), half + 1 + inset, false))
+		return items
+	end
+	local cut = other.clip[2]
+	table.insert(items, UI.Frame({
+		key = "line", Name = "ImageSwipeLine", CatchesPointer = false, ZIndex = 8,
+		BackgroundColor = t.color.black, BackgroundTransparency = 0.6,
+		Position = UDim2.fromOffset(cut - 1, 0), Size = UDim2.fromOffset(3, size.Y),
+		children = {
+			UI.Frame({
+				key = "core", Name = "ImageSwipeCore", CatchesPointer = false,
+				BackgroundColor = t.color.white, BackgroundTransparency = 0,
+				Position = UDim2.fromOffset(1, 0), Size = UDim2.new(0, 1, 1, 0),
+			}),
+		},
+	}))
+	local glyph = 14
+	table.insert(items, UI.Frame({
+		key = "grip", Name = "ImageSwipeGrip", CatchesPointer = false, ZIndex = 9,
+		BackgroundColor = t.color.surfaceRaised, BackgroundTransparency = 0,
+		CornerRadius = GRIP,
+		Position = UDim2.fromOffset(cut - math.floor(GRIP / 2), math.floor((size.Y - GRIP) / 2)),
+		Size = UDim2.fromOffset(GRIP, GRIP),
+		children = {
+			UI.stroke({ key = "edge", color = t.color.borderStrong, opacity = 1, thickness = 1, align = "inside" }),
+			UI.Icon({
+				key = "glyph", name = "class/arrows-horizontal", color = t.color.text,
+				Position = UDim2.fromOffset((GRIP - glyph) / 2, (GRIP - glyph) / 2),
+				Size = UDim2.fromOffset(glyph, glyph),
+			}),
+		},
+	}))
+	table.insert(items, tag("ImageTagCompared", basename(other.label or ""), inset, false))
+	table.insert(items, tag("ImageTagMain", basename(main.label or ""), size.X - inset, true))
+	return items
+end
+
+local function gizmo(state: ImageView.State, size: Vector2): { Astrux.Element }
+	local box, handles = ImageViewPanel.handles(state, size)
+	if not box then
+		return {}
+	end
+	local left, top = math.min(box[1], box[3]), math.min(box[2], box[4])
+	local width, height = math.abs(box[3] - box[1]), math.abs(box[4] - box[2])
+	local middle, knob = handles[1], handles[#handles]
+	local edge = if knob.y < top then top elseif knob.y > top + height then top + height else knob.y
+	local stemTop, stemBottom = math.min(knob.y, edge), math.max(knob.y, edge)
+	local half = math.floor(HANDLE / 2)
+	local items: { Astrux.Element } = {
+		UI.Frame({
+			key = "uvbox", Name = "UvHandleBox", CatchesPointer = false, ZIndex = 6,
+			Position = UDim2.fromOffset(left, top),
+			Size = UDim2.fromOffset(width + 1, height + 1),
+			children = { UI.stroke({ key = "edge", color = t.color.accent, opacity = 1, thickness = 1, align = "inside" }) },
+		}),
+		UI.Frame({
+			key = "uvstem", Name = "UvHandleStem", CatchesPointer = false, ZIndex = 6,
+			BackgroundColor = t.color.accent, BackgroundTransparency = 0,
+			Position = UDim2.fromOffset(middle.x, stemTop),
+			Size = UDim2.fromOffset(1, stemBottom - stemTop),
+		}),
+	}
+	for _, handle in handles do
+		local move = handle.kind == "move"
+		table.insert(items, UI.Frame({
+			key = `uv{handle.name}`, Name = `UvHandle_{handle.name}`, CatchesPointer = false, ZIndex = 7,
+			BackgroundColor = if move then t.color.accent else t.color.white,
+			BackgroundTransparency = 0,
+			CornerRadius = if handle.kind == "rotate" then HANDLE else 2,
+			Position = UDim2.fromOffset(handle.x - half, handle.y - half),
+			Size = UDim2.fromOffset(HANDLE, HANDLE),
+			children = {
+				UI.stroke({ key = "edge", color = if move then t.color.white else t.color.accent, opacity = 1, thickness = 1, align = "inside" }),
+			},
+		}))
+	end
+	return items
+end
+
+local function sourceIcon(state: ImageView.State): string
+	local source = state.source
+	if not source then
+		return "class/image"
+	elseif source.source == "generated://viewport" then
+		return "camera"
+	elseif string.sub(source.source, 1, 12) == "generated://" then
+		return "class/images"
+	end
+	return "class/image"
+end
+
+local function toolbar(props: Props): Astrux.Element
+	local state = props.state
+	local shown = state.shown
+	local mips = if shown then shown.mips else 1
+	local channels: { UI.BarChoice } = {}
+	for _, channel in CHANNELS do
+		channels[#channels + 1] = { id = channel.channel, name = `Image_Channel_{channel.channel}`, label = channel.label }
+	end
+	local compare = if state.compareMode ~= "off" then state.compare else nil
+	local items: { UI.BarItem } = {
+		{
+			id = "Source",
+			name = "Image_Source",
+			group = "source",
+			pinned = true,
+			keepLabel = true,
+			icon = sourceIcon(state),
+			label = if state.source then basename(state.source.label) else tr("image_view.labels.choose_image"),
+			chevron = true,
+			hint = if state.source
+				then { label = state.source.label, detail = tr("image_view.labels.choose_image") }
+				else tr("image_view.labels.choose_image"),
+			onActivated = props.onSourceMenu,
+		},
+		{
+			id = "Compare",
+			priority = 45,
+			name = "Image_Compare",
+			group = "source",
+			icon = "class/square-half",
+			tone = "mode",
+			active = compare ~= nil,
+			chevron = true,
+			hint = if compare
+				then { label = tr("image_view.labels.compare_with"), detail = compare.label }
+				else tr("image_view.labels.compare_with"),
+			onActivated = props.onCompareMenu,
+		},
+		{
+			id = "Channel",
+			priority = 70,
+			kind = "choice",
+			name = "Image_Channel",
+			group = "channel",
+			label = tr("image_view.labels.channel"),
+			choices = channels,
+			value = state.channel,
+			onChoose = function(id: string)
+				for _, channel in CHANNELS do
+					if channel.channel == id then
+						props.onChannel(channel.channel)
+					end
+				end
+			end,
+		},
+	}
+	if mips > 1 then
+		items[#items + 1] = {
+			id = "Mip",
+			priority = 60,
+			kind = "stepper",
+			name = "ImageMip",
+			group = "levels",
+			mono = true,
+			label = `{tr("image_view.labels.mip")} {state.mip}`,
+			hint = { label = tr("image_view.labels.mip_level"), detail = tr("image_view.messages.mip_levels", { last = mips - 1 }) },
+			onDecrease = if state.mip > 0 then function() props.onMip(state.mip - 1) end else nil,
+			onIncrease = if state.mip < mips - 1 then function() props.onMip(state.mip + 1) end else nil,
+		}
+	end
+	items[#items + 1] = {
+		id = "Exposure",
+		priority = if shown and shown.hdr then 58 else 44,
+		kind = "stepper",
+		name = "ImageExposure",
+		group = "levels",
+		mono = true,
+		label = string.format("EV %+.1f", state.exposure),
+		color = if state.exposure ~= 0 then t.color.accentText else nil,
+		hint = tr("image_view.labels.exposure"),
+		onDecrease = function() props.onExposure(state.exposure - 0.5) end,
+		onIncrease = function() props.onExposure(state.exposure + 0.5) end,
+	}
+	items[#items + 1] = {
+		id = "Tiled",
+		priority = 40,
+		kind = "toggle",
+		name = "Image_Tiled",
+		zone = "end",
+		group = "overlays",
+		icon = "grid",
+		active = state.tiled,
+		hint = tr("image_view.labels.tiled"),
+		onActivated = function() props.onTiled(not state.tiled) end,
+	}
+	items[#items + 1] = {
+		id = "Uvs",
+		priority = 55,
+		name = "Image_Uvs",
+		zone = "end",
+		group = "overlays",
+		icon = "mesh",
+		label = tr("image_view.labels.uvs"),
+		tone = "mode",
+		active = state.uvs and state.uvInfo ~= nil,
+		chevron = true,
+		hint = { label = tr("image_view.labels.uvs"), detail = tr("image_view.messages.uv_menu") },
+		onActivated = props.onUvMenu,
+	}
+	return UI.PanelBar({ key = "bar", Name = "ImageToolbar", Position = UDim2.fromOffset(0, m.tabStrip), items = items })
+end
+
+local CHANNEL_INKS: { { letter: string, color: Color } } = {
+	{ letter = "R", color = Color.fromHex("#F2676B") },
+	{ letter = "G", color = Color.fromHex("#6CCB7E") },
+	{ letter = "B", color = Color.fromHex("#6FA8FF") },
+	{ letter = "A", color = t.color.textSubtle },
+}
+local CELL_PAD = 6
+local LETTER_GAP = 3
+
+local function coordinate(value: number, digits: number): string
+	return string.rep(" ", math.max(digits - #tostring(value), 0)) .. tostring(value)
+end
+
+local function pixelCell(props: Props, shown: ImageView.Shown): UI.BarItem
+	local state = props.state
+	local pixel = state.pixel
+	local digits = #tostring(math.max(shown.sourceWidth, shown.sourceHeight) - 1)
+	local value = ImageView.pixelText(pixel)
+	local shownValue = if value and not shown.hdr then string.sub(value, 1, 7) else value
+	local placeholder = tr("image_view.labels.point_at_pixel")
+	local gap = t.space.sm
+	local atWidth = textWidth(`{coordinate(0, digits)}, {coordinate(0, digits)}`, t.type.micro, t.font.regular, true)
+	local valueWidth = textWidth(if shown.hdr then "0.0000, 0.0000, 0.0000, 0.0000" else "#000000", t.type.micro, t.font.medium, true)
+	if shownValue then
+		valueWidth = math.max(valueWidth, textWidth(shownValue, t.type.micro, t.font.medium, true))
+	end
+	local width = if pixel
+		then CELL_PAD + SWATCH + gap + atWidth + gap + valueWidth + CELL_PAD
+		else CELL_PAD + SWATCH + gap + textWidth(placeholder, t.type.micro, t.font.regular) + CELL_PAD
+	local ink = if state.pixelLive then t.color.text else t.color.textSoft
+	local children: { Astrux.Child } = {
+		UI.stack({ flow = "row", gap = gap, align = "center" }),
+		UI.inset({ x = CELL_PAD }),
+	}
+	if pixel then
+		local v = pixel.rgba
+		table.insert(children, UI.Frame({
+			key = "swatch", Name = "ImagePixelSwatch", LayoutOrder = 1,
+			BackgroundColor = Color.new(math.clamp(v[1], 0, 1), math.clamp(v[2], 0, 1), math.clamp(v[3], 0, 1)),
+			BackgroundTransparency = 0,
+			CornerRadius = 3,
+			Size = UDim2.fromOffset(SWATCH, SWATCH),
+			children = { UI.stroke({ key = "edge", color = t.color.borderStrong, opacity = 1, thickness = 1, align = "inside" }) },
+		}))
+		table.insert(children, UI.Text({
+			key = "at", Name = "ImagePixelAt", LayoutOrder = 2, Text = `{coordinate(pixel.x, digits)}, {coordinate(pixel.y, digits)}`,
+			TextSize = t.type.micro, FontMono = true, TextColor = t.color.textSubtle,
+			Size = UDim2.fromOffset(atWidth, FOOTER_CONTROL), TextYAlignment = Enum.TextYAlignment.Center,
+		}))
+		table.insert(children, UI.Text({
+			key = "value", Name = "ImagePixelValue", LayoutOrder = 3, Text = shownValue or "", TextSize = t.type.micro, FontMono = true,
+			FontWeight = t.font.medium, TextColor = ink, Size = UDim2.fromOffset(valueWidth, FOOTER_CONTROL),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}))
+	else
+		table.insert(children, UI.Frame({
+			key = "swatch", Name = "ImagePixelSwatch", LayoutOrder = 1, BackgroundTransparency = 1, CornerRadius = 3,
+			Size = UDim2.fromOffset(SWATCH, SWATCH),
+			children = { UI.stroke({ key = "edge", color = t.color.border, opacity = 1, thickness = 1, align = "inside" }) },
+		}))
+		table.insert(children, UI.Text({
+			key = "value", Name = "ImagePixelValue", LayoutOrder = 2, Text = placeholder, TextSize = t.type.micro,
+			TextColor = t.color.textSubtle, Size = UDim2.fromOffset(width - CELL_PAD * 2 - SWATCH - gap, FOOTER_CONTROL),
+			TextYAlignment = Enum.TextYAlignment.Center,
+		}))
+	end
+	local copy = props.onCopyPixel
+	return {
+		id = "pixel",
+		kind = "custom",
+		name = "ImagePixelCell",
+		group = "pixel",
+		priority = 52,
+		droppable = true,
+		width = width,
+		entry = if value then { id = "image-copy-pixel", label = tr("image_view.labels.copy_pixel"), icon = "class/copy", run = copy } else nil,
+		render = function(_width: number)
+			if not value then
+				return UI.Frame({ key = "pixel", Name = "ImagePixel", Size = UDim2.fromOffset(width, FOOTER_CONTROL), children = children })
+			end
+			return UI.Pressable({
+				key = "pixel",
+				hostProps = {
+					Name = "ImagePixel",
+					Size = UDim2.fromOffset(width, FOOTER_CONTROL),
+					CornerRadius = t.radius.tight,
+					AccessibleName = tr("image_view.messages.click_to_copy", { value = value }),
+				},
+				onActivated = function() copy() end,
+				paint = function(paintState)
+					return UI.fill(paintState, "plain")
+				end,
+				children = children,
+			})
+		end,
+	}
+end
+
+local function channelsCell(state: ImageView.State, shown: ImageView.Shown): UI.BarItem?
+	local pixel = state.pixel
+	if not pixel then
+		return nil
+	end
+	local letterWidth = textWidth("R", t.type.micro, t.font.semibold) + LETTER_GAP
+	local slot = textWidth(if shown.hdr then "-0.000" else "000", t.type.micro, t.font.regular, true)
+	local texts: { string } = {}
+	local widths: { number } = {}
+	local width = 0
+	for index, value in pixel.rgba do
+		texts[index] = if shown.hdr
+			then string.format("%.3f", value)
+			else string.format("%3d", math.floor(math.clamp(value, 0, 1) * 255 + 0.5))
+		widths[index] = math.max(slot, textWidth(texts[index], t.type.micro, t.font.regular, true))
+			+ (if index < #pixel.rgba then t.space.sm else 0)
+		width += letterWidth + widths[index]
+	end
+	local ink = if state.pixelLive then t.color.textSoft else t.color.textSubtle
+	return {
+		id = "channels",
+		kind = "custom",
+		name = "ImageChannelsCell",
+		group = "pixel",
+		priority = 26,
+		droppable = true,
+		width = width,
+		render = function(_width: number)
+			local children: { Astrux.Child } = { UI.stack({ flow = "row", gap = 0, align = "center" }) }
+			for index, text in texts do
+				local channel = CHANNEL_INKS[index]
+				table.insert(children, UI.Text({
+					key = `letter{index}`, Name = `ImageChannel_{channel.letter}`, LayoutOrder = index * 2 - 1, Text = channel.letter,
+					TextSize = t.type.micro, FontWeight = t.font.semibold, TextColor = channel.color,
+					Size = UDim2.fromOffset(letterWidth, FOOTER_CONTROL), TextYAlignment = Enum.TextYAlignment.Center,
+				}))
+				table.insert(children, UI.Text({
+					key = `value{index}`, Name = `ImageChannelValue_{channel.letter}`, LayoutOrder = index * 2, Text = text,
+					TextSize = t.type.micro, FontMono = true, TextColor = ink,
+					Size = UDim2.fromOffset(widths[index], FOOTER_CONTROL), TextYAlignment = Enum.TextYAlignment.Center,
+				}))
+			end
+			return UI.Frame({ key = "channels", Name = "ImageChannels", Size = UDim2.fromOffset(width, FOOTER_CONTROL), children = children })
+		end,
+	}
+end
+
+local function footer(props: Props, zoom: number?): Astrux.Element
+	local state = props.state
+	local shown = state.shown
+	local items: { UI.BarItem } = {}
+	if state.problem then
+		items[#items + 1] = {
+			id = "problem", kind = "readout", name = "ImageProblem", icon = "warning", color = t.color.warning,
+			label = state.problem, priority = 80,
+		}
+	elseif shown then
+		items[#items + 1] = {
+			id = "size",
+			kind = "readout",
+			name = "ImageSize",
+			group = "image",
+			priority = 60,
+			strong = true,
+			label = `{shown.sourceWidth} × {shown.sourceHeight}`,
+		}
+		local format = tr(if shown.hdr then UI.mark("image_view.labels.format_hdr") else UI.mark("image_view.labels.format_ldr"))
+		local levels = if state.mip > 0
+			then tr("image_view.labels.mip_of", { mip = state.mip, last = shown.mips - 1 })
+			elseif shown.mips > 1 then tr("image_view.labels.mip_count", { count = shown.mips })
+			else nil
+		items[#items + 1] = {
+			id = "format",
+			kind = "readout",
+			name = "ImageFormat",
+			group = "image",
+			priority = 20,
+			label = if levels then `{format} · {levels}` else format,
+		}
+		local info = state.uvInfo
+		if info then
+			items[#items + 1] = {
+				id = "uvs",
+				kind = "readout",
+				name = "ImageUvInfo",
+				group = "uvs",
+				icon = "mesh",
+				priority = 30,
+				label = if info.density
+					then tr("image_view.labels.uv_summary", { count = info.islands, density = string.format("%.0f", info.density) })
+					else tr("image_view.labels.uv_islands", { count = info.islands }),
+			}
+		end
+		items[#items + 1] = pixelCell(props, shown)
+		local channels = channelsCell(state, shown)
+		if channels then
+			items[#items + 1] = channels
+		end
+	end
+	if shown and zoom then
+		local hint = { label = tr("image_view.labels.zoom"), detail = tr("image_view.messages.wheel_zooms") }
+		items[#items + 1] = {
+			id = "zoomOut",
+			name = "ImageZoomOut",
+			zone = "end",
+			group = "zoom",
+			priority = 35,
+			icon = "minus",
+			hint = { label = tr("common.actions.zoom_out"), detail = hint.detail },
+			onActivated = function() props.onZoom(1 / BUTTON_ZOOM, 0, 0, zoom) end,
+		}
+		items[#items + 1] = {
+			id = "zoom",
+			kind = "menu",
+			name = "ImageZoom",
+			zone = "end",
+			group = "zoom",
+			pinned = true,
+			keepLabel = true,
+			mono = true,
+			chevron = true,
+			width = 14 + textWidth("1600%", t.type.caption, t.font.semibold, true) + 10 + t.space.xs,
+			label = ImageViewPanel.percent(zoom),
+			hint = hint,
+			menu = function(): { MenuEntry.Entry }
+				local entries: { MenuEntry.Entry } = {
+					{ id = "image-zoom-fit", label = tr("image_view.labels.fit"), shortcut = "F", checked = state.fit, run = props.onFit },
+					MenuEntry.separator("image-zoom-sep"),
+				}
+				for _, preset in ZOOMS do
+					table.insert(entries, {
+						id = `image-zoom-{preset}`,
+						label = ImageViewPanel.percent(preset),
+						checked = not state.fit and state.zoom == preset,
+						run = function() props.onZoomTo(preset) end,
+					})
+				end
+				return entries
+			end,
+		}
+		items[#items + 1] = {
+			id = "zoomIn",
+			name = "ImageZoomIn",
+			zone = "end",
+			group = "zoom",
+			priority = 35,
+			icon = "plus",
+			hint = { label = tr("common.actions.zoom_in"), detail = hint.detail },
+			onActivated = function() props.onZoom(BUTTON_ZOOM, 0, 0, zoom) end,
+		}
+	end
+	return UI.PanelBar({
+		key = "status",
+		Name = "ImageFooter",
+		role = "footer",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		items = items,
+	})
+end
+
+local function canvasProps(handlers: { [unknown]: unknown }, top: number, ref: Astrux.Ref<GuiObject>): { [unknown]: unknown }
+	local props: { [unknown]: unknown } = table.clone(handlers)
+	props.key = "canvas"
+	props.Name = "ImageCanvas"
+	props.Text = ""
+	props.AutoButtonColor = false
+	props.Position = UDim2.fromOffset(0, top)
+	props.Size = UDim2.new(1, 0, 1, -(top + m.footer))
+	props.BackgroundColor = t.color.well
+	props.BackgroundTransparency = 0
+	props.BorderSizePixel = 0
+	props.ClipsDescendants = true
+	props[Astrux.Ref] = ref
+	return props
+end
+
+ImageViewPanel.ImageViewPanel = Astrux.component<<Props>>("ImageViewPanel.ImageViewPanel", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	local canvasRef = Astrux.ref<<GuiObject>>()
+	local sizeState = self.state(Vector2.zero)
+	local press: { current: { x: number, y: number, moved: boolean, swipe: boolean, uvs: boolean }? } = { current = nil }
+	AsteruneUI.LayoutReads.watch(self.scope, function()
+		local canvas = canvasRef.current
+		if not canvas then
+			return nil
+		end
+		local now = canvas.AbsoluteSize
+		local last = sizeState.get()
+		if math.abs(now.X - last.X) >= 1 or math.abs(now.Y - last.Y) >= 1 then
+			return function() sizeState.set(now) end
+		end
+		return nil
+	end)
+	local function localPoint(x: number, y: number): (number, number)
+		local canvas = canvasRef.current
+		if not canvas then
+			return x, y
+		end
+		return x - canvas.AbsolutePosition.X, y - canvas.AbsolutePosition.Y
+	end
+	local minimapState = self.state(false)
+	local drawnZoom: { current: number? } = { current = nil }
+	self.afterDraw(function()
+		local zoom = drawnZoom.current
+		if zoom then
+			self.props().onShowZoom(zoom)
+		end
+	end)
+	local kit: CanvasKit.Handlers = {
+		frameSelection = function() self.props().onFit() end,
+		frameAll = function() self.props().onFit() end,
+		toggleMinimap = function() minimapState.set(not minimapState.get()) end,
+	}
+	self.scope:add(function()
+		CanvasKit.leave(kit)
+	end)
+	local function framing(state: ImageView.State, size: Vector2): (CanvasKit.Box?, CanvasKit.Camera?)
+		local place = ImageViewPanel.place(state, size)
+		if not place then
+			return nil, nil
+		end
+		local w, h = place.width / place.zoom, place.height / place.zoom
+		return { x = 0, y = 0, w = w, h = h }, {
+			x = (size.X / 2 - place.left) / place.zoom,
+			y = (size.Y / 2 - place.top) / place.zoom,
+			zoom = place.zoom,
+		}
+	end
+	return function(props: Props)
+		local state = props.state
+		local size = sizeState.get()
+		local function zoomAbout(factor: number, x: number, y: number)
+			local lx, ly = localPoint(x, y)
+			local place = ImageViewPanel.place(state, size)
+			props.onZoom(factor, lx - size.X / 2, ly - size.Y / 2, if place then place.zoom else state.zoom)
+		end
+		local list = shots(state, size)
+		local swiping = state.compareMode == "swipe" and #list == 2
+		local handlers: { [unknown]: unknown } = {
+			[Astrux.Event.Pressed] = function(x: number, y: number)
+				local lx, ly = localPoint(x, y)
+				local cut = size.X * state.swipe
+				local onGrip = math.abs(lx - cut) <= GRIP / 2 and math.abs(ly - size.Y / 2) <= GRIP / 2
+				local onLine = swiping and (math.abs(lx - cut) <= SWIPE_REACH or onGrip)
+				local uvs = false
+				if props.editing and not onLine then
+					local ix, iy, reach = ImageViewPanel.imageAt(state, size, lx, ly)
+					local handle = ImageViewPanel.handleAt(state, size, lx, ly)
+					if ix and iy and handle then
+						uvs = props.onPressHandle(handle.kind, ix, iy)
+					end
+					uvs = uvs or (ix ~= nil and iy ~= nil and props.onPressUvs(ix, iy, reach))
+				end
+				press.current = { x = x, y = y, moved = false, swipe = onLine, uvs = uvs }
+			end,
+			[Astrux.Event.PointerMoved] = function(x: number, y: number)
+				CanvasKit.hover(kit)
+				local held = press.current
+				local lx, ly = localPoint(x, y)
+				if held then
+					if held.swipe then
+						props.onSwipe(lx / math.max(size.X, 1))
+						return
+					end
+					if held.uvs then
+						local ix, iy = ImageViewPanel.imageAt(state, size, lx, ly)
+						if ix and iy then
+							props.onDragUvs(ix, iy)
+						end
+						press.current = { x = held.x, y = held.y, moved = true, swipe = false, uvs = true }
+						return
+					end
+					local dx, dy = x - held.x, y - held.y
+					if held.moved or math.abs(dx) + math.abs(dy) > DRAG then
+						props.onPan(dx, dy)
+						press.current = { x = x, y = y, moved = true, swipe = false, uvs = false }
+					end
+					return
+				end
+				props.onHover(ImageViewPanel.pixelAt(state, size, lx, ly))
+			end,
+			[Astrux.Event.Released] = function()
+				local held = press.current
+				press.current = nil
+				if held and held.uvs then
+					props.onReleaseUvs()
+				end
+				if held and not held.moved and not held.swipe and props.editing then
+					local lx, ly = localPoint(held.x, held.y)
+					local ix, iy, reach = ImageViewPanel.imageAt(state, size, lx, ly)
+					if ix and iy and ImageViewPanel.pixelAt(state, size, lx, ly) then
+						props.onClick(ix, iy, reach)
+					end
+				end
+			end,
+			[Astrux.Event.PointerExited] = function()
+				CanvasKit.leave(kit)
+				props.onHover(nil, nil)
+			end,
+			[Astrux.Event.MouseWheelForward] = function(x: number, y: number) zoomAbout(CanvasKit.WHEEL, x, y) end,
+			[Astrux.Event.MouseWheelBackward] = function(x: number, y: number) zoomAbout(1 / CanvasKit.WHEEL, x, y) end,
+			[Astrux.Event.InputBegan] = function(input: InputObject)
+				if input.UserInputType == Enum.UserInputType.MouseButton3 then
+					press.current = { x = input.Position.X, y = input.Position.Y, moved = false, swipe = false, uvs = false }
+				end
+			end,
+			[Astrux.Event.InputEnded] = function(input: InputObject)
+				if input.UserInputType == Enum.UserInputType.MouseButton3 then
+					press.current = nil
+				end
+			end,
+		}
+		local box, camera = framing(state, size)
+		drawnZoom.current = if camera then camera.zoom else nil
+		local shown = state.shown
+		local content: { Astrux.Child } = {}
+		if shown and size.X > 0 then
+			table.insert(content, UI.Canvas({
+				key = "ground", Name = "ImageGround", ZIndex = 1, Size = UDim2.fromScale(1, 1),
+				width = size.X, height = size.Y,
+				paint = function(brush: Canvas.Brush) paintGround(brush, state, list, size) end,
+			}))
+			for index, shot in list do
+				table.insert(content, clipped(shot, if index == 1 then shown.overlay else nil, size, 1 + index))
+			end
+			table.insert(content, UI.Canvas({
+				key = "over", Name = "ImageOver", ZIndex = 4, Size = UDim2.fromScale(1, 1),
+				width = size.X, height = size.Y,
+				paint = function(brush: Canvas.Brush) paintOver(brush, state, list, size) end,
+			}))
+			for _, item in comparison(state, list, size) do
+				table.insert(content, item)
+			end
+			if props.editing then
+				for _, item in gizmo(state, size) do
+					table.insert(content, item)
+				end
+			end
+			if minimapState.get() and box and camera then
+				table.insert(content, CanvasMinimap({
+					key = "minimap",
+					map = CanvasKit.minimap({ box }, camera, size.X, size.Y),
+					onCentre = function(x: number, y: number)
+						props.onZoom(1, 0, 0, camera.zoom)
+						props.onPan((camera.x - x) * camera.zoom, (camera.y - y) * camera.zoom)
+					end,
+				}))
+			end
+		elseif not shown then
+			table.insert(content, UI.emptyState({
+				icon = if state.problem then "warning" else "gallery",
+				tone = if state.problem then "warning" else nil,
+				title = if state.problem then tr("image_view.labels.cannot_show") else tr("image_view.labels.nothing_shown"),
+				text = state.problem or tr("image_view.messages.choose_an_image"),
+				density = "compact",
+				actions = {
+					{
+						name = "ImageEmptyChoose", label = tr("image_view.labels.choose_image"), icon = "class/image", kind = "primary",
+						run = function(anchor: Instance?) props.onSourceMenu(anchor) end,
+					},
+					{
+						name = "ImageEmptyCapture", label = tr("image_view.labels.capture_viewport"), icon = "camera", kind = "secondary",
+						run = function() props.onCapture() end,
+					},
+				},
+			}, { key = "empty", Name = "ImageEmpty", Size = UDim2.fromScale(1, 1) }))
+		end
+		local top = m.tabStrip + m.bar
+		return UI.Frame({
+			key = props.key,
+			Name = "ImageViewPanel",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			[Astrux.Ref] = hostRef,
+			children = {
+				toolbar(props),
+				Astrux.h("TextButton", canvasProps(handlers, top, canvasRef), content),
+				footer(props, if camera then camera.zoom else nil),
+			},
+		})
+	end
+end)
+
+export type IslandProps = {
+	read key: string?,
+	read image: ImageView.Service,
+	read editing: boolean,
+}
+
+local function fromService(source: IslandProps): Astrux.Element
+	local image = source.image
+	return ImageViewPanel.ImageViewPanel({
+		state = image.state(),
+		editing = source.editing,
+		onSourceMenu = function(anchor: Instance?) image.openSourceMenu(anchor, false) end,
+		onCompareMenu = function(anchor: Instance?) image.openSourceMenu(anchor, true) end,
+		onUvMenu = image.openUvMenu,
+		onChannel = image.setChannel, onMip = image.setMip, onExposure = image.setExposure,
+		onTiled = image.setTiled, onSwipe = image.setSwipe,
+		onFit = image.fit, onZoomTo = image.zoomTo, onShowZoom = image.showZoom, onCopyPixel = image.copyPixel,
+		onCapture = image.captureViewport,
+		onZoom = image.zoomBy, onPan = image.panBy, onHover = image.hover, onClick = image.click,
+		onPressUvs = image.pressUvs, onPressHandle = image.pressHandle, onDragUvs = image.dragUvs,
+		onReleaseUvs = image.releaseUvs,
+	})
+end
+
+local PanelIsland = SetupIsland.define<<IslandProps, nil>>("ImageViewPanel.Body")
+
+ImageViewPanel.Island = Astrux.view<<IslandProps>>("ImageViewPanel.Island", function(props: IslandProps)
+	return PanelIsland({
+		key = props.key,
+		Name = "ImageViewIsland",
+		rootName = "ImageViewRoot",
+		Size = UDim2.fromScale(1, 1),
+		attach = function(scope, draw)
+			props.image.subscribe(scope, draw)
+		end,
+		source = props,
+		render = fromService,
+	})
+end)
+
+return table.freeze(ImageViewPanel)

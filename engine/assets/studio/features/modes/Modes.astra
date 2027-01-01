@@ -1,0 +1,356 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Astrux = require("@asterune/astrux")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Subject = require("@studio-internal/shell/Subject")
+local ToolCatalog = require("@studio-internal/catalogs/ToolCatalog")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark = I18n.mark
+
+local Modes = {}
+
+export type Subject = Subject.Subject
+
+export type Block = {
+	read height: (width: number) -> number,
+	read draw: (width: number) -> Astrux.Element,
+}
+
+export type Mode = {
+	read id: string,
+	read label: string,
+	read hint: string?,
+	read title: (() -> string)?,
+	read status: (() -> string?)?,
+	read icon: string,
+	read elements: { string }?,
+	read element: (() -> string?)?,
+	read setElement: ((element: string) -> ())?,
+	read accepts: (subject: Subject) -> boolean,
+	read enter: (subject: Subject) -> boolean,
+	read exit: () -> (),
+	read active: () -> boolean,
+	read view: number?,
+	read section: (() -> Block?)?,
+	read cards: (() -> Cards)?,
+	read onChange: ((name: string, value: unknown) -> ())?,
+	read onAction: ((name: string, action: string) -> ())?,
+	read shelf: { ToolCatalog.Group }?,
+	read auto: boolean?,
+	read own: boolean?,
+}
+
+export type Cards = unknown
+
+export type Shell = {
+	read focused: () -> { Subject },
+	read onFocus: (scope: Runtime.Scope, handler: () -> ()) -> (),
+	read suggestView: (owner: string, view: number) -> (),
+	read releaseView: (owner: string) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+}
+
+export type Service = {
+	read register: (scope: Runtime.Scope, mode: Mode) -> (),
+	read modes: () -> { Mode },
+	read active: () -> Mode?,
+	read available: (subject: Subject?) -> { Mode },
+	read enter: (id: string?) -> boolean,
+	read exit: () -> boolean,
+	read toggle: () -> boolean,
+	read pickElement: (index: number) -> boolean,
+	read section: () -> Block?,
+	read cards: () -> Cards,
+	read change: (name: string, value: unknown) -> boolean,
+	read action: (name: string, action: string) -> boolean,
+	read changed: () -> (),
+	read onChanged: (scope: Runtime.Scope, handler: () -> ()) -> (),
+}
+
+Modes.ELEMENT_KEYS = 4
+local ELEMENT_TITLES = {
+	mark("modes.actions.element1"),
+	mark("modes.actions.element2"),
+	mark("modes.actions.element3"),
+	mark("modes.actions.element4"),
+}
+
+Modes.VIEW_OWNER = "mode"
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell = deps.shell
+	local registered: { Mode } = {}
+	local entered: Mode? = nil
+	local moved = Runtime.Signal.new<<()>>("edit mode")
+	scope:add(function() moved:Destroy() end)
+	local dismissed: Subject? = nil
+
+	local function subject(): Subject?
+		for _, focused in shell.focused() do
+			if Subject.kind(focused) == "instance" then
+				return focused
+			end
+		end
+		return nil
+	end
+
+	local function settle(mode: Mode?)
+		if entered == mode then
+			return
+		end
+		local was = entered
+		entered = mode
+		if was and was.view then
+			shell.releaseView(Modes.VIEW_OWNER)
+		end
+		if mode and mode.view then
+			shell.suggestView(Modes.VIEW_OWNER, mode.view)
+		end
+		deps.region.mark()
+		moved:Fire()
+	end
+
+	local function active(): Mode?
+		local mode = entered
+		if mode and not mode.active() then
+			settle(nil)
+			mode = nil
+		end
+		if not mode then
+			for _, candidate in registered do
+				if candidate.own and candidate.active() then
+					settle(candidate)
+					return candidate
+				end
+			end
+		end
+		return mode
+	end
+
+	local function available(of: Subject?): { Mode }
+		local target = of or subject()
+		local list: { Mode } = {}
+		if not target then
+			return list
+		end
+		for _, mode in registered do
+			if mode.accepts(target) then
+				table.insert(list, mode)
+			end
+		end
+		return list
+	end
+
+	local function exit(): boolean
+		local mode = active()
+		if not mode then
+			return false
+		end
+		dismissed = subject()
+		settle(nil)
+		mode.exit()
+		return true
+	end
+
+	local function enterMode(mode: Mode, target: Subject): boolean
+		local current = active()
+		if current == mode then
+			return true
+		end
+		if current then
+			settle(nil)
+			current.exit()
+		end
+		if not mode.enter(target) then
+			return false
+		end
+		dismissed = nil
+		settle(mode)
+		return true
+	end
+
+	local function enter(id: string?): boolean
+		local target = subject()
+		if not target then
+			return false
+		end
+		for _, mode in available(target) do
+			if id == nil or mode.id == id then
+				return enterMode(mode, target)
+			end
+		end
+		return false
+	end
+
+	local function refocused()
+		local target = subject()
+		local mode = active()
+		if mode and target and not mode.accepts(target) then
+			settle(nil)
+			mode.exit()
+			mode = nil
+		end
+		if dismissed and dismissed ~= target then
+			dismissed = nil
+		end
+		if not mode and target and dismissed == nil then
+			for _, candidate in available(target) do
+				if candidate.auto then
+					enterMode(candidate, target)
+					break
+				end
+			end
+		end
+		deps.region.mark()
+	end
+	shell.onFocus(scope, refocused)
+
+	scope:add(function()
+		if entered then
+			local mode = entered
+			settle(nil)
+			mode.exit()
+		end
+	end)
+
+	local service: Service = {
+		register = function(lifetime: Runtime.Scope, mode: Mode)
+			table.insert(registered, mode)
+			lifetime:add(function()
+				local index = table.find(registered, mode)
+				if index then
+					table.remove(registered, index)
+				end
+				if entered == mode then
+					settle(nil)
+				end
+			end)
+			deps.region.mark()
+		end,
+		modes = function(): { Mode }
+			return registered
+		end,
+		active = active,
+		available = available,
+		enter = enter,
+		exit = exit,
+		toggle = function(): boolean
+			if active() then
+				return exit()
+			end
+			return enter(nil)
+		end,
+		pickElement = function(index: number): boolean
+			local mode = active()
+			local elements = if mode then mode.elements else nil
+			local element = if elements then elements[index] else nil
+			if not mode or not element or not mode.setElement then
+				return false
+			end
+			mode.setElement(element)
+			deps.region.mark()
+			return true
+		end,
+		section = function(): Block?
+			local mode = active()
+			return if mode and mode.section then mode.section() else nil
+		end,
+		cards = function(): Cards
+			local mode = active()
+			return if mode and mode.cards then mode.cards() else nil
+		end,
+		change = function(name: string, value: unknown): boolean
+			local mode = active()
+			if not mode or not mode.onChange or string.sub(name, 1, 5) ~= "mode." then
+				return false
+			end
+			mode.onChange(name, value)
+			deps.region.mark()
+			return true
+		end,
+		action = function(name: string, action: string): boolean
+			local mode = active()
+			if not mode or not mode.onAction or string.sub(name, 1, 5) ~= "mode." then
+				return false
+			end
+			mode.onAction(name, action)
+			deps.region.mark()
+			return true
+		end,
+		changed = function()
+			active()
+			deps.region.mark()
+		end,
+		onChanged = function(lifetime: Runtime.Scope, handler: () -> ())
+			lifetime:connect(moved, handler)
+		end,
+	}
+
+	local function canEnter(): Commands.Availability
+		if active() then
+			return Commands.ready
+		end
+		return if #available(nil) > 0 then Commands.ready else Commands.blocked(mark("modes.messages.nothing_to_edit"))
+	end
+	Commands.action(deps.commands, scope, {
+		id = "mode.toggle", title = mark("modes.actions.toggle"), icon = "edit", shortcut = "Tab",
+	}, function() service.toggle() end, canEnter)
+	Commands.action(deps.commands, scope, {
+		id = "mode.exit", title = mark("modes.actions.exit"), icon = "close", shortcut = "Escape",
+	}, function() service.exit() end, function(): Commands.Availability
+		return if active() then Commands.ready else Commands.blocked(mark("modes.messages.no_mode"))
+	end)
+	deps.commands.register(scope, {
+		id = "mode.enter",
+		title = mark("modes.actions.enter"),
+		icon = "edit",
+		available = function(ctx: Commands.Context<string?>): Commands.Availability
+			for _, mode in available(nil) do
+				if ctx.target == nil or mode.id == ctx.target then
+					return Commands.ready
+				end
+			end
+			return Commands.blocked(mark("modes.messages.nothing_to_edit"))
+		end,
+		run = function(ctx: Commands.Context<string?>)
+			service.enter(ctx.target)
+		end,
+	}, Commands.decoded(Schema.optional(Schema.string())))
+	for index = 1, Modes.ELEMENT_KEYS do
+		deps.commands.register(scope, {
+			id = `mode.element{index}`,
+			title = ELEMENT_TITLES[index],
+			icon = "mesh",
+			shortcut = `Alt+{index}`,
+			available = function(): Commands.Availability
+				local mode = active()
+				local elements = if mode then mode.elements else nil
+				if elements and elements[index] then
+					return Commands.ready
+				end
+				return Commands.blocked(mark("modes.messages.no_element"))
+			end,
+			run = function()
+				service.pickElement(index)
+			end,
+		}, Commands.nothing)
+	end
+
+	return table.freeze(service)
+end
+
+Modes.layer = Layer.make("modes", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Modes)

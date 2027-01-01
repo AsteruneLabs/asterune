@@ -1,0 +1,121 @@
+--!strict
+
+local CodeHost = require("@studio-internal/host/generated/CodeHost")
+local Runtime = require("@asterune/runtime")
+
+local CodeRows = {}
+
+export type Side = "server" | "client" | "shared"
+export type File = {
+	read id: number,
+	read name: string,
+	read path: string,
+}
+export type Branch = { read expanded: boolean }
+export type Root = { read kind: "root", read id: number, read package: File?, read expanded: boolean? }
+export type Row = Root
+	| { read kind: "package", read id: number, read file: File, read branch: Branch }
+	| { read kind: "folder", read id: number, read file: File, read branch: Branch?, read sourceRoot: boolean }
+	| { read kind: "packageEntry", read id: number, read file: File, read branch: Branch?, read side: Side?, read editable: boolean }
+	| { read kind: "module", read id: number, read file: File, read branch: Branch?, read side: Side?, read editable: boolean, read layout: "file" | "directory" | "namespace" }
+	| { read kind: "file", read id: number, read file: File, read editable: boolean }
+
+CodeRows.ROOT = 2 ^ 48 - 1
+
+local PACKAGE_ENTRY = table.freeze({ lib = true, main = true, server = true, client = true, shared = true })
+
+function CodeRows.side(value: unknown): Side?
+	if value == "server" or value == "client" or value == "shared" then
+		return value
+	end
+	return nil
+end
+
+function CodeRows.make(raw: CodeHost.Row): Row?
+	local file: File = table.freeze({ id = raw.id, name = raw.name, path = raw.path })
+	local branch: Branch? = if raw.parent then table.freeze({ expanded = raw.expanded }) else nil
+	if raw.kind == "package" then
+		return table.freeze({ kind = "package", id = raw.id, file = file, branch = { expanded = raw.expanded } })
+	elseif raw.kind == "folder" then
+		return table.freeze({ kind = "folder", id = raw.id, file = file, branch = branch, sourceRoot = string.match(raw.path, "/src$") ~= nil })
+	elseif raw.kind == "file" then
+		return table.freeze({ kind = "file", id = raw.id, file = file, editable = raw.editable })
+	elseif raw.kind == "module" then
+		local stem = string.match(raw.path, "/src/([%w_]+)%.rs$")
+		local side = CodeRows.side(raw.side)
+		if stem and PACKAGE_ENTRY[stem] then
+			return table.freeze({ kind = "packageEntry", id = raw.id, file = file, branch = branch, side = side, editable = raw.editable })
+		end
+		local layout: "file" | "directory" | "namespace" = if raw.folder then "namespace"
+			elseif string.match(raw.path, "/mod%.rs$") then "directory" else "file"
+		return table.freeze({ kind = "module", id = raw.id, file = file, branch = branch, side = side, editable = raw.editable, layout = layout })
+	end
+	return nil
+end
+
+function CodeRows.file(row: Row): File?
+	return if row.kind == "root" then row.package else row.file
+end
+
+function CodeRows.expanded(row: Row): boolean?
+	if row.kind == "root" then
+		return row.expanded
+	elseif row.kind == "file" then
+		return nil
+	end
+	local branch = row.branch
+	return if branch then branch.expanded else nil
+end
+
+function CodeRows.editable(row: Row): boolean
+	return (row.kind == "file" or row.kind == "module" or row.kind == "packageEntry") and row.editable
+end
+
+function CodeRows.mutable(row: Row): boolean
+	return row.kind ~= "root" and row.kind ~= "package" and row.kind ~= "packageEntry"
+end
+
+function CodeRows.movable(row: Row): boolean
+	return row.kind == "module" and row.layout ~= "directory"
+end
+
+function CodeRows.container(row: Row): number?
+	if row.kind == "root" then
+		local package = row.package
+		return if package then package.id else nil
+	elseif row.kind == "file" then
+		return nil
+	end
+	return row.id
+end
+
+function CodeRows.dropTarget(row: Row): number?
+	if row.kind == "folder" and not row.sourceRoot then
+		return nil
+	end
+	return CodeRows.container(row)
+end
+
+function CodeRows.folderPath(row: Row): string?
+	if row.kind == "root" or row.kind == "file" then
+		return nil
+	elseif row.kind == "module" or row.kind == "packageEntry" then
+		return string.match(row.file.path, "^(.*)/mod%.rs$") or string.match(row.file.path, "^(.*)%.rs$") or row.file.path
+	elseif row.kind == "package" or row.kind == "folder" then
+		return row.file.path
+	end
+	return Runtime.absurd(row)
+end
+
+function CodeRows.testFilter(row: Row): string?
+	if row.kind == "module" or row.kind == "packageEntry" then
+		local path = string.match(row.file.path, "/src/(.+)%.rs$")
+		if path and path ~= "lib" and path ~= "main" then
+			local name = string.gsub(path, "/mod$", "")
+			return (string.gsub(name, "/", "::"))
+		end
+	end
+	return nil
+end
+
+return table.freeze(CodeRows)

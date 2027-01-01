@@ -1,0 +1,161 @@
+--!strict
+
+-- Generated from crates/studio/src/host/selection.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Reads and updates the selection. Selection changes leave undo history and the saved state intact.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local InstanceId = require("../ids/InstanceId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type InstanceId = InstanceId.InstanceId
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- One component row chosen in Properties: its owner and the component.
+export type ComponentRow = {
+	read id: InstanceId,
+	read name: string,
+}
+
+-- Selected instances in selection order and their selected component rows. Properties displays the
+-- first instance.
+export type Selection = {
+	read ids: { InstanceId },
+	read componentFocus: { ComponentRow },
+}
+
+export type Client = {
+	-- Returns the current selection.
+	read get: () -> Runtime.Result<Selection, Failure>,
+	-- Chooses exactly these instances (none clears the selection): what is chosen after.
+	read set: (ids: { InstanceId }) -> Runtime.Result<Selection, Failure>,
+	-- Chooses component rows (their owners are chosen with them) and other instances beside them: what is chosen after.
+	read focus: (rows: { ComponentRow }, targets: { InstanceId }) -> Runtime.Result<Selection, Failure>,
+	-- Sends the current selection with each document notification.
+	read onChanged: (scope: Runtime.Scope, handler: (Selection) -> ()) -> (),
+}
+
+local SelectionHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeComponentRow: (value: unknown) -> Decoded<ComponentRow>
+local decodeSelection: (value: unknown) -> Decoded<Selection>
+
+decodeComponentRow = function(value: unknown): Decoded<ComponentRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = try within(InstanceId.decode(value.id, ""), ".id")
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, name = f_name }))
+end
+
+decodeSelection = function(value: unknown): Decoded<Selection>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_ids = try within(InstanceId.decodeList(value.ids, ""), ".ids")
+	local f_componentFocus = try within(list(value.componentFocus, decodeComponentRow), ".componentFocus")
+	return Result.ok(table.freeze({ ids = f_ids, componentFocus = f_componentFocus }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+SelectionHost.schema = table.freeze({
+	ComponentRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ComponentRow>
+		return within(decodeComponentRow(value), at)
+	end),
+	Selection = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Selection>
+		return within(decodeSelection(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function SelectionHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		get = function(): Runtime.Result<Selection, Failure>
+			local answer = transport.call("document.selection", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Selection> = within(decodeSelection(answer.value), "document.selection")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		set = function(ids: { InstanceId }): Runtime.Result<Selection, Failure>
+			local answer = transport.call("document.select", { ids = ids })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Selection> = within(decodeSelection(answer.value), "document.select")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		focus = function(rows: { ComponentRow }, targets: { InstanceId }): Runtime.Result<Selection, Failure>
+			local answer = transport.call("document.focusComponents", { rows = rows, targets = targets })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Selection> = within(decodeSelection(answer.value), "document.focusComponents")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onChanged = function(scope: Runtime.Scope, handler: (Selection) -> ())
+			transport.subscribe("selection", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Selection> = within(decodeSelection(event), "selection")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(SelectionHost)

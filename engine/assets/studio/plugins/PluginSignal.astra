@@ -1,0 +1,79 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Sandbox = require("./PluginSandbox")
+
+local PluginSignal = {}
+local Result = Runtime.Result
+
+export type ScopeHandle = { read close: (ScopeHandle) -> () }
+export type SubscriptionError = { read kind: "scopeClosed" } | { read kind: "foreignScope" }
+
+type Callback = (...unknown) -> ()
+
+export type Scopes = {
+	read make: (string?) -> ScopeHandle,
+	read resolve: (unknown) -> Runtime.Result<Runtime.Scope, SubscriptionError>,
+}
+
+export type Signal = {
+	read subscribe: (Signal, ScopeHandle, Callback) -> Runtime.Result<Runtime.Unit, SubscriptionError>,
+}
+
+function PluginSignal.scopes(generation: Runtime.Scope): Scopes
+	local scopes: { [unknown]: Runtime.Scope? } = setmetatable({}, { __mode = "k" })
+	return table.freeze({
+		make = function(label: string?): ScopeHandle
+			local scope = generation:child(label)
+			local handle: ScopeHandle = table.freeze({
+				close = function(_: ScopeHandle)
+					scope:close()
+				end,
+			})
+			scopes[handle] = scope
+			return handle
+		end,
+		resolve = function(handle: unknown): Runtime.Result<Runtime.Scope, SubscriptionError>
+			local scope = if type(handle) == "table" then scopes[handle] else nil
+			if not scope then
+				return Result.err({ kind = "foreignScope" })
+			elseif scope.closed() then
+				return Result.err({ kind = "scopeClosed" })
+			end
+			return Result.ok(scope)
+		end,
+	})
+end
+
+function PluginSignal.create(
+	generation: Runtime.Scope,
+	scopes: Scopes,
+	runtime: Sandbox.Runtime
+): (Signal, (...unknown) -> (), () -> boolean)
+	local signal: Runtime.Signal<...unknown> = Runtime.Signal.new("plugin signal")
+	generation:add(function()
+		signal:Destroy()
+	end)
+
+	local function listener(callback: Callback): Callback
+		return function(...: unknown)
+			Sandbox.call(runtime, callback, ...)
+		end
+	end
+
+	local facade: Signal = table.freeze({
+		subscribe = function(_: Signal, handle: ScopeHandle, callback: Callback): Runtime.Result<Runtime.Unit, SubscriptionError>
+			local scope = try scopes.resolve(handle)
+			scope:connect(signal, listener(callback))
+			return Result.ok(Result.unit)
+		end,
+	})
+
+	return facade, function(...: unknown)
+		signal:Fire(...)
+	end, function(): boolean
+		return signal:Count() > 0
+	end
+end
+
+return table.freeze(PluginSignal)

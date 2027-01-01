@@ -1,0 +1,281 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local Project = require("@studio-internal/shell/Project")
+local UI = require("@studio-internal/ui/StudioUI")
+local ProjectHost = require("@studio-internal/host/generated/ProjectHost")
+local SceneIndex = require("./SceneIndex")
+local AssetPreview = require("./AssetPreview")
+
+local Time = game:GetService("Time")
+local Text = game:GetService("Text")
+
+local t = UI.tokens
+
+type Asset = ProjectHost.Scene
+type Preview = Project.Preview
+
+local AssetHoverFlyout = {}
+
+export type Props = {
+	read asset: Asset, read shot: Preview?, read size: Vector2, read detail: string?,
+}
+
+local FLYOUT_WIDTH = 248
+local FLYOUT_PAD = 8
+local FLYOUT_PREVIEW = 176
+local FLYOUT_LINE = 18
+local FLYOUT_CLASS = 16
+local FLYOUT_GAP = 6
+
+local FLYOUT_DELAY = 0.5
+local FLYOUT_WARM = 0.4
+
+local measured: { [string]: Vector2 } = {}
+local function measure(text: string, size: number, weight: Enum.FontWeight, width: number): Vector2
+	local key = `{size}\0{weight.Name}\0{width}\0{text}`
+	local held = measured[key]
+	if held then
+		return held
+	end
+	local bounds = Text:GetTextSize(text, size, weight, Vector2.new(width, 4096))
+	local answer = Vector2.new(math.ceil(bounds.X), math.max(math.ceil(bounds.Y), FLYOUT_LINE))
+	measured[key] = answer
+	return answer
+end
+
+
+local function flyoutSize(asset: Asset, detail: string, drawable: boolean): Vector2
+	local inner = FLYOUT_WIDTH - FLYOUT_PAD * 2
+	if drawable then
+		local name = measure(asset.name, t.type.body, t.font.medium, inner)
+		return Vector2.new(
+			FLYOUT_WIDTH,
+			FLYOUT_PAD + FLYOUT_PREVIEW + FLYOUT_PAD + name.Y + FLYOUT_CLASS + FLYOUT_PAD
+		)
+	end
+	local name = measure(asset.name, t.type.body, t.font.medium, inner)
+	local class = measure(detail, t.type.caption, t.font.regular, inner)
+	local width = math.clamp(math.max(name.X, class.X) + FLYOUT_PAD * 2 + 4, 96, FLYOUT_WIDTH)
+	return Vector2.new(width, FLYOUT_PAD + name.Y + FLYOUT_CLASS + FLYOUT_PAD)
+end
+
+local Flyout = Astrux.view<<Props>>("AssetHoverFlyout.Flyout", function(props)
+	local asset: Asset = props.asset
+	local shot: Preview? = props.shot
+	local size: Vector2 = props.size
+	local inner = size.X - FLYOUT_PAD * 2
+	local top = FLYOUT_PAD
+
+	local children: { Astrux.Element? } = {
+		UI.menuDecor()[1],
+		UI.menuDecor()[2],
+	}
+	local picture = asset.picture
+	if picture or (shot and #shot.objects > 0) then
+		children[#children + 1] = UI.Frame({
+			key = "stage",
+			Name = "FlyoutStage",
+			Position = UDim2.fromOffset(FLYOUT_PAD, FLYOUT_PAD),
+			Size = UDim2.fromOffset(inner, FLYOUT_PREVIEW),
+			BackgroundColor = t.color.well,
+			BackgroundTransparency = 0,
+			CornerRadius = t.radius.tight,
+			ClipsDescendants = true,
+			CatchesPointer = false,
+			children = {
+				UI.stroke({
+					key = "edge",
+					color = t.color.border,
+					opacity = 0.5,
+					thickness = t.size.hairline,
+					align = "inside",
+				}),
+				if picture
+					then Astrux.h("ImageLabel", {
+						key = "picture",
+						Name = "FlyoutPicture",
+						Size = UDim2.fromScale(1, 1),
+						BackgroundTransparency = 1,
+						Image = picture,
+						ScaleType = Enum.ScaleType.Crop,
+						CatchesPointer = false,
+					})
+					elseif shot then AssetPreview.Scene({
+						key = "scene",
+						Name = "FlyoutPreview",
+						shot = shot,
+						orbit = true,
+						Position = UDim2.fromScale(0.5, 0.5),
+						Size = UDim2.fromOffset(inner, FLYOUT_PREVIEW),
+					})
+					else nil,
+			},
+		})
+		top += FLYOUT_PREVIEW + FLYOUT_PAD
+	end
+
+	local name = measure(asset.name, t.type.body, t.font.medium, inner)
+	children[#children + 1] = UI.Text({
+		key = "name",
+		Name = "AssetFlyoutName",
+		Text = asset.name,
+		TextSize = t.type.body,
+		FontWeight = t.font.medium,
+		TextColor = t.color.text,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		Position = UDim2.fromOffset(FLYOUT_PAD, top),
+		Size = UDim2.fromOffset(inner, name.Y),
+	})
+	children[#children + 1] = UI.Text({
+		key = "class",
+		Name = "AssetFlyoutClass",
+		Text = props.detail or AssetPreview.sceneKind(asset),
+		TextSize = t.type.caption,
+		TextColor = t.color.textSubtle,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Position = UDim2.fromOffset(FLYOUT_PAD, top + name.Y),
+		Size = UDim2.fromOffset(inner, FLYOUT_CLASS),
+	})
+
+	return UI.Panel({
+		Name = "AssetFlyout",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = t.radius.soft,
+		elevation = "floating",
+		CatchesPointer = false,
+		children = { children },
+	})
+end)
+
+type Hover = {
+	asset: Asset?,
+	cell: GuiObject?,
+	rested: number,
+	warm: number,
+	at: Vector2?,
+	pressed: boolean,
+}
+
+local function closeFlyout(hover: Hover)
+	if hover.at then
+		hover.at = nil
+		hover.warm = FLYOUT_WARM
+	end
+	UI.closePopover(UI.flyoutLayer)
+end
+
+export type Handlers = {
+	onHover: (asset: Asset, cell: Instance?) -> (),
+	onHoverEnd: (asset: Asset) -> (),
+	onPressed: (asset: Asset) -> (),
+}
+
+export type Context = {
+	read revision: number,
+	read searching: boolean,
+	read preview: (Project.Scene, number) -> Project.Preview?,
+}
+
+function AssetHoverFlyout.track(scope: Runtime.Scope, context: () -> Context): Handlers
+	local hover: Hover = { rested = 0, warm = 0, pressed = false }
+	scope:connect(Time.Render, function(delta: number?)
+		local step = delta or 1 / 60
+		local asset = hover.asset
+		local cell = hover.cell
+		if not asset or not cell or not cell.Parent then
+			if hover.at then
+				closeFlyout(hover)
+			end
+			hover.asset = nil
+			hover.cell = nil
+			hover.warm = math.max(hover.warm - step, 0)
+			return
+		end
+		local opened = hover.at
+		if opened then
+			local now = cell.AbsolutePosition
+			if math.abs(now.X - opened.X) >= 1 or math.abs(now.Y - opened.Y) >= 1 then
+				closeFlyout(hover)
+				hover.rested = 0
+			end
+			return
+		end
+		if hover.pressed then
+			return
+		end
+		hover.rested += step
+		local warm = hover.warm > 0
+		if not warm and hover.rested < FLYOUT_DELAY then
+			return
+		end
+		local current = context()
+		local preview = current.preview
+		local shot = if AssetPreview.drawn(asset) then preview(asset, current.revision) else nil
+		local drawable = asset.picture ~= nil or (shot ~= nil and #shot.objects > 0)
+		local kind = AssetPreview.sceneKind(asset)
+		local folder = SceneIndex.parent(SceneIndex.pathOf(asset))
+		local detail = if current.searching and folder ~= ""
+			then `{kind} · {folder}`
+			else (asset.package or kind)
+		local size = flyoutSize(asset, detail, drawable)
+		local at = cell.AbsolutePosition
+		hover.at = at
+		hover.warm = 0
+		UI.openPopover(UI.flyoutLayer, {
+			at = Vector2.new(at.X + cell.AbsoluteSize.X / 2 - size.X / 2, at.Y),
+			size = size,
+			placement = "above",
+			gap = FLYOUT_GAP,
+			passive = true,
+			instant = warm,
+			render = function()
+				return Flyout({ asset = asset, shot = shot, size = size, detail = detail })
+			end,
+		})
+	end)
+	scope:add(function() UI.closePopover(UI.flyoutLayer) end)
+
+	local function onHover(asset: Asset, anchor: Instance?)
+		local cell = if anchor and anchor:IsA("GuiObject") then anchor else nil
+		local current = hover.asset
+		if current and current.key == asset.key and hover.cell == cell then
+			return
+		end
+		if hover.at then
+			closeFlyout(hover)
+		end
+		hover.asset = asset
+		hover.cell = cell
+		hover.rested = 0
+		hover.pressed = false
+	end
+	local function onHoverEnd(asset: Asset)
+		local current = hover.asset
+		if not current or current.key ~= asset.key then
+			return
+		end
+		closeFlyout(hover)
+		hover.asset = nil
+		hover.cell = nil
+		hover.rested = 0
+		hover.pressed = false
+	end
+	local function onPressed(_asset: Asset)
+		hover.pressed = true
+		UI.closePopover(UI.flyoutLayer)
+		hover.at = nil
+		hover.warm = 0
+	end
+
+	return { onHover = onHover, onHoverEnd = onHoverEnd, onPressed = onPressed }
+end
+
+return table.freeze(AssetHoverFlyout)

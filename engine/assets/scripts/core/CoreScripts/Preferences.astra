@@ -1,0 +1,111 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Schema = Runtime.Schema
+
+local SettingsSchema = require(script.Parent:WaitForChild("SettingsSchema"))
+
+local EngineUI = game:GetService("EngineUI")
+local Input = game:GetService("Input")
+local UI = game:GetService("UI")
+
+export type Value = boolean | number | string
+
+local Preferences = {}
+
+local handheld = Input.TouchEnabled and not Input.KeyboardEnabled
+
+local DEFAULTS: { [string]: Value } = {}
+for _, page in SettingsSchema.pages do
+	for _, row in page.rows do
+		DEFAULTS[row.key] = row.default
+	end
+end
+if handheld then
+	DEFAULTS.quality = "medium"
+end
+
+local validators: { [string]: Runtime.Schema<boolean | number | string> } = {}
+for key, value in DEFAULTS do
+	validators[key] = if type(value) == "boolean"
+		then Schema.boolean()
+		elseif type(value) == "number" then Schema.number()
+		else Schema.string()
+end
+
+local values: { [string]: Value } = {}
+for key, value in DEFAULTS do
+	values[key] = value
+end
+
+local function seed()
+	local stored = EngineUI:GetAttribute("ClientSettings")
+	if type(stored) ~= "string" then
+		return
+	end
+	local ok, record: unknown = pcall(json.decode, stored)
+	if not ok or type(record) ~= "table" then
+		return
+	end
+	for key, value in record do
+		if type(key) ~= "string" then
+			continue
+		end
+		local validator = validators[key]
+		if validator then
+			local decoded = validator.decode(value)
+			if decoded.ok then
+				values[key] = decoded.value
+			end
+		end
+	end
+end
+
+seed()
+
+local warned = false
+
+local listeners: { [string]: Runtime.Signal<Value>? } = {}
+
+Preferences.DEFAULTS = table.freeze(DEFAULTS)
+
+function Preferences.get(key: string): Value?
+	return values[key]
+end
+
+function Preferences.set(key: string, value: Value)
+	local validator = validators[key]
+	assert(validator ~= nil and validator.decode(value).ok, `invalid preference {key}`)
+	if values[key] == value then
+		return
+	end
+	values[key] = value
+	local ok, err = pcall(function()
+		UI:SetCoreSetting(key, value)
+	end)
+	if not ok and not warned then
+		warned = true
+		warn(`settings are not reaching the client shell: {err}`)
+	end
+	local changed = listeners[key]
+	if changed then
+		changed:Fire(value)
+	end
+end
+
+function Preferences.reset()
+	for key, value in DEFAULTS do
+		Preferences.set(key, value)
+	end
+end
+
+function Preferences.onChanged(scope: Runtime.Scope, key: string, listener: (value: Value) -> ())
+	local bucket = listeners[key]
+	if not bucket then
+		bucket = Runtime.Signal.new("Preferences." .. key)
+		listeners[key] = bucket
+	end
+	scope:connect(bucket, listener)
+end
+
+return table.freeze(Preferences)

@@ -1,0 +1,181 @@
+--!strict
+
+-- Generated from crates/studio/src/host/uvs.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Queries UV islands, texel density, seams and hit tests. Use `uv.*` document commands for edits.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+export type UvDescription = {
+	-- UV islands among the faces asked about.
+	read islands: number,
+	-- Texels a metre over them, for a `texture`-pixel texture.
+	read density: number?,
+	read texture: number,
+	-- True if the mesh has lightmap UVs.
+	read lightmap: boolean,
+	-- Number of seam edges.
+	read seams: number,
+	-- The chosen UVs' box (least u, least v, most u, most v), where the 2D
+	-- view's handles go; nothing when none are chosen.
+	read bounds: { number }?,
+}
+
+-- UV hit test result.
+export type UvPick =
+	{ read kind: "vertex", read vertex: number }
+	| { read kind: "edge", read edge: { number } }
+	| { read kind: "face", read face: number }
+
+export type Client = {
+	-- A mesh's UV islands, texel density, lightmap channel and seams; nothing for an Object without a mesh.
+	read describe: (id: number, channel: string?, faces: { number }?, edges: { { number } }?, vertices: { number }?, texture: number?) -> Runtime.Result<UvDescription?, Failure>,
+	-- The vertex, edge or face of a mesh at a point in UV space.
+	read pick: (id: number, channel: string?, material: number?, u: number, v: number, mode: string, reach: number) -> Runtime.Result<UvPick?, Failure>,
+}
+
+local UvsHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeUvDescription: (value: unknown) -> Decoded<UvDescription>
+local decodeUvPick: (value: unknown) -> Decoded<UvPick>
+
+decodeUvDescription = function(value: unknown): Decoded<UvDescription>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_islands = value.islands
+	if type(f_islands) ~= "number" then
+		return invalid(".islands", "expected a number")
+	end
+	local f_density = value.density
+	if f_density ~= nil and type(f_density) ~= "number" then
+		return invalid(".density", "expected a number")
+	end
+	local f_texture = value.texture
+	if type(f_texture) ~= "number" then
+		return invalid(".texture", "expected a number")
+	end
+	local f_lightmap = value.lightmap
+	if type(f_lightmap) ~= "boolean" then
+		return invalid(".lightmap", "expected a boolean")
+	end
+	local f_seams = value.seams
+	if type(f_seams) ~= "number" then
+		return invalid(".seams", "expected a number")
+	end
+	local f_bounds = if value.bounds == nil then nil else try within(numbers(value.bounds), ".bounds")
+	return Result.ok(table.freeze({ islands = f_islands, density = f_density, texture = f_texture, lightmap = f_lightmap, seams = f_seams, bounds = f_bounds }))
+end
+
+decodeUvPick = function(value: unknown): Decoded<UvPick>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "vertex" then
+		local f_vertex = value.vertex
+		if type(f_vertex) ~= "number" then
+			return invalid(".vertex", "expected a number")
+		end
+		return Result.ok(table.freeze({ kind = "vertex", vertex = f_vertex }))
+	elseif value.kind == "edge" then
+		local f_edge = try within(numbers(value.edge), ".edge")
+		return Result.ok(table.freeze({ kind = "edge", edge = f_edge }))
+	elseif value.kind == "face" then
+		local f_face = value.face
+		if type(f_face) ~= "number" then
+			return invalid(".face", "expected a number")
+		end
+		return Result.ok(table.freeze({ kind = "face", face = f_face }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+-- Use these schemas to validate command targets and stored values.
+UvsHost.schema = table.freeze({
+	UvDescription = Runtime.Schema.make(function(value: unknown, at: string): Decoded<UvDescription>
+		return within(decodeUvDescription(value), at)
+	end),
+	UvPick = Runtime.Schema.make(function(value: unknown, at: string): Decoded<UvPick>
+		return within(decodeUvPick(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function UvsHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		describe = function(id: number, channel: string?, faces: { number }?, edges: { { number } }?, vertices: { number }?, texture: number?): Runtime.Result<UvDescription?, Failure>
+			local answer = transport.call("uvs.describe", { id = id, channel = channel, faces = faces, edges = edges, vertices = vertices, texture = texture })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<UvDescription?> = within(optional(answer.value, decodeUvDescription), "uvs.describe")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		pick = function(id: number, channel: string?, material: number?, u: number, v: number, mode: string, reach: number): Runtime.Result<UvPick?, Failure>
+			local answer = transport.call("uvs.pick", { id = id, channel = channel, material = material, u = u, v = v, mode = mode, reach = reach })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<UvPick?> = within(optional(answer.value, decodeUvPick), "uvs.pick")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(UvsHost)

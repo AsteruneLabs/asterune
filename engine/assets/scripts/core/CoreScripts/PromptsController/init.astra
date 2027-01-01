@@ -1,0 +1,238 @@
+--!strict
+
+local Input = game:GetService("Input")
+local Prompts = game:GetService("Prompts")
+local Scenes = game:GetService("Scenes")
+local Time = game:GetService("Time")
+local UI = game:GetService("UI")
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local GameUI = require("@asterune/game-ui")
+local PromptView = require(script:WaitForChild("PromptView"))
+
+local PromptsController = {}
+
+local MIN_VISIBLE_HOLD = 0.05
+
+local DISPLAYED_FIELDS = {
+	"ActionText",
+	"ObjectText",
+	"HoldDuration",
+	"KeyboardKeyCode",
+	"GamepadKeyCode",
+	"UIOffset",
+	"ClickablePrompt",
+}
+
+local function legendFor(prompt: ProximityPrompt): string
+	local pad = Input.PreferredInput == Enum.PreferredInput.Gamepad
+	local glyph = Input:GetGlyph(if pad then prompt.GamepadKeyCode else prompt.KeyboardKeyCode)
+	return if glyph then glyph.Text else ""
+end
+
+local function customCard(prompt: ProximityPrompt): Instance?
+	local key = Prompts.Card
+	if key == "" then
+		return nil
+	end
+	local ok, made = pcall(function()
+		return Scenes:Instantiate(key)
+	end)
+	if not ok then
+		warn(`Prompts.Card "{key}" could not be made: {made}`)
+		return nil
+	end
+	local card = made :: Instance
+	card:SetAttribute("Progress", 0)
+	return card
+end
+
+local function fillCustom(card: Instance, prompt: ProximityPrompt)
+	for name, text in { Action = prompt.ActionText, Object = prompt.ObjectText, Key = legendFor(prompt) } do
+		local label = card:FindFirstChild(name, true)
+		if label and label:IsA("TextLabel") then
+			label.Text = text
+		end
+	end
+end
+
+type Record = {
+	prompt: ProximityPrompt,
+	entry: PromptView.Entry,
+	holdDuration: number,
+	elapsed: number?,
+	scope: Runtime.Scope,
+}
+
+function PromptsController.start(parent: Instance)
+	local root = Astrux.createRoot(parent, "Prompts")
+
+	local order: { Object } = {}
+	local state: { [Object]: Record } = {}
+	local nextId = 0
+
+	local function render()
+		local entries: { PromptView.Entry } = {}
+		for _, object in order do
+			local record = state[object]
+			if record then
+				entries[#entries + 1] = record.entry
+			end
+		end
+		root:render(PromptView.render(entries, not UI.MenuIsOpen))
+		for _, entry in entries do
+			local custom, slot = entry.custom, entry.slot.current
+			if custom and slot and custom.Parent ~= slot then
+				custom.Parent = slot
+			end
+		end
+	end
+
+	local function displayed(
+		prompt: ProximityPrompt,
+		id: string,
+		hold: Astrux.Ref<Frame>,
+		custom: Instance?,
+		slot: Astrux.Ref<Frame>
+	): PromptView.Entry
+		if custom then
+			fillCustom(custom, prompt)
+		end
+		return {
+			id = id,
+			legend = legendFor(prompt),
+			action = prompt.ActionText,
+			object = prompt.ObjectText,
+			holds = prompt.HoldDuration >= MIN_VISIBLE_HOLD,
+			clickable = prompt.ClickablePrompt,
+			offset = prompt.UIOffset,
+			hold = hold,
+			custom = custom,
+			slot = slot,
+			press = function(down: boolean)
+				if not down then
+					prompt:InputHoldEnd()
+				elseif prompt.ClickablePrompt then
+					prompt:InputHoldBegin()
+				end
+			end,
+		}
+	end
+
+	local function forget(object: Object)
+		local record = state[object]
+		if not record then
+			return
+		end
+		record.scope:close()
+		if record.entry.custom then
+			record.entry.custom:Destroy()
+		end
+		state[object] = nil
+		local index = table.find(order, object)
+		if index then
+			table.remove(order, index)
+		end
+		render()
+	end
+
+	local function refresh(object: Object)
+		local record = state[object]
+		if not record then
+			return
+		end
+		local entry = record.entry
+		record.holdDuration = record.prompt.HoldDuration
+		record.entry = displayed(record.prompt, entry.id, entry.hold, entry.custom, entry.slot)
+		render()
+	end
+
+	local function show(object: Object)
+		local prompt = object:GetComponent(ProximityPrompt)
+		if not prompt or prompt.Style == Enum.ProximityPromptStyle.Custom or state[object] then
+			return
+		end
+		nextId += 1
+		local entry =
+			displayed(prompt, tostring(nextId), Astrux.ref<<Frame>>(), customCard(prompt), Astrux.ref<<Frame>>())
+		local scope = root.scope:child()
+		state[object] = {
+			prompt = prompt,
+			entry = entry,
+			holdDuration = prompt.HoldDuration,
+			elapsed = nil,
+			scope = scope,
+		}
+		for _, field in DISPLAYED_FIELDS do
+			scope:connect(prompt:GetPropertyChangedSignal(field), function()
+				refresh(object)
+			end)
+		end
+		order[#order + 1] = object
+		render()
+	end
+
+	root.scope:connect(Prompts.PromptShown, show)
+
+	root.scope:connect(Prompts.PromptHidden, forget)
+
+	root.scope:connect(Prompts.PromptButtonHoldBegan, function(object: Object)
+		local record = state[object]
+		if record then
+			record.elapsed = 0
+		end
+	end)
+
+	root.scope:connect(Prompts.PromptButtonHoldEnded, function(object: Object)
+		local record = state[object]
+		if record then
+			record.elapsed = nil
+			local custom = record.entry.custom
+			if custom then
+				custom:SetAttribute("Progress", 0)
+			else
+				GameUI.motion.to(record.entry.hold.current, {
+					Size = UDim2.fromScale(0, 1),
+				}, GameUI.tokens.motion.quick)
+			end
+		end
+	end)
+
+	root.scope:connect(Input:GetPropertyChangedSignal("PreferredInput"), function()
+		for _, object in table.clone(order) do
+			refresh(object)
+		end
+	end)
+
+	root.scope:connect(UI.MenuOpened, render)
+	root.scope:connect(UI.MenuClosed, render)
+
+	root.scope:connect(Time.Render, function(deltaTime: number)
+		for _, record in state do
+			local elapsed = record.elapsed
+			if elapsed == nil or not record.entry.holds then
+				continue
+			end
+			elapsed += deltaTime
+			record.elapsed = elapsed
+			local progress = math.clamp(elapsed / record.holdDuration, 0, 1)
+			local custom = record.entry.custom
+			if custom then
+				custom:SetAttribute("Progress", progress)
+			end
+			local fill = record.entry.hold.current
+			if fill then
+				fill.Size = UDim2.fromScale(progress, 1)
+			end
+		end
+	end)
+
+	render()
+	for _, object in Prompts:GetShown() do
+		show(object)
+	end
+	return root
+end
+
+return PromptsController

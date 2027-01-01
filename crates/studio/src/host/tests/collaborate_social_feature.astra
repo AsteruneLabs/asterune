@@ -1,0 +1,457 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local CollaborateSocialHost = require("@studio-internal/host/generated/CollaborateSocialHost")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local CollaboratePresence = require("@studio-internal/features/collaborate/CollaboratePresence")
+local CollaborateSocial = require("@studio-internal/features/collaborate/CollaborateSocial")
+local CollaborateTalk = require("@studio-internal/features/collaborate/CollaborateTalk")
+local CommentOverlay = require("@studio-internal/features/viewport/CommentOverlay")
+local Island = require("@studio-internal/ui/Island")
+local Emoji = require("@studio-internal/ui/Emoji")
+
+local Result = Runtime.Result
+
+local now = 1000
+local function clock(): number
+	return now
+end
+
+type Social = CollaborateSocialHost.Social
+type ThreadRow = CollaborateSocialHost.ThreadRow
+
+local function pin(kind: string, instance: number?, at: { number }?, scene: string?, here: boolean, line: number?): CollaborateSocialHost.Pin
+	return { kind = kind, instance = instance, at = at, scene = scene, here = here, line = line, keys = {}, label = kind }
+end
+
+local function said(id: number, name: string, mine: boolean): CollaborateSocialHost.CommentRow
+	return { id = id, account = if mine then 1 else 2, name = name, colour = "#e5484d", time = id * 1000, text = "hi", links = {}, edited = false, mine = mine, reactions = {} }
+end
+
+local function thread(id: number, where: CollaborateSocialHost.Pin, options: { resolved: boolean?, mine: boolean?, mentionsMe: boolean? }?): ThreadRow
+	local given = options or {}
+	return {
+		id = id,
+		pin = where,
+		resolved = given.resolved == true,
+		orphaned = false,
+		mine = given.mine == true,
+		mentionsMe = given.mentionsMe == true,
+		comments = { said(id * 10, if given.mine then "Me" else "Mia", given.mine == true) },
+	}
+end
+
+local function social(threads: { ThreadRow }, inbox: { CollaborateSocialHost.InboxRow }?, notices: { string }?): Social
+	local told = notices or {}
+	return {
+		me = 1,
+		chat = {},
+		unread = 0,
+		more = false,
+		threads = threads,
+		inbox = inbox or {},
+		reactions = {},
+		members = { { account = 2, name = "Mia", initials = "M", colour = "#3366ff", here = true } },
+		notices = told,
+		noticeCount = #told,
+	}
+end
+
+local held: Social = social({})
+local asked = 0
+local sent: { string } = {}
+local started: { CollaborateSocialHost.PinAt } = {}
+local readThrough: { number } = {}
+local reacted: { { number }? } = {}
+local refuseSay = false
+local replies: { number | false } = {}
+local changes: { string } = {}
+local changedHandler: ((Runtime.Unit) -> ())? = nil
+
+local host: CollaborateSocialHost.Client = {
+	state = function()
+		asked += 1
+		return Result.ok(held)
+	end,
+	say = function(text: string, replyTo: number?)
+		table.insert(replies, replyTo or false)
+		if refuseSay then
+			return Result.err({ kind = "Rejected", code = "failed", message = "not connected", details = nil })
+		end
+		table.insert(sent, text)
+		return Result.ok(Runtime.unit)
+	end,
+	older = function()
+		return Result.ok(Runtime.unit)
+	end,
+	chat = function(id: number, action: string, text: string?, emoji: string?)
+		table.insert(changes, `{action}:{id}:{text or ""}:{emoji or ""}`)
+		return Result.ok(Runtime.unit)
+	end,
+	read = function()
+		return Result.ok(Runtime.unit)
+	end,
+	comment = function(action: string, _thread: number?, _comment: number?, _text: string?, _emoji: string?, _resolved: boolean?, at: CollaborateSocialHost.PinAt?)
+		if action == "start" and at then
+			table.insert(started, at)
+		end
+		return Result.ok(Runtime.unit)
+	end,
+	react = function(_emoji: string, at: { number }?)
+		table.insert(reacted, at)
+		return Result.ok(Runtime.unit)
+	end,
+	inboxRead = function(through: number)
+		table.insert(readThrough, through)
+		return Result.ok(Runtime.unit)
+	end,
+	onChanged = function(_scope: Runtime.Scope, handler: (Runtime.Unit) -> ())
+		changedHandler = handler
+	end,
+}
+
+local function heard()
+	local handler = changedHandler
+	assert(handler, "the social host can say it changed")
+	handler(Runtime.unit)
+end
+
+local isLive = false
+local liveState: CollaborateHost.CollaborateState = {
+	revision = 1,
+	servers = {},
+	busy = {},
+	canShare = false,
+	live = {
+		server = "http://collaborate",
+		workspace = "main",
+		project = "castle",
+		status = "live",
+		waiting = 0,
+		people = {},
+		clashes = {},
+		refused = {},
+	},
+}
+local shown: { string } = {}
+local collaborateListener: (() -> ())? = nil
+local function collaborateChanged()
+	local listener = collaborateListener
+	assert(listener, "Collaborate can say it changed")
+	listener()
+end
+local collaborate: CollaborateSocial.CollaboratePort = {
+	state = function(): Collaborate.State?
+		return if isLive then liveState else nil
+	end,
+	subscribe = function(_scope: Runtime.Scope, listener: () -> ())
+		collaborateListener = listener
+	end,
+	show = function(tab: string, _person: number?)
+		table.insert(shown, tab)
+	end,
+}
+
+local underId: number? = nil
+local bubbles: { string | false } = {}
+local presence: CollaborateSocial.PresencePort = {
+	people = function(): { CollaboratePresence.Person }
+		return {
+			{
+				id = 7,
+				account = 2,
+				name = "Mia",
+				initials = "Mi",
+				colour = { 229, 72, 77 },
+				here = true,
+				selection = {},
+				selectionTotal = 0,
+				dragging = {},
+				spotlight = false,
+				away = false,
+				idle = 0,
+			},
+		}
+	end,
+	under = function(): CollaboratePresence.Under?
+		return { point = { 1, 2, -5 }, id = underId, x = 400, y = 300, viewX = 380, viewY = 260 }
+	end,
+	project = function(points: { { number } }): { { number }? }
+		local out: { { number }? } = {}
+		for index, point in points do
+			out[index] = if point[3] > 0 then nil else { 400 + point[1] * 10, 300 - point[2] * 10 }
+		end
+		return out
+	end,
+	setBubble = function(text: string?)
+		table.insert(bubbles, text or false)
+	end,
+}
+
+local selected: number? = nil
+local posted: { { key: string, quiet: boolean, open: () -> () } } = {}
+local notices: { string } = {}
+local jumped: { string } = {}
+local overlay: CommentOverlay.Controller = { comments = Island.feed<<CommentOverlay.Drawn?>>() }
+local drawn: CommentOverlay.Drawn? = nil
+local scope = Runtime.Scope.new("collaborate social spec")
+overlay.comments.attach(scope, function(value: CommentOverlay.Drawn?)
+	drawn = value
+end)
+
+local commands = Commands.registry()
+local service = CollaborateSocial.layer.build({
+	host = host,
+	collaborate = collaborate,
+	presence = presence,
+	commands = commands,
+	region = { name = "spec", mark = function() end, subscribe = function(_s: Runtime.Scope, _l: () -> ()) end },
+	clock = clock,
+	shell = {
+		selected = function(): number?
+			return selected
+		end,
+		select = function(id: number)
+			table.insert(jumped, `select:{id}`)
+		end,
+		sceneKey = function(): string?
+			return "Lobby"
+		end,
+		openScript = function(id: number, line: number?)
+			table.insert(jumped, `script:{id}:{line or 0}`)
+		end,
+		lookAt = function(point: { number })
+			table.insert(jumped, `look:{point[1]}`)
+		end,
+		inspect = function(subject: string)
+			table.insert(jumped, `inspect:{subject}`)
+		end,
+		showMenu = function(_entries: { MenuEntry.Entry }, _at: Vector2?) end,
+		pickEmoji = function(_anchor: Instance?, at: Vector2?, _chosen: { [string]: boolean }?, pick: (string) -> ())
+			table.insert(jumped, `picker:{if at then at.X else "-"}`)
+			pick("🚀")
+		end,
+		openChange = function(seq: number)
+			table.insert(jumped, `change:{seq}`)
+		end,
+		overlay = overlay,
+		post = function(key: string, _title: string, _text: string, quiet: boolean, open: () -> ())
+			table.insert(posted, { key = key, quiet = quiet, open = open })
+		end,
+		say = function(notice: Notice.Notice)
+			table.insert(notices, notice.text)
+		end,
+	},
+}, scope).service
+
+local function tick(seconds: number?)
+	now += seconds or 0.2
+	service.tick(0.2)
+end
+
+tick()
+assert(asked == 0, "not live: the host is not asked")
+assert(#service.state().threads == 0)
+
+isLive = true
+collaborateChanged()
+local inStage = thread(1, pin("instance", 41, { 0, 0, -1 }, nil, true))
+local nearIt = thread(2, pin("point", nil, { 1, 1, -1 }, "Lobby", true), { mine = true })
+local farOne = thread(3, pin("instance", 42, { 20, 0, -1 }, nil, true), { mentionsMe = true })
+local done = thread(4, pin("instance", 41, { 0, 0, -1 }, nil, true), { resolved = true })
+local elsewhere = thread(5, pin("point", nil, { 0, 0, -1 }, "Arena", false))
+local onLine = thread(6, pin("script", 9, nil, nil, true, 12))
+local gone = thread(7, pin("instance", 43, nil, nil, false))
+held = social({ inStage, nearIt, farOne, done, elsewhere, onLine, gone }, {
+	{ id = 31, kind = "mention", subject = "comment:3", text = "Mia: look", time = 1, read = false },
+	{ id = 30, kind = "reply", subject = "chat:4", text = "old", time = 0, read = true },
+}, { "an old notice" })
+tick()
+assert(asked == 1, `asked once: {asked}`)
+tick()
+assert(asked == 1, "unchanged: not asked again")
+
+local function ids(list: { ThreadRow }): string
+	local out = {}
+	for _, each in list do
+		table.insert(out, tostring(each.id))
+	end
+	table.sort(out)
+	return table.concat(out, ",")
+end
+assert(ids(service.threads("open")) == "1,2,3,5,6,7", `open: {ids(service.threads("open"))}`)
+assert(ids(service.threads("mine")) == "2", `mine: {ids(service.threads("mine"))}`)
+assert(ids(service.threads("mentions")) == "3", "mentions")
+assert(ids(service.threads("scene")) == "1,2,3", `this scene: {ids(service.threads("scene"))}`)
+assert(ids(service.threads("resolved")) == "4", "resolved")
+
+local badges = service.badges()
+assert(badges[41] == 1 and badges[42] == 1 and badges[43] == nil, "badges: one each on 41 and 42; 43 is not here")
+assert(service.lines(9)[12] == 1 and next(service.lines(10)) == nil, "the gutter: line 12 of script 9")
+
+local first = drawn
+assert(first, "the overlay drew")
+assert(#first.pins == 2, `two pins: {#first.pins}`)
+local counts = {}
+for _, each in first.pins do
+	counts[each.id] = each.count
+end
+assert(counts[1] == 2 and counts[3] == 1, "threads 1 and 2 (10 px apart) gather; thread 3 stands alone")
+
+assert(#posted == 2, `two inbox items: {#posted}`)
+local byKey: { [string]: { key: string, quiet: boolean, open: () -> () } } = {}
+for _, each in posted do
+	byKey[each.key] = each
+end
+assert(byKey["collaborate:31"] and not byKey["collaborate:31"].quiet, "the unread mention toasts")
+assert(byKey["collaborate:30"] and byKey["collaborate:30"].quiet, "the read reply goes in quietly")
+assert(#notices == 0, "notices from before this Studio started are not said again")
+
+byKey["collaborate:31"].open()
+assert(readThrough[1] == 31, "marked read through 31")
+assert(service.focused() == 3 and shown[#shown] == "comments", "thread 3 shown in Comments")
+assert(jumped[#jumped - 1] == "select:42" and jumped[#jumped] == "look:20", `jumped to the instance: {table.concat(jumped, " ")}`)
+
+held = social(held.threads, held.inbox, { "an old notice", "Ana saved a version" })
+heard()
+tick()
+assert(#notices == 1 and notices[1] == "Ana saved a version", "the new notice is said")
+assert(#posted == 2, "inbox items are posted once each")
+
+selected = 41
+service.startComment(nil, nil)
+local starting = service.starting()
+assert(starting and starting.pin.kind == "instance" and starting.pin.instance == 41, "on the selection")
+assert(service.start("too big"))
+assert(started[1].kind == "instance" and started[1].instance == 41, "sent on instance 41")
+assert(service.starting() == nil, "started: no longer pending")
+selected = nil
+service.startComment(nil, nil)
+assert(service.start("a tree here"))
+local at = started[2].at
+assert(started[2].kind == "point" and at and at[3] == -5, "on the point under the pointer")
+underId = 55
+service.startComment(nil, nil)
+assert(service.start("this one"))
+assert(started[3].kind == "instance" and started[3].instance == 55, "on the instance under the pointer")
+assert(not service.start("nothing pending"), "nothing pending: nothing sent")
+
+service.cursorChat()
+tick()
+local composing = drawn
+assert(composing and composing.composer, "the line opens at the pointer")
+assert(composing.composer.x == 380 and composing.composer.y == 260, "in the view's pixels, where the overlay draws")
+service.typed("over h", false)
+service.typed("over here", true)
+assert(bubbles[#bubbles] == "over here", "the bubble shows what is typed")
+tick()
+assert(drawn and drawn.composer == nil, "sent: the line closes")
+tick(CollaborateSocial.BUBBLE - 1)
+assert(bubbles[#bubbles] == "over here", "still showing")
+tick(1.5)
+assert(bubbles[#bubbles] == false, "gone five seconds after it was sent")
+service.cursorChat()
+service.typed("nev", false)
+service.cancelChat()
+assert(bubbles[#bubbles] == false, "Escape takes it away at once")
+
+service.burst("🎉")
+local burstAt = reacted[1]
+assert(burstAt and burstAt[3] == -5, "at the pointer's point")
+
+assert(commands.run("collaborate.message", "menu", 7), "the command runs")
+assert(service.draft() == "@Mia " and shown[#shown] == "chat", "addressed to Mia, in Chat")
+
+local sentBefore = service.sent()
+assert(service.say("hello @Mia"))
+assert(sent[#sent] == "hello @Mia" and service.draft() == "" and service.sent() == sentBefore + 1, "sent and cleared")
+service.setDraft("again")
+refuseSay = true
+assert(not service.say("again"))
+assert(service.draft() == "again" and notices[#notices] == "not connected", "refused: kept, and why")
+
+held = social({})
+held = table.clone(held)
+local chatRow: CollaborateSocialHost.ChatRow = {
+	id = 41, account = 2, name = "Mia", colour = "#3366ff", time = 1000, text = "look at instance:9",
+	links = { { subject = "instance:9", label = "Door_03" } }, mine = false, mentionsMe = false,
+	replyTo = nil, reactions = {}, edited = false, deleted = false, canDelete = false,
+}
+held = { me = held.me, chat = { chatRow }, unread = 0, more = false, threads = held.threads, inbox = held.inbox, reactions = held.reactions, members = held.members, notices = held.notices, noticeCount = held.noticeCount }
+refuseSay = false
+heard()
+tick()
+service.replyTo(41)
+local replying = service.replying()
+assert(replying and replying.id == 41, "replying to Mia's message")
+assert(service.say("on it"))
+assert(replies[#replies] == 41, "sent as an answer")
+assert(service.replying() == nil, "and the reply is done")
+assert(service.say("next"))
+assert(replies[#replies] == false, "the next is not an answer")
+
+service.startEdit(41)
+assert(service.editing() == 41)
+assert(not service.saveEdit(41, "   "), "an empty edit is refused")
+assert(service.saveEdit(41, " fixed "))
+assert(changes[#changes] == "edit:41:fixed:" and service.editing() == nil, "trimmed, and editing ends")
+service.remove(41)
+assert(changes[#changes] == "delete:41::", "deleted")
+service.reactChat(41, "👍")
+assert(changes[#changes] == "react:41::👍", "reacted")
+
+service.open("change:120")
+assert(jumped[#jumped] == "change:120", "a change previews History")
+service.open("person:2")
+assert(jumped[#jumped] == "inspect:participant:7", "Mia (account 2) is participant 7 here")
+
+local burstsBefore = #reacted
+assert(commands.run("collaborate.react", "menu", nil))
+assert(jumped[#jumped] == "picker:400" and #reacted == burstsBefore + 1, "picked, and burst")
+
+local members: { CollaborateSocialHost.Member } = { { account = 2, name = "Mia", initials = "M", colour = "#3366ff", here = true } }
+local links: { CollaborateSocialHost.Link } = { { subject = "instance:9", label = "Door_03" } }
+assert(
+	CollaborateTalk.prepare("see instance:9, @mia", links, members) == "see [Door_03](instance:9), [@Mia](person:2)",
+	CollaborateTalk.prepare("see instance:9, @mia", links, members)
+)
+assert(CollaborateTalk.prepare("`instance:9` @mia2", links, members) == "`instance:9` @mia2", "code, and a longer name, left alone")
+assert(CollaborateTalk.prepare("```\n@mia\n```", links, members) == "```\n@mia\n```", "a code block left alone")
+assert(CollaborateTalk.prepare("instance:99", links, members) == "instance:99", "only the link it names")
+
+local only = Emoji.only(" 🎉 🚀")
+assert(only and #only == 2 and only[1].name == "party popper" and only[2].name == "rocket", "two emoji, in order")
+assert(Emoji.only("🎉 done") == nil, "words with them: not only emoji")
+assert(Emoji.only("👍👍👍👍") == nil, "more than three: drawn as words")
+assert(Emoji.only("") == nil)
+local heart = Emoji.find("❤")
+assert(heart and heart == Emoji.find("❤️"), "with or without U+FE0F")
+assert(Emoji.search("thumb")[1].emoji == "👍", Emoji.search("thumb")[1].name)
+assert(#Emoji.search("party pop") >= 1 and Emoji.search("party pop")[1].emoji == "🎉", "every word must match")
+assert(#Emoji.search("arty") == 0, "only at the start of a word")
+assert(#Emoji.search("smile", 3) == 3, "cut to the limit")
+
+local rocket = Emoji.find("🚀")
+assert(rocket)
+local cell = `{rocket.cell % 24 * 72},{rocket.cell // 24 * 72},72,72`
+assert(
+	Emoji.markup("go 🚀!") == `go <img src="asterune://emoji" rect="{cell}" height="1.25em" alt="🚀"/>!`,
+	Emoji.markup("go 🚀!")
+)
+local hearts = Emoji.markup("❤️ x ❤", "18")
+assert(select(2, string.gsub(hearts, "<img ", "")) == 2, hearts)
+assert(string.find(hearts, `alt="❤️"/> x <img`, 1, true), "U+FE0F goes with the heart: " .. hearts)
+assert(string.find(hearts, 'height="18"', 1, true), hearts)
+assert(Emoji.markup("café &lt;b&gt;") == "café &lt;b&gt;", "other letters and markup stay")
+assert(Emoji.markup("plain") == "plain")
+
+isLive = false
+collaborateChanged()
+tick()
+assert(#service.state().threads == 0 and next(service.badges()) == nil, "not live: nothing held")
+
+print("collaborate social feature: cases passed")

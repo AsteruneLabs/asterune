@@ -1,0 +1,127 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local AnimationState = require("./AnimationState")
+local AnimationError = require("./AnimationError")
+
+local AnimationEvents = {}
+
+export type Ports = {
+	read edit: (AnimationHost.Command, number?) -> AnimationError.Outcome<AnimationHost.CommandOutcome>,
+	read notify: (AnimationError.Error) -> (),
+	read scrub: (number) -> (),
+	read openDialog: (string) -> (),
+}
+
+export type Events = {
+	read selectedEvent: () -> number?,
+	read selectEvent: (id: number?) -> (),
+	read addEvent: (at: number?) -> (),
+	read editEvent: (id: number) -> (),
+	read eventEditing: () -> AnimationState.EventEditing?,
+	read commitEvent: (name: string, value: string) -> (),
+	read moveEvent: (id: number, to: number) -> (),
+	read removeEvent: (id: number?) -> (),
+}
+
+function AnimationEvents.create(slice: AnimationState.Slice, ports: Ports): Events
+	local state = slice.reader
+	local events = {}
+
+	local function edit(request: AnimationHost.Command, at: number?): AnimationHost.CommandOutcome?
+		local answer = ports.edit(request, at)
+		if answer.ok then
+			return answer.value
+		end
+		ports.notify(answer.error)
+		return nil
+	end
+
+	local function eventOf(id: number?): AnimationHost.ClipEvent?
+		for _, event in state.get().clip.events or {} do
+			if event.id == id then
+				return event
+			end
+		end
+		return nil
+	end
+
+	function events.selectedEvent(): number?
+		local id = state.get().event
+		return if eventOf(id) then id else nil
+	end
+
+	function events.selectEvent(id: number?)
+		local event = eventOf(id)
+		slice.setEvent(if event then event.id else nil)
+		slice.setKeys({})
+		if event then
+			ports.scrub(event.time)
+		end
+	end
+
+	function events.addEvent(at: number?)
+		slice.setEventEditing({ kind = "adding", at = math.max(at or state.time(), 0) })
+		ports.openDialog("clipEvent")
+	end
+
+	function events.editEvent(id: number)
+		local event = eventOf(id)
+		if not event then
+			return
+		end
+		slice.setEventEditing({ kind = "editing", id = event.id, at = event.time, name = event.name, value = event.value or "" })
+		ports.openDialog("clipEvent")
+	end
+
+	function events.eventEditing(): AnimationState.EventEditing?
+		return state.get().eventEditing
+	end
+
+	function events.commitEvent(name: string, value: string)
+		local editing = state.get().eventEditing
+		if not editing then
+			return
+		end
+		local request: AnimationHost.Command
+		if editing.kind == "adding" then
+			request = { name = "addEvent", time = editing.at, label = name, value = value }
+		elseif editing.kind == "editing" then
+			request = { name = "setEvent", id = editing.id, label = name, value = value }
+		else
+			return Runtime.absurd(editing)
+		end
+		local answer = edit(request, state.time())
+		if answer then
+			slice.setEventEditing(nil)
+			if answer.kind == "event" then
+				slice.setEvent(answer.id)
+			end
+		end
+	end
+
+	function events.moveEvent(id: number, to: number)
+		local event = eventOf(id)
+		if not event or math.abs(event.time - to) < 1e-6 then
+			return
+		end
+		if edit({ name = "moveEvents", moves = { { id = id, time = math.max(to, 0) } } }, to) then
+			slice.setTime(math.max(to, 0))
+		end
+	end
+
+	function events.removeEvent(id: number?)
+		local target = id or events.selectedEvent()
+		if not target then
+			return
+		end
+		if edit({ name = "removeEvents", ids = { target } }, state.time()) then
+			slice.setEvent(nil)
+		end
+	end
+
+	return table.freeze(events)
+end
+
+return table.freeze(AnimationEvents)

@@ -1,0 +1,123 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if main has no new commits"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      version: ${{ steps.decide.outputs.version }}
+      tag: ${{ steps.decide.outputs.tag }}
+      commit: ${{ steps.decide.outputs.commit }}
+      since: ${{ steps.decide.outputs.since }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          base=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)
+          base=${base%-dev}
+          date=$(date -u +%Y%m%d)
+          last=$(gh release list --limit 100 --json tagName,isPrerelease \
+            --jq '[.[] | select(.tagName | startswith("nightly-"))][0].tagName // ""')
+          since=""
+          if [ -n "$last" ]; then
+            since=$(gh api "repos/$GITHUB_REPOSITORY/commits/$last" --jq .sha)
+          fi
+          build=true
+          if [ "$since" = "$commit" ] && [ "$FORCE" != "true" ]; then
+            echo "No new commits on main since $last"
+            build=false
+          fi
+          checks=$(gh run list --workflow engine-checks.yml --commit "$commit" --json conclusion \
+            --jq '[.[] | select(.conclusion == "success")] | length')
+          if [ "$checks" = "0" ] && [ "$FORCE" != "true" ]; then
+            echo "Engine Checks has not passed on $commit"
+            build=false
+          fi
+          tag="nightly-$date"
+          version="$base-nightly.$date"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$FORCE" = "true" ]; then
+              n=2
+              while gh release view "nightly-$date.$n" >/dev/null 2>&1; do n=$((n + 1)); done
+              tag="nightly-$date.$n"
+              version="$base-nightly.$date.$n"
+            elif [ "$build" = "true" ]; then
+              echo "Nightly release $tag already exists"
+              build=false
+            fi
+          fi
+          {
+            echo "build=$build"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "commit=$commit"
+            echo "since=$since"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.decide.outputs.version }}
+      ref: ${{ needs.decide.outputs.commit }}
+
+  publish:
+    needs: [decide, build]
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.decide.outputs.version }}
+      channel: nightly
+      tag: ${{ needs.decide.outputs.tag }}
+      commit: ${{ needs.decide.outputs.commit }}
+      since: ${{ needs.decide.outputs.since }}
+    secrets: inherit
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+  prune:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Prune old nightly releases (keep latest 14)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("nightly-"))] | sort_by(.createdAt) | reverse | .[14:] | .[].tagName' |
+          while read -r tag; do
+            echo "Deleting $tag"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done

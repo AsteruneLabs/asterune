@@ -1,0 +1,185 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local I18n = require("@studio-internal/i18n/I18n")
+local AnimationHost = require("@studio-internal/host/generated/AnimationHost")
+local AnimationState = require("./AnimationState")
+local AnimationError = require("./AnimationError")
+local DocumentView = require("@studio-internal/shell/DocumentView")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Result = Runtime.Result
+
+local AnimationSession = {}
+
+export type Shell = {
+	read revision: (Runtime.Scope, () -> ()) -> (),
+	read moveSnap: () -> number,
+	read notify: (AnimationError.Error) -> (),
+	read held: { read ctrl: boolean, read shift: boolean, read alt: boolean },
+	read layout: {
+		read showing: (name: string) -> boolean,
+		read reveal: (name: string) -> (),
+		read ensure: (name: string, axis: "x" | "y", dock: number) -> (),
+		read isOpen: (name: string) -> boolean,
+	},
+	read select: (ids: { number }) -> (),
+	read openDialog: (name: string) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+	read animgraph: {
+		read drives: (model: number) -> boolean,
+		read stopPreview: () -> boolean,
+		read reveal: (graph: number, layer: string?, state: string?) -> (),
+		read showing: () -> boolean,
+		read playPause: () -> (),
+	},
+}
+
+
+local PANEL = "Animation"
+local DOCK = 330
+
+export type Session = {
+	read invalidate: () -> (),
+	read mode: () -> AnimationState.View,
+	read showing: () -> boolean,
+	read setView: (view: AnimationState.View) -> (),
+	read refresh: (force: boolean?) -> AnimationError.Outcome<Runtime.Unit>,
+	read edit: (request: AnimationHost.Command, at: number?) -> AnimationError.Outcome<AnimationHost.CommandOutcome>,
+	read pose: (at: number) -> AnimationError.Outcome<Runtime.Unit>,
+	read open: (sequence: number?, rig: number?, origin: AnimationState.Origin?) -> AnimationError.Outcome<Runtime.Unit>,
+	read close: () -> AnimationError.Outcome<Runtime.Unit>,
+	read bindRig: (rig: number) -> AnimationError.Outcome<Runtime.Unit>,
+	read sequenceOf: (id: number) -> AnimationError.Outcome<number?>,
+	read buildRig: (template: string) -> AnimationError.Outcome<Runtime.Unit>,
+	read plays: () -> { AnimationHost.Play },
+	read goToPlay: (play: AnimationHost.Play) -> (),
+}
+
+function AnimationSession.create(slice: AnimationState.Slice, host: AnimationHost.Client, shell: Shell): Session
+	local state = slice.reader
+	local session = {}
+	local stale = true
+
+	function session.invalidate()
+		stale = true
+	end
+
+	function session.mode(): AnimationState.View
+		return state.get().view
+	end
+
+	function session.showing(): boolean
+		return session.mode() == "clip" and shell.layout.showing(PANEL)
+	end
+
+	function session.setView(view: AnimationState.View)
+		slice.setView(view)
+		shell.layout.reveal(PANEL)
+	end
+
+	function session.refresh(force: boolean?): AnimationError.Outcome<Runtime.Unit>
+		if not force and (not session.showing() or not stale) then
+			return Result.ok(Result.unit)
+		end
+		stale = false
+		local clip = try host.state() |> Result.mapError(AnimationError.host)
+		slice.setClip(clip)
+		return Result.ok(Result.unit)
+	end
+
+	function session.edit(request: AnimationHost.Command, at: number?): AnimationError.Outcome<AnimationHost.CommandOutcome>
+		if request.name ~= "create" and request.name ~= "buildRig" and request.name ~= "ik"
+			and request.name ~= "onion" and not state.get().clip.bound then
+			return Result.err({ kind = "notBound" })
+		end
+		local answer = try host.command(request, at) |> Result.mapError(AnimationError.host)
+		try session.refresh(true)
+		return Result.ok(answer)
+	end
+
+	function session.pose(at: number): AnimationError.Outcome<Runtime.Unit>
+		local rig = state.get().clip.rig
+		if rig and shell.animgraph.drives(rig.model) and not shell.animgraph.stopPreview() then
+			return Result.err({ kind = "graph", message = I18n.tr("animation.errors.failed_stop_graph_preview") })
+		end
+		try host.pose(at) |> Result.mapError(AnimationError.host)
+		return Result.ok(Result.unit)
+	end
+
+	local function bind(clip: AnimationHost.State, origin: AnimationState.Origin?)
+		slice.setClip(clip)
+		slice.setOrigin(origin)
+		slice.setPlayback("stopped")
+		slice.setTime(0)
+		slice.setKeys({})
+		slice.setAnchor(nil)
+		slice.setTrack(nil)
+		slice.setEvent(nil)
+		slice.setEventEditing(nil)
+		stale = true
+	end
+
+	function session.open(sequence: number?, rig: number?, origin: AnimationState.Origin?): AnimationError.Outcome<Runtime.Unit>
+		local rigs = state.get().clip.rigs
+		local clip = try host.bind(sequence, rig or (if #rigs == 1 then rigs[1].id else nil)) |> Result.mapError(AnimationError.host)
+		bind(clip, origin)
+		slice.setWindow({ start = 0, span = 0 })
+		slice.setFilter("")
+		session.setView("clip")
+		shell.layout.ensure(PANEL, "y", DOCK)
+		return session.pose(0)
+	end
+
+	function session.close(): AnimationError.Outcome<Runtime.Unit>
+		local clip = try host.bind(0, nil) |> Result.mapError(AnimationError.host)
+		bind(clip, nil)
+		return Result.ok(Result.unit)
+	end
+
+	function session.bindRig(rig: number): AnimationError.Outcome<Runtime.Unit>
+		local clip = try host.bind(nil, rig) |> Result.mapError(AnimationError.host)
+		slice.setClip(clip)
+		stale = true
+		return session.pose(state.time())
+	end
+
+	function session.sequenceOf(id: number): AnimationError.Outcome<number?>
+		return host.sequenceOf(id) |> Result.mapError(AnimationError.host)
+	end
+
+	function session.buildRig(template: string): AnimationError.Outcome<Runtime.Unit>
+		local answer = try session.edit({
+			name = "buildRig", template = template,
+			surface = DocumentView.placement(), snap = shell.moveSnap(),
+		})
+		if answer.kind == "built" then
+			return session.pose(state.time())
+		end
+		return Result.ok(Result.unit)
+	end
+
+	function session.plays(): { AnimationHost.Play }
+		local plays = state.get().clip.plays or {}
+		local from = state.get().origin
+		if not from or #plays < 2 then
+			return plays
+		end
+		local ordered = table.clone(plays)
+		for index, play in ordered do
+			if play.graph == from.graph and play.layer == from.layer and play.state == from.state then
+				table.remove(ordered, index)
+				table.insert(ordered, 1, play)
+				break
+			end
+		end
+		return ordered
+	end
+
+	function session.goToPlay(play: AnimationHost.Play)
+		shell.animgraph.reveal(play.graph, play.layer, play.state)
+	end
+
+	return table.freeze(session)
+end
+
+return table.freeze(AnimationSession)

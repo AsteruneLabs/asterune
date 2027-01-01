@@ -1,0 +1,886 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local SetupIsland = require("@studio-internal/ui/Island")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local SearchInput = require("@studio-internal/ui/SearchInput")
+local Measure = require("@studio-internal/ui/setup/Measure")
+local Memo = require("@studio-internal/ui/setup/Memo")
+local AsteruneUI = require("@asterune/ui")
+local UI = require("@studio-internal/ui/StudioUI")
+local Metrics = require("./PropertyMetrics")
+local PropertyControls = require("./PropertyControls")
+local PropertiesActions = require("./PropertiesActions")
+local PropertyRows = require("./PropertyRows")
+local PropertyCard = require("./PropertyCard")
+local PropertyModel = require("./PropertyModel")
+local Runtime = require("@asterune/runtime")
+local PropertiesHeader = require("./PropertiesHeader")
+local InspectorBar = require("@studio-internal/features/inspector/InspectorBar")
+local tr = UI.tr
+
+local t = UI.tokens
+local m = UI.metrics
+local Search = require("@studio-internal/ui/Search")
+
+local CONTROL = Metrics.CONTROL
+local IDENTITY = Metrics.IDENTITY
+local LINKED = Metrics.LINKED
+local FILTER = Metrics.FILTER
+
+local identity = PropertiesHeader.identity
+local linkedBar = PropertiesHeader.linkedBar
+local saying = PropertiesHeader.saying
+
+local PropertiesPanel = {}
+
+export type Card = {
+	read class: string?,
+	read name: string?,
+	read empty: boolean?,
+	read group: boolean?,
+	read composes: boolean?,
+	read focus: { string }?,
+	read summary: string?,
+	read tags: { string }?,
+	read icon: string?,
+	read tint: string?,
+	read readouts: { PropertyControls.Readout }?,
+	read warnings: { PropertyControls.Warning }?,
+}
+
+export type Rows = { read rows: unknown }
+
+export type Page = {
+	read title: string,
+	read kind: string,
+	read icon: string?,
+	read tint: Color?,
+	read picture: string?,
+	read badge: Astrux.Element?,
+	read detail: string?,
+	read body: ((area: { read width: number, read height: number, read report: AsteruneUI.Report? }) -> Astrux.Element)?,
+	read lead: Block?,
+	read tail: Block?,
+	read onRename: ((string) -> ())?,
+}
+export type Block = {
+	read height: (width: number) -> number,
+	read draw: (width: number) -> Astrux.Element,
+}
+export type Controller = { read place: IslandUI.Feed<Rows> }
+export type Props = PropertyControls.Context & {
+	key: string?,
+	groups: { Group }?,
+	section: string?,
+	attributes: { Property }?,
+	count: number?,
+	card: Card?,
+	linked: PropertiesHeader.Linked?,
+	madeBy: PropertiesHeader.MadeBy?,
+	stale: boolean?,
+	Size: UDim2?,
+	docked: boolean?,
+	sections: { string }?,
+	placeholder: string?,
+	mode: Block?,
+	modeGroups: { Group }?,
+	seek: { read serial: number, read text: string }?,
+	selected: number?,
+	plugins: PropertyRows.Plugins?,
+	pluginsRevision: number?,
+	attributePicking: string?,
+	subjectIcon: string?,
+	subjectTint: Color?,
+	bar: InspectorBar.Props?,
+	page: Page?,
+	facets: { Group }?,
+	onTools: ((Instance?) -> ())?,
+	shared: boolean?,
+	usedBy: number?,
+	onComponentMenu: ((string) -> ())?,
+	onComponentEnabled: ((string, boolean) -> ())?,
+	onFix: ((string) -> ())?,
+	onMakeIt: ((PropertiesActions.MakeIt) -> ())?,
+	onShowAll: (() -> ())?,
+	onSection: ((string) -> ())?,
+	onAttributeAdd: (() -> ())?,
+	onAttributeChange: ((string, unknown) -> ())?,
+	onAttributeRemove: ((string) -> ())?,
+	onAttributePickReference: ((Property, Instance?) -> ())?,
+	onAttributeArmPick: ((Property) -> ())?,
+	onAddComponent: ((Instance?) -> ())?,
+	onUsedBy: ((Instance?) -> ())?,
+	onOpenScene: ((string) -> ())?,
+	onGoToInstance: ((number) -> ())?,
+}
+export type IslandProps = {
+	read panel: Props,
+	read rebuild: (() -> Props)?,
+	read redraws: ((scope: Runtime.Scope, listener: () -> ()) -> ())?,
+	read controller: Controller,
+	read key: string?,
+	read Size: UDim2?,
+	read sections: { string }?,
+	read docked: boolean?,
+}
+
+export type WideProps = {
+	read key: string?, read kind: AsteruneUI.ButtonKind?, read Name: string?, read LayoutOrder: number?,
+	read Size: UDim2, read onActivated: ((Instance?) -> ())?, read icon: string, read Text: string,
+}
+export type AddProps = { read key: string?, read order: number, read onAdd: ((Instance?) -> ())? }
+export type StartProps = AddProps & { read title: string, read onMake: (PropertiesActions.MakeIt) -> () }
+
+export type Property = PropertyControls.Property
+export type ComponentInfo = PropertyControls.ComponentInfo
+export type Group = PropertyControls.Group
+
+local SECTIONS = { "Properties" }
+local remembered = { nameFraction = Metrics.NAME_FRACTION }
+local ATTRIBUTES = "@attributes"
+PropertiesPanel.SECTIONS = SECTIONS
+
+local STARTS_CLOSED: { [string]: boolean } = { Instance = true }
+
+local COMMON: { { read id: string, read label: string, read icon: string, read make: PropertiesActions.MakeIt } } = {
+	{ id = "shape", label = UI.mark("properties.make.shape"), icon = "class/cube", make = { kind = "components", names = { "Geometry", "Renderable", "Collider" } } },
+	{ id = "collider", label = UI.mark("properties.make.collider"), icon = "class/cube-transparent", make = { kind = "components", names = { "Collider" } } },
+	{ id = "body", label = UI.mark("properties.make.body"), icon = "class/atom", make = { kind = "components", names = { "RigidBody" } } },
+	{ id = "light", label = UI.mark("properties.make.light"), icon = "class/lightbulb", make = { kind = "class", class = "PointLight" } },
+	{ id = "sound", label = UI.mark("properties.make.sound"), icon = "class/music-note", make = { kind = "class", class = "Sound" } },
+	{ id = "particles", label = UI.mark("properties.make.particles"), icon = "class/sparkle", make = { kind = "class", class = "ParticleEmitter" } },
+	{ id = "trigger", label = UI.mark("properties.make.trigger"), icon = "class/bell-simple-ringing", make = { kind = "components", names = { "Trigger" } } },
+	{ id = "clickable", label = UI.mark("properties.make.clickable"), icon = "class/cursor-click", make = { kind = "components", names = { "Clickable" } } },
+}
+
+local ADD_ROW = 44
+local CHIP_GAP = 4
+local CHIPS_HEIGHT = math.ceil(#COMMON / 2) * (CONTROL + CHIP_GAP)
+local START_HEIGHT = 136 + CHIPS_HEIGHT
+
+local function noteSpecs(info: ComponentInfo?, prefix: string): { PropertyCard.Note }
+	local notes: { PropertyCard.Note } = {}
+	if not info then
+		return notes
+	end
+	if info.orphan and info.reason then
+		notes[#notes + 1] = { key = `{prefix}orphan`, text = info.reason, tone = "danger" }
+	end
+	if info.warning then
+		notes[#notes + 1] = { key = `{prefix}warning`, text = info.warning, tone = "warning" }
+	end
+	for index, readout in info.readouts or {} do
+		notes[#notes + 1] = {
+			key = `{prefix}readout{index}`,
+			label = readout.label,
+			text = readout.text,
+			tone = "fact",
+			target = readout.target,
+		}
+	end
+	for index, warning in info.warnings or {} do
+		notes[#notes + 1] = {
+			key = `{prefix}fix{index}`,
+			text = warning.text,
+			tone = "warning",
+			fix = warning.fix,
+			fixKey = warning.key,
+		}
+	end
+	return notes
+end
+
+local function withNotes(notes: { PropertyCard.Note }, extra: { PropertyModel.GroupNote }?, prefix: string): { PropertyCard.Note }
+	for index, note in extra or {} do
+		notes[#notes + 1] = { key = `{prefix}:note{index}`, text = note.text, tone = note.tone, label = note.label }
+	end
+	return notes
+end
+
+local function matches(query: Search.Query, entry: Property, group: string): boolean
+	return Search.match(query, { PropertyRows.labelOf(entry), entry.name, group }) ~= nil
+end
+
+local WideButton = Astrux.component<<WideProps>>("PropertiesPanel.WideButton", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+
+	return function(props: WideProps)
+		local kind: AsteruneUI.ButtonKind = props.kind or "secondary"
+		local ink = UI.buttonInk(kind)
+		local decor = UI.buttonDecor(kind, false)
+		return UI.Pressable({
+			Name = props.Name,
+			LayoutOrder = props.LayoutOrder,
+			Size = props.Size,
+			CornerRadius = t.radius.soft,
+			[Astrux.Ref] = anchor,
+			onActivated = function()
+				props.onActivated(anchor.current)
+			end,
+			paint = function(state)
+				return UI.buttonPaint(kind, state)
+			end,
+			children = {
+				UI.stack({ gap = 6, align = "center", justify = "center" }),
+				decor[1],
+				decor[2],
+				decor[3],
+				UI.Icon({
+					key = "glyph",
+					LayoutOrder = 1,
+					name = props.icon,
+					color = ink,
+					Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+				}),
+				UI.Text({
+					key = "label",
+					LayoutOrder = 2,
+					Text = props.Text,
+					TextSize = t.type.caption,
+					FontWeight = if kind == "primary" then t.font.semibold else t.font.medium,
+					TextColor = ink,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.new(0, 0, 1, 0),
+					TextYAlignment = Enum.TextYAlignment.Center,
+					CatchesPointer = false,
+				}),
+			},
+		})
+	end
+end)
+
+local GetStarted = Astrux.view<<StartProps>>("PropertiesPanel.GetStarted", function(props: StartProps)
+	local chips: { Astrux.Element } = { UI.stack({ flow = "row", gap = CHIP_GAP, wrap = true }) }
+	for index, entry in COMMON do
+		chips[#chips + 1] = WideButton({
+			key = entry.id,
+			Name = `MakeIt_{entry.id}`,
+			LayoutOrder = index,
+			Text = UI.tr(entry.label),
+			icon = entry.icon,
+			kind = "secondary",
+			Size = UDim2.new(0.5, -CHIP_GAP / 2, 0, CONTROL),
+			onActivated = function()
+				props.onMake(entry.make)
+			end,
+		})
+	end
+	return UI.Frame({
+		Name = "GetStarted",
+		LayoutOrder = props.order,
+		Size = UDim2.new(1, 0, 0, START_HEIGHT),
+		children = {
+			UI.stack({ flow = "column", gap = t.space.sm, align = "stretch" }),
+			UI.inset({ x = t.space.md, top = t.space.md, bottom = t.space.sm }),
+			UI.Text({
+				key = "title",
+				Name = "GetStartedTitle",
+				LayoutOrder = 1,
+				Text = props.title,
+				TextSize = t.type.body,
+				FontWeight = t.font.semibold,
+				TextColor = t.color.text,
+				Size = UDim2.new(1, 0, 0, 18),
+			}),
+			UI.Text({
+				key = "text",
+				Name = "GetStartedText",
+				LayoutOrder = 2,
+				Text = tr("properties.messages.empty_object_intro"),
+				TextSize = t.type.caption,
+				TextColor = t.color.textMuted,
+				TextWrapped = true,
+				Size = UDim2.new(1, 0, 0, 30),
+			}),
+			WideButton({
+				key = "add",
+				Name = "AddComponent",
+				LayoutOrder = 3,
+				Text = tr("properties.actions.add_component"),
+				icon = "plus",
+				kind = "primary",
+				Size = UDim2.new(1, 0, 0, CONTROL + 6),
+				onActivated = props.onAdd,
+			}),
+			UI.Text({
+				key = "common",
+				LayoutOrder = 4,
+				Text = tr("properties.labels.common_components"),
+				TextSize = t.type.micro,
+				TextColor = t.color.textSubtle,
+				Size = UDim2.new(1, 0, 0, 14),
+			}),
+			UI.Frame({
+				key = "chips",
+				Name = "GetStartedChips",
+				LayoutOrder = 5,
+				Size = UDim2.new(1, 0, 0, CHIPS_HEIGHT),
+				children = { chips },
+			}),
+		},
+	})
+end)
+
+local AddComponent = Astrux.view<<AddProps>>("PropertiesPanel.AddComponent", function(props: AddProps)
+	return UI.Frame({
+		Name = "AddComponentRow",
+		LayoutOrder = props.order,
+		Size = UDim2.new(1, 0, 0, ADD_ROW),
+		children = {
+			UI.inset({ x = t.space.md, y = t.space.sm }),
+			WideButton({
+				key = "add",
+				Name = "AddComponent",
+				Text = tr("properties.actions.add_component"),
+				icon = "plus",
+				kind = "secondary",
+				Size = UDim2.fromScale(1, 1),
+				onActivated = props.onAdd,
+			}),
+		},
+	})
+end)
+
+PropertiesPanel.PropertiesPanel = Astrux.component<<Props>>("PropertiesPanel.PropertiesPanel", function(self)
+	local shutState = self.state<<{ [string]: boolean }>>({})
+	local advancedState = self.state<<{ [string]: boolean }>>({})
+	local frameState = self.state("world")
+	local queryState = self.state("")
+	local nameFractionState = self.state(remembered.nameFraction)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local readHint, report = AsteruneUI.tooltipTracking(self, rootRef)
+	local sizeOfRootRef = Measure.size(self, rootRef)
+	local readCards = Memo.create<<PropertyCard.Context>>()
+	local readAttributeCards = Memo.create<<PropertyCard.Context>>()
+	local seekSerial = 0
+	self.watch(function(props: Props)
+		local seek = props.seek
+		return if seek then seek.serial else 0
+	end, function(serial: number)
+		local seek = self.props().seek
+		if seek and serial ~= seekSerial then
+			seekSerial = serial
+			queryState.set(seek.text)
+		end
+	end)
+
+	return function(props: Props)
+		local groups: { Group } = PropertyModel.withLead(props.modeGroups, props.groups or {})
+		local section: string = props.section or SECTIONS[1]
+		local attributes: { Property } = props.attributes or {}
+		local count: number = props.count or 0
+		local card = props.card
+		local shut = shutState.get()
+		local advanced = advancedState.get()
+		local frame = frameState.get()
+		local query = queryState.get()
+		local nameFraction = nameFractionState.get()
+		local width = sizeOfRootRef().X
+		local height = sizeOfRootRef().Y
+		local hint = readHint()
+		local page = props.page
+		local bar = props.bar
+		local barHeight = if bar then m.bar else 0
+
+		local function cardActions(attribute: boolean): PropertyCard.Context
+			return {
+				onChange = if attribute then props.onAttributeChange else props.onChange,
+				onRemove = if attribute then props.onAttributeRemove else nil,
+				attribute = attribute,
+				onPickColour = props.onPickColour,
+				onPickMaterial = props.onPickMaterial,
+				onDropMaterial = props.onDropMaterial,
+				onPickReference = if attribute then props.onAttributePickReference else props.onPickReference,
+				onArmPick = if attribute then props.onAttributeArmPick else props.onArmPick,
+				onGoTo = props.onGoTo,
+				onSubjectMenu = props.onSubjectMenu,
+				onPointAt = props.onPointAt,
+				onGoToInstance = props.onGoToInstance,
+				onEditSource = props.onEditSource,
+				onAction = props.onAction,
+				onSuggest = props.onSuggest,
+				onComponentMenu = props.onComponentMenu,
+				onComponentEnabled = props.onComponentEnabled,
+				onFix = props.onFix,
+				plugins = props.plugins,
+				report = function(hint: AsteruneUI.TooltipHint?, anchor: Instance?)
+					report(hint, anchor)
+				end,
+				toggle = function(name: string, open: boolean)
+					shutState.update(function(was: { [string]: boolean })
+						local next = table.clone(was)
+						next[name] = open
+						return next
+					end)
+				end,
+				toggleAdvanced = function(name: string)
+					advancedState.update(function(was: { [string]: boolean })
+						local next = table.clone(was)
+						next[name] = not was[name]
+						return next
+					end)
+				end,
+				setFrame = frameState.set,
+				setNameFraction = function(fraction: number)
+					local next = math.clamp(fraction, Metrics.NAME_MIN, Metrics.NAME_MAX)
+					remembered.nameFraction = next
+					nameFractionState.set(next)
+				end,
+				add = function(name: string)
+					if name == ATTRIBUTES and props.onAttributeAdd then
+						props.onAttributeAdd()
+					end
+				end,
+			}
+		end
+		local cards = readCards(table.pack(
+			props.onChange, props.onAction, props.onComponentMenu, props.onPickMaterial,
+			props.onAttributeAdd, props.plugins, props.onGoToInstance
+		), function()
+			return cardActions(false)
+		end)
+		local attributeCards = readAttributeCards(table.pack( cards, props.onAttributeChange, props.onAttributeRemove, props.onAttributePickReference, props.onAttributeArmPick ), function()
+			return cardActions(true)
+		end)
+
+		local colour: Color? = nil
+		local name = ""
+		local nameRow: Property? = nil
+		local classRow: Property? = nil
+		for _, group in groups do
+			for _, entry in group.properties do
+				if (entry.name == "Renderable.Color" or entry.name == "Color" or entry.name == "Color") and type(entry.value) == "table" then
+					colour = colour
+						or Color.fromRGB(
+							math.clamp(tonumber(entry.value[1]) or 0, 0, 255),
+							math.clamp(tonumber(entry.value[2]) or 0, 0, 255),
+							math.clamp(tonumber(entry.value[3]) or 0, 0, 255)
+						)
+				elseif entry.name == "Name" then
+					name = tostring(entry.value)
+					nameRow = entry
+				elseif entry.name == "ClassName" and group.name == "Instance" then
+					classRow = entry
+				end
+			end
+		end
+		local class = if classRow then tostring(classRow.value) else ""
+		if card then
+			class = card.class or class
+			if name == "" then
+				name = card.name or ""
+			end
+		end
+		local focus = if card then card.focus else nil
+		local focused = focus ~= nil and #focus > 0
+		local filtering = query ~= ""
+		local parsed = Search.parse(query)
+
+		local linked = if props.linked and count == 1 and section == "Properties" then props.linked else nil
+		local pageRows = 0
+		if page then
+			for _, group in groups do
+				pageRows += #group.properties
+			end
+		end
+		local showFilter = section == "Properties" and #groups > 0 and (page == nil or pageRows > 12 or query ~= "")
+		local madeBy = if linked == nil and section == "Properties" and count == 1 then props.madeBy else nil
+		local top = m.tabStrip + IDENTITY + (if linked or madeBy then LINKED else 0)
+		if page then
+			name = page.title
+			class = page.kind
+		end
+		local listTop = top + (if showFilter then FILTER else 0)
+		local values: PropertyCard.Values = {
+			colour = colour,
+			picking = props.picking,
+			selected = props.selected,
+			className = class,
+			layer = props.layer,
+			pluginsRevision = props.pluginsRevision,
+			width = width,
+			nameFraction = nameFraction,
+		}
+		local rowContext = PropertyCard.withValues(cards, values)
+
+		local body: Astrux.Element?
+		if page and page.body then
+			local tall = math.max(0, height - barHeight - top)
+			body = UI.Frame({
+				key = "page",
+				Name = "InspectorPage",
+				Position = UDim2.fromOffset(0, top),
+				Size = UDim2.new(1, 0, 1, -top),
+				ClipsDescendants = true,
+				children = { body = page.body({ width = width, height = tall, report = report }) },
+			})
+		elseif #groups == 0 then
+			body = saying({
+				icon = "cursor",
+				title = props.placeholder or tr("properties.actions.select_instance"),
+				text = if props.placeholder then nil else tr("properties.messages.select_instance_viewport_explorer_edit_properties"),
+			}, top)
+		else
+			local blocks: { Astrux.Element } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }) }
+			local height = 0
+			local order = 0
+			local function drawBlock(name: string, block: Block?)
+				if block and not filtering then
+					local tall = block.height(width)
+					order += 1
+					blocks[#blocks + 1] = UI.Frame({
+						key = name,
+						Name = `InspectorBlock_{name}`,
+						LayoutOrder = order,
+						Size = UDim2.new(1, 0, 0, tall),
+						children = { block = block.draw(width) },
+					})
+					height += tall
+				end
+			end
+			drawBlock("mode", props.mode)
+			drawBlock("lead", if page then page.lead else nil)
+			local single = if count == 1 then card else nil
+			if single and not filtering then
+				local notes = noteSpecs({
+					name = "",
+					readouts = single.readouts,
+					warnings = single.warnings,
+				}, "subject:")
+				if #notes > 0 then
+					local rows: { Astrux.Element } = { UI.stack({ flow = "column", gap = 0, align = "stretch" }), UI.inset({ y = 4 }) }
+					local tall = 8
+					for index, note in notes do
+						rows[#rows + 1] = PropertyCard.note(note, width, rowContext, index)
+						tall += PropertyCard.noteHeight(note, width)
+					end
+					order += 1
+					blocks[#blocks + 1] = UI.Frame({
+						key = "status",
+						Name = "SubjectStatus",
+						LayoutOrder = order,
+						Size = UDim2.new(1, 0, 0, tall),
+						children = { rows },
+					})
+					height += tall
+				end
+				if single.empty and props.onMakeIt and not focused then
+					order += 1
+					blocks[#blocks + 1] = GetStarted({
+						key = "start",
+						order = order,
+						title = if single.group then tr("properties.labels.group") else tr("properties.labels.empty_object"),
+						onMake = props.onMakeIt,
+						onAdd = props.onAddComponent,
+					})
+					height += START_HEIGHT
+				end
+			end
+			local ordered: { Group } = {}
+			local last: Group? = nil
+			for _, group in groups do
+				if group.name == "Instance" then
+					last = group
+				else
+					ordered[#ordered + 1] = group
+				end
+			end
+			if last then
+				ordered[#ordered + 1] = last
+			end
+			local composes = single and single.composes == true and not focused and not single.empty
+			local addAfter = 0
+			for index, group in ordered do
+				if group.component ~= nil then
+					addAfter = index
+				end
+			end
+			if addAfter == 0 then
+				for index, group in ordered do
+					if group.name ~= "Instance" then
+						addAfter = index
+					end
+				end
+			end
+			local addPlaced = false
+			for index, group in ordered do
+				if focus and #focus > 0 and not (group.component and table.find(focus, group.component.name)) then
+					continue
+				end
+				local title = group.name
+				local rows: { Property } = {}
+				local folded = 0
+				local showAdvanced = advanced[title] == true
+				for _, entry in group.properties do
+					if entry.frame and entry.frame ~= frame then
+						continue
+					end
+					if entry == classRow then
+						continue
+					end
+					if group.name == "Instance" and entry.name == "Name" and nameRow == entry
+						and not PropertyRows.hasEditor(entry, rowContext)
+					then
+						continue
+					end
+					if filtering then
+						if matches(parsed, entry, group.label or title) then
+							rows[#rows + 1] = entry
+						end
+					elseif entry.advanced and not showAdvanced then
+						folded += 1
+					else
+						rows[#rows + 1] = entry
+					end
+				end
+				if filtering and #rows == 0 then
+					continue
+				end
+				local advancedCount = 0
+				if not filtering then
+					for _, entry in group.properties do
+						if entry.advanced then
+							advancedCount += 1
+						end
+					end
+				end
+				local state = shut[title]
+				local open = if filtering
+					then true
+					elseif state ~= nil then not state
+					else not (group.collapsed == true or STARTS_CLOSED[title] == true)
+				local spec = {
+					name = title,
+					label = group.label or title,
+					component = group.component,
+					icon = group.icon,
+					summary = if group.component
+						then nil
+						elseif not open then tr("properties.counts.settings", { count = #rows + folded })
+						else nil,
+					open = open,
+					notes = if filtering then {} else withNotes(noteSpecs(group.component, ""), group.notes, title),
+					frames = group.frames == true and not filtering,
+					rows = rows,
+					advanced = advancedCount,
+					showAdvanced = showAdvanced,
+				}
+				local tall = PropertyCard.height(spec, rowContext) + Metrics.CARD_GAP
+				order += 1
+				blocks[#blocks + 1] = PropertyCard.Card({
+					key = `card:{title}`,
+					order = order,
+					height = tall,
+					spec = spec,
+					frame = frame,
+					context = cards,
+					values = values,
+				})
+				height += tall
+				if composes and not addPlaced and index >= addAfter and not filtering and props.onAddComponent then
+					addPlaced = true
+					order += 1
+					blocks[#blocks + 1] = AddComponent({ key = "add", order = order, onAdd = props.onAddComponent })
+					height += ADD_ROW
+				end
+			end
+			if composes and not addPlaced and not filtering and props.onAddComponent then
+				order += 1
+				blocks[#blocks + 1] = AddComponent({ key = "add", order = order, onAdd = props.onAddComponent })
+				height += ADD_ROW
+			end
+			if count > 0 and props.onAttributeAdd and not focused then
+				local rows: { Property } = {}
+				for _, entry in attributes do
+					if not filtering or matches(parsed, entry, "") then
+						rows[#rows + 1] = entry
+					end
+				end
+				if not filtering or #rows > 0 then
+					local state = shut[ATTRIBUTES]
+					local open = filtering or state ~= true
+					local spec = {
+						name = ATTRIBUTES,
+						label = tr("shell.labels.attributes"),
+						summary = if #attributes > 0 then tostring(#attributes) else nil,
+						open = open,
+						rows = rows,
+						empty = if #attributes == 0
+							then tr("properties.messages.attributes_named_values_assigned_instances_such_door")
+							else nil,
+						add = true,
+						addName = "AttributeAdd",
+					}
+					local attributeValues = table.clone(values)
+					local tall = PropertyCard.height(spec, PropertyCard.withValues(attributeCards, attributeValues))
+						+ Metrics.CARD_GAP
+					order += 1
+					blocks[#blocks + 1] = PropertyCard.Card({
+						key = "card:@attributes",
+						order = order,
+						height = tall,
+						spec = spec,
+						frame = frame,
+						context = attributeCards,
+						values = values,
+					})
+					height += tall
+				end
+			end
+			drawBlock("tail", if page then page.tail else nil)
+			if filtering and order == 0 then
+				order += 1
+				blocks[#blocks + 1] = EmptyState.EmptyState({
+					key = "none",
+					Name = "NoPropertyMatches",
+					LayoutOrder = order,
+					density = "inline",
+					icon = "search",
+					inline = tr("properties.messages.no_property_matches", { query = query }),
+					Size = UDim2.new(1, 0, 0, 48),
+				})
+				height += 48
+			end
+			body = UI.ScrollArea({
+				key = "list",
+				Name = "Properties",
+				Position = UDim2.fromOffset(0, listTop),
+				Size = UDim2.new(1, 0, 1, -listTop),
+				CanvasSize = UDim2.new(1, 0, 0, height),
+				children = { blocks },
+			})
+		end
+
+		local renameable = page == nil and count == 1 and nameRow ~= nil and nameRow.readOnly ~= true and props.onChange ~= nil
+		return UI.Frame({
+			Name = "PropertiesPanel",
+			Size = props.Size or UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.PanelTabs({
+					hidden = props.docked,
+					key = "tabs",
+					items = props.sections or SECTIONS,
+					value = section,
+					onChange = props.onSection,
+				}),
+				if bar then UI.Frame({
+					key = "inspectorBar",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					Size = UDim2.new(1, 0, 0, m.bar),
+					children = { bar = InspectorBar.Bar(bar) },
+				}) else nil,
+				UI.Frame({
+					key = "below",
+					Name = "InspectorBody",
+					Position = UDim2.fromOffset(0, barHeight),
+					Size = UDim2.new(1, 0, 1, -barHeight),
+					children = {
+				identity({
+					count = count,
+					name = name,
+					focus = if card and card.focus and #card.focus == 1 then card.focus[1] else nil,
+					onShowAll = if focused then props.onShowAll else nil,
+					class = if page then (if page.detail then `{page.kind} · {page.detail}` else page.kind)
+						elseif count > 1
+						then tr("properties.labels.settings_they_share")
+						elseif card and card.summary and card.summary ~= "" then card.summary
+						else class,
+					tags = if card then card.tags else nil,
+					icon = if page then page.icon else props.subjectIcon or (if card then card.icon else nil),
+					picture = if page then page.picture else nil,
+					iconTint = if page then page.tint
+						else props.subjectTint or (if card and card.tint then UI.classTint[card.tint] else nil),
+					shared = props.shared == true and count > 0,
+					stale = props.stale == true and count == 1,
+					badge = if page then page.badge else nil,
+					usedBy = if count == 1 then props.usedBy else nil,
+					onUsedBy = props.onUsedBy,
+					onTools = props.onTools,
+					onRename = if page then page.onRename
+						elseif renameable
+						then function(text: string)
+							props.onChange("Name", text)
+						end
+						else nil,
+				}),
+				if linked then linkedBar(linked, props.onOpenScene)
+					elseif madeBy then PropertiesHeader.madeByBar(madeBy)
+					else nil,
+				if showFilter
+					then UI.Frame({
+						key = "filter",
+						Name = "PropertiesFilter",
+						Position = UDim2.fromOffset(0, top),
+						Size = UDim2.new(1, 0, 0, FILTER),
+						children = {
+							UI.inset({ x = t.space.sm, top = 5, bottom = 5 }),
+							SearchInput.SearchField({
+								key = "search",
+								Name = "PropertiesSearch",
+								boxName = "PropertiesSearchBox",
+								placeholder = tr("properties.actions.filter_properties"),
+								Size = UDim2.fromScale(1, 1),
+								value = query,
+								onChange = queryState.set,
+							}),
+						},
+					})
+					else nil,
+				body,
+					},
+				}),
+				UI.Tooltip({ key = "tooltip", state = hint }),
+			},
+		})
+	end
+end)
+
+local stale: { [string]: boolean } = {}
+
+local function drawIsland(source: IslandProps, drawn: Rows?): Astrux.Element
+	local key = source.key or ""
+	local rebuild = source.rebuild
+	local panel = source.panel
+	if stale[key] and rebuild then
+		panel = rebuild()
+	end
+	stale[key] = nil
+	local props = table.clone(panel)
+	props.key = source.key
+	props.Size = source.Size
+	props.sections = source.sections
+	props.docked = source.docked
+	if drawn and not props.page then
+		props.groups = PropertyModel.withFacets(PropertyModel.groups(drawn.rows), props.facets)
+	end
+	return PropertiesPanel.PropertiesPanel(props)
+end
+
+local PanelIsland = SetupIsland.define<<IslandProps, Rows>>("PropertiesPanel.Body")
+
+PropertiesPanel.Island = Astrux.view<<IslandProps>>("PropertiesPanel.Island", function(props: IslandProps)
+	return PanelIsland({
+		Name = "PropertiesHost",
+		rootName = "PropertiesRoot",
+		attach = function(scope, draw)
+			props.controller.place.attach(scope, draw)
+			local redraws = props.redraws
+			if redraws then
+				redraws(scope, function()
+					stale[props.key or ""] = true
+					draw(nil)
+				end)
+			end
+		end,
+		source = props,
+		render = drawIsland,
+		pure = true,
+	})
+end)
+
+return table.freeze(PropertiesPanel)

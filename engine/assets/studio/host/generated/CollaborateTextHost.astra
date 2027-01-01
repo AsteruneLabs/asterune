@@ -1,0 +1,201 @@
+--!strict
+
+-- Generated from crates/studio/src/host/collaborate_text.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Synchronizes script and Rust edits. Remote patches preserve carets, and undo affects only local edits.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", failed = "failed" })
+
+-- One change to a text, in UTF-8 bytes from 0, on character boundaries:
+-- `removed` bytes at `at` become `inserted`.
+export type Patch = {
+	read at: number,
+	read removed: number,
+	read inserted: string,
+}
+
+-- Apply patches in order to the result of the previous patch. Local scripts set `collaborate` to
+-- false.
+export type Patches = {
+	read collaborate: boolean,
+	read patches: { Patch },
+}
+
+-- A script, by its instance id.
+export type Script = {
+	read script: number,
+}
+
+export type Client = {
+	-- Starts showing a script: the patches that make `text` the script's. `collaborate` false: the script is worked on alone.
+	read open: (script: number, text: string) -> Runtime.Result<Patches, Failure>,
+	-- The editor's typing: sent now. Answers what others typed since.
+	read edit: (script: number, edits: { Patch }) -> Runtime.Result<Patches, Failure>,
+	-- Undoes (or redoes) this editor's last typing, leaving others'.
+	read undo: (script: number, redo: boolean?) -> Runtime.Result<Patches, Failure>,
+	-- Stops showing a script.
+	read close: (script: number) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Others typed in a script an editor shows: ask with `edit` (no edits) for the patches.
+	read onWaiting: (scope: Runtime.Scope, handler: (Script) -> ()) -> (),
+}
+
+local CollaborateTextHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodePatch: (value: unknown) -> Decoded<Patch>
+local decodePatches: (value: unknown) -> Decoded<Patches>
+local decodeScript: (value: unknown) -> Decoded<Script>
+
+decodePatch = function(value: unknown): Decoded<Patch>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_at = value.at
+	if type(f_at) ~= "number" then
+		return invalid(".at", "expected a number")
+	end
+	local f_removed = value.removed
+	if type(f_removed) ~= "number" then
+		return invalid(".removed", "expected a number")
+	end
+	local f_inserted = value.inserted
+	if type(f_inserted) ~= "string" then
+		return invalid(".inserted", "expected a string")
+	end
+	return Result.ok(table.freeze({ at = f_at, removed = f_removed, inserted = f_inserted }))
+end
+
+decodePatches = function(value: unknown): Decoded<Patches>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_collaborate = value.collaborate
+	if type(f_collaborate) ~= "boolean" then
+		return invalid(".collaborate", "expected a boolean")
+	end
+	local f_patches = try within(list(value.patches, decodePatch), ".patches")
+	return Result.ok(table.freeze({ collaborate = f_collaborate, patches = f_patches }))
+end
+
+decodeScript = function(value: unknown): Decoded<Script>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_script = value.script
+	if type(f_script) ~= "number" then
+		return invalid(".script", "expected a number")
+	end
+	return Result.ok(table.freeze({ script = f_script }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+CollaborateTextHost.schema = table.freeze({
+	Patch = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Patch>
+		return within(decodePatch(value), at)
+	end),
+	Patches = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Patches>
+		return within(decodePatches(value), at)
+	end),
+	Script = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Script>
+		return within(decodeScript(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function CollaborateTextHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		open = function(script: number, text: string): Runtime.Result<Patches, Failure>
+			local answer = transport.call("collaborateText.open", { script = script, text = text })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Patches> = within(decodePatches(answer.value), "collaborateText.open")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		edit = function(script: number, edits: { Patch }): Runtime.Result<Patches, Failure>
+			local answer = transport.call("collaborateText.edit", { script = script, edits = edits })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Patches> = within(decodePatches(answer.value), "collaborateText.edit")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		undo = function(script: number, redo: boolean?): Runtime.Result<Patches, Failure>
+			local answer = transport.call("collaborateText.undo", { script = script, redo = redo })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Patches> = within(decodePatches(answer.value), "collaborateText.undo")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		close = function(script: number): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("collaborateText.close", { script = script })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "collaborateText.close")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onWaiting = function(scope: Runtime.Scope, handler: (Script) -> ())
+			transport.subscribe("collaborateTextWaiting", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<Script> = within(decodeScript(event), "collaborateTextWaiting")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(CollaborateTextHost)

@@ -1,0 +1,86 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Notice = require("@studio-internal/shell/Notice")
+local FindCommands = require("./FindCommands")
+local FindError = require("./FindError")
+local FindState = require("./FindState")
+
+local Find = {}
+local Result = Runtime.Result
+
+export type Search = (string, boolean, boolean, boolean, number?) -> Runtime.Result<DocumentHost.Found, DocumentHost.Failure>
+export type Options = FindState.Options
+export type Requires = {
+	read search: Search,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+	read notify: (Notice.Notice) -> (),
+	read revision: () -> number,
+	read reveal: () -> (),
+	read go: (FindCommands.Location) -> (),
+}
+export type Service = {
+	read state: FindState.Reader,
+	read actions: FindCommands.Actions,
+	read open: (query: string, options: Options?) -> (),
+	read refresh: () -> (),
+}
+
+local LIMIT = 2000
+
+local function search(
+	host: Search,
+	query: string,
+	options: Options
+): Runtime.Result<DocumentHost.Found, FindError.Error>
+	local found = try host(query, options.caseSensitive == true, options.wholeWord == true, options.regex == true, LIMIT)
+		|> Result.mapError(FindError.host)
+	if found.error then
+		return Result.err(table.freeze({ kind = "Pattern", reason = found.error }))
+	end
+	return Result.ok(found)
+end
+
+Find.layer = Runtime.Layer.make("find", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = FindState.create(deps.region)
+
+	local function run(query: string, options: Options)
+		local revision = deps.revision()
+		if query == "" then
+			state.replace(query, options, table.freeze({ kind = "Idle" }), revision)
+			return
+		end
+		local found = search(deps.search, query, options)
+		if found.ok then
+			state.replace(query, options, table.freeze({ kind = "Matches", matches = found.value }), revision)
+		else
+			state.replace(query, options, table.freeze({ kind = "Failed", problem = found.error }), revision)
+			if found.error.kind == "Host" then
+				deps.notify(Notice.make(FindError.message(found.error), "error"))
+			end
+		end
+	end
+
+	local actions = FindCommands.register(deps.commands, scope, state, run, deps.go, deps.reveal)
+	return {
+		service = table.freeze({
+			state = state.reader,
+			actions = actions,
+			open = function(query: string, options: Options?)
+				actions.open({ query = query, options = options })
+			end,
+			refresh = function()
+				local current = state.reader.get()
+				if current.query ~= "" and current.revision ~= deps.revision() then
+					run(current.query, current.options)
+				end
+			end,
+		}),
+	}
+end)
+
+return table.freeze(Find)

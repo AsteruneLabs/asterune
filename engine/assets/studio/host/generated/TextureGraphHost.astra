@@ -1,0 +1,819 @@
+--!strict
+
+-- Generated from crates/studio/src/host/texture_graph.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Edits texture graphs with undo, previews outputs and exports textures.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local TaskId = require("../ids/TaskId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type TaskId = TaskId.TaskId
+export type Code = "malformed" | "missing" | "unreadable" | "refused" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", missing = "missing", unreadable = "unreadable", refused = "refused", failed = "failed" })
+
+export type Edit =
+	{ read op: "add", read kind: string, read at: { number }, read values: { [string]: unknown }?, read from: number? }
+	| { read op: "remove", read ids: { number } }
+	| { read op: "move", read moves: { Placed } }
+	| { read op: "set", read id: number, read name: string, read value: unknown }
+	| { read op: "connect", read from: number, read to: number, read input: string }
+	| { read op: "disconnect", read to: number, read input: string }
+	| { read op: "duplicate", read ids: { number } }
+	| { read op: "settings", read width: number?, read height: number?, read seed: number? }
+	| { read op: "addParameter", read name: string, read default: unknown, read min: number?, read max: number? }
+	| { read op: "removeParameter", read name: string }
+	| { read op: "setParameter", read name: string, read rename: string?, read default: unknown?, read min: number?, read max: number? }
+	| { read op: "expose", read id: number, read name: string, read parameter: string? }
+	| { read op: "unexpose", read id: number, read name: string }
+
+export type Placed = {
+	read id: number,
+	read at: { number },
+}
+
+export type Template = "Blank" | "Material"
+
+export type NodeKind = {
+	read kind: string,
+	-- Generate, Adjust, Combine, Filter, Custom or Output.
+	read category: string,
+	read doc: string,
+	read inputs: { string },
+	read values: { ValueSpec },
+}
+
+export type ValueSpec = {
+	read name: string,
+	-- number, whole, choice, color, bool, text, code, stops or image.
+	read kind: string,
+	read min: number?,
+	read max: number?,
+	read options: { string },
+	read default: unknown,
+}
+
+export type GraphView = {
+	-- Texture graph asset ID, such as `asset://TextureGraphs/Rock.texgraph`.
+	read path: string,
+	read name: string,
+	read width: number,
+	read height: number,
+	read seed: number,
+	read parameters: { ParameterView },
+	read nodes: { NodeView },
+	read outputs: { string },
+	read exports: { ExportView },
+	-- True while the selection previews this graph's outputs.
+	read previewing: boolean,
+	read revision: number,
+}
+
+export type ParameterView = {
+	read name: string,
+	-- number, color, bool, text or image.
+	read kind: string,
+	read default: unknown,
+	read min: number?,
+	read max: number?,
+}
+
+export type NodeView = {
+	read id: number,
+	read kind: string,
+	read at: { number },
+	-- Values set on it (a parameter binding is `{ parameter = name }`).
+	read values: { [string]: unknown },
+	-- The node feeding each input, by input name.
+	read inputs: { [string]: number },
+	-- The interface image of its picture.
+	read thumbnail: string?,
+	read issue: string?,
+	-- An Output node's name.
+	read output: string?,
+}
+
+export type ExportView = {
+	read output: string,
+	read format: string,
+	read file: string,
+	-- The graph changed since it was written.
+	read stale: boolean,
+}
+
+export type Edited = {
+	read view: GraphView,
+	-- The nodes the edits made.
+	read made: { number },
+}
+
+-- Image files: written, or being made in the background.
+export type Exporting =
+	{ read kind: "exported", read files: { string } }
+	| { read kind: "pending", read task: TaskId }
+
+export type GraphUse = {
+	-- The graph's content id.
+	read path: string,
+	-- The properties that read it (`Renderable.Surface.ColorMap`).
+	read properties: { string },
+	read parameters: { ParameterView },
+	-- The values this use sets, by parameter (`seed` included).
+	read values: { [string]: unknown },
+}
+
+export type Client = {
+	-- Every kind of node: its inputs and values.
+	read catalog: () -> Runtime.Result<{ NodeKind }, Failure>,
+	-- Opens a graph (its content id) in the panel.
+	read open: (path: string) -> Runtime.Result<GraphView, Failure>,
+	-- The open graph, or nothing.
+	read view: () -> Runtime.Result<GraphView?, Failure>,
+	-- Moves on whenever the open graph or its pictures change.
+	read revision: () -> Runtime.Result<number, Failure>,
+	-- Closes the open graph.
+	read close: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Changes the open graph: one undo step (one per drag with `coalesce`).
+	read edit: (label: string, edits: { Edit }, coalesce: string?) -> Runtime.Result<Edited, Failure>,
+	-- Creates and opens a graph asset from a template in one undo step.
+	read create: (name: string, folder: string?, template: Template) -> Runtime.Result<GraphView, Failure>,
+	-- A node's picture in the 2D view's sources: its source.
+	read show: (node: number) -> Runtime.Result<string, Failure>,
+	-- Writes outputs to image files (one undo step): what was written, or the task that will.
+	read export: (outputs: { string }, format: string) -> Runtime.Result<Exporting, Failure>,
+	-- Puts the graph's outputs on Objects' surface maps (one undo step).
+	read apply: (ids: { number }) -> Runtime.Result<{ number }, Failure>,
+	-- Shows the graph on the selection out of history, or ends that.
+	read preview: (on: boolean, keep: boolean?) -> Runtime.Result<boolean, Failure>,
+	-- The graphs an instance reads and the parameters it sets.
+	read uses: (id: number) -> Runtime.Result<{ GraphUse }, Failure>,
+	-- Sets a parameter for an instance's use of a graph (one undo step).
+	read setUse: (id: number, path: string, name: string, value: unknown) -> Runtime.Result<Runtime.Unit, Failure>,
+}
+
+local TextureGraphHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function boolean(value: unknown): Decoded<boolean>
+	if type(value) == "boolean" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a boolean")
+end
+
+local function number(value: unknown): Decoded<number>
+	if type(value) == "number" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a number")
+end
+
+local function text(value: unknown): Decoded<string>
+	if type(value) == "string" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a string")
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function anyMap(value: unknown): Decoded<{ [string]: unknown }>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local out: { [string]: unknown } = {}
+	for key, entry in value do
+		if type(key) ~= "string" then
+			return invalid("", "expected string keys")
+		end
+		out[key] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function map<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ [string]: T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local out: { [string]: T } = {}
+	for key, entry in value do
+		if type(key) ~= "string" then
+			return invalid("", "expected string keys")
+		end
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`.{key}{decoded.error.path}`, decoded.error.message)
+		end
+		out[key] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeEdit: (value: unknown) -> Decoded<Edit>
+local decodePlaced: (value: unknown) -> Decoded<Placed>
+local decodeTemplate: (value: unknown) -> Decoded<Template>
+local decodeNodeKind: (value: unknown) -> Decoded<NodeKind>
+local decodeValueSpec: (value: unknown) -> Decoded<ValueSpec>
+local decodeGraphView: (value: unknown) -> Decoded<GraphView>
+local decodeParameterView: (value: unknown) -> Decoded<ParameterView>
+local decodeNodeView: (value: unknown) -> Decoded<NodeView>
+local decodeExportView: (value: unknown) -> Decoded<ExportView>
+local decodeEdited: (value: unknown) -> Decoded<Edited>
+local decodeExporting: (value: unknown) -> Decoded<Exporting>
+local decodeGraphUse: (value: unknown) -> Decoded<GraphUse>
+
+decodeEdit = function(value: unknown): Decoded<Edit>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.op == "add" then
+		local f_kind = value.kind
+		if type(f_kind) ~= "string" then
+			return invalid(".kind", "expected a string")
+		end
+		local f_at = try within(numbers(value.at), ".at")
+		local f_values = if value.values == nil then nil else try within(anyMap(value.values), ".values")
+		local f_from = value.from
+		if f_from ~= nil and type(f_from) ~= "number" then
+			return invalid(".from", "expected a number")
+		end
+		return Result.ok(table.freeze({ op = "add", kind = f_kind, at = f_at, values = f_values, from = f_from }))
+	elseif value.op == "remove" then
+		local f_ids = try within(numbers(value.ids), ".ids")
+		return Result.ok(table.freeze({ op = "remove", ids = f_ids }))
+	elseif value.op == "move" then
+		local f_moves = try within(list(value.moves, decodePlaced), ".moves")
+		return Result.ok(table.freeze({ op = "move", moves = f_moves }))
+	elseif value.op == "set" then
+		local f_id = value.id
+		if type(f_id) ~= "number" then
+			return invalid(".id", "expected a number")
+		end
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		local f_value = value.value
+		return Result.ok(table.freeze({ op = "set", id = f_id, name = f_name, value = f_value }))
+	elseif value.op == "connect" then
+		local f_from = value.from
+		if type(f_from) ~= "number" then
+			return invalid(".from", "expected a number")
+		end
+		local f_to = value.to
+		if type(f_to) ~= "number" then
+			return invalid(".to", "expected a number")
+		end
+		local f_input = value.input
+		if type(f_input) ~= "string" then
+			return invalid(".input", "expected a string")
+		end
+		return Result.ok(table.freeze({ op = "connect", from = f_from, to = f_to, input = f_input }))
+	elseif value.op == "disconnect" then
+		local f_to = value.to
+		if type(f_to) ~= "number" then
+			return invalid(".to", "expected a number")
+		end
+		local f_input = value.input
+		if type(f_input) ~= "string" then
+			return invalid(".input", "expected a string")
+		end
+		return Result.ok(table.freeze({ op = "disconnect", to = f_to, input = f_input }))
+	elseif value.op == "duplicate" then
+		local f_ids = try within(numbers(value.ids), ".ids")
+		return Result.ok(table.freeze({ op = "duplicate", ids = f_ids }))
+	elseif value.op == "settings" then
+		local f_width = value.width
+		if f_width ~= nil and type(f_width) ~= "number" then
+			return invalid(".width", "expected a number")
+		end
+		local f_height = value.height
+		if f_height ~= nil and type(f_height) ~= "number" then
+			return invalid(".height", "expected a number")
+		end
+		local f_seed = value.seed
+		if f_seed ~= nil and type(f_seed) ~= "number" then
+			return invalid(".seed", "expected a number")
+		end
+		return Result.ok(table.freeze({ op = "settings", width = f_width, height = f_height, seed = f_seed }))
+	elseif value.op == "addParameter" then
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		local f_default = value.default
+		local f_min = value.min
+		if f_min ~= nil and type(f_min) ~= "number" then
+			return invalid(".min", "expected a number")
+		end
+		local f_max = value.max
+		if f_max ~= nil and type(f_max) ~= "number" then
+			return invalid(".max", "expected a number")
+		end
+		return Result.ok(table.freeze({ op = "addParameter", name = f_name, default = f_default, min = f_min, max = f_max }))
+	elseif value.op == "removeParameter" then
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		return Result.ok(table.freeze({ op = "removeParameter", name = f_name }))
+	elseif value.op == "setParameter" then
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		local f_rename = value.rename
+		if f_rename ~= nil and type(f_rename) ~= "string" then
+			return invalid(".rename", "expected a string")
+		end
+		local f_default = if value.default == nil then nil else try within(Result.ok(value.default), ".default")
+		local f_min = value.min
+		if f_min ~= nil and type(f_min) ~= "number" then
+			return invalid(".min", "expected a number")
+		end
+		local f_max = value.max
+		if f_max ~= nil and type(f_max) ~= "number" then
+			return invalid(".max", "expected a number")
+		end
+		return Result.ok(table.freeze({ op = "setParameter", name = f_name, rename = f_rename, default = f_default, min = f_min, max = f_max }))
+	elseif value.op == "expose" then
+		local f_id = value.id
+		if type(f_id) ~= "number" then
+			return invalid(".id", "expected a number")
+		end
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		local f_parameter = value.parameter
+		if f_parameter ~= nil and type(f_parameter) ~= "string" then
+			return invalid(".parameter", "expected a string")
+		end
+		return Result.ok(table.freeze({ op = "expose", id = f_id, name = f_name, parameter = f_parameter }))
+	elseif value.op == "unexpose" then
+		local f_id = value.id
+		if type(f_id) ~= "number" then
+			return invalid(".id", "expected a number")
+		end
+		local f_name = value.name
+		if type(f_name) ~= "string" then
+			return invalid(".name", "expected a string")
+		end
+		return Result.ok(table.freeze({ op = "unexpose", id = f_id, name = f_name }))
+	end
+	return invalid(".op", "expected one of its kinds")
+end
+
+decodePlaced = function(value: unknown): Decoded<Placed>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_at = try within(numbers(value.at), ".at")
+	return Result.ok(table.freeze({ id = f_id, at = f_at }))
+end
+
+local TemplateValues: { [string]: Template } = table.freeze({ ["Blank"] = "Blank", ["Material"] = "Material" })
+decodeTemplate = function(value: unknown): Decoded<Template>
+	local found = if type(value) == "string" then TemplateValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeNodeKind = function(value: unknown): Decoded<NodeKind>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_category = value.category
+	if type(f_category) ~= "string" then
+		return invalid(".category", "expected a string")
+	end
+	local f_doc = value.doc
+	if type(f_doc) ~= "string" then
+		return invalid(".doc", "expected a string")
+	end
+	local f_inputs = try within(texts(value.inputs), ".inputs")
+	local f_values = try within(list(value.values, decodeValueSpec), ".values")
+	return Result.ok(table.freeze({ kind = f_kind, category = f_category, doc = f_doc, inputs = f_inputs, values = f_values }))
+end
+
+decodeValueSpec = function(value: unknown): Decoded<ValueSpec>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_min = value.min
+	if f_min ~= nil and type(f_min) ~= "number" then
+		return invalid(".min", "expected a number")
+	end
+	local f_max = value.max
+	if f_max ~= nil and type(f_max) ~= "number" then
+		return invalid(".max", "expected a number")
+	end
+	local f_options = try within(texts(value.options), ".options")
+	local f_default = value.default
+	return Result.ok(table.freeze({ name = f_name, kind = f_kind, min = f_min, max = f_max, options = f_options, default = f_default }))
+end
+
+decodeGraphView = function(value: unknown): Decoded<GraphView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_seed = value.seed
+	if type(f_seed) ~= "number" then
+		return invalid(".seed", "expected a number")
+	end
+	local f_parameters = try within(list(value.parameters, decodeParameterView), ".parameters")
+	local f_nodes = try within(list(value.nodes, decodeNodeView), ".nodes")
+	local f_outputs = try within(texts(value.outputs), ".outputs")
+	local f_exports = try within(list(value.exports, decodeExportView), ".exports")
+	local f_previewing = value.previewing
+	if type(f_previewing) ~= "boolean" then
+		return invalid(".previewing", "expected a boolean")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	return Result.ok(table.freeze({ path = f_path, name = f_name, width = f_width, height = f_height, seed = f_seed, parameters = f_parameters, nodes = f_nodes, outputs = f_outputs, exports = f_exports, previewing = f_previewing, revision = f_revision }))
+end
+
+decodeParameterView = function(value: unknown): Decoded<ParameterView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_default = value.default
+	local f_min = value.min
+	if f_min ~= nil and type(f_min) ~= "number" then
+		return invalid(".min", "expected a number")
+	end
+	local f_max = value.max
+	if f_max ~= nil and type(f_max) ~= "number" then
+		return invalid(".max", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, kind = f_kind, default = f_default, min = f_min, max = f_max }))
+end
+
+decodeNodeView = function(value: unknown): Decoded<NodeView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "number" then
+		return invalid(".id", "expected a number")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_at = try within(numbers(value.at), ".at")
+	local f_values = try within(anyMap(value.values), ".values")
+	local f_inputs = try within(map(value.inputs, number), ".inputs")
+	local f_thumbnail = value.thumbnail
+	if f_thumbnail ~= nil and type(f_thumbnail) ~= "string" then
+		return invalid(".thumbnail", "expected a string")
+	end
+	local f_issue = value.issue
+	if f_issue ~= nil and type(f_issue) ~= "string" then
+		return invalid(".issue", "expected a string")
+	end
+	local f_output = value.output
+	if f_output ~= nil and type(f_output) ~= "string" then
+		return invalid(".output", "expected a string")
+	end
+	return Result.ok(table.freeze({ id = f_id, kind = f_kind, at = f_at, values = f_values, inputs = f_inputs, thumbnail = f_thumbnail, issue = f_issue, output = f_output }))
+end
+
+decodeExportView = function(value: unknown): Decoded<ExportView>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_output = value.output
+	if type(f_output) ~= "string" then
+		return invalid(".output", "expected a string")
+	end
+	local f_format = value.format
+	if type(f_format) ~= "string" then
+		return invalid(".format", "expected a string")
+	end
+	local f_file = value.file
+	if type(f_file) ~= "string" then
+		return invalid(".file", "expected a string")
+	end
+	local f_stale = value.stale
+	if type(f_stale) ~= "boolean" then
+		return invalid(".stale", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ output = f_output, format = f_format, file = f_file, stale = f_stale }))
+end
+
+decodeEdited = function(value: unknown): Decoded<Edited>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_view = try within(decodeGraphView(value.view), ".view")
+	local f_made = try within(numbers(value.made), ".made")
+	return Result.ok(table.freeze({ view = f_view, made = f_made }))
+end
+
+decodeExporting = function(value: unknown): Decoded<Exporting>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "exported" then
+		local f_files = try within(texts(value.files), ".files")
+		return Result.ok(table.freeze({ kind = "exported", files = f_files }))
+	elseif value.kind == "pending" then
+		local f_task = try within(TaskId.decode(value.task, ""), ".task")
+		return Result.ok(table.freeze({ kind = "pending", task = f_task }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodeGraphUse = function(value: unknown): Decoded<GraphUse>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_properties = try within(texts(value.properties), ".properties")
+	local f_parameters = try within(list(value.parameters, decodeParameterView), ".parameters")
+	local f_values = try within(anyMap(value.values), ".values")
+	return Result.ok(table.freeze({ path = f_path, properties = f_properties, parameters = f_parameters, values = f_values }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+TextureGraphHost.schema = table.freeze({
+	Edit = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Edit>
+		return within(decodeEdit(value), at)
+	end),
+	Placed = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Placed>
+		return within(decodePlaced(value), at)
+	end),
+	Template = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Template>
+		return within(decodeTemplate(value), at)
+	end),
+	NodeKind = Runtime.Schema.make(function(value: unknown, at: string): Decoded<NodeKind>
+		return within(decodeNodeKind(value), at)
+	end),
+	ValueSpec = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ValueSpec>
+		return within(decodeValueSpec(value), at)
+	end),
+	GraphView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<GraphView>
+		return within(decodeGraphView(value), at)
+	end),
+	ParameterView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ParameterView>
+		return within(decodeParameterView(value), at)
+	end),
+	NodeView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<NodeView>
+		return within(decodeNodeView(value), at)
+	end),
+	ExportView = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ExportView>
+		return within(decodeExportView(value), at)
+	end),
+	Edited = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Edited>
+		return within(decodeEdited(value), at)
+	end),
+	Exporting = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Exporting>
+		return within(decodeExporting(value), at)
+	end),
+	GraphUse = Runtime.Schema.make(function(value: unknown, at: string): Decoded<GraphUse>
+		return within(decodeGraphUse(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function TextureGraphHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		catalog = function(): Runtime.Result<{ NodeKind }, Failure>
+			local answer = transport.call("texgraph.catalog", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ NodeKind }> = within(list(answer.value, decodeNodeKind), "texgraph.catalog")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		open = function(path: string): Runtime.Result<GraphView, Failure>
+			local answer = transport.call("texgraph.open", { path = path })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<GraphView> = within(decodeGraphView(answer.value), "texgraph.open")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		view = function(): Runtime.Result<GraphView?, Failure>
+			local answer = transport.call("texgraph.view", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<GraphView?> = within(optional(answer.value, decodeGraphView), "texgraph.view")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		revision = function(): Runtime.Result<number, Failure>
+			local answer = transport.call("texgraph.revision", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<number> = within(number(answer.value), "texgraph.revision")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		close = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("texgraph.close", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "texgraph.close")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		edit = function(label: string, edits: { Edit }, coalesce: string?): Runtime.Result<Edited, Failure>
+			local answer = transport.call("texgraph.edit", { label = label, edits = edits, coalesce = coalesce })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Edited> = within(decodeEdited(answer.value), "texgraph.edit")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		create = function(name: string, folder: string?, template: Template): Runtime.Result<GraphView, Failure>
+			local answer = transport.call("texgraph.create", { name = name, folder = folder, template = template })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<GraphView> = within(decodeGraphView(answer.value), "texgraph.create")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		show = function(node: number): Runtime.Result<string, Failure>
+			local answer = transport.call("texgraph.show", { node = node })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<string> = within(text(answer.value), "texgraph.show")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		export = function(outputs: { string }, format: string): Runtime.Result<Exporting, Failure>
+			local answer = transport.call("texgraph.export", { outputs = outputs, format = format })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Exporting> = within(decodeExporting(answer.value), "texgraph.export")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		apply = function(ids: { number }): Runtime.Result<{ number }, Failure>
+			local answer = transport.call("texgraph.apply", { ids = ids })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ number }> = within(numbers(answer.value), "texgraph.apply")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		preview = function(on: boolean, keep: boolean?): Runtime.Result<boolean, Failure>
+			local answer = transport.call("texgraph.preview", { on = on, keep = keep })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "texgraph.preview")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		uses = function(id: number): Runtime.Result<{ GraphUse }, Failure>
+			local answer = transport.call("texgraph.uses", { id = id })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<{ GraphUse }> = within(list(answer.value, decodeGraphUse), "texgraph.uses")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setUse = function(id: number, path: string, name: string, value: unknown): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("texgraph.setUse", { id = id, path = path, name = name, value = value })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "texgraph.setUse")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(TextureGraphHost)

@@ -1,0 +1,455 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
+local Runtime = require("@asterune/runtime")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local ColorPicker = require("@studio-internal/features/pickers/ColorPicker")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local Notice = require("./TerrainNotice")
+local Picker = require("./TerrainPicker")
+local Stamps = require("./TerrainStamps")
+local State = require("./TerrainState")
+local Types = require("./TerrainTypes")
+local tr = StudioUI.tr
+
+local TerrainLayers = {}
+
+local STEEP = { 38, 90 }
+local ICONS: { [string]: string } = table.freeze({
+	River = "class/river", Lake = "class/lake", Sea = "class/ocean",
+	Flatten = "class/road-horizon", Carve = "terrain/subtract", Raise = "terrain/add",
+	Paint = "class/paint-brush-broad", Tunnel = "class/path",
+})
+
+function TerrainLayers.icon(kind: string): string
+	local stamp = Stamps.find(kind)
+	return if stamp then stamp.icon else ICONS[kind] or "class/path"
+end
+
+type Rule = TerrainHost.Rule
+type Layer = TerrainHost.Layer
+
+local function draftOf(rule: Rule): Types.RuleDraft
+	return {
+		material = rule.material, over = table.clone(rule.over), slope = rule.slope, height = rule.height,
+		flow = rule.flow, sediment = rule.sediment, softness = rule.softness, breakup = rule.breakup,
+	}
+end
+
+function TerrainLayers.create(
+	state: State.Slice,
+	context: Types.Context,
+	showing: () -> boolean,
+	water: {
+		read arm: (Types.WaterTool) -> (), read sea: () -> (), read lay: () -> (),
+		read stamp: (Stamps.Shape) -> (),
+	}
+): Types.Layers
+	local model = state.draft
+	local laid = model.laid
+	local shell, host, document = context.shell, context.host, context.document
+	local seen: number? = nil
+	local layerDraft: { was: string, layer: Types.LayerDraft }? = nil
+	local rulesDrafted = false
+
+	local function refuse(failure: Types.Failure)
+		context.notice(Notice.failure(failure))
+	end
+
+	local function take(answer: { read ok: true, read value: TerrainHost.Materials } | { read ok: false, read error: TerrainHost.Failure }): boolean
+		if answer.ok then
+			laid.materials = answer.value
+			laid.refused = nil
+		else
+			refuse(answer.error)
+		end
+		context.refreshInfo()
+		context.redraw()
+		return answer.ok
+	end
+
+	local function refresh(force: boolean?)
+		local revision = shell.documentRevision()
+		if not force and (revision == seen or not showing()) then
+			return
+		end
+		seen = revision
+		local features = host.features()
+		if features.ok then
+			laid.features = features.value
+		end
+		local materials = host.materials()
+		if materials.ok and not rulesDrafted and not layerDraft then
+			laid.materials = materials.value
+		end
+		if laid.rule and laid.rule > #laid.materials.rules then
+			laid.rule = nil
+		end
+		context.redraw()
+	end
+
+	local function sendRules(rules: { Rule }): boolean
+		rulesDrafted = false
+		return take(host.setRules(rules))
+	end
+
+	local function patchRule(index: number, change: (rule: Types.RuleDraft) -> (), phase: string?)
+		local rules = table.clone(laid.materials.rules)
+		local rule = rules[index]
+		if not rule then
+			return
+		end
+		local draft = draftOf(rule)
+		change(draft)
+		rules[index] = table.freeze(draft)
+		if phase == "live" then
+			rulesDrafted = true
+			laid.materials = { layers = laid.materials.layers, rules = rules, variants = laid.materials.variants }
+			context.redraw()
+		else
+			sendRules(rules)
+		end
+	end
+
+	local function layerOf(name: string): Layer?
+		for _, layer in laid.materials.layers do
+			if layer.name == name then
+				return layer
+			end
+		end
+		return nil
+	end
+
+	local function sendLayer(was: string?, layer: Types.LayerDraft): boolean
+		layerDraft = nil
+		local answer = host.setLayer(layer.name, was, layer.material, layer.variant, layer.color, layer.ruggedness)
+		if not answer.ok and was then
+			local before = laid.refused
+			laid.refused = {
+				layer = was, count = if before then before.count + 1 else 1, failure = answer.error,
+			}
+			context.redraw()
+			return false
+		end
+		return take(answer)
+	end
+
+	local function patchLayer(name: string, change: (layer: Types.LayerDraft) -> (), phase: string?)
+		local shown = layerOf(name)
+		if not shown then
+			return
+		end
+		local pending = layerDraft
+		local draft: Types.LayerDraft = if pending and pending.was == name
+			then pending.layer
+			else {
+				name = shown.name, material = shown.material, variant = shown.variant,
+				color = if shown.tinted then shown.color else nil, ruggedness = shown.ruggedness,
+			}
+		change(draft)
+		if phase ~= "live" then
+			if sendLayer(name, draft) then
+				laid.layer = draft.name
+				context.redraw()
+			end
+			return
+		end
+		layerDraft = { was = name, layer = draft }
+		local layers = table.clone(laid.materials.layers)
+		for index, layer in layers do
+			if layer.name == name then
+				layers[index] = table.freeze({
+					name = layer.name, material = layer.material, materialLabel = layer.materialLabel, variant = layer.variant,
+					color = draft.color or layer.color, tinted = draft.color ~= nil, ruggedness = draft.ruggedness,
+				})
+			end
+		end
+		laid.materials = { layers = layers, rules = laid.materials.rules, variants = laid.materials.variants }
+		context.redraw()
+	end
+
+	local function commitLayer()
+		local pending = layerDraft
+		if pending then
+			sendLayer(pending.was, pending.layer)
+		end
+	end
+
+	local function moveRule(index: number, by: number)
+		local rules = table.clone(laid.materials.rules)
+		local rule = table.remove(rules, index)
+		if rule then
+			local to = math.clamp(index + by, 1, #rules + 1)
+			table.insert(rules, to, rule)
+			laid.rule = if laid.rule == index then to else nil
+			sendRules(rules)
+		end
+	end
+
+	local function stampEntries(): { Types.MenuEntry }
+		local entries: { Types.MenuEntry } = {}
+		for _, stamp in Stamps.LIST do
+			entries[#entries + 1] = {
+				id = `stamp-{stamp.shape:lower()}`, label = tr(stamp.label), icon = stamp.icon,
+				run = function() water.stamp(stamp.shape) end,
+			}
+		end
+		return entries
+	end
+
+	local function labelOf(name: string): string
+		for _, entry in if model.info then model.info.palette else {} do
+			if entry.name == name then
+				return entry.label
+			end
+		end
+		return name
+	end
+
+	local function follow()
+		local now = shell.selected()
+		if not Runtime.Equal.deep(laid.chosen, now) then
+			laid.chosen = table.clone(now)
+			context.redraw()
+		end
+	end
+
+	local function select(feature: TerrainHost.Feature)
+		shell.select({ InstanceId.encode(feature.id) })
+		follow()
+	end
+
+	return table.freeze({
+		select = select,
+		featureMenu = function(feature: TerrainHost.Feature, anchor: Instance)
+			local id = InstanceId.encode(feature.id)
+			if not table.find(shell.selected(), id) then
+				select(feature)
+			end
+			shell.objectMenu(id, anchor)
+		end,
+		follow = follow,
+		setEnabled = function(feature: TerrainHost.Feature, on: boolean)
+			local component = if feature.kind == "River" or feature.kind == "Lake" or feature.kind == "Sea"
+				then "Water" elseif Stamps.find(feature.kind) then "TerrainStamp" else "CurveTerrain"
+			local answer = document.command({ command = "setComponentEnabled", id = InstanceId.encode(feature.id), name = component, on = on })
+			if not answer.ok then
+				refuse(answer.error)
+			end
+			refresh(true)
+		end,
+		openAdd = function(anchor: Instance?)
+			if not anchor then
+				return
+			end
+			local entries: { Types.MenuEntry } = {
+				{ id = "add-river", label = tr("terrain.labels.river"), icon = "class/river", run = function() water.arm("River") end },
+				{ id = "add-lake", label = tr("terrain.labels.lake"), icon = "class/lake", run = function() water.arm("Lake") end },
+				{ id = "add-sea", label = tr("terrain.labels.sea"), icon = "class/ocean", run = water.sea },
+				{ id = "add-laid", label = tr("terrain.actions.water_from_land"), icon = "class/drop", run = water.lay },
+			}
+			table.move(stampEntries(), 1, #Stamps.LIST, #entries + 1, entries)
+			shell.showMenu(entries, anchor)
+		end,
+		openStamps = function(anchor: Instance)
+			shell.showMenu(stampEntries(), anchor)
+		end,
+		openRule = function(index: number?)
+			laid.rule = if laid.rule == index then nil else index
+			context.redraw()
+		end,
+		addRule = function()
+			local rules = table.clone(laid.materials.rules)
+			rules[#rules + 1] = table.freeze({
+				material = "Rock", over = {}, slope = STEEP, height = nil, flow = nil, sediment = nil,
+				softness = 0.3, breakup = 0.4,
+			})
+			if sendRules(rules) then
+				laid.rule = #rules
+				context.redraw()
+			end
+		end,
+		patchRule = patchRule,
+		commitRules = function()
+			if rulesDrafted then
+				sendRules(laid.materials.rules)
+			end
+		end,
+		ruleMenu = function(index: number, anchor: Instance?)
+			if not anchor then
+				return
+			end
+			local count = #laid.materials.rules
+			local entries: { Types.MenuEntry } = {}
+			if index < count then
+				entries[#entries + 1] = { id = "rule-up", label = tr("terrain.actions.move_up"), icon = "chevron-up", run = function() moveRule(index, 1) end }
+			end
+			if index > 1 then
+				entries[#entries + 1] = { id = "rule-down", label = tr("terrain.actions.move_down"), icon = "chevron-down", run = function() moveRule(index, -1) end }
+			end
+			entries[#entries + 1] = {
+				id = "rule-delete", label = tr("common.actions.delete"), icon = "trash",
+				run = function()
+					local rules = table.clone(laid.materials.rules)
+					table.remove(rules, index)
+					laid.rule = nil
+					sendRules(rules)
+				end,
+			}
+			shell.showMenu(entries, anchor)
+		end,
+		openOver = function(index: number, anchor: Instance?)
+			local rule = laid.materials.rules[index]
+			if not (rule and anchor) then
+				return
+			end
+			local entries = if model.info then model.info.palette else {}
+			local popover: CoreUI.PopoverConfig
+			local function over(): { string }
+				local now = laid.materials.rules[index]
+				return if now then now.over else {}
+			end
+			local function choose(change: ({ string }) -> { string })
+				patchRule(index, function(draft) draft.over = change(draft.over) end)
+				StudioUI.openPopover(shell.layer, popover)
+			end
+			popover = {
+				anchor = anchor,
+				size = Picker.size(#entries),
+				placement = "below",
+				alignEnd = true,
+				gap = 2,
+				instant = true,
+				render = function(): Astrux.Element
+					return Picker.Picker({
+						entries = entries,
+						several = over(),
+						title = tr("terrain.labels.over"),
+						detail = tr("terrain.messages.over_hint"),
+						onAny = function() choose(function() return {} end) end,
+						onPick = function(name: string)
+							choose(function(names)
+								local at = table.find(names, name)
+								if at then table.remove(names, at) else table.insert(names, name) end
+								return names
+							end)
+						end,
+					})
+				end,
+			}
+			StudioUI.openPopover(shell.layer, popover)
+		end,
+		openLayer = function(name: string?)
+			laid.layer = if laid.layer == name then nil else name
+			laid.refused = nil
+			context.redraw()
+		end,
+		addLayer = function()
+			local material = "Rock"
+			local first = tr("terrain.labels.custom_material", { material = labelOf(material) })
+			local name, number = first, 1
+			while layerOf(name) do
+				number += 1
+				name = `{first} {number}`
+			end
+			if sendLayer(nil, { name = name, material = material, ruggedness = 0 }) then
+				laid.layer = name
+				context.redraw()
+			end
+		end,
+		patchLayer = patchLayer,
+		commitLayer = commitLayer,
+		removeLayer = function(name: string)
+			laid.layer = nil
+			laid.rule = nil
+			take(host.removeLayer(name))
+		end,
+		openVariants = function(name: string, anchor: Instance?)
+			local layer = layerOf(name)
+			if not (layer and anchor) then
+				return
+			end
+			local function entry(id: string, label: string, variant: string?): Types.MenuEntry
+				return {
+					id = id, label = label, checked = layer.variant == variant,
+					run = function() patchLayer(name, function(draft) draft.variant = variant end) end,
+				}
+			end
+			local entries = { entry("variant-none", tr("terrain.labels.no_variant"), nil) }
+			for _, variant in laid.materials.variants do
+				if variant.material == layer.material then
+					entries[#entries + 1] = entry(`variant-{variant.name}`, variant.name, variant.name)
+				end
+			end
+			if #entries == 1 then
+				entries[2] = {
+					id = "variant-hint", disabled = true,
+					label = tr("terrain.messages.no_variants_of", { material = layer.materialLabel }),
+				}
+			end
+			shell.showMenu(entries, anchor)
+		end,
+		pickColour = function(name: string, anchor: Instance?)
+			local layer = layerOf(name)
+			if not (layer and anchor) then
+				return
+			end
+			StudioUI.openPopover(shell.layer, {
+				anchor = anchor,
+				size = ColorPicker.size(),
+				placement = "below",
+				alignEnd = true,
+				render = function()
+					return ColorPicker.ColorPicker({
+						color = Color.new(layer.color[1], layer.color[2], layer.color[3]),
+						subject = name,
+						onChange = function(channels: { number })
+							patchLayer(name, function(draft)
+								draft.color = { channels[1] / 255, channels[2] / 255, channels[3] / 255 }
+							end, "live")
+						end,
+						onDismiss = function()
+							StudioUI.closePopover(shell.layer)
+							commitLayer()
+						end,
+					})
+				end,
+			})
+		end,
+		pickMaterial = function(anchor: Instance?, chosen: string, own: boolean, onPick: (string) -> ())
+			if not anchor then
+				return
+			end
+			local entries: { TerrainHost.PaletteEntry } = {}
+			for _, entry in if model.info then model.info.palette else {} do
+				if own or not layerOf(entry.name) then
+					entries[#entries + 1] = entry
+				end
+			end
+			StudioUI.openPopover(shell.layer, {
+				anchor = anchor,
+				size = Picker.size(#entries),
+				placement = "below",
+				alignEnd = true,
+				gap = 2,
+				instant = true,
+				render = function(): Astrux.Element
+					return Picker.Picker({
+						entries = entries,
+						chosen = chosen,
+						title = tr("common.labels.material"),
+						onPick = function(name: string)
+							StudioUI.closePopover(shell.layer)
+							onPick(name)
+						end,
+					})
+				end,
+			})
+		end,
+		refresh = refresh,
+	})
+end
+
+return table.freeze(TerrainLayers)

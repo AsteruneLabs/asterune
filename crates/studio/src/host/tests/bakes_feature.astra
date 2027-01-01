@@ -1,0 +1,161 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local Bakes = require("@studio-internal/features/bakes/Bakes")
+local BakesHost = require("@studio-internal/host/generated/BakesHost")
+
+local Result = Runtime.Result
+
+type View = BakesHost.BakeView
+
+local function bake(name: string, stale: boolean): View
+	return {
+		path = `asset://Bakes/{name}.bake`, name = name, kind = "maps",
+		low = "World/Low", high = "World/High", target = nil,
+		maps = { "Normal" }, choices = { "Normal", "Occlusion" },
+		width = 1024, height = 1024, padding = 8, distance = 0.1, samples = 32, occlusionDistance = 1,
+		apply = true, outputs = {}, stale = stale, running = false, problem = nil,
+	}
+end
+
+local function refused(code: BakesHost.Code, message: string): BakesHost.Failure
+	return { kind = "Rejected", code = code, message = message, details = nil }
+end
+
+local bakes: { View } = {}
+local revision = 0
+local lists = 0
+local selection: { number } = {}
+local place = "1"
+local showing = false
+local reveals = 0
+local made: { string } = {}
+local runs: { string } = {}
+local changes: { BakesHost.BakeChanges } = {}
+local opened: { { source: string, label: string } } = {}
+local menus: { { MenuEntry.Entry } } = {}
+local notices: { Notice.Notice } = {}
+
+local host: BakesHost.Client = {
+	list = function()
+		lists += 1
+		return Result.ok(bakes)
+	end,
+	view = function(path: string)
+		for _, each in bakes do
+			if each.path == path then
+				return Result.ok(each)
+			end
+		end
+		return Result.err(refused("missing", path))
+	end,
+	revision = function() return Result.ok(revision) end,
+	newMaps = function() return Result.err(refused("refused", "unused")) end,
+	newMaterial = function() return Result.err(refused("refused", "unused")) end,
+	fromSelection = function(kind: BakesHost.BakeKind)
+		table.insert(made, kind)
+		if kind == "Material" then
+			return Result.err(refused("refused", "Block is not drawn"))
+		end
+		local new = bake("Rock", true)
+		table.insert(bakes, new)
+		revision += 1
+		return Result.ok(new)
+	end,
+	set = function(path: string, change: BakesHost.BakeChanges)
+		table.insert(changes, change)
+		return Result.ok(bake(string.match(path, "Bakes/(%w+)") or "", false))
+	end,
+	run = function(path: string)
+		table.insert(runs, path)
+		return Result.ok({ task = 7 })
+	end,
+}
+
+local registry = Commands.registry()
+local scope = Runtime.Scope.new("bakes spec")
+local service = Bakes.layer.build({
+	shell = {
+		selection = function() return selection end,
+		revision = function() return place end,
+		showing = function() return showing end,
+		reveal = function() reveals += 1 end,
+		openImage = function(source: string, label: string) table.insert(opened, { source = source, label = label }) end,
+		showMenu = function(entries: { MenuEntry.Entry }, _anchor: Instance?, _at: Vector2?) table.insert(menus, entries) end,
+	},
+	commands = registry,
+	region = { name = "shell", mark = function() end, subscribe = function() end },
+	host = host,
+	notify = function(notice: Notice.Notice) table.insert(notices, notice) end,
+}, scope).service
+
+table.insert(bakes, bake("Old", false))
+service.tick()
+assert(#service.state().bakes == 1 and service.state().chosen == nil, "loading the list chooses nothing")
+assert(reveals == 0)
+
+assert(registry.available("bake.maps", "test", nil).kind == "blocked", "maps need a selection")
+selection = { 4, 5, 6 }
+assert(registry.available("bake.maps", "test", nil).kind == "blocked", "but at most two")
+selection = { 4 }
+assert(registry.available("bake.maps", "test", nil).kind == "ready", "one bakes onto itself")
+selection = { 4, 5 }
+assert(registry.available("bake.maps", "test", nil).kind == "ready")
+assert(registry.available("bake.material", "test", nil).kind == "blocked", "material needs one selected")
+
+assert(registry.run("bake.maps", "palette", nil))
+assert(made[1] == "Maps", "made from the selection")
+assert(service.state().chosen == "asset://Bakes/Rock.bake", "the new bake is chosen")
+assert(#service.state().bakes == 2 and reveals == 1)
+
+selection = { 4 }
+assert(registry.run("bake.material", "palette", nil))
+assert(#notices == 1 and string.find(notices[1].text, "not drawn", 1, true), "the host's reason is shown")
+
+service.tick()
+local settled = lists
+service.tick()
+place = "2"
+service.tick()
+assert(lists == settled, "nothing moved while the panel is hidden")
+revision += 1
+service.tick()
+assert(lists == settled + 1, "a host change reads the list again")
+showing = true
+place = "3"
+service.tick()
+assert(lists == settled + 2, "the place moved while the panel shows")
+service.tick()
+assert(lists == settled + 2, "and only when it moves")
+
+service.set("asset://Bakes/Rock.bake", { width = 2048, height = 2048 })
+assert(changes[1].width == 2048 and changes[1].height == 2048 and changes[1].samples == nil, "only what changed")
+assert(registry.run("bake.run", "menu", "asset://Bakes/Rock.bake"))
+assert(runs[1] == "asset://Bakes/Rock.bake")
+
+service.openNewMenu(nil)
+local entries = menus[#menus]
+assert(#entries == 2 and entries[1].disabled == false and entries[2].disabled == false, "with one selected both are ready")
+selection = { 4, 5 }
+service.openNewMenu(nil)
+entries = menus[#menus]
+assert(entries[1].disabled == false and entries[2].disabled == true, "with two, maps only")
+selection = { 4 }
+
+service.showOutput("asset://Bakes/Rock/Rock_Normal.png", "Rock Normal")
+assert(opened[1].source == "asset://Bakes/Rock/Rock_Normal.png" and opened[1].label == "Rock Normal")
+
+table.insert(bakes, bake("Wall", false))
+assert(registry.run("bake.open", "view", "asset://Bakes/Wall.bake"))
+assert(service.state().chosen == "asset://Bakes/Wall.bake" and reveals == 2)
+
+table.remove(bakes)
+revision += 1
+service.tick()
+assert(service.state().chosen == nil, "the choice goes with its bake")
+
+scope:close()
+print("bakes_feature: cases passed")

@@ -1,0 +1,231 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local I18n = require("@studio-internal/i18n/I18n")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Notice = require("@studio-internal/shell/Notice")
+local BakesHost = require("@studio-internal/host/generated/BakesHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local Layer = Runtime.Layer
+local Schema = Runtime.Schema
+local mark, tr = I18n.mark, I18n.tr
+
+local Bakes = {}
+
+export type View = BakesHost.BakeView
+export type Changes = BakesHost.BakeChanges
+
+export type State = {
+	bakes: { View },
+	chosen: string?,
+}
+
+export type Shell = {
+	read selection: () -> { number },
+	read revision: () -> string,
+	read showing: () -> boolean,
+	read reveal: () -> (),
+	read openImage: (source: string, label: string) -> (),
+	read showMenu: (entries: { MenuEntry.Entry }, anchor: Instance?, at: Vector2?) -> (),
+}
+
+export type Requires = {
+	read shell: Shell,
+	read commands: Commands.Registry,
+	read region: Invalidate.Region,
+	read host: BakesHost.Client,
+	read notify: (Notice.Notice) -> (),
+}
+
+export type Service = {
+	read state: () -> State,
+	read subscribe: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read chosen: () -> View?,
+	read choose: (path: string) -> (),
+	read fromSelection: (kind: BakesHost.BakeKind) -> (),
+	read run: (path: string) -> (),
+	read set: (path: string, changes: Changes) -> (),
+	read showOutput: (file: string, label: string) -> (),
+	read openNewMenu: (anchor: Instance?) -> (),
+	read refresh: () -> (),
+	read tick: () -> (),
+}
+
+export type Look = "accent" | "warning" | "success"
+
+function Bakes.status(view: View): (string, Look)
+	if view.running then
+		return tr("bakes.labels.running"), "accent"
+	elseif view.problem then
+		return tr("bakes.labels.cannot_run"), "warning"
+	elseif view.stale then
+		return if #view.outputs == 0 then tr("bakes.labels.not_baked") else tr("bakes.labels.stale"), "warning"
+	end
+	return tr("bakes.labels.up_to_date"), "success"
+end
+
+local FOLLOW_EVERY = 0.5
+
+local function create(deps: Requires, scope: Runtime.Scope): Service
+	local shell, host = deps.shell, deps.host
+	local state: State = { bakes = {}, chosen = nil }
+	local revision = -1
+	local placeRevision = ""
+	local followedAt = -math.huge
+
+	local listeners: { () -> () } = {}
+	local function set(change: (State) -> ())
+		local next = table.clone(state)
+		change(next)
+		state = next
+		for _, listener in table.clone(listeners) do
+			listener()
+		end
+		deps.region.mark()
+	end
+
+	local function say(problem: string)
+		deps.notify(Notice.make(problem, "warning"))
+	end
+
+	local function findIn(bakes: { View }, path: string?): View?
+		for _, bake in bakes do
+			if bake.path == path then
+				return bake
+			end
+		end
+		return nil
+	end
+	local function find(path: string?): View?
+		return findIn(state.bakes, path)
+	end
+
+	local function refresh()
+		local answer = host.list()
+		if not answer.ok then
+			return
+		end
+		set(function(next)
+			next.bakes = answer.value
+			if not findIn(next.bakes, next.chosen) then
+				next.chosen = nil
+			end
+		end)
+	end
+
+	local function shown(view: View)
+		refresh()
+		set(function(next)
+			next.chosen = view.path
+		end)
+	end
+
+	local service: Service
+	service = {
+		state = function(): State
+			return state
+		end,
+		subscribe = function(lifetime: Runtime.Scope, listener: () -> ())
+			table.insert(listeners, listener)
+			lifetime:add(function()
+				local at = table.find(listeners, listener)
+				if at then
+					table.remove(listeners, at)
+				end
+			end)
+		end,
+		chosen = function(): View?
+			return find(state.chosen)
+		end,
+		choose = function(path: string)
+			set(function(next)
+				next.chosen = path
+			end)
+		end,
+		fromSelection = function(kind: BakesHost.BakeKind)
+			local answer = host.fromSelection(kind)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			shown(answer.value)
+			shell.reveal()
+		end,
+		run = function(path: string)
+			local answer = host.run(path)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			refresh()
+		end,
+		set = function(path: string, changes: Changes)
+			local answer = host.set(path, changes)
+			if not answer.ok then
+				say(Transport.message(answer.error))
+				return
+			end
+			shown(answer.value)
+		end,
+		showOutput = function(file: string, label: string)
+			shell.openImage(file, label)
+		end,
+		openNewMenu = function(anchor: Instance?)
+			shell.showMenu({
+				MenuEntry.command(deps.commands, "bake.maps", nil, { key = "bake-new-maps", icon = false }),
+				MenuEntry.command(deps.commands, "bake.material", nil, { key = "bake-new-material", icon = false }),
+			}, anchor, nil)
+		end,
+		refresh = refresh,
+		tick = function()
+			local now = host.revision()
+			if now.ok and now.value ~= revision then
+				revision = now.value
+				refresh()
+				return
+			end
+			if #state.bakes == 0 or not shell.showing() then
+				return
+			end
+			local place = shell.revision()
+			local clock = os.clock()
+			if place ~= placeRevision and clock - followedAt >= FOLLOW_EVERY then
+				placeRevision, followedAt = place, clock
+				refresh()
+			end
+		end,
+	}
+
+	local function selected(low: number, high: number, reason: string): () -> Commands.Availability
+		return function(): Commands.Availability
+			local count = #shell.selection()
+			if count >= low and count <= high then
+				return { kind = "ready" }
+			end
+			return { kind = "blocked", reason = tr(reason) }
+		end
+	end
+
+	Commands.action(deps.commands, scope, { id = "bake.maps", title = mark("bakes.actions.bake_maps"), icon = "bake" },
+		function() service.fromSelection("Maps") end, selected(1, 2, "bakes.messages.select_for_maps"))
+	Commands.action(deps.commands, scope, { id = "bake.material", title = mark("bakes.actions.bake_material"), icon = "bake" },
+		function() service.fromSelection("Material") end, selected(1, 1, "bakes.messages.select_one"))
+	Commands.choice(deps.commands, scope, { id = "bake.run", title = mark("bakes.actions.bake_again"), icon = "bake" },
+		Schema.string(), service.run)
+	Commands.choice(deps.commands, scope, { id = "bake.open", title = mark("bakes.actions.open_bake"), icon = "bake" },
+		Schema.string(), function(path: string)
+			refresh()
+			service.choose(path)
+			shell.reveal()
+		end)
+	return table.freeze(service)
+end
+
+Bakes.layer = Layer.make("bakes", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	return { service = create(deps, scope) }
+end)
+
+return table.freeze(Bakes)

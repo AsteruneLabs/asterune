@@ -1,0 +1,148 @@
+--!strict
+
+local Time = game:GetService("Time")
+
+local Astrux = require("@asterune/astrux")
+local Runtime = require("@asterune/runtime")
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Commands = require("@studio-internal/shell/Commands")
+local Desktop = require("@studio-internal/shell/Desktop")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Window = require("@studio-internal/shell/Window")
+local Transport = require("@studio-internal/host/Transport")
+local HomeHost = require("@studio-internal/host/generated/HomeHost")
+local UpdatesHost = require("@studio-internal/host/generated/UpdatesHost")
+local Updates = require("@studio-internal/features/updates/Updates")
+local CollaborateHost = require("@studio-internal/host/generated/CollaborateHost")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local HomeChrome = require("./HomeChrome")
+local HomeFeature = require("./HomeFeature")
+local HomeMenus = require("./HomeMenus")
+local HomePresentation = require("./HomePresentation")
+local HomeView = require("./HomeView")
+local HomeUpdates = require("./HomeUpdates")
+
+local StudioHome = {}
+
+function StudioHome.start(screen: Instance)
+	Transport.expect(I18n.load())
+	I18n.setKeyStyle(if Window.chrome().platform == "macos" then "mac" else "plain")
+	StudioUI.setKeyNames(I18n.keys)
+	StudioUI.applyTheme()
+
+	local scope = Runtime.Scope.new("Home window")
+	local invalidate = Invalidate.coordinator()
+	local region = invalidate.region("home")
+	local commands = Commands.registry()
+	local transport = Transport.studio()
+
+	local updates = Updates.create({ host = UpdatesHost.client(transport), now = os.clock, close = Window.close }, scope)
+	updates.subscribe(scope, region.mark)
+	local updatesProblem: string? = nil
+	local function attempt(run: () -> string?)
+		updatesProblem = run()
+		region.mark()
+	end
+
+	local home = HomeFeature.layer.build({
+		host = HomeHost.client(transport), commands = commands, region = region, updates = updates,
+		dismissPopover = HomeMenus.dismiss, copy = Desktop.setClipboardText,
+		relocalize = function()
+			Transport.expect(I18n.load())
+			region.mark()
+		end,
+	}, scope)
+	local collaborateService: Collaborate.Service? = nil
+	local collaborate = Collaborate.layer.build({
+		host = CollaborateHost.client(transport),
+		commands = commands,
+		region = region,
+		shell = {
+			reveal = function(_: string)
+				home.service.showCollaborate()
+			end,
+			showing = function(_: string): boolean
+				return false
+			end,
+			hide = function(_: string) end,
+			flyout = function(_: Collaborate.Flyout?, _anchor: Instance?) end,
+			toggleFlyout = function(_: Collaborate.Flyout, _anchor: Instance?) end,
+			openSettings = home.service.showCollaborate,
+			copy = Desktop.setClipboardText,
+			openProject = function(path: string)
+				if collaborateService then
+					collaborateService.opened()
+				end
+				home.service.openPath(path)
+			end,
+			showMenu = function() end,
+			projectName = function(): string? return nil end,
+		},
+	}, scope)
+	collaborateService = collaborate.service
+	local opening = collaborate.service.state()
+	if opening and (opening.invite or Collaborate.busy(opening, "invite")) then
+		home.service.showCollaborate()
+	end
+	local inspecting = opening ~= nil and Collaborate.busy(opening, "invite")
+	collaborate.service.subscribe(scope, function()
+		local now = collaborate.service.state()
+		local busy = now ~= nil and Collaborate.busy(now, "invite")
+		if busy and not inspecting then
+			home.service.showCollaborate()
+		end
+		inspecting = busy
+	end)
+	local chrome = HomeChrome.layer.build({
+		region = region, refresh = home.service.refresh,
+		close = Window.close,
+	}, scope).service
+
+	local start = home.start
+	if start then
+		local started = start()
+		if not started.ok then
+			scope:close()
+			error(started.error.message)
+		end
+	end
+
+	local state = home.service.state
+	local props = HomePresentation.make(commands, HomeMenus.make(commands, state))
+	local root = Astrux.createRoot(screen, "StudioHome")
+	scope:add(function()
+		root:unmount()
+	end)
+
+	-- Compare style values because the host returns a new table on every request.
+	local function lookOf(data: HomeHost.State): { unknown }
+		return { data.look, data.reduceMotion, data.experiments }
+	end
+	local drawn = lookOf(state.get().data)
+	chrome.applyLook(state.get().data)
+	state.subscribe(scope, function()
+		local snapshot = state.get()
+		local look = lookOf(snapshot.data)
+		if not Runtime.Equal.deep(look, drawn) then
+			drawn = look
+			chrome.applyLook(snapshot.data)
+		end
+		root:render(HomeView.HomeView(props(snapshot, chrome.get(), HomeUpdates.props(updates, updatesProblem, attempt), collaborate.service)))
+		if snapshot.leaving.kind == "opening" then
+			chrome.closeAfterDraw()
+		end
+	end)
+	scope:connect(Time.Render, function()
+		transport.pump()
+		chrome.tick()
+		updates.tick()
+		invalidate.flush()
+	end)
+
+	region.mark()
+	invalidate.flush()
+	HomeChrome.followSplash()
+end
+
+return table.freeze(StudioHome)

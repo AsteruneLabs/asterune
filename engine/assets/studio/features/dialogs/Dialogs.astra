@@ -1,0 +1,181 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local Commands = require("@studio-internal/shell/Commands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Runtime = require("@asterune/runtime")
+local DialogOwner = require("./DialogOwner")
+local DialogsState = require("./DialogsState")
+
+local Result = Runtime.Result
+local Dialogs = {}
+
+export type Name = DialogsState.Name
+export type Modal = DialogsState.Modal
+export type Context = DialogOwner.Context
+export type Open = DialogOwner.Open
+export type View = DialogOwner.View
+export type Registrar = (Name, Open) -> ()
+
+export type Shell = {
+	read closeMenus: () -> (),
+	read selectSettingsPage: (string) -> (),
+	read settingsWindowOf: (string) -> string,
+}
+
+export type Requires = {
+	read shell: Shell,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+}
+
+export type Service = {
+	read register: Registrar,
+	read open: (string) -> (),
+	read opener: (string) -> () -> (),
+	read openSettings: (string?) -> (),
+	read openProjectSettings: (string?) -> (),
+	read relabelSettings: (boolean) -> (),
+	read close: () -> (),
+	read escape: () -> (),
+	read element: () -> Astrux.Element?,
+	read poll: () -> (),
+	read showExport: (Modal) -> (),
+	read showNewScene: (Modal) -> (),
+	read showImport: (Modal) -> (),
+	read showAssets: (Modal) -> (),
+	read state: DialogsState.Reader,
+	read showing: () -> Name?,
+}
+
+type Registered = { read name: Name, read open: Open }
+
+local function idle() end
+
+Dialogs.layer = Runtime.Layer.make("dialogs", function(deps: Requires, parent: Runtime.Scope): Runtime.Built<Service>
+	local scope = parent:child("dialogs")
+	local state = DialogsState.create(deps.region)
+	local shell, commands = deps.shell, deps.commands
+	local owners: { [string]: Registered } = {}
+	local showing: Name? = nil
+	local function publish(name: Name?)
+		showing = name
+		deps.region.mark()
+	end
+	local blocked = Commands.blocked(I18n.mark("shell.reasons.not_this_target"))
+
+	local function close()
+		publish(nil)
+		state.close()
+	end
+	scope:add(close)
+
+	local function show(name: Name, modal: Modal)
+		close()
+		state.show(name, modal)
+		publish(name)
+	end
+
+	local function decode(value: unknown): Runtime.Result<Registered, Runtime.Unit>
+		if type(value) == "string" then
+			local owner = owners[value]
+			if owner then return Result.ok(owner) end
+		end
+		return Result.err(Result.unit)
+	end
+
+	commands.register(scope, {
+		id = "dialogs.open", title = I18n.mark("common.labels.open"), icon = "folder",
+		available = function(ctx: Commands.Context<Registered>): Commands.Availability
+			local active = state.reader.get()
+			return if active.kind == "Open" and active.name == ctx.target.name then blocked else Commands.ready
+		end,
+		run = function(ctx: Commands.Context<Registered>)
+			local name = ctx.target.name
+			close()
+			local lifetime = scope:child(name)
+			local owner = DialogOwner.create(name, commands, lifetime, close)
+			publish(name)
+			local view = ctx.target.open(owner)
+			if not view then
+				lifetime:close()
+				publish(nil)
+				return
+			end
+			local release = view.close
+			state.show(name, table.freeze({
+				render = view.render,
+				poll = view.poll or idle,
+				close = function()
+					lifetime:close()
+					if release then release() end
+				end,
+			}))
+		end,
+	}, decode)
+
+	local function open(name: string)
+		if name == "export" then
+			commands.run("export.open", "view", nil)
+		elseif name == "newScene" then
+			commands.run("scenes.new", "view", nil)
+		elseif name == "import" then
+			commands.run("import.open", "view", nil)
+		else
+			commands.run("dialogs.open", "view", name)
+		end
+	end
+
+	Commands.choice(commands, scope, { id = "dialogs.show", title = I18n.mark("common.labels.open"), icon = "folder" },
+		Runtime.Schema.string(), open)
+
+	local function openSettings(page: string?)
+		open(if page and shell.settingsWindowOf(page) == "project" then "projectSettings" else "settings")
+		if page then shell.selectSettingsPage(page) end
+	end
+	Commands.choice(commands, scope, { id = "dialogs.settings", title = I18n.mark("common.labels.settings"), icon = "gear" },
+		Runtime.Schema.optional(Runtime.Schema.string()), openSettings)
+
+	return { service = table.freeze({
+		register = function(name: Name, owner: Open)
+			assert(owners[name] == nil, `two owners for {name}`)
+			owners[name] = table.freeze({ name = name, open = owner })
+		end,
+		state = state.reader,
+		showing = function(): Name? return showing end,
+		open = open,
+		opener = function(name: string): () -> () return function() open(name) end end,
+		close = close,
+		escape = function()
+			if state.reader.get().kind == "Open" then close() else shell.closeMenus() end
+		end,
+		openSettings = openSettings,
+		openProjectSettings = function(page: string?)
+			if page then shell.selectSettingsPage(page) end
+			open("projectSettings")
+		end,
+		relabelSettings = function(project: boolean)
+			local current = state.reader.get()
+			if current.kind == "Open" and (current.name == "settings" or current.name == "projectSettings") then
+				local name: Name = if project then "projectSettings" else "settings"
+				state.relabel(name)
+				publish(name)
+			end
+		end,
+		element = function(): Astrux.Element?
+			local current = state.reader.get()
+			return if current.kind == "Open" then current.modal.render() else nil
+		end,
+		poll = function()
+			local current = state.reader.get()
+			if current.kind == "Open" then current.modal.poll() end
+		end,
+		showExport = function(modal: Modal) show("export", modal) end,
+		showNewScene = function(modal: Modal) show("newScene", modal) end,
+		showImport = function(modal: Modal) show("import", modal) end,
+		showAssets = function(modal: Modal) show("assets", modal) end,
+	}) }
+end)
+
+return table.freeze(Dialogs)

@@ -1,0 +1,201 @@
+--!strict
+
+local Commands = require("@studio-internal/shell/Commands")
+local DebuggerBreakpoints = require("./DebuggerBreakpoints")
+local DebuggerError = require("./DebuggerError")
+local DebuggerHost = require("@studio-internal/host/generated/DebuggerHost")
+local DebuggerSession = require("./DebuggerSession")
+local DebuggerState = require("./DebuggerState")
+local I18n = require("@studio-internal/i18n/I18n")
+local Notice = require("@studio-internal/shell/Notice")
+local Runtime = require("@asterune/runtime")
+
+local Schema = Runtime.Schema
+local mark = I18n.mark
+
+local DebuggerCommands = {}
+
+export type Line = { read id: number, read line: number }
+export type Lines = { read id: number, read line: number? }
+export type BreakpointSwitch = { read id: number, read line: number, read enabled: boolean }
+export type BreakpointEdit = { read id: number, read line: number, read edit: DebuggerBreakpoints.Edit }
+export type WatchEdit = { read index: number, read expression: string }
+
+local LINE: Runtime.Schema<Line> = Schema.map2(
+	Schema.field("id", Schema.number()),
+	Schema.field("line", Schema.number()),
+	function(id: number, line: number): Line return { id = id, line = line } end
+)
+local LINES: Runtime.Schema<Lines> = Schema.map2(
+	Schema.field("id", Schema.number()),
+	Schema.field("line", Schema.optional(Schema.number())),
+	function(id: number, line: number?): Lines return { id = id, line = line } end
+)
+local SWITCH: Runtime.Schema<BreakpointSwitch> = Schema.map3(
+	Schema.field("id", Schema.number()),
+	Schema.field("line", Schema.number()),
+	Schema.field("enabled", Schema.boolean()),
+	function(id: number, line: number, enabled: boolean): BreakpointSwitch
+		return { id = id, line = line, enabled = enabled }
+	end
+)
+local EDIT: Runtime.Schema<DebuggerBreakpoints.Edit> = Schema.map3(
+	Schema.field("condition", Schema.optional(Schema.string())),
+	Schema.field("hitCount", Schema.optional(Schema.number())),
+	Schema.map2(
+		Schema.field("log", Schema.optional(Schema.string())),
+		Schema.field("enabled", Schema.optional(Schema.boolean())),
+		function(log: string?, enabled: boolean?): { read log: string?, read enabled: boolean? }
+			return { log = log, enabled = enabled }
+		end
+	),
+	function(condition: string?, hitCount: number?, rest: { read log: string?, read enabled: boolean? }): DebuggerBreakpoints.Edit
+		return { condition = condition, hitCount = hitCount, log = rest.log, enabled = rest.enabled }
+	end
+)
+local SETTING: Runtime.Schema<BreakpointEdit> = Schema.map3(
+	Schema.field("id", Schema.number()),
+	Schema.field("line", Schema.number()),
+	Schema.field("edit", EDIT),
+	function(id: number, line: number, edit: DebuggerBreakpoints.Edit): BreakpointEdit
+		return { id = id, line = line, edit = edit }
+	end
+)
+local WATCH: Runtime.Schema<WatchEdit> = Schema.map2(
+	Schema.field("index", Schema.number()),
+	Schema.field("expression", Schema.string()),
+	function(index: number, expression: string): WatchEdit return { index = index, expression = expression } end
+)
+local MODE: Runtime.Schema<DebuggerHost.ExceptionMode> = Schema.make(
+	function(value: unknown, path: string): Runtime.Decoded<DebuggerHost.ExceptionMode>
+		if value == "never" or value == "uncaught" or value == "all" then
+			return Runtime.Result.ok(value)
+		end
+		return Runtime.Result.err({ path = path, message = "expected never, uncaught, or all" })
+	end
+)
+
+export type Requires = {
+	read commands: Commands.Registry,
+	read slice: DebuggerState.Slice,
+	read session: DebuggerSession.Session,
+	read breakpoints: DebuggerBreakpoints.Breakpoints,
+	read say: (notice: Notice.Notice) -> (),
+	read copy: (text: string) -> (),
+	read toast: (text: string) -> (),
+	read reveal: () -> (),
+}
+
+function DebuggerCommands.register(deps: Requires, scope: Runtime.Scope)
+	local registry, reader, session, breakpoints = deps.commands, deps.slice.reader, deps.session, deps.breakpoints
+	local notPaused = Commands.blocked(mark("debugger.labels.not_paused"))
+	local cannotPause = Commands.blocked(mark("debugger.messages.page_cannot_pause"))
+	local notRunning = Commands.blocked(mark("debugger.messages.start_playtest_stop_breakpoint"))
+
+	local function report(outcome: DebuggerError.Outcome<Runtime.Unit>)
+		if not outcome.ok then
+			deps.say(Notice.make(DebuggerError.message(outcome.error), "error"))
+		end
+	end
+	local function whilePaused(): Commands.Availability
+		return if reader.current() then Commands.ready else notPaused
+	end
+	local function whileRunning(): Commands.Availability
+		local host = reader.get().host
+		if not host.canPause then
+			return cannotPause
+		end
+		return if host.running and host.debugging and not reader.current() then Commands.ready else notRunning
+	end
+
+	local function plain(id: string, title: string, icon: string, shortcut: string?,
+		available: (() -> Commands.Availability)?, run: () -> ())
+		registry.register(scope, {
+			id = id, title = title, icon = icon, shortcut = shortcut,
+			available = if available then function(_: Commands.Context<nil>) return available() end else nil,
+			run = function(_: Commands.Context<nil>) run() end,
+		}, Commands.nothing)
+	end
+
+	local function on<T>(id: string, title: string, icon: string, accepts: Commands.Accepts<T>, run: (T) -> ())
+		registry.register(scope, {
+			id = id, title = title, icon = icon,
+			run = function(ctx: Commands.Context<T>) run(ctx.target) end,
+		}, accepts)
+	end
+
+	plain("debugger.continue", mark("common.actions.continue"), "play", "F5", whilePaused, function()
+		report(session.control("continue"))
+	end)
+	plain("debugger.stepOver", mark("debugger.actions.step_over"), "class/arrow-arc-right", "F10", whilePaused, function()
+		report(session.control("stepOver"))
+	end)
+	plain("debugger.stepInto", mark("debugger.actions.step"), "arrow-down", "F11", whilePaused, function()
+		report(session.control("stepInto"))
+	end)
+	plain("debugger.stepOut", mark("debugger.actions.step_out"), "class/arrow-up-right", "Shift+F11", whilePaused, function()
+		report(session.control("stepOut"))
+	end)
+	plain("debugger.pause", mark("common.actions.pause"), "pause", "Ctrl+F6", whileRunning, function()
+		report(session.pause())
+	end)
+	plain("debugger.stop", mark("common.actions.stop_playtest"), "stop", "Shift+F5", nil, session.stop)
+	plain("debugger.runWithoutDebugging", mark("shortcuts.actions.play_without_debugger"), "play", "Ctrl+F5", nil,
+		session.runWithoutDebugging)
+	plain("debugger.clearBreakpoints", mark("common.actions.remove_every_breakpoint"), "trash", "Ctrl+Shift+F9", nil,
+		function() report(breakpoints.clear()) end)
+	plain("debugger.show", mark("common.labels.debugger"), "class/bug", nil, nil, deps.reveal)
+	plain("debugger.clearConsole", mark("debugger.actions.clear_console"), "trash", nil, nil, deps.slice.clearConsole)
+
+	on("debugger.enableAll", mark("debugger.actions.enable_all_breakpoints"), "check", Commands.decoded(Schema.boolean()),
+		function(enabled: boolean) report(breakpoints.enableAll(enabled)) end)
+	on("debugger.setExceptions", mark("debugger.actions.stop_errors"), "warning", Commands.decoded(MODE),
+		function(mode: DebuggerHost.ExceptionMode) report(session.setExceptions(mode)) end)
+	on("debugger.setEnabled", mark("debugger.labels.playtests_run_under_debugger"), "class/bug", Commands.decoded(Schema.boolean()),
+		function(enabled: boolean) report(session.setEnabled(enabled)) end)
+	on("debugger.toggleBreakpoint", mark("editor.actions.toggle_breakpoint"), "recording", Commands.decoded(LINE),
+		function(at: Line) report(breakpoints.toggle(at.id, at.line)) end)
+	on("debugger.setBreakpoint", mark("editor.actions.toggle_breakpoint"), "recording", Commands.decoded(SETTING),
+		function(at: BreakpointEdit) report(breakpoints.set(at.id, at.line, at.edit)) end)
+	on("debugger.removeBreakpoint", mark("common.actions.delete"), "trash", Commands.decoded(LINES),
+		function(at: Lines) report(breakpoints.remove(at.id, at.line)) end)
+	on("debugger.enableBreakpoint", mark("debugger.actions.enable_all_breakpoints"), "check", Commands.decoded(SWITCH),
+		function(at: BreakpointSwitch) report(breakpoints.enable(at.id, at.line, at.enabled)) end)
+	on("debugger.addWatch", mark("debugger.actions.add_expression_watch"), "eye", Commands.decoded(Schema.string()),
+		function(expression: string)
+			local text = DebuggerSession.trimmed(expression)
+			if text == "" then
+				return
+			end
+			local list = table.clone(reader.get().host.watches)
+			table.insert(list, text)
+			report(session.setWatches(list))
+			deps.slice.setTab("watch")
+		end)
+	on("debugger.editWatch", mark("debugger.actions.add_expression_watch"), "eye", Commands.decoded(WATCH),
+		function(change: WatchEdit)
+			local list = table.clone(reader.get().host.watches)
+			local text = DebuggerSession.trimmed(change.expression)
+			if text == "" then
+				table.remove(list, change.index)
+			else
+				list[change.index] = text
+			end
+			report(session.setWatches(list))
+		end)
+	on("debugger.removeWatch", mark("debugger.actions.stop_watching"), "close", Commands.decoded(Schema.number()),
+		function(index: number)
+			local list = table.clone(reader.get().host.watches)
+			table.remove(list, index)
+			report(session.setWatches(list))
+		end)
+	on("debugger.evaluate", mark("debugger.labels.evaluate_while_paused"), "terminal", Commands.decoded(Schema.string()),
+		session.submit)
+	on("debugger.copyInstall", mark("debugger.actions.copy_install_command"), "copy", Commands.decoded(Schema.string()),
+		function(text: string)
+			deps.copy(text)
+			deps.toast(I18n.tr("debugger.messages.command_copied"))
+		end)
+end
+
+return table.freeze(DebuggerCommands)

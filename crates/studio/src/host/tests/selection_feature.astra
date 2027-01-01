@@ -1,0 +1,89 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Selection = require("@studio-internal/features/selection/Selection")
+local SelectionHost = require("@studio-internal/host/generated/SelectionHost")
+local Transport = require("@studio-internal/host/Transport")
+
+local held: { number } = { 7 }
+local queued: { unknown } = {}
+local refuse = false
+local calls = 0
+local transport = Transport.over({
+	call = function(method: string, payload: unknown): (boolean, unknown)
+		calls += 1
+		if method == "document.selection" then
+			return true, { ids = table.clone(held), componentFocus = {} }
+		elseif method == "document.select" then
+			if refuse then
+				return false, { code = "malformed", message = "not ids" }
+			end
+			local ids = if type(payload) == "table" then payload.ids else nil
+			local next: { number } = {}
+			if type(ids) == "table" then
+				for _, id in ids do
+					if type(id) == "number" then
+						table.insert(next, id)
+					end
+				end
+			end
+			held = next
+			return true, { ids = table.clone(held), componentFocus = {} }
+		end
+		error(`no {method}`)
+	end,
+	poll = function(): { unknown }
+		local events = queued
+		queued = {}
+		return events
+	end,
+})
+local function hostChose(ids: { number })
+	held = ids
+	table.insert(queued, { kind = "selection", ids = table.clone(ids), componentFocus = {} })
+end
+
+local scope = Runtime.Scope.new("selection test")
+local invalidate = Invalidate.coordinator()
+local built = Selection.layer.build({ host = SelectionHost.client(transport), region = invalidate.region("selection") }, scope)
+local start = built.start
+assert(start and start().ok, "it starts")
+local selection = built.service
+local function id(n: number): InstanceId.InstanceId
+	local decoded = InstanceId.decode(n, "test")
+	assert(decoded.ok)
+	return decoded.value
+end
+assert(selection.state.count() == 1 and selection.state.first() == id(7), "seeded from the host, silently")
+
+local heard: { Selection.Change } = {}
+selection.onChanged(scope, function(change)
+	table.insert(heard, change)
+end)
+
+assert(selection.set({ id(3), id(4) }).ok)
+assert(#heard == 1 and heard[1].origin == "here", "a choice made here is heard as here")
+assert(selection.state.has(id(4)) and invalidate.flush() == 1, "the slice holds it and marks its region")
+
+hostChose({ 3, 4 })
+transport.pump()
+assert(#heard == 1, "an echo is not a change")
+
+hostChose({ 9 })
+transport.pump()
+assert(#heard == 2 and heard[2].origin == "host" and selection.state.first() == id(9), "a host change is heard as host")
+
+refuse = true
+local refused = selection.set({ id(1) })
+assert(not refused.ok and refused.error.kind == "Rejected", "a refusal is answered")
+assert(selection.state.first() == id(9) and #heard == 2, "and changes nothing")
+
+assert(#Selection.fromNumbers({ 1, 0, -2, 2.5, 3 }) == 2, "only instance ids pass from numbers")
+
+scope:close()
+hostChose({ 11 })
+transport.pump()
+assert(#heard == 2, "a closed feature hears nothing")
+print("selection feature: cases passed")

@@ -1,0 +1,692 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+local Transport = require("@studio-internal/host/Transport")
+local CoreUI = require("@asterune/ui")
+local PropertyControls = require("@studio-internal/features/properties/PropertyControls")
+local SetupIsland = require("@studio-internal/ui/Island")
+local TerrainHost = require("@studio-internal/host/generated/TerrainHost")
+local UI = require("@studio-internal/ui/StudioUI")
+local Layers = require("./TerrainLayers")
+local Notice = require("./TerrainNotice")
+local Panel = require("./TerrainPanelParts")
+local Parts = require("./TerrainParts")
+local Stamps = require("./TerrainStamps")
+local Types = require("./TerrainTypes")
+
+type Element = Astrux.Element
+type Push = (Element, number) -> ()
+
+local t = UI.tokens
+local m = UI.metrics
+local tr = UI.tr
+local PAD, CAPTION = Parts.PAD, Parts.CAPTION
+local ENTRY = 42
+local ROW = 30
+local WIDTH = 306
+
+export type IslandProps = {
+	key: string?, controller: Types.IslandController, terrain: Types.Service, layer: string?, Size: UDim2?,
+}
+type HeaderProps = { key: string?, name: string, title: string, add: string, order: number, onAdd: (Instance?) -> () }
+type EntryProps = {
+	key: string?, name: string, order: number, title: string, detail: string, chosen: boolean, off: boolean,
+	glyph: Element, warning: string?, report: Parts.Hint, onPress: () -> (), trailing: Element?,
+	onMenu: ((Instance) -> ())?,
+}
+type MenuProps = { key: string?, name: string, icon: string, label: string, open: (Instance?) -> () }
+type FieldProps = { key: string?, name: string, label: string, order: number, entry: TerrainHost.PaletteEntry?, text: string, open: (Instance?) -> () }
+
+local TerrainLayersPanel = {}
+
+local function number(value: unknown): number
+	return tonumber(value) or 0
+end
+
+local function metres(value: number): string
+	return UI.I18n.decimal(value, if math.abs(value) < 10 then 1 else 0)
+end
+
+local Header = Astrux.component<<HeaderProps>>("TerrainLayers.Header", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	return function(props: HeaderProps)
+		return UI.Frame({
+			key = props.key,
+			Name = `{props.name}Header`,
+			Size = UDim2.new(1, 0, 0, CAPTION),
+			LayoutOrder = props.order,
+			children = {
+				UI.Text({
+					key = "text",
+					Name = "GroupName",
+					Text = props.title:upper(),
+					TextSize = t.type.micro,
+					FontWeight = t.font.semibold,
+					LetterSpacing = 0.8,
+					TextColor = t.color.textSubtle,
+					Position = UDim2.fromOffset(PAD, 12),
+					Size = UDim2.new(1, -PAD * 2 - 28, 0, CAPTION - 16),
+					TextYAlignment = Enum.TextYAlignment.Center,
+				}),
+				UI.IconButton({
+					key = "add",
+					Name = `{props.name}Add`,
+					label = props.add,
+					icon = "plus",
+					kind = "ghost",
+					AnchorPoint = Vector2.new(1, 0),
+					Position = UDim2.new(1, -PAD + 4, 0, 6),
+					Size = UDim2.fromOffset(24, 24),
+					iconSize = UDim2.fromOffset(12, 12),
+					iconColor = t.color.accentText,
+					[Astrux.Ref] = anchor,
+					onActivated = function()
+						props.onAdd(anchor.current)
+					end,
+				}),
+			},
+		})
+	end
+end)
+
+local Entry = Astrux.component<<EntryProps>>("TerrainLayers.Entry", function(self)
+	local warned = Astrux.ref<<Instance>>()
+	local row = Astrux.ref<<Instance>>()
+	local hint: CoreUI.TooltipHint? = nil
+	local report: CoreUI.Report? = nil
+	local enter, leave = UI.hinting(self, function()
+		return hint, report
+	end, warned)
+
+	return function(props: EntryProps)
+		local warning = props.warning
+		hint = if warning then { label = props.title, detail = warning } else nil
+		report = props.report
+		local ink = if props.off then t.color.textSubtle else t.color.text
+		return UI.Pressable({
+			key = props.key,
+			Name = props.name,
+			Size = UDim2.new(1, 0, 0, ENTRY - 4),
+			LayoutOrder = props.order,
+			CornerRadius = t.radius.soft,
+			[Astrux.Ref] = row,
+			onActivated = props.onPress,
+			[Astrux.Event.InputBegan] = if props.onMenu
+				then function(input: InputObject)
+					local open, anchor = self.props().onMenu, row.current
+					if input.UserInputType == Enum.UserInputType.MouseButton2 and open and anchor then
+						open(anchor)
+					end
+				end
+				else nil,
+			paint = function(state)
+				return UI.fill(state, if props.chosen then "selected" else "plain")
+			end,
+			deps = { props.chosen, props.off },
+			children = {
+				UI.stack({ gap = 10, align = "center" }),
+				UI.inset({ left = 6, right = 2 }),
+				UI.Frame({
+					key = "glyph", Name = "EntryGlyph", LayoutOrder = 1, Size = UDim2.fromOffset(20, 20),
+					CatchesPointer = false, children = { props.glyph },
+				}),
+				UI.Frame({
+					key = "words",
+					Name = "EntryWords",
+					LayoutOrder = 2,
+					Grow = 1,
+					Size = UDim2.new(0, 0, 1, 0),
+					CatchesPointer = false,
+					children = {
+						UI.stack({ flow = "column", gap = 1, justify = "center" }),
+						UI.Text({
+							key = "title", Name = "EntryTitle", LayoutOrder = 1, Text = props.title,
+							TextSize = t.type.body, FontWeight = t.font.medium, TextColor = ink,
+							Size = UDim2.new(1, 0, 0, 17), TextTruncate = Enum.TextTruncate.AtEnd,
+							TextYAlignment = Enum.TextYAlignment.Center, CatchesPointer = false,
+						}),
+						UI.Text({
+							key = "detail", Name = "EntryDetail", LayoutOrder = 2, Text = props.detail,
+							TextSize = t.type.micro, TextColor = t.color.textSubtle,
+							Size = UDim2.new(1, 0, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd,
+							CatchesPointer = false,
+						}),
+					},
+				}),
+				if warning
+					then UI.Pressable({
+						key = "warning",
+						Name = "EntryWarning",
+						LayoutOrder = 3,
+						Size = UDim2.fromOffset(18, 24),
+						[Astrux.Ref] = warned,
+						onHover = enter,
+						onHoverEnd = leave,
+						onActivated = props.onPress,
+						children = {
+							UI.Icon({
+								key = "icon", name = "warning", color = t.color.warning,
+								AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+								Size = UDim2.fromOffset(13, 13), CatchesPointer = false,
+							}),
+						},
+					})
+					else nil,
+				if props.trailing
+					then UI.Frame({
+						key = "trailing", Name = "EntryTrailing", LayoutOrder = 4,
+						Size = UDim2.fromOffset(26, 26), children = { props.trailing },
+					})
+					else nil,
+			},
+		})
+	end
+end)
+
+local MenuButton = Astrux.component<<MenuProps>>("TerrainLayers.MenuButton", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	return function(props: MenuProps)
+		return UI.IconButton({
+			key = props.key,
+			Name = props.name,
+			label = props.label,
+			icon = props.icon,
+			kind = "ghost",
+			Size = UDim2.fromScale(1, 1),
+			iconSize = UDim2.fromOffset(13, 13),
+			iconColor = t.color.textSubtle,
+			[Astrux.Ref] = anchor,
+			onActivated = function()
+				props.open(anchor.current)
+			end,
+		})
+	end
+end)
+
+local function label(text: string): Element
+	return UI.Text({
+		key = "label", Text = text, TextSize = t.type.caption, TextColor = t.color.textMuted,
+		LayoutOrder = 1, Size = UDim2.new(0, 84, 1, 0), TextYAlignment = Enum.TextYAlignment.Center,
+	})
+end
+
+local Field = Astrux.component<<FieldProps>>("TerrainLayers.Field", function(self)
+	local anchor = Astrux.ref<<Instance>>()
+	return function(props: FieldProps)
+		local entry = props.entry
+		return Parts.gutter(props.name, props.order, ROW, {
+			UI.stack({ gap = 8, align = "center" }),
+			label(props.label),
+			UI.Pressable({
+				key = "button",
+				Name = `{props.name}Button`,
+				LayoutOrder = 2,
+				Grow = 1,
+				Size = UDim2.new(0, 0, 0, 24),
+				CornerRadius = t.radius.soft,
+				[Astrux.Ref] = anchor,
+				onActivated = function()
+					props.open(anchor.current)
+				end,
+				paint = function(state)
+					return UI.fill(state, "lit")
+				end,
+				children = {
+					UI.stack({ gap = 7, align = "center" }),
+					UI.inset({ left = 7, right = 7 }),
+					if entry
+						then UI.Frame({
+							key = "block", LayoutOrder = 1, Size = UDim2.fromOffset(16, 16), CatchesPointer = false,
+							children = {
+								Parts.Block({
+									key = "cell", entry = entry, size = 14,
+									AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+								}),
+							},
+						})
+						else nil,
+					UI.Text({
+						key = "value", Name = "FieldValue", Text = props.text, TextSize = t.type.caption,
+						TextColor = t.color.text, LayoutOrder = 2, Grow = 1, Size = UDim2.new(0, 0, 1, 0),
+						TextTruncate = Enum.TextTruncate.AtEnd, TextYAlignment = Enum.TextYAlignment.Center,
+						CatchesPointer = false,
+					}),
+					UI.Icon({
+						key = "chevron", name = "chevron-down", color = t.color.textSubtle, LayoutOrder = 3,
+						Size = UDim2.fromOffset(9, 9), CatchesPointer = false,
+					}),
+				},
+			}),
+		})
+	end
+end)
+
+local function kindLabel(kind: string): string
+	local stamp = Stamps.find(kind)
+	return if stamp then tr(stamp.label)
+		elseif kind == "River" then tr("terrain.labels.river")
+		elseif kind == "Lake" then tr("terrain.labels.lake")
+		elseif kind == "Sea" then tr("terrain.labels.sea")
+		elseif kind == "Flatten" then tr("terrain.labels.flatten")
+		elseif kind == "Carve" then tr("terrain.labels.carve")
+		elseif kind == "Raise" then tr("terrain.labels.raise")
+		elseif kind == "Paint" then tr("terrain.labels.paint")
+		else tr("terrain.labels.tunnel")
+end
+
+local function featureDetail(feature: TerrainHost.Feature): string
+	local kind = kindLabel(feature.kind)
+	return if feature.kind == "Lake" or feature.kind == "Sea"
+		then tr("terrain.messages.water_stands_at", { kind = kind, height = metres(feature.size) })
+		else tr("terrain.messages.water_across", { kind = kind, width = metres(feature.size) })
+end
+
+local function range(low: number, high: number): string
+	return `{UI.I18n.decimal(low, 0)}–{UI.I18n.decimal(high, 0)}`
+end
+
+local function ruleDetail(model: Types.Snapshot, rule: TerrainHost.Rule): string
+	local parts: { string } = {}
+	local slope, height, flow, sediment = rule.slope, rule.height, rule.flow, rule.sediment
+	if slope then
+		parts[#parts + 1] = tr("terrain.messages.rule_slope", { range = range(slope[1], slope[2]) })
+	end
+	if height then
+		parts[#parts + 1] = tr("terrain.messages.rule_height", { range = range(height[1], height[2]) })
+	end
+	if flow then
+		parts[#parts + 1] = tr("terrain.messages.rule_flow", { range = range(flow[1] * 100, flow[2] * 100) })
+	end
+	if sediment then
+		parts[#parts + 1] = tr("terrain.messages.rule_sediment", { range = range(sediment[1] * 100, sediment[2] * 100) })
+	end
+	if #parts == 0 then
+		parts[1] = tr("terrain.messages.rule_everywhere")
+	end
+	if #rule.over > 0 then
+		local names: { string } = {}
+		for index, name in rule.over do
+			names[index] = Panel.materialName(model, name)
+		end
+		parts[#parts + 1] = tr("terrain.messages.rule_over", { materials = table.concat(names, ", ") })
+	end
+	return table.concat(parts, " · ")
+end
+
+local function block(entry: TerrainHost.PaletteEntry?): Element
+	return if entry
+		then Parts.Block({
+			key = "cell", entry = entry, size = 18,
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+		})
+		else UI.Frame({ key = "cell", Name = "NoBlock", Size = UDim2.fromScale(1, 1) })
+end
+
+local function percent(value: number): string
+	return `{math.floor(value * 100 + 0.5)}`
+end
+
+type Rows = {
+	push: Push, nextOrder: () -> number, layers: Types.Layers, model: Types.Snapshot,
+	report: Parts.Hint, layer: string?,
+	note: (name: string, text: string, tone: Color?) -> (),
+	opened: (key: string, draw: () -> ()) -> (),
+}
+
+local function slider(rows: Rows, name: string, label: string, value: number, most: number, unit: string, format: ((number) -> string)?, onValue: (number) -> (), onCommit: () -> ())
+	rows.push(Parts.gutter(`{name}Row`, rows.nextOrder(), Parts.SLIDER, {
+		Parts.ValueSlider({
+			key = "slider", name = name, label = label, value = value, min = 0, max = most, step = 0.01, unit = unit,
+			format = format, parse = if format then function(typed: number) return typed / 100 end else nil,
+			onValue = onValue, onCommit = onCommit,
+		}),
+	}), Parts.SLIDER)
+end
+
+local function switch(rows: Rows, name: string, label: string, on: boolean, onChange: (boolean) -> ())
+	rows.push(Parts.gutter(`{name}Host`, rows.nextOrder(), Parts.SWITCH, {
+		Parts.SwitchRow({ key = "switch", name = name, label = label, on = on, onChange = onChange }),
+	}), Parts.SWITCH)
+end
+
+local function property(rows: Rows, key: string, entry: PropertyControls.Property, onChange: (unknown) -> (), onPickColour: ((Instance?) -> ())?)
+	rows.push(Parts.gutter(`Row_{key}`, rows.nextOrder(), ROW, {
+		UI.stack({ gap = 8, align = "center" }),
+		label(entry.label or entry.name),
+		UI.Frame({
+			key = "control", LayoutOrder = 2, Grow = 1, Size = UDim2.new(0, 0, 0, 24),
+			children = {
+				UI.stack({ align = "center" }),
+				PropertyControls.control(entry, {
+					layer = rows.layer,
+					report = rows.report,
+					onChange = function(_name: string, value: unknown) onChange(value) end,
+					onPickColour = if onPickColour then function(_name: string, anchor: Instance?) onPickColour(anchor) end else nil,
+				}),
+			},
+		}),
+	}), ROW)
+end
+
+local function within(
+	rows: Rows, index: number, which: string, ends: { number }?, label: string, unit: string, scale: number,
+	first: { number }, write: (Types.RuleDraft, { number }?) -> ()
+)
+	local function set(value: { number }?)
+		rows.layers.patchRule(index, function(draft: Types.RuleDraft)
+			write(draft, value)
+		end)
+	end
+	switch(rows, `Rule_{which}`, label, ends ~= nil, function(on: boolean)
+		set(if on then first else nil)
+	end)
+	if ends then
+		property(rows, `Range_{which}`, {
+			name = which, label = unit, kind = "range", value = { ends[1] * scale, ends[2] * scale },
+		}, function(value: unknown)
+			if type(value) == "table" then
+				set({ number(value[1]) / scale, number(value[2]) / scale })
+			end
+		end)
+	end
+end
+
+local function ruleRows(rows: Rows, index: number, rule: TerrainHost.Rule)
+	local layers, model = rows.layers, rows.model
+	rows.push(Field({
+		key = `material-{index}`, name = "RuleMaterial", label = tr("common.labels.material"), order = rows.nextOrder(),
+		entry = Panel.paletteEntry(model, rule.material), text = Panel.materialName(model, rule.material),
+		open = function(anchor: Instance?)
+			layers.pickMaterial(anchor, rule.material, true, function(name: string)
+				layers.patchRule(index, function(draft) draft.material = name end)
+			end)
+		end,
+	}), ROW)
+	local names: { string } = {}
+	for at, name in rule.over do
+		names[at] = Panel.materialName(model, name)
+	end
+	rows.push(Field({
+		key = `over-{index}`, name = "RuleOver", label = tr("terrain.labels.over"), order = rows.nextOrder(),
+		entry = nil, text = if #names == 0 then tr("terrain.labels.anything") else table.concat(names, ", "),
+		open = function(anchor: Instance?) layers.openOver(index, anchor) end,
+	}), ROW)
+	within(rows, index, "slope", rule.slope, tr("terrain.labels.by_slope"), tr("terrain.labels.degrees"), 1, { 38, 90 },
+		function(draft, ends) draft.slope = ends end)
+	within(rows, index, "height", rule.height, tr("terrain.labels.by_height"), tr("terrain.labels.in_metres"), 1, { 40, 200 },
+		function(draft, ends) draft.height = ends end)
+	within(rows, index, "flow", rule.flow, tr("terrain.labels.by_flow"), tr("terrain.labels.in_percent"), 100, { 0.4, 1 },
+		function(draft, ends) draft.flow = ends end)
+	within(rows, index, "sediment", rule.sediment, tr("terrain.labels.by_sediment"), tr("terrain.labels.in_percent"), 100, { 0.4, 1 },
+		function(draft, ends) draft.sediment = ends end)
+	slider(rows, "RuleSoftness", tr("terrain.labels.softness"), rule.softness, 1, "%", percent, function(value: number)
+		layers.patchRule(index, function(draft) draft.softness = value end, "live")
+	end, layers.commitRules)
+	slider(rows, "RuleBreakup", tr("terrain.labels.breakup"), rule.breakup, 1, "%", percent, function(value: number)
+		layers.patchRule(index, function(draft) draft.breakup = value end, "live")
+	end, layers.commitRules)
+	rows.push(Panel.spacer(`rule-gap-{index}`, rows.nextOrder(), t.space.sm), t.space.sm)
+end
+
+local function layerRows(rows: Rows, shown: TerrainHost.Layer)
+	local layers, model = rows.layers, rows.model
+	local name = shown.name
+	local refused = model.laid.refused
+	local problem = if refused and refused.layer == name then refused else nil
+	property(rows, `LayerName{if problem then problem.count else ""}`, { name = "Name", label = tr("common.labels.name"), kind = "text", value = name }, function(value: unknown)
+		local text = tostring(value):gsub("^%s+", ""):gsub("%s+$", "")
+		if text ~= "" and text ~= name then
+			layers.patchLayer(name, function(draft) draft.name = text end)
+		end
+	end)
+	if problem then
+		rows.note("LayerRefused", Transport.message(problem.failure), t.color.danger)
+	end
+	rows.push(Field({
+		key = `base-{name}`, name = "LayerMaterial", label = tr("common.labels.material"), order = rows.nextOrder(),
+		entry = Panel.paletteEntry(model, shown.material), text = shown.materialLabel,
+		open = function(anchor: Instance?)
+			layers.pickMaterial(anchor, shown.material, false, function(material: string)
+				layers.patchLayer(name, function(draft)
+					if draft.material ~= material then
+						draft.material, draft.variant = material, nil
+					end
+				end)
+			end)
+		end,
+	}), ROW)
+	rows.push(Field({
+		key = `variant-{name}`, name = "LayerVariant", label = tr("terrain.labels.variant"), order = rows.nextOrder(),
+		entry = nil, text = shown.variant or tr("terrain.labels.no_variant"),
+		open = function(anchor: Instance?) layers.openVariants(name, anchor) end,
+	}), ROW)
+	switch(rows, "LayerTinted", tr("terrain.labels.own_tint"), shown.tinted, function(on: boolean)
+		layers.patchLayer(name, function(draft) draft.color = if on then shown.color else nil end)
+	end)
+	if shown.tinted then
+		local color = shown.color
+		property(rows, "LayerColor", {
+			name = "Color", label = tr("common.labels.colour"), kind = "color",
+			value = { math.round(color[1] * 255), math.round(color[2] * 255), math.round(color[3] * 255) },
+		}, function(value: unknown)
+			if type(value) == "table" then
+				local channels = { number(value[1]) / 255, number(value[2]) / 255, number(value[3]) / 255 }
+				layers.patchLayer(name, function(draft) draft.color = channels end)
+			end
+		end, function(anchor: Instance?) layers.pickColour(name, anchor) end)
+	end
+	slider(rows, "LayerRuggedness", tr("terrain.labels.ruggedness"), shown.ruggedness, 3, tr("common.labels.metres"), nil, function(value: number)
+		layers.patchLayer(name, function(draft) draft.ruggedness = value end, "live")
+	end, layers.commitLayer)
+	rows.push(Panel.spacer(`layer-gap-{name}`, rows.nextOrder(), t.space.sm), t.space.sm)
+end
+
+local function lay(rows: Rows)
+	local layers, model = rows.layers, rows.model
+	local laid = model.laid
+	local function entry(props: EntryProps)
+		props.key = "row"
+		rows.push(Parts.gutter(`{props.name}Host`, rows.nextOrder(), ENTRY, { Entry(props) }), ENTRY)
+	end
+
+	rows.push(Header({
+		key = "land", name = "Land", title = tr("terrain.labels.on_the_land"), add = tr("terrain.actions.add_to_land"),
+		order = rows.nextOrder(), onAdd = layers.openAdd,
+	}), CAPTION)
+	if #laid.features == 0 then
+		rows.note("LandEmpty", tr("terrain.messages.nothing_on_land"))
+	end
+	for _, feature in laid.features do
+		entry({
+			name = `Feature_{feature.id}`, order = 1, title = feature.name, detail = featureDetail(feature),
+			chosen = table.find(laid.chosen, InstanceId.encode(feature.id)) ~= nil, off = not feature.enabled,
+			glyph = UI.Icon({
+				key = "icon", name = Layers.icon(feature.kind),
+				color = if feature.enabled then t.color.icon else t.color.textSubtle,
+				AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(16, 16),
+			}),
+			warning = if feature.spills then tr("terrain.messages.lake_spills") else nil,
+			report = rows.report,
+			onPress = function() layers.select(feature) end,
+			onMenu = function(anchor: Instance) layers.featureMenu(feature, anchor) end,
+			trailing = UI.IconButton({
+				key = "enabled",
+				Name = `FeatureEnabled_{feature.id}`,
+				label = if feature.enabled then tr("common.actions.hide") else tr("common.actions.show"),
+				icon = if feature.enabled then "class/eye" else "eye-slash",
+				kind = "ghost",
+				Size = UDim2.fromScale(1, 1),
+				iconSize = UDim2.fromOffset(14, 14),
+				iconColor = if feature.enabled then t.color.icon else t.color.textSubtle,
+				onActivated = function() layers.setEnabled(feature, not feature.enabled) end,
+			}),
+		})
+	end
+
+	rows.push(Header({
+		key = "rules", name = "Rules", title = tr("terrain.labels.materials_by_rule"), add = tr("terrain.actions.add_rule"),
+		order = rows.nextOrder(), onAdd = function(_anchor: Instance?) layers.addRule() end,
+	}), CAPTION)
+	local rules = laid.materials.rules
+	if #rules == 0 then
+		rows.note("RulesEmpty", tr("terrain.messages.no_material_rules"))
+	end
+	for index = #rules, 1, -1 do
+		local rule = rules[index]
+		local open = laid.rule == index
+		local row: EntryProps = {
+			name = `Rule_{index}`, order = 1, title = Panel.materialName(model, rule.material),
+			detail = ruleDetail(model, rule), chosen = open, off = false,
+			glyph = block(Panel.paletteEntry(model, rule.material)), warning = nil, report = rows.report,
+			onPress = function() layers.openRule(index) end,
+			trailing = MenuButton({
+				key = "more", name = `RuleMenu_{index}`, icon = "more", label = tr("common.labels.more_actions"),
+				open = function(anchor: Instance?) layers.ruleMenu(index, anchor) end,
+			}),
+			onMenu = function(anchor: Instance) layers.ruleMenu(index, anchor) end,
+		}
+		if open then
+			rows.opened(`rule-{index}`, function()
+				entry(row)
+				ruleRows(rows, index, rule)
+			end)
+		else
+			entry(row)
+		end
+	end
+
+	rows.push(Header({
+		key = "own", name = "Own", title = tr("terrain.labels.custom_materials"), add = tr("terrain.actions.add_material_layer"),
+		order = rows.nextOrder(), onAdd = function(_anchor: Instance?) layers.addLayer() end,
+	}), CAPTION)
+	if #laid.materials.layers == 0 then
+		rows.note("OwnEmpty", tr("terrain.messages.no_custom_materials"))
+	end
+	for _, shown in laid.materials.layers do
+		local open = laid.layer == shown.name
+		local row: EntryProps = {
+			name = `Layer_{shown.name}`, order = 1, title = shown.name,
+			detail = if shown.variant then `{shown.materialLabel} · {shown.variant}` else shown.materialLabel,
+			chosen = open, off = false, glyph = block(Panel.paletteEntry(model, shown.name)), warning = nil,
+			report = rows.report, onPress = function() layers.openLayer(shown.name) end,
+			trailing = UI.IconButton({
+				key = "remove",
+				Name = `LayerRemove_{shown.name}`,
+				label = tr("common.actions.remove"),
+				icon = "trash",
+				kind = "ghost",
+				Size = UDim2.fromScale(1, 1),
+				iconSize = UDim2.fromOffset(13, 13),
+				iconColor = t.color.textSubtle,
+				onActivated = function() layers.removeLayer(shown.name) end,
+			}),
+		}
+		if open then
+			rows.opened(`layer-{shown.name}`, function()
+				entry(row)
+				layerRows(rows, shown)
+			end)
+		else
+			entry(row)
+		end
+	end
+end
+
+TerrainLayersPanel.View = Astrux.component<<IslandProps>>("TerrainLayersPanel.View", function(self)
+	local rootRef = Astrux.ref<<GuiObject>>()
+	local listRef: { current: ScrollingFrame? } = { current = nil }
+	local readHint, report = CoreUI.tooltipTracking(self, rootRef)
+	local width = self.state(WIDTH)
+	local span: { key: string, top: number, bottom: number }? = nil
+	local reached: string? = nil
+
+	CoreUI.LayoutReads.watch(self.scope, function()
+		local root, list = rootRef.current, listRef.current
+		if not (root and list and root:IsDescendantOf(game)) then
+			return nil
+		end
+		local wide, tall, at = root.AbsoluteSize.X, list.AbsoluteSize.Y, list.CanvasPosition.Y
+		local target = span
+		local fresh = (if target then target.key else nil) ~= reached
+		if wide <= 0 or (wide == width.get() and not fresh) then
+			return nil
+		end
+		return function()
+			width.set(wide)
+			reached = if target then target.key else nil
+			if fresh and target then
+				local to = math.min(math.max(at, target.bottom - tall), target.top)
+				if to ~= at then
+					list.CanvasPosition = Vector2.new(0, to)
+				end
+			end
+		end
+	end)
+
+	return function(props: IslandProps)
+		local terrain = props.terrain
+		local model = terrain.state.get()
+		local hint = readHint()
+		local wide = width.get()
+		local push, nextOrder, rows, height = Panel.column()
+		local function note(name: string, text: string, tone: Color?)
+			local tall = Parts.noteHeight(text, wide)
+			push(Parts.note(name, text, nextOrder(), tall, tone), tall)
+		end
+		push(Panel.spacer("head", nextOrder(), t.space.xs), t.space.xs)
+		if model.notice then
+			note("LayersNotice", Notice.show(model.notice), t.color.accentText)
+		end
+		span = nil
+		lay({
+			push = push, nextOrder = nextOrder, layers = terrain.layers, model = model,
+			report = report, layer = props.layer, note = note,
+			opened = function(key: string, draw: () -> ())
+				local top = height()
+				draw()
+				span = { key = key, top = top, bottom = height() }
+			end,
+		})
+		push(Panel.spacer("tail", nextOrder(), t.space.lg), t.space.lg)
+		return UI.Frame({
+			Name = "TerrainLayersPanel",
+			Size = props.Size or UDim2.fromScale(1, 1),
+			BackgroundColor = t.color.surface,
+			BackgroundTransparency = 0,
+			[Astrux.Ref] = rootRef,
+			children = {
+				UI.ScrollArea({
+					key = "list",
+					Name = "TerrainLayers",
+					Position = UDim2.fromOffset(0, m.tabStrip),
+					Size = UDim2.new(1, 0, 1, -m.tabStrip),
+					CanvasSize = UDim2.new(1, 0, 0, height()),
+					[Astrux.Ref] = function(instance: Instance?)
+						listRef.current = if instance and instance:IsA("ScrollingFrame") then instance else nil
+					end,
+					children = { rows },
+				}),
+				UI.Tooltip({ key = "tooltip", Name = "TerrainLayersHint", state = hint, ZIndex = 80 }),
+			},
+		})
+	end
+end)
+
+local PanelIsland = SetupIsland.define<<IslandProps, nil>>("TerrainLayersPanel.Body")
+
+local function draw(source: IslandProps): Element
+	return TerrainLayersPanel.View(source)
+end
+
+TerrainLayersPanel.Island = Astrux.view<<IslandProps>>("TerrainLayersPanel.Island", function(props: IslandProps)
+	return PanelIsland({
+		Name = "TerrainLayersHost",
+		rootName = "TerrainLayersRoot",
+		attach = props.controller.attach,
+		source = props,
+		render = draw,
+	})
+end)
+
+return table.freeze(TerrainLayersPanel)

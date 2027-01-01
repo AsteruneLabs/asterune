@@ -1,0 +1,528 @@
+--!strict
+
+local IslandUI = require("@studio-internal/ui/Island")
+local Astrux = require("@asterune/astrux")
+local Emoji = require("@studio-internal/ui/Emoji")
+local MarkdownView = require("@studio-internal/ui/markdown/MarkdownView")
+local UI = require("@studio-internal/ui/StudioUI")
+
+local t = UI.tokens
+local tr = UI.tr
+
+local CommentOverlay = {}
+
+export type Pin = {
+	read id: number,
+	read x: number,
+	read y: number,
+	read count: number,
+	read colour: Color,
+	read resolved: boolean,
+	read label: string,
+	read author: string?,
+	read initials: string?,
+	read excerpt: string?,
+	read replies: number?,
+	read mention: boolean?,
+}
+
+export type Burst = {
+	read key: string,
+	read x: number,
+	read y: number,
+	read emoji: string,
+	read name: string,
+	read colour: Color,
+	read age: number,
+}
+
+export type Composer = { read x: number, read y: number, read colour: Color, read serial: number, read name: string? }
+
+export type Draft = { read x: number, read y: number, read colour: Color, read initials: string? }
+
+export type Drawn = { read pins: { Pin }, read bursts: { Burst }, read composer: Composer?, read draft: Draft? }
+
+export type Controller = { read comments: IslandUI.Feed<Drawn?> }
+export type Actions = {
+	read onPin: (id: number) -> (),
+	read onType: (text: string, done: boolean) -> (),
+	read onCancel: () -> (),
+}
+export type IslandProps = { read key: string?, read controller: Controller, read actions: Actions }
+
+CommentOverlay.CLUSTER = 24
+local PIN = 28
+local RISE = 44
+local PREVIEW = 240
+
+function CommentOverlay.cluster(points: { { number } }): { { number } }
+	local groups: { { number } } = {}
+	local heads: { { number } } = {}
+	for index, point in points do
+		local joined = false
+		for at, head in heads do
+			local dx, dy = point[1] - head[1], point[2] - head[2]
+			if dx * dx + dy * dy <= CommentOverlay.CLUSTER * CommentOverlay.CLUSTER then
+				table.insert(groups[at], index)
+				joined = true
+				break
+			end
+		end
+		if not joined then
+			table.insert(heads, point)
+			table.insert(groups, { index })
+		end
+	end
+	return groups
+end
+
+function CommentOverlay.signature(drawn: Drawn?): string
+	if not drawn then
+		return ""
+	end
+	local parts: { string } = {}
+	for _, pin in drawn.pins do
+		table.insert(parts, `p{pin.id}:{math.floor(pin.x)}:{math.floor(pin.y)}:{pin.count}:{pin.resolved}:{pin.replies or 0}:{pin.mention}:{pin.excerpt or ""}`)
+	end
+	for _, burst in drawn.bursts do
+		table.insert(parts, `b{burst.key}:{math.floor(burst.x)}:{math.floor(burst.y)}:{math.floor(burst.age * 20)}`)
+	end
+	local composer = drawn.composer
+	if composer then
+		table.insert(parts, `c{math.floor(composer.x)}:{math.floor(composer.y)}:{composer.serial}`)
+	end
+	local draft = drawn.draft
+	if draft then
+		table.insert(parts, `d{math.floor(draft.x)}:{math.floor(draft.y)}`)
+	end
+	return table.concat(parts, "|")
+end
+
+local function bubble(key: string, side: number, inset: number, colour: Color, transparency: number, children: { Astrux.Element? }?): Astrux.Element
+	local inner = side - inset * 2
+	return UI.Frame({
+		key = key,
+		Name = `Bubble{key}`,
+		Position = UDim2.fromOffset(inset, inset),
+		Size = UDim2.fromOffset(inner, inner),
+		BackgroundTransparency = 1,
+		CatchesPointer = false,
+		children = {
+			UI.Frame({
+				key = "corner",
+				Position = UDim2.fromOffset(0, inner / 2),
+				Size = UDim2.fromOffset(inner / 2, inner / 2),
+				BackgroundColor = colour,
+				BackgroundTransparency = transparency,
+				CatchesPointer = false,
+			}),
+			UI.Frame({
+				key = "round",
+				Size = UDim2.fromScale(1, 1),
+				BackgroundColor = colour,
+				BackgroundTransparency = transparency,
+				CornerRadius = t.radius.pill,
+				CatchesPointer = false,
+				children = children,
+			}),
+		},
+	})
+end
+
+local function centred(key: string, text: string, size: number, ink: Color?): Astrux.Element
+	return UI.Text({
+		key = key,
+		Name = `Pin{key}`,
+		Text = text,
+		TextSize = size,
+		FontWeight = t.font.bold,
+		TextColor = ink or t.color.white,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		Size = UDim2.fromScale(1, 1),
+		CatchesPointer = false,
+	})
+end
+
+local function Preview(pin: Pin): Astrux.Element
+	local lines: { Astrux.Element? } = {
+		UI.stack({ flow = "column", gap = 3, align = "stretch" }),
+		UI.inset({ x = 10, y = 8 }),
+		UI.shadow({ key = "shadow", color = Color.new(0, 0, 0), opacity = 0.35, blur = 12, spread = 0, cast = Vector2.new(0, 4) }),
+		UI.stroke({ key = "edge", color = t.color.border, opacity = 1, thickness = 1, align = "inside" }),
+		UI.Text({
+			key = "who",
+			Name = "PinPreviewWho",
+			LayoutOrder = 1,
+			Text = pin.author or pin.label,
+			TextSize = t.type.caption,
+			FontWeight = t.font.semibold,
+			TextColor = pin.colour:Lerp(t.color.white, 0.35),
+			Size = UDim2.new(1, 0, 0, 16),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			CatchesPointer = false,
+		}),
+	}
+	local excerpt = pin.excerpt
+	if excerpt and excerpt ~= "" then
+		lines[#lines + 1] = UI.Text({
+			key = "words",
+			Name = "PinPreviewWords",
+			LayoutOrder = 2,
+			Text = Emoji.markup(
+				MarkdownView.escape(
+					if (utf8.len(excerpt) or 0) > 110 then `{string.sub(excerpt, 1, (utf8.offset(excerpt, 108) or 109) - 1)}…` else excerpt
+				)
+			),
+			RichText = true,
+			TextSize = t.type.caption,
+			TextColor = t.color.text,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			CatchesPointer = false,
+		})
+	end
+	local meta = pin.label
+	local replies = pin.replies or 0
+	if pin.count > 1 then
+		meta = tr("collaborate.social.pin_threads", { count = pin.count })
+	elseif replies > 0 then
+		meta = `{tr("collaborate.social.pin_replies", { count = replies })} · {pin.label}`
+	end
+	lines[#lines + 1] = UI.Text({
+		key = "meta",
+		Name = "PinPreviewMeta",
+		LayoutOrder = 3,
+		Text = meta,
+		TextSize = t.type.micro,
+		TextColor = t.color.textSubtle,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Size = UDim2.new(1, 0, 0, 14),
+		CatchesPointer = false,
+	})
+	return UI.Frame({
+		key = "preview",
+		Name = "PinPreview",
+		Position = UDim2.fromOffset(PIN + 6, -2),
+		Size = UDim2.fromOffset(PREVIEW, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor = t.color.surfaceRaised,
+		BackgroundTransparency = 0,
+		CornerRadius = 10,
+		CatchesPointer = false,
+		ZIndex = 5,
+		children = lines,
+	})
+end
+
+type PinProps = { read key: string?, read pin: Pin, read onPin: (id: number) -> () }
+
+local PinView = Astrux.component<<PinProps>>("CommentOverlay.Pin", function(self)
+	local hovered = self.state(false)
+	return function(props: PinProps)
+		local pin = props.pin
+		local hot = hovered.get()
+		local ink = if pin.resolved then t.color.textSubtle else pin.colour
+		local fill = Color.new(1, 1, 1)
+		local face: Astrux.Element = if pin.count > 1
+			then centred("Count", tostring(pin.count), t.type.caption, ink)
+			else UI.Icon({
+				key = "glyph",
+				Name = "PinGlyph",
+				name = if pin.resolved then "check" else "chat",
+				color = ink,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5, 0.5),
+				Size = UDim2.fromOffset(13, 13),
+			})
+		local side = if hot then PIN + 4 else PIN
+		return UI.Frame({
+			key = props.key,
+			Name = `CommentPinAt_{pin.id}`,
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromOffset(math.floor(pin.x + 0.5), math.floor(pin.y + 0.5)),
+			Size = UDim2.fromOffset(side, side),
+			BackgroundTransparency = 1,
+			ZIndex = if hot then 4 else 2,
+			children = {
+				if pin.count > 1 then bubble("behind", side, 0, fill:Lerp(Color.new(0, 0, 0), 0.25), 0, nil) else nil,
+				UI.Pressable({
+					key = "pin",
+					Name = `CommentPin_{pin.id}`,
+					AccessibleName = pin.label,
+					Position = UDim2.fromOffset(if pin.count > 1 then 3 else 0, if pin.count > 1 then -3 else 0),
+					Size = UDim2.fromScale(1, 1),
+					onActivated = function()
+						props.onPin(pin.id)
+					end,
+					onHover = function()
+						hovered.set(true)
+					end,
+					onHoverEnd = function()
+						hovered.set(false)
+					end,
+					paint = function()
+						return { BackgroundTransparency = 1 }
+					end,
+					children = {
+						UI.shadow({ key = "shadow", color = Color.new(0, 0, 0), opacity = 0.35, blur = 8, spread = 0, cast = Vector2.new(0, 2) }),
+						bubble("rim", side, 0, ink, if pin.resolved then 0.4 else 0, nil),
+						bubble("fill", side, 2, if hot then fill:Lerp(ink, 0.12) else fill, if pin.resolved then 0.2 else 0, { face }),
+						if pin.mention
+							then UI.Frame({
+								key = "mention",
+								Name = "PinMention",
+								AnchorPoint = Vector2.new(0.5, 0.5),
+								Position = UDim2.new(1, -3, 0, 3),
+								Size = UDim2.fromOffset(9, 9),
+								BackgroundColor = t.color.accent,
+								BackgroundTransparency = 0,
+								CornerRadius = t.radius.pill,
+								CatchesPointer = false,
+								children = { UI.stroke({ key = "ring", color = t.color.white, opacity = 1, thickness = 1.5, align = "outside" }) },
+							})
+							else nil,
+					},
+				}),
+				if hot then Preview(pin) else nil,
+			},
+		})
+	end
+end)
+
+local function DraftView(draft: Draft): Astrux.Element
+	return UI.Frame({
+		key = "draft",
+		Name = "CommentDraft",
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromOffset(math.floor(draft.x + 0.5), math.floor(draft.y + 0.5)),
+		Size = UDim2.fromOffset(PIN + 4, PIN + 4),
+		BackgroundTransparency = 1,
+		CatchesPointer = false,
+		ZIndex = 3,
+		children = {
+			UI.shadow({ key = "shadow", color = Color.new(0, 0, 0), opacity = 0.4, blur = 10, spread = 0, cast = Vector2.new(0, 3) }),
+			bubble("halo", PIN + 4, 0, t.color.accent, 0.55, nil),
+			bubble("rim", PIN + 4, 3, t.color.white, 0, nil),
+			bubble("fill", PIN + 4, 5, draft.colour, 0, {
+				UI.Icon({
+					key = "glyph",
+					Name = "DraftGlyph",
+					name = "plus",
+					color = t.color.white,
+					AnchorPoint = Vector2.new(0.5, 0.5),
+					Position = UDim2.fromScale(0.5, 0.5),
+					Size = UDim2.fromOffset(12, 12),
+				}),
+			}),
+		},
+	})
+end
+
+local function BurstView(burst: Burst): Astrux.Element
+	local k = math.clamp(burst.age / 3, 0, 1)
+	local fade = k * k
+	local pop = if burst.age < 0.25 then 0.7 + burst.age * 2.4 else 1
+	local side = math.floor(36 * pop)
+	return UI.Frame({
+		key = `burst-{burst.key}`,
+		Name = `ReactionBurst_{burst.key}`,
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.fromOffset(math.floor(burst.x), math.floor(burst.y - k * RISE)),
+		Size = UDim2.fromOffset(side, side),
+		BackgroundColor = t.color.overlay,
+		BackgroundTransparency = 0.1 + 0.9 * fade,
+		CornerRadius = t.radius.pill,
+		CatchesPointer = false,
+		ZIndex = 3,
+		children = {
+			UI.stroke({ key = "ring", color = burst.colour, opacity = 0.9 * (1 - fade), thickness = 2, align = "inside" }),
+			Emoji.Image({
+				key = "glyph",
+				name = "BurstGlyph",
+				emoji = burst.emoji,
+				size = math.floor(side * 0.66),
+				transparency = fade,
+				anchor = Vector2.new(0.5, 0.5),
+				position = UDim2.fromScale(0.5, 0.5),
+			}),
+			UI.Frame({
+				key = "who",
+				Name = "BurstWho",
+				AnchorPoint = Vector2.new(0.5, 0),
+				Position = UDim2.new(0.5, 0, 1, 4),
+				Size = UDim2.fromOffset(0, 16),
+				AutomaticSize = Enum.AutomaticSize.X,
+				BackgroundColor = burst.colour,
+				BackgroundTransparency = 0.1 + 0.9 * fade,
+				CornerRadius = t.radius.pill,
+				CatchesPointer = false,
+				children = {
+					UI.inset({ x = 6 }),
+					UI.Text({
+						key = "name",
+						Text = burst.name,
+						TextSize = t.type.micro,
+						FontWeight = t.font.semibold,
+						TextColor = t.color.white,
+						TextTransparency = fade,
+						Size = UDim2.new(0, 0, 1, 0),
+						AutomaticSize = Enum.AutomaticSize.X,
+						TextYAlignment = Enum.TextYAlignment.Center,
+						CatchesPointer = false,
+					}),
+				},
+			}),
+		},
+	})
+end
+
+type ComposerProps = { read composer: Composer, read onType: (string, boolean) -> (), read onCancel: () -> () }
+
+local ComposerView = Astrux.component<<ComposerProps>>("CommentOverlay.Composer", function(self)
+	local box = Astrux.ref<<TextBox>>()
+	local focusedFor = -1
+	return function(props: ComposerProps)
+		local composer = props.composer
+		task.defer(function()
+			local current = box.current
+			if current and focusedFor ~= composer.serial then
+				focusedFor = composer.serial
+				current:CaptureFocus()
+			end
+		end)
+		return UI.Frame({
+			key = "composer",
+			Name = "CursorChatAt",
+			Position = UDim2.fromOffset(math.floor(composer.x), math.floor(composer.y)),
+			Size = UDim2.fromOffset(0, 0),
+			ZIndex = 4,
+			children = {
+				UI.Icon({
+					key = "arrow",
+					Name = "CursorChatArrow",
+					name = "cursor",
+					color = composer.colour,
+					Position = UDim2.fromOffset(-3, -2),
+					Size = UDim2.fromOffset(20, 20),
+				}),
+				UI.Frame({
+					key = "bubble",
+					Name = "CursorChat",
+					Position = UDim2.fromOffset(13, 17),
+					Size = UDim2.fromOffset(230, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+					BackgroundColor = composer.colour,
+					BackgroundTransparency = 0,
+					CornerRadius = 12,
+					CatchesPointer = true,
+					children = {
+						UI.shadow({ key = "shadow", color = Color.new(0, 0, 0), opacity = 0.3, blur = 10, spread = 0, cast = Vector2.new(0, 3) }),
+						UI.stroke({ key = "ring", color = t.color.white, opacity = 0.25, thickness = 1, align = "inside" }),
+						UI.stack({ flow = "column", gap = 1, align = "stretch" }),
+						UI.inset({ left = 10, right = 10, top = 5, bottom = 6 }),
+						UI.Text({
+							key = "name",
+							Name = "CursorChatName",
+							LayoutOrder = 1,
+							Text = composer.name or "",
+							TextSize = t.type.micro,
+							FontWeight = t.font.semibold,
+							TextColor = t.color.white,
+							TextTransparency = 0.25,
+							TextXAlignment = Enum.TextXAlignment.Left,
+							Size = UDim2.new(1, 0, 0, 13),
+							CatchesPointer = false,
+						}),
+						Astrux.h("TextBox", {
+							Name = "CursorChatBox",
+							LayoutOrder = 2,
+							Size = UDim2.new(1, 0, 0, 20),
+							BackgroundTransparency = 1,
+							ClearTextOnFocus = false,
+							Text = "",
+							TextSize = t.type.body,
+							FontWeight = t.font.medium,
+							TextColor = t.color.white,
+							TextXAlignment = Enum.TextXAlignment.Left,
+							Placeholder = tr("collaborate.social.cursor_chat"),
+							PlaceholderColor = t.color.white:Lerp(composer.colour, 0.35),
+							[Astrux.Ref] = box,
+							[Astrux.Change.Text] = function(instance: TextBox)
+								props.onType(instance.Text, false)
+							end,
+							[Astrux.Event.FocusLost] = function(_: TextBox, enter: boolean?)
+								local current = box.current
+								if enter and current then
+									props.onType(current.Text, true)
+								else
+									props.onCancel()
+								end
+							end,
+						}),
+						UI.Text({
+							key = "hint",
+							Name = "CursorChatHint",
+							LayoutOrder = 3,
+							Text = tr("collaborate.social.cursor_chat_hint"),
+							TextSize = t.type.micro,
+							TextColor = t.color.white,
+							TextTransparency = 0.4,
+							TextXAlignment = Enum.TextXAlignment.Left,
+							Size = UDim2.new(1, 0, 0, 13),
+							CatchesPointer = false,
+						}),
+					},
+				}),
+			},
+		})
+	end
+end)
+
+local function draw(source: IslandProps, drawn: Drawn?): Astrux.Element
+	local children: { Astrux.Element } = {}
+	if drawn then
+		for _, pin in drawn.pins do
+			table.insert(children, PinView({ key = `pin-{pin.id}`, pin = pin, onPin = source.actions.onPin }))
+		end
+		local draft = drawn.draft
+		if draft then
+			table.insert(children, DraftView(draft))
+		end
+		for _, burst in drawn.bursts do
+			table.insert(children, BurstView(burst))
+		end
+		local composer = drawn.composer
+		if composer then
+			table.insert(children, ComposerView({ key = "composer", composer = composer, onType = source.actions.onType, onCancel = source.actions.onCancel }))
+		end
+	end
+	return UI.Frame({
+		Name = "CommentOverlay",
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 17,
+		BackgroundTransparency = 1,
+		CatchesPointer = false,
+		ClipsDescendants = true,
+		children = { children },
+	})
+end
+
+local Body = IslandUI.define<<IslandProps, Drawn>>("CommentOverlay.Body")
+
+CommentOverlay.Island = Astrux.view<<IslandProps>>("CommentOverlay.Island", function(props: IslandProps)
+	return Body({
+		Name = "CommentOverlayHost",
+		rootName = "CommentOverlayRoot",
+		attach = props.controller.comments.attach,
+		source = props,
+		render = draw,
+		redraw = false,
+		CatchesPointer = false,
+	})
+end)
+
+return table.freeze(CommentOverlay)

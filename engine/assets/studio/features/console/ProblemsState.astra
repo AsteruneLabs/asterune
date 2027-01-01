@@ -1,0 +1,159 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+
+local ProblemsState = {}
+
+export type Group = "script" | "rule"
+export type ViewScope = "script" | "place"
+export type Severity = "error" | "warning" | "info" | "hint"
+export type Entry = {
+	read key: string,
+	read problem: LanguageHost.Problem,
+	read group: LanguageHost.ScriptProblems,
+}
+export type Preferences = { read severities: { [string]: boolean }, read group: Group }
+export type Snapshot = {
+	read problems: LanguageHost.Problems,
+	read selected: string?,
+	read query: string,
+	read severities: { [string]: boolean },
+	read scope: ViewScope,
+	read group: Group,
+	read folded: { [string]: boolean },
+}
+export type Reader = {
+	read get: () -> Snapshot,
+	read subscribe: (Runtime.Scope, () -> ()) -> (),
+	read find: (key: string) -> Entry?,
+}
+
+export type Slice = {
+	read reader: Reader,
+	read replace: (LanguageHost.Problems) -> (),
+	read select: (string) -> (),
+	read setQuery: (string) -> (),
+	read setScope: (ViewScope) -> (),
+	read setGroup: (Group) -> (),
+	read toggleSeverity: (Severity) -> (),
+	read restore: (Preferences) -> (),
+	read toggleFold: (string) -> (),
+	read foldAll: (boolean, { string }) -> (),
+}
+
+ProblemsState.empty = table.freeze({ scripts = table.freeze({}), errors = 0, warnings = 0, infos = 0 })
+
+function ProblemsState.key(group: LanguageHost.ScriptProblems, problem: LanguageHost.Problem): string
+	return `{group.id}:{problem.line}:{problem.column}:{problem.code}`
+end
+
+function ProblemsState.create(region: Invalidate.Region): Slice
+	local snapshot: Snapshot = table.freeze({
+		problems = ProblemsState.empty,
+		query = "",
+		group = "script",
+		scope = "place",
+		folded = table.freeze({}),
+		severities = table.freeze({ error = true, warning = true, info = true, hint = false }),
+	})
+	local byKey: { [string]: Entry } = {}
+
+	local function write(next: Snapshot)
+		snapshot = table.freeze(next)
+		region.mark()
+	end
+
+	local function setFolded(folded: { [string]: boolean })
+		write({
+			problems = snapshot.problems, selected = snapshot.selected, query = snapshot.query,
+			group = snapshot.group, scope = snapshot.scope, severities = snapshot.severities, folded = table.freeze(folded),
+		})
+	end
+
+	return table.freeze({
+		reader = table.freeze({
+			get = function(): Snapshot
+				return snapshot
+			end,
+			subscribe = region.subscribe,
+			find = function(key: string): Entry?
+				return byKey[key]
+			end,
+		}),
+		replace = function(problems: LanguageHost.Problems)
+			local entries: { [string]: Entry } = {}
+			for _, group in problems.scripts do
+				for _, problem in group.problems do
+					local key = ProblemsState.key(group, problem)
+					entries[key] = table.freeze({ key = key, problem = problem, group = group })
+				end
+			end
+			byKey = entries
+			write({
+				problems = problems, selected = snapshot.selected, query = snapshot.query,
+				group = snapshot.group, scope = snapshot.scope, severities = snapshot.severities, folded = snapshot.folded,
+			})
+		end,
+		select = function(key: string)
+			if key ~= snapshot.selected then
+				write({
+					problems = snapshot.problems, selected = key, query = snapshot.query,
+					group = snapshot.group, scope = snapshot.scope, severities = snapshot.severities, folded = snapshot.folded,
+				})
+			end
+		end,
+		setQuery = function(query: string)
+			if query ~= snapshot.query then
+				write({
+					problems = snapshot.problems, selected = snapshot.selected, query = query,
+					group = snapshot.group, scope = snapshot.scope, severities = snapshot.severities, folded = snapshot.folded,
+				})
+			end
+		end,
+		setScope = function(scope: ViewScope)
+			write({
+				problems = snapshot.problems, selected = snapshot.selected, query = snapshot.query,
+				group = snapshot.group, scope = scope, severities = snapshot.severities, folded = snapshot.folded,
+			})
+		end,
+		setGroup = function(group: Group)
+			write({
+				problems = snapshot.problems, selected = snapshot.selected, query = snapshot.query,
+				group = group, scope = snapshot.scope, severities = snapshot.severities, folded = table.freeze({}),
+			})
+		end,
+		toggleSeverity = function(severity: Severity)
+			local severities = table.clone(snapshot.severities)
+			severities[severity] = if severity == "hint" then severities.hint ~= true else severities[severity] == false
+			write({
+				problems = snapshot.problems, selected = snapshot.selected, query = snapshot.query,
+				group = snapshot.group, scope = snapshot.scope, severities = table.freeze(severities), folded = snapshot.folded,
+			})
+		end,
+		restore = function(prefs: Preferences)
+			write({
+				problems = snapshot.problems, selected = snapshot.selected, query = snapshot.query,
+				group = prefs.group, scope = snapshot.scope, severities = table.freeze(table.clone(prefs.severities)),
+				folded = snapshot.folded,
+			})
+		end,
+		toggleFold = function(key: string)
+			local folded = table.clone(snapshot.folded)
+			folded[key] = if folded[key] then nil else true
+			setFolded(folded)
+		end,
+		foldAll = function(fold: boolean, keys: { string })
+			local folded: { [string]: boolean } = {}
+			if fold then
+				for _, key in keys do
+					folded[key] = true
+				end
+			end
+			setFolded(folded)
+		end,
+	})
+end
+
+return table.freeze(ProblemsState)

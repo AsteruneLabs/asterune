@@ -1,0 +1,207 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Subject = require("./Subject")
+local DocumentState = require("./DocumentState")
+local AssetLooks = require("./AssetLooks")
+local I18n = require("@studio-internal/i18n/I18n")
+local Focus = require("@studio-internal/features/focus/Focus")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local Open = require("@studio-internal/features/open/Open")
+local Search = require("@studio-internal/features/search/Search")
+local TextureGraph = require("@studio-internal/features/texgraph/TextureGraph")
+local Bakes = require("@studio-internal/features/bakes/Bakes")
+local Problems = require("@studio-internal/features/console/Problems")
+local ProblemInspect = require("@studio-internal/features/console/ProblemInspect")
+local Assets = require("@studio-internal/features/assets/Assets")
+local PropertyModel = require("@studio-internal/features/properties/PropertyModel")
+local PropertyRows = require("@studio-internal/features/properties/PropertyRows")
+local SceneSearch = require("@studio-internal/features/explorer/SceneSearch")
+
+local SearchWiring = {}
+local tr = I18n.tr
+
+type Hit = Search.Hit
+
+export type Parts = {
+	read search: Search.Service,
+	read focus: Focus.Service,
+	read inspector: Inspector.Service,
+	read open: Open.Service,
+	read textureGraph: TextureGraph.Service,
+	read bakes: Bakes.Service,
+	read problems: Problems.Service,
+	read assets: Assets.Service,
+	read document: DocumentState.Reader,
+	read select: (ids: { number }) -> (),
+}
+
+local OPENER_RANK = 100
+
+function SearchWiring.connect(parts: Parts, scope: Runtime.Scope)
+	local focus, open = parts.focus, parts.open
+
+	local function focusOnly(subject: string): () -> ()
+		return function()
+			focus.set({ subject }, "Search")
+		end
+	end
+	local function openOrFocus(subject: string): () -> ()
+		return function()
+			if not open.open(subject) then
+				focus.set({ subject }, "Search")
+			end
+		end
+	end
+
+	local function nodes(out: { Hit })
+		local state = parts.textureGraph.state()
+		local view = state.view
+		if not view then
+			return
+		end
+		for _, node in view.nodes do
+			local subject = Subject.node(view.path, node.id)
+			local title = node.output or node.kind
+			out[#out + 1] = {
+				key = `subject:{subject}`,
+				title = title,
+				detail = tr("shell.messages.subject_node_of", { graph = view.name }),
+				keywords = node.kind,
+				icon = "class/graph",
+				badge = tr("shell.labels.subject_node"),
+				verb = tr("open.labels.inspect"),
+				run = focusOnly(subject),
+				inspect = focusOnly(subject),
+			}
+		end
+	end
+
+	local function bakes(out: { Hit })
+		for _, bake in parts.bakes.state().bakes do
+			local subject = Subject.asset(bake.path)
+			out[#out + 1] = {
+				key = `subject:{subject}`,
+				title = bake.name,
+				detail = bake.path,
+				keywords = bake.kind,
+				icon = "bake",
+				badge = tr("shell.labels.subject_bake"),
+				verb = tr("common.actions.open"),
+				run = openOrFocus(subject),
+				inspect = focusOnly(subject),
+			}
+		end
+	end
+
+	local function problems(out: { Hit })
+		for _, group in parts.problems.state.get().problems.scripts do
+			for _, problem in group.problems do
+				local subject = ProblemInspect.of(group, problem)
+				out[#out + 1] = {
+					key = `subject:{subject}`,
+					title = problem.text,
+					detail = `{group.script}:{problem.line}`,
+					keywords = problem.code,
+					icon = if problem.severity == "error" then "error" else "warning",
+					badge = problem.code,
+					verb = tr("common.actions.open"),
+					run = openOrFocus(subject),
+					inspect = focusOnly(subject),
+				}
+			end
+		end
+	end
+
+	local function curves(out: { Hit })
+		for _, row in SceneSearch.rows() do
+			if row.components and table.find(row.components, "Curve") then
+				local subject = Subject.instance(row.id)
+				local id = row.id
+				out[#out + 1] = {
+					key = `subject:{subject}`,
+					title = row.name,
+					detail = SceneSearch.path(row.id),
+					keywords = "Curve",
+					icon = "class/bezier-curve",
+					badge = tr("shell.labels.subject_curve"),
+					verb = tr("common.actions.select_label"),
+					run = function()
+						parts.select({ id })
+					end,
+					inspect = focusOnly(subject),
+				}
+			end
+		end
+	end
+
+	local function fields(out: { Hit })
+		local view = parts.inspector.view(Inspector.MAIN)
+		local subject = view.subjects[1]
+		if not subject then
+			return
+		end
+		local page = view.page
+		local groups = if page then PropertyModel.groups(page.groups or {}) else parts.document.get().properties
+		local owner = if page then page.title else (parts.document.get().card or { name = "" }).name
+		for _, group in groups do
+			local section = group.label or group.name
+			for _, property in group.properties do
+				local label = PropertyRows.labelOf(property)
+				out[#out + 1] = {
+					key = `field:{subject}/{group.name}/{property.name}`,
+					title = label,
+					detail = `{owner} › {section}`,
+					keywords = `{group.name}.{property.name} {property.name}`,
+					icon = "sliders",
+					badge = tr("shell.labels.subject_field"),
+					verb = tr("common.actions.show_label"),
+					run = function()
+						parts.inspector.seek(label)
+					end,
+				}
+			end
+		end
+	end
+
+	local function openers(out: { Hit })
+		local listing = parts.assets.list()
+		for _, asset in if listing then listing.assets else {} do
+			local subject = Subject.asset(asset.contentId)
+			local look = AssetLooks.kind(asset.kind)
+			for _, opener in open.openers(subject) do
+				if (opener.rank or 0) >= OPENER_RANK then
+					continue
+				end
+				local key = opener.key
+				local label = opener.label()
+				out[#out + 1] = {
+					key = `opener:{key}:{subject}`,
+					title = asset.name,
+					detail = label,
+					keywords = label,
+					icon = opener.icon or look.icon,
+					badge = look.noun,
+					verb = label,
+					run = function()
+						open.open(subject, key)
+					end,
+					inspect = focusOnly(subject),
+				}
+			end
+		end
+	end
+
+	parts.search.addSubjects(scope, function(_body: string): { Hit }
+		local out: { Hit } = {}
+		nodes(out)
+		bakes(out)
+		problems(out)
+		curves(out)
+		fields(out)
+		openers(out)
+		return out
+	end)
+end
+
+return table.freeze(SearchWiring)

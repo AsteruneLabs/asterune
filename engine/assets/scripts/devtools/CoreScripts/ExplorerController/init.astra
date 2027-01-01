@@ -1,0 +1,411 @@
+--!strict
+
+local Time = game:GetService("Time")
+local Input = game:GetService("Input")
+
+local Astrux = require("@asterune/astrux")
+local UI = require(script.Parent:WaitForChild("AsteruneUI"))
+local Menu = require(script:WaitForChild("ExplorerMenu"))
+local Model = require(script:WaitForChild("ExplorerModel"))
+local Properties = require(script:WaitForChild("ExplorerProperties"))
+local Tree = require(script:WaitForChild("ExplorerTree"))
+local Value = require(script:WaitForChild("ExplorerValue"))
+local Window = require(script:WaitForChild("ExplorerWindow"))
+
+type Property = {
+	read name: string,
+	read owner: string,
+	read kind: string?,
+	read enum: string?,
+	read deprecated: boolean,
+	read readOnly: boolean,
+}
+type DevTools = {
+	read properties: (class: string) -> { Property },
+	read componentFields: (kind: string) -> { Property },
+}
+local Dev = AstDev :: DevTools?
+
+local TOGGLE = Enum.KeyCode.F6
+
+local REFRESH = 0.2
+
+local MESSAGE_SECONDS = 6
+
+local ExplorerController = {}
+
+function ExplorerController.start(parent: Instance)
+	if Dev == nil then
+		warn("the explorer needs the engine's dev-tools feature; not starting")
+		return nil
+	end
+
+	local root = Astrux.createRoot(parent, "Explorer")
+	local windowRef = Astrux.ref<<GuiObject>>()
+	local searchRef = Astrux.ref<<TextBox>>()
+	local geometryRefs = {
+		tree = Astrux.ref<<GuiObject>>(),
+		panel = Astrux.ref<<GuiObject>>(),
+		splitter = Astrux.ref<<GuiObject>>(),
+	}
+	local reveal = UI.scopedReveal(root.scope, {
+		name = "Explorer",
+		ref = windowRef,
+
+		enterFrom = { Opacity = 0 },
+		resting = { Opacity = 1 },
+		exitTo = { Opacity = 0 },
+		enterInfo = UI.Motion.preset.quick,
+	})
+
+	local model = Model.create()
+	local layout = Window.clamp({
+		position = Window.ORIGIN,
+		size = Window.DEFAULT,
+		split = Window.SPLIT,
+	})
+
+	local selection: Instance? = nil
+	local rows: { Model.Row } = {}
+	local fields: { Properties.Field } = {}
+
+	local unreadable = 0
+	local errors: { [string]: string } = {}
+	local search = ""
+
+	local matches: { Instance }? = nil
+	local message: string? = nil
+	local messageLeft = 0
+
+	local truncated = false
+
+	local treeSignature = 0
+	local fieldSignature = ""
+
+	local render: () -> ()
+	local refresh: (force: boolean?) -> ()
+
+	local function setMessage(text: string)
+		message = text
+		messageLeft = MESSAGE_SECONDS
+		render()
+	end
+
+	local function status(): string
+		if message ~= nil then
+			return message
+		end
+		local parts = { if truncated then `{#rows}+ rows` else `{#rows} rows` }
+		if matches ~= nil then
+			parts[#parts + 1] = `{#matches} matching "{search}"`
+		end
+		if truncated then
+			parts[#parts + 1] = `showing the first {Tree.MAX_ROWS}`
+		end
+		if selection ~= nil then
+			parts[#parts + 1] = `{#fields} properties`
+			if unreadable > 0 then
+				parts[#parts + 1] = `{unreadable} not in this build`
+			end
+		end
+		parts[#parts + 1] = "F6 closes"
+		return table.concat(parts, " · ")
+	end
+
+	local function pathOf(instance: Instance?): string
+		if instance == nil then
+			return "nothing selected"
+		end
+		local ok, name = pcall(function()
+			return instance:GetFullName()
+		end)
+		return if ok then name else "(destroyed)"
+	end
+
+	local function className(instance: Instance?): string
+		if instance == nil then
+			return "Explorer"
+		end
+		local ok, name = pcall(function()
+			return instance.ClassName
+		end)
+		return if ok then name else "?"
+	end
+
+	local declared: { [string]: { Property } } = {}
+
+	local function readFields(): ({ Properties.Field }, number, string)
+		local instance = selection
+		if instance == nil then
+			return {}, 0, ""
+		end
+		local class = className(instance)
+		if declared[class] == nil then
+			declared[class] = Dev.properties(class)
+		end
+		local rows = table.clone(declared[class])
+		if class == "Object" then
+			for _, kind in Value.BUILTIN_COMPONENTS do
+				local component = Value.builtin(kind)
+				if component and instance:HasComponent(component) then
+					local key = "@" .. kind
+					if declared[key] == nil then
+						declared[key] = Dev.componentFields(kind)
+					end
+					table.move(declared[key], 1, #declared[key], #rows + 1, rows)
+				end
+			end
+		end
+		local result: { Properties.Field } = {}
+		local skipped = 0
+		local parts: { string } = { class }
+		for _, row in rows do
+			local ok, value = Value.read(instance, row.name)
+			if not ok then
+				skipped += 1
+				continue
+			end
+			local kind: string? = row.kind or Value.classify(value)
+			local text = Value.format(value, kind)
+			result[#result + 1] = {
+				name = row.name,
+				owner = row.owner,
+				kind = kind,
+
+				enum = row.enum or (if kind == "EnumItem" then Value.enumTypeOf(value) else nil),
+				deprecated = row.deprecated == true,
+				editor = Value.editor(kind, row.readOnly == true),
+				text = text,
+				value = value,
+				error = errors[row.name],
+			}
+			parts[#parts + 1] = `{row.name}={text}`
+		end
+		return result, skipped, table.concat(parts, "\1")
+	end
+
+	local function readRows(): ({ Model.Row }, boolean)
+		local found = matches
+		if found == nil then
+			return model.rows(Tree.MAX_ROWS)
+		end
+		local flat: { Model.Row } = {}
+		for index, instance in found do
+			local ok, parent = pcall(function()
+				local owner = instance.Parent
+				return if owner then owner:GetFullName() else ""
+			end)
+			flat[index] = {
+				instance = instance,
+				depth = 0,
+				expandable = false,
+				expanded = false,
+
+				detail = if ok then parent else "",
+			}
+		end
+		return flat, false
+	end
+
+	local function choose(instance: Instance?)
+		selection = instance
+		errors = {}
+		if instance ~= nil then
+			model.reveal(instance)
+		end
+		refresh(true)
+	end
+
+	local function writeField(field: Properties.Field, text: string)
+		local instance = selection
+		if instance == nil or field.kind == nil then
+			return
+		end
+		local parsed, result = Value.parse(text, field.kind, field.value)
+		if not parsed then
+			local expected = tostring(result)
+			errors[field.name] = expected
+			setMessage(`{field.name} wants {expected}`)
+			refresh(true)
+			return
+		end
+		local wrote, err = Value.write(instance, field.name, result)
+		if wrote then
+			errors[field.name] = nil
+			setMessage(`{field.name} = {Value.format(result, field.kind)}`)
+		else
+			errors[field.name] = err
+			setMessage(`{field.name}: {err}`)
+		end
+		refresh(true)
+	end
+
+	local function openMenu(instance: Instance, anchor: Instance)
+		Menu.open({
+			instance = instance,
+			anchor = anchor,
+			onExpandAll = function()
+				model.expandAll(instance)
+				refresh(true)
+			end,
+			onCollapseAll = function()
+				model.collapseAll(instance)
+				refresh(true)
+			end,
+			onStatus = setMessage,
+			onSelect = choose,
+			onChanged = function()
+				local held = selection
+				if held ~= nil then
+					local ok, alive = pcall(function()
+						return held:IsDescendantOf(game)
+					end)
+					if not ok or not alive then
+						selection = nil
+					end
+				end
+				refresh(true)
+			end,
+		})
+	end
+
+	render = function()
+		root:render(Window.render({
+			windowRef = windowRef,
+			geometryRefs = geometryRefs,
+			layout = layout,
+			subtitle = pathOf(selection),
+			status = status(),
+			onMove = function(dx: number, dy: number)
+				layout = Window.clamp({
+					position = layout.position + Vector2.new(dx, dy),
+					size = layout.size,
+					split = layout.split,
+				})
+
+				local instance = windowRef.current
+				if instance then
+					instance.Position = UDim2.fromOffset(layout.position.X, layout.position.Y)
+				end
+			end,
+			onSplit = function(dx: number)
+				layout = Window.clamp({
+					position = layout.position,
+					size = layout.size,
+					split = layout.split + dx,
+				})
+				Window.applyLayout(windowRef, geometryRefs, layout)
+			end,
+			onResize = function(dx: number, dy: number)
+				layout = Window.clamp({
+					position = layout.position,
+					size = layout.size + Vector2.new(dx, dy),
+					split = layout.split,
+				})
+				Window.applyLayout(windowRef, geometryRefs, layout)
+			end,
+			onClose = function()
+				reveal.hide()
+			end,
+			tree = Tree.render({
+				rows = rows,
+				selection = selection,
+				searchRef = searchRef,
+				onSearchSubmit = function()
+					refresh(true)
+				end,
+				onSelect = choose,
+				onToggle = function(instance: Instance)
+					model.toggle(instance)
+					refresh(true)
+				end,
+				onContext = openMenu,
+			}),
+			panel = Properties.render({
+				instance = selection,
+				path = pathOf(selection),
+				className = className(selection),
+				fields = fields,
+				onWrite = writeField,
+			}),
+		}))
+	end
+
+	refresh = function(force: boolean?)
+		local nextRows, nextTruncated = readRows()
+		local nextFields, skipped, signature = readFields()
+		local rowSignature = model.signature(nextRows)
+		local changed = force == true
+			or rowSignature ~= treeSignature
+			or signature ~= fieldSignature
+			or nextTruncated ~= truncated
+		rows = nextRows
+		truncated = nextTruncated
+		fields = nextFields
+		unreadable = skipped
+		treeSignature = rowSignature
+		fieldSignature = signature
+		if changed then
+			render()
+		end
+	end
+
+	local function applySearch()
+		local box = searchRef.current
+		local text = if box then box.Text else ""
+		if text == search then
+			return
+		end
+		search = text
+		matches = if text == "" then nil else model.find(text)
+		refresh(true)
+	end
+
+	local function open()
+		if next(model.expanded) == nil then
+			model.setExpanded(world, true)
+		end
+		refresh(true)
+		reveal.show()
+	end
+
+	root.scope:connect(Input.Began, function(input, gameProcessed)
+		if gameProcessed or input.KeyCode ~= TOGGLE then
+			return
+		end
+		if reveal.isShown() then
+			UI.closePopover(Window.LAYER)
+			reveal.hide()
+		else
+			open()
+		end
+	end)
+
+	local elapsed = REFRESH
+	root.scope:connect(Time.Update, function(deltaTime)
+		if not reveal.isShown() then
+			return
+		end
+		if message ~= nil then
+			messageLeft -= deltaTime
+			if messageLeft <= 0 then
+				message = nil
+				render()
+			end
+		end
+		elapsed += deltaTime
+		if elapsed < REFRESH then
+			return
+		end
+		elapsed = 0
+
+		applySearch()
+		refresh()
+	end)
+
+	render()
+	reveal.snap(false)
+	return root
+end
+
+return ExplorerController

@@ -1,0 +1,76 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Find = require("@studio-internal/features/console/Find")
+local FindCommands = require("@studio-internal/features/console/FindCommands")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Notice = require("@studio-internal/shell/Notice")
+
+local scope = Runtime.Scope.new()
+local coordinator = Invalidate.coordinator()
+local registry = Commands.registry()
+local revision = 1
+local calls = 0
+local opened = 0
+local selected: FindCommands.Location? = nil
+local notices: { Notice.Notice } = {}
+local failure: DocumentHost.Failure? = nil
+local host: Find.Search = function(query, caseSensitive, wholeWord, regex, limit)
+	calls += 1
+	assert(limit == 2000)
+	local problem = failure
+	if problem then
+		return Runtime.Result.err(problem)
+	end
+	if regex and query == "[" then
+		return Runtime.Result.ok({ rows = {}, total = 0, scripts = 0, truncated = false, error = "unclosed bracket" })
+	end
+	local rows: { DocumentHost.Hit } = {}
+	if query == "needle" and not caseSensitive and not wholeWord then
+		table.insert(rows, { id = 9, script = "Inventory", line = 2, column = 5, text = "the Needle", ranges = { { 5, 10 } }, count = 1 })
+	end
+	return Runtime.Result.ok({ rows = rows, total = #rows, scripts = #rows, truncated = false })
+end
+local service = Find.layer.build({
+	search = host,
+	region = coordinator.region("find"),
+	commands = registry,
+	notify = function(notice: Notice.Notice) table.insert(notices, notice) end,
+	revision = function() return revision end,
+	reveal = function() opened += 1 end,
+	go = function(location: FindCommands.Location) selected = location end,
+}, scope).service
+
+service.open("needle")
+assert(opened == 1 and calls == 1)
+local answer = service.state.get().answer
+assert(answer.kind == "Matches" and answer.matches.total == 1 and answer.matches.rows[1].line == 2)
+service.actions.foldAll(true)
+assert(service.state.get().folded[9] == true)
+service.actions.fold(9)
+assert(service.state.get().folded[9] == nil)
+service.actions.go({ id = 9, line = 2 })
+assert(selected ~= nil)
+service.actions.option("caseSensitive")
+answer = service.state.get().answer
+assert(answer.kind == "Matches" and answer.matches.total == 0 and calls == 2)
+service.refresh()
+assert(calls == 2)
+revision += 1
+service.refresh()
+assert(calls == 3)
+service.open("[", { regex = true })
+answer = service.state.get().answer
+assert(answer.kind == "Failed" and answer.problem.kind == "Pattern")
+failure = { kind = "Unavailable" }
+service.actions.query("network")
+answer = service.state.get().answer
+assert(answer.kind == "Failed" and answer.problem.kind == "Host" and #notices == 1)
+service.actions.query("")
+assert(service.state.get().answer.kind == "Idle")
+assert(registry.available("find.fold", "test", "9").kind == "blocked")
+scope:close()
+assert(not registry.has("find.fold"))
+print("Find cases passed")

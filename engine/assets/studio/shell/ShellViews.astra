@@ -1,0 +1,337 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local StudioRoot = require("./StudioRoot")
+local ShellState = require("./ShellState")
+local ShellProps = require("./ShellProps")
+local Readouts = require("./ShellReadouts")
+local MenuEntry = require("./MenuEntry")
+local RibbonItems = require("@studio-internal/catalogs/ribbon/RibbonItems")
+local Collaborate = require("@studio-internal/features/collaborate/Collaborate")
+local ChromeProps = require("@studio-internal/features/chrome/ChromeProps")
+local ExplorerProps = require("@studio-internal/features/explorer/ExplorerProps")
+local PropertiesProps = require("@studio-internal/features/properties/PropertiesProps")
+local ViewportProps = require("@studio-internal/features/viewport/ViewportProps")
+local ViewportOverlay = require("@studio-internal/features/viewport/ViewportOverlay")
+local I18n = require("@studio-internal/i18n/I18n")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local InboxChip = require("@studio-internal/features/inbox/InboxChip")
+
+local ShellViews = {}
+
+export type Views = {
+	read chrome: ChromeProps.Service,
+	read shell: ShellProps.Presentation,
+}
+
+function ShellViews.create(
+	root: StudioRoot.Root,
+	state: ShellState.Reader,
+	held: { read ctrl: boolean, read shift: boolean, read alt: boolean },
+	inboxChip: (InboxChip.Hint) -> Astrux.Element,
+	inboxButton: () -> GuiObject?
+): Views
+	local function places()
+		return root.scenes.list()
+	end
+	local function pluginsRevision(): number
+		return root.plugin.revision()
+	end
+
+	local chrome = ChromeProps.create({
+		document = root.documentState,
+		selectionView = root.selectionView,
+		state = function(): ChromeProps.State
+			local shell = state.get()
+			return {
+				problems = root.console.problems.state.get().problems,
+				places = places(),
+				sources = shell.sources,
+				loading = shell.loading,
+				profiling = root.profiler.recording(),
+				focus = root.layout.focused(),
+			}
+		end,
+		console = root.console,
+		chrome = root.chrome,
+		playtest = root.playtest,
+		menus = root.menus,
+		search = root.search,
+		dialogs = root.dialogs,
+		session = root.session,
+		projects = root.projects,
+		viewport = root.viewport,
+		commands = {
+			run = function(id: string, source: "ribbon", target: unknown?)
+				root.commands.run(id, source, target)
+			end,
+		},
+		properties = root.properties,
+		preferences = root.preferences,
+		modelling = root.modelling,
+		undoStep = function(): { hint: string, hover: (boolean) -> () }?
+			local answer = DocumentHost.client(root.transport).history()
+			if not answer.ok then return nil end
+			local step = answer.value
+			local label = step.undo
+			if label == nil then return nil end
+			local first = step.subjects[1]
+			return {
+				hint = I18n.tr("common.actions.undo_step", { step = label }),
+				hover = function(on: boolean)
+					root.focus.hover(if on and first then `instance:{first}` else nil)
+				end,
+			}
+		end,
+		scenes = root.scenes,
+		layout = root.layout,
+		profiler = root.profiler,
+		devices = root.devices,
+		terrain = root.terrain,
+		lighting = root.lighting,
+		plugins = root.plugin,
+		code = root.code,
+		animation = root.animation,
+		animgraph = root.animgraph,
+		studioRoot = root,
+		rig = root.rig,
+		debugger = root.debugger,
+		activity = root.activity,
+		inboxChip = inboxChip,
+		lineage = root.lineage,
+		collaborate = function(): RibbonItems.CollaborateRibbon?
+			local collaborate = root.collaborate
+			local collaborateState = collaborate.state()
+			local live = if collaborateState then collaborateState.live else nil
+			local presence, social, branch = root.collaboratePresence, root.collaborateSocial, root.collaborateBranch
+			local others = 0
+			if live then
+				for _, who in live.people do
+					if not who.me then
+						others += 1
+					end
+				end
+			end
+			local branches = branch.state()
+			local privacy = presence.privacy()
+			return {
+				live = live ~= nil,
+				people = others,
+				unread = social.state().unread,
+				threads = #social.threads("open"),
+				branch = if branches.current ~= "" then branches.current else "main",
+				parent = branches.parent,
+				canBranch = branches.canBranch,
+				panels = (function(): { [string]: boolean }
+					local shown: { [string]: boolean } = {}
+					for _, each in Collaborate.PANELS do
+						shown[each.tab] = root.layout.isOpen(each.id)
+					end
+					return shown
+				end)(),
+				pins = social.pinsShown(),
+				spotlighting = presence.spotlighting(),
+				hideCamera = privacy.hideCamera,
+				hidePointer = privacy.hidePointer,
+				following = (function(): string?
+					local followed = presence.following()
+					return if followed then followed.name else nil
+				end)(),
+				flyout = function(kind: Collaborate.Flyout, anchor: Instance)
+					collaborate.toggleFlyout(kind, anchor)
+				end,
+				togglePanel = collaborate.togglePanel,
+				openSettings = collaborate.openSettings,
+				commentHere = function()
+					social.startComment(nil, nil)
+				end,
+				followMenu = function(anchor: Instance)
+					local followed = presence.following()
+					local entries: { MenuEntry.Entry } = {}
+					for _, person in presence.people() do
+						if person.here then
+							local on = followed ~= nil and followed.id == person.id
+							table.insert(entries, {
+								id = `follow-{person.id}`,
+								label = person.name,
+								checked = on,
+								run = function()
+									presence.follow(if on then nil else person.id)
+								end,
+							})
+						end
+					end
+					if followed then
+						table.insert(entries, MenuEntry.separator("follow-rule"))
+						table.insert(entries, {
+							id = "follow-stop",
+							label = I18n.tr("collaborate.presence.stop_following"),
+							run = function()
+								presence.follow(nil)
+							end,
+						})
+					end
+					root.menus.show(entries, anchor, nil)
+				end,
+				showPins = social.showPins,
+				newBranch = function()
+					root.commands.run("collaborate.branch", "ribbon", nil)
+				end,
+				mergeUp = function()
+					local _ = branch.mergeIntoParent()
+				end,
+				spotlight = presence.spotlight,
+				setHideCamera = function(on: boolean)
+					presence.setPrivacy({ hideCamera = on, hidePointer = presence.privacy().hidePointer })
+				end,
+				setHidePointer = function(on: boolean)
+					presence.setPrivacy({ hideCamera = presence.privacy().hideCamera, hidePointer = on })
+				end,
+			}
+		end,
+	})
+
+	local explorer = ExplorerProps.create({
+		document = root.documentState,
+		preferences = root.preferences,
+		playtest = root.playtest,
+		selectionView = root.selectionView,
+		selection = root.explorer,
+		layout = root.layout,
+		menus = root.menus,
+		live = root.live,
+		code = root.code,
+		packages = root.packages,
+		studioRoot = root,
+		lineage = root.lineage,
+		collaborate = root.collaboratePresence,
+		talk = root.collaborateSocial,
+		scenes = root.scenes,
+	})
+
+	local properties = PropertiesProps.create({
+		document = root.documentState,
+		selectionView = root.selectionView,
+		properties = root.properties,
+		inspector = root.inspector,
+		focus = root.focus,
+		openMenu = root.open.menu,
+		showMenu = function(entries: { MenuEntry.Entry }, anchor: Instance?)
+			root.menus.show(entries, anchor)
+		end,
+		modes = root.modes,
+		plugins = root.plugin,
+		pluginsRevision = pluginsRevision,
+		openScene = root.scenes.openScene,
+		lineage = root.lineage,
+	})
+
+	local viewport = ViewportProps.create({
+		document = root.documentState,
+		selectionView = root.selectionView,
+		state = function(): ViewportProps.State
+			local shell = state.get()
+			return {
+				loading = shell.loading,
+				placeholder = shell.placeholder,
+				play = root.live.playView(),
+				pluginsRevision = pluginsRevision(),
+			}
+		end,
+		viewport = root.viewport,
+		talk = {
+			onPin = function(id: number)
+				root.collaborateSocial.openThread(id)
+			end,
+			onType = function(text: string, done: boolean)
+				root.collaborateSocial.typed(text, done)
+			end,
+			onCancel = function()
+				root.collaborateSocial.cancelChat()
+			end,
+		},
+		people = {
+			onMenu = function(id: number, anchor: Instance?)
+				root.collaborate.openPersonMenu(id, anchor)
+			end,
+			onHover = function(id: number?)
+				root.collaboratePresence.hoverPerson(id)
+			end,
+			onGroup = function(ids: { number }, anchor: Instance?)
+				root.collaborate.openPeopleMenu(ids, anchor)
+			end,
+		},
+		gestures = root.gesture,
+		animation = root.animation,
+		preferences = root.preferences,
+		plugins = root.plugin,
+		terrain = root.terrain,
+		edit = root.edit,
+		properties = root.properties,
+		scenes = root.scenes,
+		packages = root.packages,
+		modeBar = function(): (ViewportOverlay.ModeChip?, { ViewportOverlay.ShelfTool }?)
+			local modes = root.modes
+			local active = modes.active()
+			local mode = active or modes.available(nil)[1]
+			if not mode then
+				return nil, nil
+			end
+			local chip: ViewportOverlay.ModeChip = {
+				id = mode.id,
+				label = if active and active.title then active.title() else I18n.tr(mode.label),
+				hint = if mode.hint then I18n.tr(mode.hint) else nil,
+				status = if active and active.status then active.status() else nil,
+				icon = mode.icon,
+				active = active ~= nil,
+				elements = mode.elements,
+				element = if mode.element then mode.element() else nil,
+			}
+			local shelf: { ViewportOverlay.ShelfTool }? = nil
+			if active and active.shelf then
+				local tools: { ViewportOverlay.ShelfTool } = {}
+				for _, row in root.tools.groups(active.shelf) do
+					table.insert(tools, { key = row.key, label = row.label, icon = row.icon, ready = row.ready, reason = row.reason })
+				end
+				shelf = tools
+			end
+			return chip, shelf
+		end,
+		modeToggle = function(): boolean
+			return root.commands.run("mode.toggle", "view", nil)
+		end,
+		modeElement = function(index: number)
+			root.modes.pickElement(index)
+		end,
+		runShelf = root.tools.runKey,
+	})
+
+	local shell = ShellProps.create(root, {
+		chrome = chrome,
+		inboxButton = inboxButton,
+		explorer = explorer,
+		properties = properties,
+		viewport = viewport,
+		held = function() return held end,
+		contentRevision = function() return root.documentState.reader.get().contentRevision end,
+		tabs = function(): Readouts.Tabs
+			local open = root.tabs.state.get()
+			return {
+				scripts = open.scripts,
+				tabs = open.tabs,
+				places = places(),
+				sceneName = root.documentState.reader.get().sceneName,
+				loading = state.get().loading,
+			}
+		end,
+		documents = function() return root.tabs.state.get().docs end,
+		activeTab = function() return root.tabs.state.get().tab end,
+		terrainView = root.terrain.view,
+		profilerView = root.profiler.view,
+		fileHover = function() return state.get().fileHover end,
+	})
+
+	return table.freeze({ chrome = chrome, shell = shell })
+end
+
+return table.freeze(ShellViews)

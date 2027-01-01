@@ -1,0 +1,255 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local Parts = require("@studio-internal/ui/InspectorParts")
+local Looks = require("./GraphLooks")
+local tr = UI.tr
+
+local AnimGraphHost = require("@studio-internal/host/generated/AnimGraphHost")
+
+local PartsUI = require("./AnimGraphInspectorParts")
+
+local AnimGraphInspectParameter = {}
+
+type Element = Astrux.Element
+type Props = PartsUI.Props
+
+local t = UI.tokens
+
+local Section = PartsUI.Section
+local Row = PartsUI.Row
+local ListRow = PartsUI.ListRow
+local switchRow = PartsUI.switchRow
+
+type ParameterUse =
+	{ read kind: "state", read label: string, read layer: string, read state: string }
+	| { read kind: "transition", read label: string, read rule: string, read layer: string, read transition: number }
+
+local function usesOf(model: AnimGraphHost.Model, name: string): { ParameterUse }
+	local out: { ParameterUse } = {}
+	local function walk(motion: AnimGraphHost.Motion?, layer: string, state: string)
+		if not motion then
+			return
+		end
+		if (motion.kind == "blend1d" and motion.param == name)
+			or (motion.kind == "blend2d" and (motion.x == name or motion.y == name)) then
+			table.insert(out, { kind = "state", label = tr("animgraph.messages.blend_parameter_state", { state = state }), layer = layer, state = state })
+		end
+		if motion.kind == "direct" then
+			for _, child in motion.children do
+				if child.param == name then
+					table.insert(out, { kind = "state", label = tr("animgraph.messages.motion_weight_parameter_state", { state = state }), layer = layer, state = state })
+				end
+				walk(child.motion, layer, state)
+			end
+		else
+			for _, child in Looks.children(motion) do
+				walk(child.motion, layer, state)
+			end
+		end
+	end
+	for _, layer in (model.graph or Looks.EMPTY_GRAPH).layers or {} do
+		for _, state in layer.machine.states or {} do
+			if state.speedParam == name then
+				table.insert(out, { kind = "state", label = tr("animgraph.messages.name_speed", { name = state.name }), layer = layer.name, state = state.name })
+			end
+			walk(state.motion, layer.name, state.name)
+		end
+		for index, transition in layer.machine.transitions or {} do
+			for _, condition in transition.conditions or {} do
+				if condition.param == name then
+					table.insert(out, {
+						kind = "transition",
+						label = tr("animgraph.messages.from_to", {
+							from = transition.from or tr("animgraph.labels.any_state"),
+							to = transition.to,
+						}),
+						rule = Looks.condition(condition),
+						layer = layer.name,
+						transition = index,
+					})
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function selected(props: Props): AnimGraphHost.ParameterDef?
+	local selection = props.view.selection
+	return PartsUI.findParam(props.model, if selection.kind == "parameter" then selection.name else nil)
+end
+
+function AnimGraphInspectParameter.parameterHead(props: Props): PartsUI.Head?
+	local param = selected(props)
+	if not param then
+		return nil
+	end
+	local look = Looks.PARAMETERS[Looks.kindOf(param)]
+	return {
+		icon = look.icon,
+		color = look.color,
+		title = param.name,
+		subtitle = tr("animgraph.labels.parameter"),
+		actions = {
+			PartsUI.headButton("rename", "ParameterRename", "rename", {
+				label = tr("common.actions.rename"),
+				detail = tr("animgraph.labels.updates_dependent_conditions_blends"),
+			}, props.report, function()
+				props.ag.rename({ kind = "parameter", name = param.name })
+			end),
+		},
+	}
+end
+
+local LIMIT_SWITCH = 32
+local MONO = t.type.caption * 0.62
+
+local function script(name: string, kind: AnimGraphHost.ParameterKind, room: number): string
+	local call = if kind == "trigger" then "graph:Fire" else "graph:Set"
+	local arguments = { `"{name}"` }
+	if kind ~= "trigger" then
+		arguments[2] = if kind == "bool" then "true" else "1"
+	end
+	for _, line in { `{call}({table.concat(arguments, ", ")})`, `  {table.concat(arguments, ", ")}` } do
+		if (utf8.len(line) or #line) * MONO <= room then
+			return if line:sub(1, 1) == " " then `{call}(\n{line}\n)` else line
+		end
+	end
+	return `{call}(\n  {table.concat(arguments, ",\n  ")}\n)`
+end
+
+function AnimGraphInspectParameter.parameterItems(props: Props, children: { Element })
+	local ag, model, report, width = props.ag, props.model, props.report, props.width
+	local param = selected(props)
+	if not param then
+		return
+	end
+	local kind = Looks.kindOf(param)
+	local whole = kind == "int"
+	children[#children + 1] = Section({ key = "kind", order = 1, width = width, first = true, title = tr("animgraph.labels.kind") })
+	children[#children + 1] = PartsUI.kinds<<AnimGraphHost.ParameterKind>>("kinds", 2, width, "ParameterKind", Looks.PARAMETER_ORDER, Looks.PARAMETERS, kind, function(picked: AnimGraphHost.ParameterKind)
+		if picked ~= kind then
+			ag.apply({ op = "setParameter", name = param.name, kind = picked })
+		end
+	end, report)
+
+	children[#children + 1] = Section({ key = "default", order = 10, width = width, title = tr("animgraph.labels.starts") })
+	if kind == "float" or kind == "int" then
+		children[#children + 1] = Row({
+			key = "defaultValue",
+			order = 11,
+			width = width,
+			label = tr("common.labels.default"),
+			report = report,
+			control = Parts.Stepper({
+				key = "stepper",
+				box = "ParameterDefault",
+				value = param.default or 0,
+				step = if whole then 1 else 0.1,
+				whole = whole,
+				Size = UDim2.new(1, 0, 0, PartsUI.CONTROL),
+				onValue = function(value: number)
+					ag.apply({ op = "setParameter", name = param.name, default = value })
+				end,
+			}),
+		})
+		local function limit(key: "min" | "max", order: number, name: string, label: string, value: number?, start: number)
+			local function set(next: number | false)
+				if key == "min" then
+					ag.apply({ op = "setParameter", name = param.name, min = next })
+				else
+					ag.apply({ op = "setParameter", name = param.name, max = next })
+				end
+			end
+			children[#children + 1] = Row({
+				key = key,
+				order = order,
+				width = width,
+				label = label,
+				report = report,
+				control = UI.Frame({
+					key = "limit",
+					Size = UDim2.fromScale(1, 1),
+					children = {
+						if value ~= nil
+							then Parts.Stepper({
+								key = "stepper",
+								box = `Parameter{name}`,
+								value = value,
+								step = if whole then 1 else 0.5,
+								whole = whole,
+								Size = UDim2.new(1, -(LIMIT_SWITCH + 8), 0, PartsUI.CONTROL),
+								onValue = set,
+							})
+							else nil,
+						UI.Switch({
+							key = "switch",
+							Name = `ParameterHas{name}Switch`,
+							AccessibleName = label,
+							AnchorPoint = Vector2.new(1, 0.5),
+							Position = UDim2.fromScale(1, 0.5),
+							on = value ~= nil,
+							onChange = function(on: boolean)
+								set(if on then start else false)
+							end,
+						}),
+					},
+				}),
+			})
+		end
+		limit("min", 12, "Min", tr("animgraph.labels.lowest_value"), param.min, param.default or 0)
+		limit("max", 13, "Max", tr("animgraph.labels.highest_value"), param.max, math.max(param.default or 0, 1))
+	elseif kind == "bool" then
+		children[#children + 1] = switchRow("defaultValue", 11, "ParameterDefaultSwitch", tr("animgraph.labels.enabled_startup"), (param.default or 0) ~= 0, function(on: boolean)
+			ag.apply({ op = "setParameter", name = param.name, default = if on then 1 else 0 })
+		end)
+	else
+		children[#children + 1] = PartsUI.note("trigger", 11, tr("animgraph.messages.triggers_start_unset_call_graph_fire_name"))
+	end
+
+	children[#children + 1] = Section({ key = "script", order = 20, width = width, title = tr("animgraph.labels.script") })
+	children[#children + 1] = PartsUI.TextArea({
+		key = "code",
+		order = 21,
+		Name = "ParameterScript",
+		mono = true,
+		value = script(param.name, kind, PartsUI.inner(width) - 20),
+	})
+
+	local uses = usesOf(model, param.name)
+	children[#children + 1] = Section({
+		key = "uses",
+		order = 30,
+		width = width,
+		title = tr("common.labels.used"),
+		tail = if #uses > 0 then tostring(#uses) else nil,
+	})
+	if #uses == 0 then
+		children[#children + 1] = PartsUI.note("unused", 31, tr("animgraph.messages.parameter_unused"))
+	end
+	local layered = #((model.graph or Looks.EMPTY_GRAPH).layers or {}) > 1
+	for position, use in uses do
+		children[#children + 1] = ListRow({
+			key = `use:{position}`,
+			order = 31 + position,
+			width = width,
+			report = report,
+			Name = `ParameterUse_{position}`,
+			icon = if use.kind == "transition" then "class/arrow-right" else "class/tree-structure",
+			label = use.label,
+			tail = if use.kind == "transition" then use.rule elseif layered then use.layer else nil,
+			run = function()
+				ag.setLayer(use.layer)
+				if use.kind == "transition" then
+					ag.select({ kind = "transition", index = use.transition })
+				else
+					ag.select({ kind = "state", name = use.state })
+				end
+			end,
+		})
+	end
+end
+
+return table.freeze(AnimGraphInspectParameter)

@@ -1,0 +1,141 @@
+--!strict
+
+local EditorSessions = require("./EditorSessions")
+local EditorCommands = require("./EditorCommands")
+local I18n = require("@studio-internal/i18n/I18n")
+local Language = require("@studio-internal/shell/Language")
+local EditorBuffer = require("./EditorBuffer")
+local EditorPopups = require("./EditorPopups")
+local EditorLanguage = require("./EditorLanguage")
+local EditorInput = require("./EditorInput")
+local EditorViewport = require("./EditorViewport")
+local EditorRequest = require("./EditorRequest")
+
+local EditorSignature = {}
+
+local SIGNATURE_DELAY = 0.15
+
+export type Service = {
+	read show: (boolean?) -> (),
+	read showSoon: () -> (),
+	read card: () -> EditorPopups.Signature?,
+	read clear: () -> (),
+	read key: (EditorInput.KeyEvent) -> boolean,
+}
+
+function EditorSignature.create(
+	viewport: EditorViewport.Service,
+	guard: EditorRequest.Service,
+	language: Language.Service,
+	analysis: EditorLanguage.Service,
+	commands: EditorCommands.Registry
+): Service
+	local current = viewport.current
+	local pixel = viewport.pixel
+	local redraw = viewport.redraw
+	local stillAt = guard.stillAt
+	local signature: EditorPopups.Signature? = nil
+
+	local function showSignature(quiet: boolean?)
+		local session = current()
+		if not session or not EditorLanguage.isScript(session) then
+			return
+		end
+		analysis.sync(session)
+		local caret = EditorBuffer.primary(session.buffer)
+		local still = stillAt(session, caret.line, caret.col)
+		task.spawn(function()
+			local result = language.signature(session.id, caret.line, caret.col, still)
+			local answer = if result.kind == "done" then result.value else nil
+			if not still() then
+				return
+			end
+			if type(answer) ~= "table" or #(answer.signatures or {}) == 0 then
+				signature = nil
+				if not quiet then
+					redraw()
+				end
+				return
+			end
+			local x, y = pixel(session, answer.anchorLine or caret.line, answer.anchorColumn or caret.col)
+			local _, caretY = pixel(session, caret.line, caret.col)
+			local previous = signature
+			local chosen = answer.activeSignature or 0
+			if previous and previous.picked ~= nil and previous.anchor == `{answer.anchorLine}:{answer.anchorColumn}` and #previous.signatures == #answer.signatures then
+				chosen = previous.picked
+			end
+			signature = {
+				signatures = answer.signatures,
+				active = chosen,
+				picked = if previous and previous.anchor == `{answer.anchorLine}:{answer.anchorColumn}` then previous.picked else nil,
+				anchor = `{answer.anchorLine}:{answer.anchorColumn}`,
+				parameter = answer.activeParameter or 0,
+				language = session.language,
+				x = math.max(x - 12, 4),
+				y = math.min(y, caretY),
+				onStep = function(delta: number)
+					commands.runAt(session, "signatureStep", delta)
+				end,
+			}
+			redraw()
+		end)
+	end
+
+	local function stepSignature(_session: EditorSessions.Session, delta: number)
+		local help = signature
+		if not help or #help.signatures < 2 then
+			return
+		end
+		local count = #help.signatures
+		help.active = (help.active + delta) % count
+		help.picked = help.active
+		redraw()
+	end
+
+	local function key(event: EditorInput.KeyEvent): boolean
+		if signature and #signature.signatures > 1 and not event.ctrl and not event.alt and not event.shift then
+			if event.key == "ArrowDown" then
+				local session = current()
+				return session ~= nil and commands.runAt(session, "signatureStep", 1, "shortcut")
+			elseif event.key == "ArrowUp" then
+				local session = current()
+				return session ~= nil and commands.runAt(session, "signatureStep", -1, "shortcut")
+			end
+		end
+		return false
+	end
+
+	local function card(): EditorPopups.Signature?
+		return signature
+	end
+
+	local function clear()
+		signature = nil
+	end
+
+	commands.registerAt({
+		id = "signatureStep", title = I18n.mark("editor.actions.show_parameters"), icon = "code",
+		run = stepSignature,
+	})
+
+	local asked = 0
+	local function showSoon()
+		asked += 1
+		local mine = asked
+		task.delay(SIGNATURE_DELAY, function()
+			if mine == asked then
+				showSignature(true)
+			end
+		end)
+	end
+
+	return table.freeze({
+		show = showSignature,
+		showSoon = showSoon,
+		card = card,
+		clear = clear,
+		key = key,
+	})
+end
+
+return table.freeze(EditorSignature)

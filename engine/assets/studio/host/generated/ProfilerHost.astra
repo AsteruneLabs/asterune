@@ -1,0 +1,2226 @@
+--!strict
+
+-- Generated from crates/studio/src/host/profiler.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Configures playtest profiling and records, exports or opens frame captures.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+local TaskId = require("../ids/TaskId")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type TaskId = TaskId.TaskId
+export type Code = "malformed" | "unavailable" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", unavailable = "unavailable", failed = "failed" })
+
+-- Frame range displayed in the graph.
+export type View = {
+	read from: number?,
+	read to: number?,
+	-- Show the newest `seconds`, whatever from/to say.
+	read follow: boolean,
+	read seconds: number?,
+	read buckets: number?,
+	read metric: Metric,
+	read budgetMs: number?,
+	read hitchFactor: number?,
+	-- Bars of the overview strip (none without).
+	read overview: number?,
+	-- The newest frame already seen: a later hitch is reported.
+	read after: number?,
+}
+
+-- Metric plotted in the graph.
+export type Metric = "interval" | "cpu" | "gpu"
+
+-- Frames `from` to `to`, inclusive.
+export type Range = {
+	read from: number,
+	read to: number,
+}
+
+-- Content displayed in the detail view.
+export type DetailQuery = {
+	read kind: DetailKind,
+	-- The rows unfolded (track ids, or call-tree keys).
+	read open: { string },
+	read mode: CallMode,
+	-- The flame graph's focus.
+	read focus: string?,
+	read sort: Sort,
+	read query: string,
+	-- Unfold the call tree's hottest path.
+	read expandHot: boolean,
+	-- Every row open, for the breakdown: what an agent's report reads.
+	read expandAll: boolean,
+	read limit: number?,
+	read buckets: number?,
+}
+
+-- The detail views.
+export type DetailKind = "breakdown" | "frame" | "calltree" | "flame" | "scripts" | "scopes" | "counters"
+
+-- Call tree orientation, with callers or callees at the top.
+export type CallMode = "top-down" | "bottom-up"
+
+-- Sort order for child tracks in the breakdown.
+export type Sort = "time" | "order"
+
+-- Data collection settings and retention limits for profiled processes.
+export type Control = {
+	read recording: boolean,
+	-- Astra functions are sampled.
+	read astra: boolean,
+	-- Scripts' own profiling scopes are kept.
+	read scopes: boolean,
+	read intervalUs: number,
+	-- Seconds of frames kept.
+	read history: number,
+	-- Bumped whenever the store changes.
+	read revision: number,
+}
+
+-- One snapshot of the panel: the sources, and of the chosen one what the
+-- request asked for.
+export type Panel = {
+	read revision: number,
+	read history: number,
+	-- The category ids, in the order of every `cats` list.
+	read categories: { string },
+	read sources: { SourceSummary },
+	-- The source shown (none while there is none).
+	read source: string?,
+	read timeline: Timeline?,
+	-- The selection's statistics (none without frames).
+	read summary: Summary?,
+	read baseline: Baseline?,
+	read detail: Detail?,
+	read control: Control,
+	-- A playtest is running.
+	read running: boolean,
+}
+
+-- A process or capture the store has frames of.
+export type SourceSummary = {
+	read label: string,
+	read role: string,
+	read live: boolean,
+	-- The file a capture came from.
+	read capture: string?,
+	read frames: number,
+	read first: number?,
+	read last: number?,
+	read seconds: number,
+	read fps: number,
+	read astra: boolean,
+	read scopes: boolean,
+	read intervalUs: number?,
+	read tickHz: number?,
+	read gpu: boolean,
+	read pid: number?,
+}
+
+-- The frame graph over the frames shown.
+export type Timeline = {
+	read from: number,
+	read to: number,
+	read first: number?,
+	read last: number?,
+	read count: number,
+	read buckets: { Bucket },
+	read peak: number,
+	read p50: number,
+	read p95: number,
+	read budget: number,
+	read hitch: number,
+	-- The whole history, coarsely, for the overview strip.
+	read overview: { Span },
+	-- The worst hitch since the frame the request said it had seen.
+	read newHitch: Hitch?,
+	read metric: Metric,
+}
+
+-- One bar of the graph: the worst frame of its frames.
+export type Bucket = {
+	read from: number,
+	read to: number,
+	read worst: number,
+	read value: number,
+	-- The worst frame's time per category, in `Panel.categories` order.
+	read cats: { number },
+}
+
+-- A run of frames and the most any of them took.
+export type Span = {
+	read from: number,
+	read to: number,
+	read value: number,
+}
+
+-- A frame over the hitch threshold.
+export type Hitch = {
+	read seq: number,
+	read value: number,
+}
+
+-- Statistics of the selected frames.
+export type Summary = {
+	read from: number,
+	read to: number,
+	read frames: number,
+	read seconds: number,
+	read fps: number,
+	-- Frames per second of the slowest 1%.
+	read fpsLow: number,
+	read interval: Stats?,
+	read cpu: Stats?,
+	read gpu: Stats?,
+	read overBudget: number,
+	read hitches: number,
+	read worst: number?,
+	read categories: { CategoryShare },
+	read astraMs: number,
+	read samples: number,
+	read astraHeap: Memory?,
+	read resident: Memory?,
+}
+
+export type Stats = {
+	read mean: number,
+	read p50: number,
+	read p95: number,
+	read p99: number,
+	read max: number,
+	read min: number,
+}
+
+-- A category's mean time per frame, and its share of the frame.
+export type CategoryShare = {
+	read id: string,
+	read mean: number,
+	read share: number,
+}
+
+-- A memory counter over the selection, in its own unit.
+export type Memory = {
+	read latest: number,
+	read peak: number,
+	read first: number,
+}
+
+-- Comparison summary and per-frame means keyed by track, script and function name.
+export type Baseline = {
+	read label: string,
+	read summary: Summary?,
+	read tracks: { [string]: number },
+	read scripts: { [string]: number },
+	-- Keyed `name|source|line`.
+	read functions: { [string]: number },
+}
+
+-- The detail view the request asked for.
+export type Detail =
+	{ read kind: "breakdown", read view: Breakdown }
+	| { read kind: "frame", read view: FrameDetail }
+	| { read kind: "calltree", read view: Calls }
+	| { read kind: "flame", read view: Flame }
+	| { read kind: "scripts", read view: Scripts }
+	| { read kind: "scopes", read view: Scopes }
+	| { read kind: "counters", read view: Counters }
+
+-- The frame's tracks as a tree, mean time each.
+export type Breakdown = {
+	read rows: { TrackRow },
+	read cpu: number,
+	-- CPU time no track covers.
+	read untracked: number,
+	read idle: number,
+	read frames: number,
+	read gpu: { GpuPass },
+}
+
+export type TrackRow = {
+	read id: string,
+	read label: string,
+	read category: string,
+	read depth: number,
+	read mean: number,
+	read p95: number,
+	read max: number,
+	read own: number,
+	read share: number,
+	read children: number,
+	read open: boolean,
+}
+
+export type GpuPass = {
+	read label: string,
+	read mean: number,
+	read p95: number,
+	read max: number,
+}
+
+-- One frame, laid out in lanes.
+export type FrameDetail = {
+	read seq: number,
+	read index: number,
+	read at: number,
+	read dt: number,
+	read cpuMs: number,
+	read gpuMs: number?,
+	read budget: number,
+	-- Time per category, in `Panel.categories` order.
+	read cats: { number },
+	read cpu: { Lane },
+	-- Time the tracks cover.
+	read tracked: number,
+	read gpu: { GpuLane },
+	read scopes: { ScopeLane },
+	read functions: { FunctionRow },
+	read counters: { CounterValue },
+	read previous: number?,
+	read next: number?,
+}
+
+-- A track's span in the frame.
+export type Lane = {
+	read id: string,
+	read label: string,
+	read category: string,
+	read start: number,
+	read ms: number,
+	read depth: number,
+}
+
+export type GpuLane = {
+	read label: string,
+	read start: number,
+	read ms: number,
+}
+
+-- A script's profiling scope in the frame.
+export type ScopeLane = {
+	read label: string,
+	read start: number,
+	read ms: number,
+	read depth: number,
+}
+
+-- A function's time, summed over every call path.
+export type FunctionRow = {
+	read name: string,
+	read source: string,
+	read line: number,
+	read kind: string,
+	read own: number,
+	read total: number,
+	read ownShare: number,
+	read share: number,
+	read perFrame: number,
+	read samples: number,
+}
+
+export type CounterValue = {
+	read id: string,
+	read label: string,
+	read unit: string,
+	read value: number,
+}
+
+-- The call tree, flattened to its open rows.
+export type Calls = {
+	read mode: CallMode,
+	read rows: { CallRow },
+	-- Keys opened for the hottest path.
+	read opened: { string },
+	read totalMs: number,
+	read frames: number,
+	read perFrame: number,
+	read functions: { FunctionRow },
+}
+
+export type CallRow = {
+	read key: string,
+	read name: string,
+	read source: string,
+	read line: number,
+	read kind: string,
+	read total: number,
+	read own: number,
+	read share: number,
+	read ownShare: number,
+	read perFrame: number,
+	read samples: number,
+	read depth: number,
+	read children: number,
+	read open: boolean,
+	-- The row matches the query (rather than leading to one that does).
+	read match: boolean,
+}
+
+-- The flame graph's rectangles, from the focus down.
+export type Flame = {
+	read rects: { FlameRect },
+	-- The path from the root to the focus.
+	read crumbs: { Crumb },
+	read totalMs: number,
+	read frames: number,
+	read focus: string?,
+}
+
+export type FlameRect = {
+	read key: string,
+	read depth: number,
+	-- Start offset and width as fractions of the focused range.
+	read x: number,
+	read width: number,
+	read name: string,
+	read kind: string,
+	read total: number,
+	read own: number,
+	read source: string,
+	read line: number,
+}
+
+export type Crumb = {
+	read key: string,
+	read name: string,
+	read kind: string,
+}
+
+-- Astra time by script and by line.
+export type Scripts = {
+	read scripts: { ScriptRow },
+	read lines: { LineRow },
+	read totalMs: number,
+	read perFrame: number,
+	read frames: number,
+}
+
+export type ScriptRow = {
+	read source: string,
+	read own: number,
+	read total: number,
+	read native: number,
+	read share: number,
+	read totalShare: number,
+	read perFrame: number,
+	read hottest: HotFunction?,
+}
+
+export type HotFunction = {
+	read name: string,
+	read line: number,
+}
+
+export type LineRow = {
+	read source: string,
+	read line: number,
+	-- The function the line is in.
+	read functionName: string,
+	read ms: number,
+	read perFrame: number,
+	read share: number,
+}
+
+-- Scripts' profiling scopes, summed.
+export type Scopes = {
+	read rows: { ScopeRow },
+	read frames: number,
+}
+
+export type ScopeRow = {
+	read label: string,
+	read total: number,
+	read perFrame: number,
+	read perCall: number,
+	read calls: number,
+	read callsPerFrame: number,
+	read frames: number,
+	read max: number,
+	read share: number,
+}
+
+-- Every counter's series over the frames shown, and its statistics over
+-- the selection.
+export type Counters = {
+	read counters: { CounterSeries },
+}
+
+export type CounterSeries = {
+	read id: string,
+	read label: string,
+	read unit: string,
+	read group: string,
+	read series: { number },
+	read latest: number?,
+	read min: number?,
+	read max: number?,
+	read mean: number,
+}
+
+-- A save: asking where, writing in the background, or written.
+export type Saving =
+	{ read kind: "choosing" }
+	| { read kind: "pending", read task: TaskId }
+	| { read kind: "saved", read path: string, read frames: number }
+
+-- A Chrome trace: asking where, writing in the background, or written.
+export type Exporting =
+	{ read kind: "choosing" }
+	| { read kind: "pending", read task: TaskId }
+	| { read kind: "exported", read path: string }
+
+-- A capture opening: asking which, reading in the background, or in.
+export type Opening =
+	{ read kind: "choosing" }
+	| { read kind: "pending", read task: TaskId }
+	| { read kind: "opened", read label: string }
+
+-- The project's saved captures, newest first.
+export type Captures = {
+	read folder: string,
+	read captures: { CaptureFile },
+}
+
+export type CaptureFile = {
+	read name: string,
+	read path: string,
+	read bytes: number,
+}
+
+-- A capture finished opening or saving.
+export type ProfilerEvent =
+	{ read what: "opened", read label: string }
+	| { read what: "saved", read path: string }
+
+export type Client = {
+	-- Collected metrics, history length and store revision.
+	read state: () -> Runtime.Result<Control, Failure>,
+	-- Updates the collection settings and returns the new configuration.
+	read configure: (recording: boolean?, astra: boolean?, scopes: boolean?, intervalUs: number?, historySeconds: number?) -> Runtime.Result<Control, Failure>,
+	-- The panel's view of the frames.
+	read snapshot: (source: string?, view: View, selection: Range?, frame: number?, detail: DetailQuery?, baseline: string?) -> Runtime.Result<Panel, Failure>,
+	-- Forgets a source's frames (or every source's).
+	read clear: (source: string?) -> Runtime.Result<Control, Failure>,
+	-- Saves a source (or part of it) as a capture.
+	read save: (source: string, range: Range?, quick: boolean, path: string?, background: boolean) -> Runtime.Result<Saving, Failure>,
+	-- Writes a source (or part of it) as a Chrome trace.
+	read exportTrace: (source: string, range: Range?, path: string?, background: boolean) -> Runtime.Result<Exporting, Failure>,
+	-- Opens a capture as a source.
+	read open: (path: string?, background: boolean) -> Runtime.Result<Opening, Failure>,
+	-- The project's saved captures.
+	read captures: () -> Runtime.Result<Captures, Failure>,
+	-- A capture finished opening or saving.
+	read onCapture: (scope: Runtime.Scope, handler: (ProfilerEvent) -> ()) -> (),
+}
+
+local ProfilerHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function number(value: unknown): Decoded<number>
+	if type(value) == "number" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a number")
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function list<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { T } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`[{index}]{decoded.error.path}`, decoded.error.message)
+		end
+		out[index] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function numbers(value: unknown): Decoded<{ number }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { number } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "number" then
+			return invalid(`[{index}]`, "expected a number")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local function map<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<{ [string]: T }>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local out: { [string]: T } = {}
+	for key, entry in value do
+		if type(key) ~= "string" then
+			return invalid("", "expected string keys")
+		end
+		local decoded = item(entry)
+		if not decoded.ok then
+			return invalid(`.{key}{decoded.error.path}`, decoded.error.message)
+		end
+		out[key] = decoded.value
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeView: (value: unknown) -> Decoded<View>
+local decodeMetric: (value: unknown) -> Decoded<Metric>
+local decodeRange: (value: unknown) -> Decoded<Range>
+local decodeDetailQuery: (value: unknown) -> Decoded<DetailQuery>
+local decodeDetailKind: (value: unknown) -> Decoded<DetailKind>
+local decodeCallMode: (value: unknown) -> Decoded<CallMode>
+local decodeSort: (value: unknown) -> Decoded<Sort>
+local decodeControl: (value: unknown) -> Decoded<Control>
+local decodePanel: (value: unknown) -> Decoded<Panel>
+local decodeSourceSummary: (value: unknown) -> Decoded<SourceSummary>
+local decodeTimeline: (value: unknown) -> Decoded<Timeline>
+local decodeBucket: (value: unknown) -> Decoded<Bucket>
+local decodeSpan: (value: unknown) -> Decoded<Span>
+local decodeHitch: (value: unknown) -> Decoded<Hitch>
+local decodeSummary: (value: unknown) -> Decoded<Summary>
+local decodeStats: (value: unknown) -> Decoded<Stats>
+local decodeCategoryShare: (value: unknown) -> Decoded<CategoryShare>
+local decodeMemory: (value: unknown) -> Decoded<Memory>
+local decodeBaseline: (value: unknown) -> Decoded<Baseline>
+local decodeDetail: (value: unknown) -> Decoded<Detail>
+local decodeBreakdown: (value: unknown) -> Decoded<Breakdown>
+local decodeTrackRow: (value: unknown) -> Decoded<TrackRow>
+local decodeGpuPass: (value: unknown) -> Decoded<GpuPass>
+local decodeFrameDetail: (value: unknown) -> Decoded<FrameDetail>
+local decodeLane: (value: unknown) -> Decoded<Lane>
+local decodeGpuLane: (value: unknown) -> Decoded<GpuLane>
+local decodeScopeLane: (value: unknown) -> Decoded<ScopeLane>
+local decodeFunctionRow: (value: unknown) -> Decoded<FunctionRow>
+local decodeCounterValue: (value: unknown) -> Decoded<CounterValue>
+local decodeCalls: (value: unknown) -> Decoded<Calls>
+local decodeCallRow: (value: unknown) -> Decoded<CallRow>
+local decodeFlame: (value: unknown) -> Decoded<Flame>
+local decodeFlameRect: (value: unknown) -> Decoded<FlameRect>
+local decodeCrumb: (value: unknown) -> Decoded<Crumb>
+local decodeScripts: (value: unknown) -> Decoded<Scripts>
+local decodeScriptRow: (value: unknown) -> Decoded<ScriptRow>
+local decodeHotFunction: (value: unknown) -> Decoded<HotFunction>
+local decodeLineRow: (value: unknown) -> Decoded<LineRow>
+local decodeScopes: (value: unknown) -> Decoded<Scopes>
+local decodeScopeRow: (value: unknown) -> Decoded<ScopeRow>
+local decodeCounters: (value: unknown) -> Decoded<Counters>
+local decodeCounterSeries: (value: unknown) -> Decoded<CounterSeries>
+local decodeSaving: (value: unknown) -> Decoded<Saving>
+local decodeExporting: (value: unknown) -> Decoded<Exporting>
+local decodeOpening: (value: unknown) -> Decoded<Opening>
+local decodeCaptures: (value: unknown) -> Decoded<Captures>
+local decodeCaptureFile: (value: unknown) -> Decoded<CaptureFile>
+local decodeProfilerEvent: (value: unknown) -> Decoded<ProfilerEvent>
+
+decodeView = function(value: unknown): Decoded<View>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if f_from ~= nil and type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if f_to ~= nil and type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	local f_follow = value.follow
+	if type(f_follow) ~= "boolean" then
+		return invalid(".follow", "expected a boolean")
+	end
+	local f_seconds = value.seconds
+	if f_seconds ~= nil and type(f_seconds) ~= "number" then
+		return invalid(".seconds", "expected a number")
+	end
+	local f_buckets = value.buckets
+	if f_buckets ~= nil and type(f_buckets) ~= "number" then
+		return invalid(".buckets", "expected a number")
+	end
+	local f_metric = try within(decodeMetric(value.metric), ".metric")
+	local f_budgetMs = value.budgetMs
+	if f_budgetMs ~= nil and type(f_budgetMs) ~= "number" then
+		return invalid(".budgetMs", "expected a number")
+	end
+	local f_hitchFactor = value.hitchFactor
+	if f_hitchFactor ~= nil and type(f_hitchFactor) ~= "number" then
+		return invalid(".hitchFactor", "expected a number")
+	end
+	local f_overview = value.overview
+	if f_overview ~= nil and type(f_overview) ~= "number" then
+		return invalid(".overview", "expected a number")
+	end
+	local f_after = value.after
+	if f_after ~= nil and type(f_after) ~= "number" then
+		return invalid(".after", "expected a number")
+	end
+	return Result.ok(table.freeze({ from = f_from, to = f_to, follow = f_follow, seconds = f_seconds, buckets = f_buckets, metric = f_metric, budgetMs = f_budgetMs, hitchFactor = f_hitchFactor, overview = f_overview, after = f_after }))
+end
+
+local MetricValues: { [string]: Metric } = table.freeze({ ["interval"] = "interval", ["cpu"] = "cpu", ["gpu"] = "gpu" })
+decodeMetric = function(value: unknown): Decoded<Metric>
+	local found = if type(value) == "string" then MetricValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeRange = function(value: unknown): Decoded<Range>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	return Result.ok(table.freeze({ from = f_from, to = f_to }))
+end
+
+decodeDetailQuery = function(value: unknown): Decoded<DetailQuery>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_kind = try within(decodeDetailKind(value.kind), ".kind")
+	local f_open = try within(texts(value.open), ".open")
+	local f_mode = try within(decodeCallMode(value.mode), ".mode")
+	local f_focus = value.focus
+	if f_focus ~= nil and type(f_focus) ~= "string" then
+		return invalid(".focus", "expected a string")
+	end
+	local f_sort = try within(decodeSort(value.sort), ".sort")
+	local f_query = value.query
+	if type(f_query) ~= "string" then
+		return invalid(".query", "expected a string")
+	end
+	local f_expandHot = value.expandHot
+	if type(f_expandHot) ~= "boolean" then
+		return invalid(".expandHot", "expected a boolean")
+	end
+	local f_expandAll = value.expandAll
+	if type(f_expandAll) ~= "boolean" then
+		return invalid(".expandAll", "expected a boolean")
+	end
+	local f_limit = value.limit
+	if f_limit ~= nil and type(f_limit) ~= "number" then
+		return invalid(".limit", "expected a number")
+	end
+	local f_buckets = value.buckets
+	if f_buckets ~= nil and type(f_buckets) ~= "number" then
+		return invalid(".buckets", "expected a number")
+	end
+	return Result.ok(table.freeze({ kind = f_kind, open = f_open, mode = f_mode, focus = f_focus, sort = f_sort, query = f_query, expandHot = f_expandHot, expandAll = f_expandAll, limit = f_limit, buckets = f_buckets }))
+end
+
+local DetailKindValues: { [string]: DetailKind } = table.freeze({ ["breakdown"] = "breakdown", ["frame"] = "frame", ["calltree"] = "calltree", ["flame"] = "flame", ["scripts"] = "scripts", ["scopes"] = "scopes", ["counters"] = "counters" })
+decodeDetailKind = function(value: unknown): Decoded<DetailKind>
+	local found = if type(value) == "string" then DetailKindValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+local CallModeValues: { [string]: CallMode } = table.freeze({ ["top-down"] = "top-down", ["bottom-up"] = "bottom-up" })
+decodeCallMode = function(value: unknown): Decoded<CallMode>
+	local found = if type(value) == "string" then CallModeValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+local SortValues: { [string]: Sort } = table.freeze({ ["time"] = "time", ["order"] = "order" })
+decodeSort = function(value: unknown): Decoded<Sort>
+	local found = if type(value) == "string" then SortValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeControl = function(value: unknown): Decoded<Control>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_recording = value.recording
+	if type(f_recording) ~= "boolean" then
+		return invalid(".recording", "expected a boolean")
+	end
+	local f_astra = value.astra
+	if type(f_astra) ~= "boolean" then
+		return invalid(".astra", "expected a boolean")
+	end
+	local f_scopes = value.scopes
+	if type(f_scopes) ~= "boolean" then
+		return invalid(".scopes", "expected a boolean")
+	end
+	local f_intervalUs = value.intervalUs
+	if type(f_intervalUs) ~= "number" then
+		return invalid(".intervalUs", "expected a number")
+	end
+	local f_history = value.history
+	if type(f_history) ~= "number" then
+		return invalid(".history", "expected a number")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	return Result.ok(table.freeze({ recording = f_recording, astra = f_astra, scopes = f_scopes, intervalUs = f_intervalUs, history = f_history, revision = f_revision }))
+end
+
+decodePanel = function(value: unknown): Decoded<Panel>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_revision = value.revision
+	if type(f_revision) ~= "number" then
+		return invalid(".revision", "expected a number")
+	end
+	local f_history = value.history
+	if type(f_history) ~= "number" then
+		return invalid(".history", "expected a number")
+	end
+	local f_categories = try within(texts(value.categories), ".categories")
+	local f_sources = try within(list(value.sources, decodeSourceSummary), ".sources")
+	local f_source = value.source
+	if f_source ~= nil and type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_timeline = if value.timeline == nil then nil else try within(decodeTimeline(value.timeline), ".timeline")
+	local f_summary = if value.summary == nil then nil else try within(decodeSummary(value.summary), ".summary")
+	local f_baseline = if value.baseline == nil then nil else try within(decodeBaseline(value.baseline), ".baseline")
+	local f_detail = if value.detail == nil then nil else try within(decodeDetail(value.detail), ".detail")
+	local f_control = try within(decodeControl(value.control), ".control")
+	local f_running = value.running
+	if type(f_running) ~= "boolean" then
+		return invalid(".running", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ revision = f_revision, history = f_history, categories = f_categories, sources = f_sources, source = f_source, timeline = f_timeline, summary = f_summary, baseline = f_baseline, detail = f_detail, control = f_control, running = f_running }))
+end
+
+decodeSourceSummary = function(value: unknown): Decoded<SourceSummary>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_role = value.role
+	if type(f_role) ~= "string" then
+		return invalid(".role", "expected a string")
+	end
+	local f_live = value.live
+	if type(f_live) ~= "boolean" then
+		return invalid(".live", "expected a boolean")
+	end
+	local f_capture = value.capture
+	if f_capture ~= nil and type(f_capture) ~= "string" then
+		return invalid(".capture", "expected a string")
+	end
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	local f_first = value.first
+	if f_first ~= nil and type(f_first) ~= "number" then
+		return invalid(".first", "expected a number")
+	end
+	local f_last = value.last
+	if f_last ~= nil and type(f_last) ~= "number" then
+		return invalid(".last", "expected a number")
+	end
+	local f_seconds = value.seconds
+	if type(f_seconds) ~= "number" then
+		return invalid(".seconds", "expected a number")
+	end
+	local f_fps = value.fps
+	if type(f_fps) ~= "number" then
+		return invalid(".fps", "expected a number")
+	end
+	local f_astra = value.astra
+	if type(f_astra) ~= "boolean" then
+		return invalid(".astra", "expected a boolean")
+	end
+	local f_scopes = value.scopes
+	if type(f_scopes) ~= "boolean" then
+		return invalid(".scopes", "expected a boolean")
+	end
+	local f_intervalUs = value.intervalUs
+	if f_intervalUs ~= nil and type(f_intervalUs) ~= "number" then
+		return invalid(".intervalUs", "expected a number")
+	end
+	local f_tickHz = value.tickHz
+	if f_tickHz ~= nil and type(f_tickHz) ~= "number" then
+		return invalid(".tickHz", "expected a number")
+	end
+	local f_gpu = value.gpu
+	if type(f_gpu) ~= "boolean" then
+		return invalid(".gpu", "expected a boolean")
+	end
+	local f_pid = value.pid
+	if f_pid ~= nil and type(f_pid) ~= "number" then
+		return invalid(".pid", "expected a number")
+	end
+	return Result.ok(table.freeze({ label = f_label, role = f_role, live = f_live, capture = f_capture, frames = f_frames, first = f_first, last = f_last, seconds = f_seconds, fps = f_fps, astra = f_astra, scopes = f_scopes, intervalUs = f_intervalUs, tickHz = f_tickHz, gpu = f_gpu, pid = f_pid }))
+end
+
+decodeTimeline = function(value: unknown): Decoded<Timeline>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	local f_first = value.first
+	if f_first ~= nil and type(f_first) ~= "number" then
+		return invalid(".first", "expected a number")
+	end
+	local f_last = value.last
+	if f_last ~= nil and type(f_last) ~= "number" then
+		return invalid(".last", "expected a number")
+	end
+	local f_count = value.count
+	if type(f_count) ~= "number" then
+		return invalid(".count", "expected a number")
+	end
+	local f_buckets = try within(list(value.buckets, decodeBucket), ".buckets")
+	local f_peak = value.peak
+	if type(f_peak) ~= "number" then
+		return invalid(".peak", "expected a number")
+	end
+	local f_p50 = value.p50
+	if type(f_p50) ~= "number" then
+		return invalid(".p50", "expected a number")
+	end
+	local f_p95 = value.p95
+	if type(f_p95) ~= "number" then
+		return invalid(".p95", "expected a number")
+	end
+	local f_budget = value.budget
+	if type(f_budget) ~= "number" then
+		return invalid(".budget", "expected a number")
+	end
+	local f_hitch = value.hitch
+	if type(f_hitch) ~= "number" then
+		return invalid(".hitch", "expected a number")
+	end
+	local f_overview = try within(list(value.overview, decodeSpan), ".overview")
+	local f_newHitch = if value.newHitch == nil then nil else try within(decodeHitch(value.newHitch), ".newHitch")
+	local f_metric = try within(decodeMetric(value.metric), ".metric")
+	return Result.ok(table.freeze({ from = f_from, to = f_to, first = f_first, last = f_last, count = f_count, buckets = f_buckets, peak = f_peak, p50 = f_p50, p95 = f_p95, budget = f_budget, hitch = f_hitch, overview = f_overview, newHitch = f_newHitch, metric = f_metric }))
+end
+
+decodeBucket = function(value: unknown): Decoded<Bucket>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	local f_worst = value.worst
+	if type(f_worst) ~= "number" then
+		return invalid(".worst", "expected a number")
+	end
+	local f_value = value.value
+	if type(f_value) ~= "number" then
+		return invalid(".value", "expected a number")
+	end
+	local f_cats = try within(numbers(value.cats), ".cats")
+	return Result.ok(table.freeze({ from = f_from, to = f_to, worst = f_worst, value = f_value, cats = f_cats }))
+end
+
+decodeSpan = function(value: unknown): Decoded<Span>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	local f_value = value.value
+	if type(f_value) ~= "number" then
+		return invalid(".value", "expected a number")
+	end
+	return Result.ok(table.freeze({ from = f_from, to = f_to, value = f_value }))
+end
+
+decodeHitch = function(value: unknown): Decoded<Hitch>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_value = value.value
+	if type(f_value) ~= "number" then
+		return invalid(".value", "expected a number")
+	end
+	return Result.ok(table.freeze({ seq = f_seq, value = f_value }))
+end
+
+decodeSummary = function(value: unknown): Decoded<Summary>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_from = value.from
+	if type(f_from) ~= "number" then
+		return invalid(".from", "expected a number")
+	end
+	local f_to = value.to
+	if type(f_to) ~= "number" then
+		return invalid(".to", "expected a number")
+	end
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	local f_seconds = value.seconds
+	if type(f_seconds) ~= "number" then
+		return invalid(".seconds", "expected a number")
+	end
+	local f_fps = value.fps
+	if type(f_fps) ~= "number" then
+		return invalid(".fps", "expected a number")
+	end
+	local f_fpsLow = value.fpsLow
+	if type(f_fpsLow) ~= "number" then
+		return invalid(".fpsLow", "expected a number")
+	end
+	local f_interval = if value.interval == nil then nil else try within(decodeStats(value.interval), ".interval")
+	local f_cpu = if value.cpu == nil then nil else try within(decodeStats(value.cpu), ".cpu")
+	local f_gpu = if value.gpu == nil then nil else try within(decodeStats(value.gpu), ".gpu")
+	local f_overBudget = value.overBudget
+	if type(f_overBudget) ~= "number" then
+		return invalid(".overBudget", "expected a number")
+	end
+	local f_hitches = value.hitches
+	if type(f_hitches) ~= "number" then
+		return invalid(".hitches", "expected a number")
+	end
+	local f_worst = value.worst
+	if f_worst ~= nil and type(f_worst) ~= "number" then
+		return invalid(".worst", "expected a number")
+	end
+	local f_categories = try within(list(value.categories, decodeCategoryShare), ".categories")
+	local f_astraMs = value.astraMs
+	if type(f_astraMs) ~= "number" then
+		return invalid(".astraMs", "expected a number")
+	end
+	local f_samples = value.samples
+	if type(f_samples) ~= "number" then
+		return invalid(".samples", "expected a number")
+	end
+	local f_astraHeap = if value.astraHeap == nil then nil else try within(decodeMemory(value.astraHeap), ".astraHeap")
+	local f_resident = if value.resident == nil then nil else try within(decodeMemory(value.resident), ".resident")
+	return Result.ok(table.freeze({ from = f_from, to = f_to, frames = f_frames, seconds = f_seconds, fps = f_fps, fpsLow = f_fpsLow, interval = f_interval, cpu = f_cpu, gpu = f_gpu, overBudget = f_overBudget, hitches = f_hitches, worst = f_worst, categories = f_categories, astraMs = f_astraMs, samples = f_samples, astraHeap = f_astraHeap, resident = f_resident }))
+end
+
+decodeStats = function(value: unknown): Decoded<Stats>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_mean = value.mean
+	if type(f_mean) ~= "number" then
+		return invalid(".mean", "expected a number")
+	end
+	local f_p50 = value.p50
+	if type(f_p50) ~= "number" then
+		return invalid(".p50", "expected a number")
+	end
+	local f_p95 = value.p95
+	if type(f_p95) ~= "number" then
+		return invalid(".p95", "expected a number")
+	end
+	local f_p99 = value.p99
+	if type(f_p99) ~= "number" then
+		return invalid(".p99", "expected a number")
+	end
+	local f_max = value.max
+	if type(f_max) ~= "number" then
+		return invalid(".max", "expected a number")
+	end
+	local f_min = value.min
+	if type(f_min) ~= "number" then
+		return invalid(".min", "expected a number")
+	end
+	return Result.ok(table.freeze({ mean = f_mean, p50 = f_p50, p95 = f_p95, p99 = f_p99, max = f_max, min = f_min }))
+end
+
+decodeCategoryShare = function(value: unknown): Decoded<CategoryShare>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_mean = value.mean
+	if type(f_mean) ~= "number" then
+		return invalid(".mean", "expected a number")
+	end
+	local f_share = value.share
+	if type(f_share) ~= "number" then
+		return invalid(".share", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id, mean = f_mean, share = f_share }))
+end
+
+decodeMemory = function(value: unknown): Decoded<Memory>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_latest = value.latest
+	if type(f_latest) ~= "number" then
+		return invalid(".latest", "expected a number")
+	end
+	local f_peak = value.peak
+	if type(f_peak) ~= "number" then
+		return invalid(".peak", "expected a number")
+	end
+	local f_first = value.first
+	if type(f_first) ~= "number" then
+		return invalid(".first", "expected a number")
+	end
+	return Result.ok(table.freeze({ latest = f_latest, peak = f_peak, first = f_first }))
+end
+
+decodeBaseline = function(value: unknown): Decoded<Baseline>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_summary = if value.summary == nil then nil else try within(decodeSummary(value.summary), ".summary")
+	local f_tracks = try within(map(value.tracks, number), ".tracks")
+	local f_scripts = try within(map(value.scripts, number), ".scripts")
+	local f_functions = try within(map(value.functions, number), ".functions")
+	return Result.ok(table.freeze({ label = f_label, summary = f_summary, tracks = f_tracks, scripts = f_scripts, functions = f_functions }))
+end
+
+decodeDetail = function(value: unknown): Decoded<Detail>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "breakdown" then
+		local f_view = try within(decodeBreakdown(value.view), ".view")
+		return Result.ok(table.freeze({ kind = "breakdown", view = f_view }))
+	elseif value.kind == "frame" then
+		local f_view = try within(decodeFrameDetail(value.view), ".view")
+		return Result.ok(table.freeze({ kind = "frame", view = f_view }))
+	elseif value.kind == "calltree" then
+		local f_view = try within(decodeCalls(value.view), ".view")
+		return Result.ok(table.freeze({ kind = "calltree", view = f_view }))
+	elseif value.kind == "flame" then
+		local f_view = try within(decodeFlame(value.view), ".view")
+		return Result.ok(table.freeze({ kind = "flame", view = f_view }))
+	elseif value.kind == "scripts" then
+		local f_view = try within(decodeScripts(value.view), ".view")
+		return Result.ok(table.freeze({ kind = "scripts", view = f_view }))
+	elseif value.kind == "scopes" then
+		local f_view = try within(decodeScopes(value.view), ".view")
+		return Result.ok(table.freeze({ kind = "scopes", view = f_view }))
+	elseif value.kind == "counters" then
+		local f_view = try within(decodeCounters(value.view), ".view")
+		return Result.ok(table.freeze({ kind = "counters", view = f_view }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodeBreakdown = function(value: unknown): Decoded<Breakdown>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_rows = try within(list(value.rows, decodeTrackRow), ".rows")
+	local f_cpu = value.cpu
+	if type(f_cpu) ~= "number" then
+		return invalid(".cpu", "expected a number")
+	end
+	local f_untracked = value.untracked
+	if type(f_untracked) ~= "number" then
+		return invalid(".untracked", "expected a number")
+	end
+	local f_idle = value.idle
+	if type(f_idle) ~= "number" then
+		return invalid(".idle", "expected a number")
+	end
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	local f_gpu = try within(list(value.gpu, decodeGpuPass), ".gpu")
+	return Result.ok(table.freeze({ rows = f_rows, cpu = f_cpu, untracked = f_untracked, idle = f_idle, frames = f_frames, gpu = f_gpu }))
+end
+
+decodeTrackRow = function(value: unknown): Decoded<TrackRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_category = value.category
+	if type(f_category) ~= "string" then
+		return invalid(".category", "expected a string")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	local f_mean = value.mean
+	if type(f_mean) ~= "number" then
+		return invalid(".mean", "expected a number")
+	end
+	local f_p95 = value.p95
+	if type(f_p95) ~= "number" then
+		return invalid(".p95", "expected a number")
+	end
+	local f_max = value.max
+	if type(f_max) ~= "number" then
+		return invalid(".max", "expected a number")
+	end
+	local f_own = value.own
+	if type(f_own) ~= "number" then
+		return invalid(".own", "expected a number")
+	end
+	local f_share = value.share
+	if type(f_share) ~= "number" then
+		return invalid(".share", "expected a number")
+	end
+	local f_children = value.children
+	if type(f_children) ~= "number" then
+		return invalid(".children", "expected a number")
+	end
+	local f_open = value.open
+	if type(f_open) ~= "boolean" then
+		return invalid(".open", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ id = f_id, label = f_label, category = f_category, depth = f_depth, mean = f_mean, p95 = f_p95, max = f_max, own = f_own, share = f_share, children = f_children, open = f_open }))
+end
+
+decodeGpuPass = function(value: unknown): Decoded<GpuPass>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_mean = value.mean
+	if type(f_mean) ~= "number" then
+		return invalid(".mean", "expected a number")
+	end
+	local f_p95 = value.p95
+	if type(f_p95) ~= "number" then
+		return invalid(".p95", "expected a number")
+	end
+	local f_max = value.max
+	if type(f_max) ~= "number" then
+		return invalid(".max", "expected a number")
+	end
+	return Result.ok(table.freeze({ label = f_label, mean = f_mean, p95 = f_p95, max = f_max }))
+end
+
+decodeFrameDetail = function(value: unknown): Decoded<FrameDetail>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_seq = value.seq
+	if type(f_seq) ~= "number" then
+		return invalid(".seq", "expected a number")
+	end
+	local f_index = value.index
+	if type(f_index) ~= "number" then
+		return invalid(".index", "expected a number")
+	end
+	local f_at = value.at
+	if type(f_at) ~= "number" then
+		return invalid(".at", "expected a number")
+	end
+	local f_dt = value.dt
+	if type(f_dt) ~= "number" then
+		return invalid(".dt", "expected a number")
+	end
+	local f_cpuMs = value.cpuMs
+	if type(f_cpuMs) ~= "number" then
+		return invalid(".cpuMs", "expected a number")
+	end
+	local f_gpuMs = value.gpuMs
+	if f_gpuMs ~= nil and type(f_gpuMs) ~= "number" then
+		return invalid(".gpuMs", "expected a number")
+	end
+	local f_budget = value.budget
+	if type(f_budget) ~= "number" then
+		return invalid(".budget", "expected a number")
+	end
+	local f_cats = try within(numbers(value.cats), ".cats")
+	local f_cpu = try within(list(value.cpu, decodeLane), ".cpu")
+	local f_tracked = value.tracked
+	if type(f_tracked) ~= "number" then
+		return invalid(".tracked", "expected a number")
+	end
+	local f_gpu = try within(list(value.gpu, decodeGpuLane), ".gpu")
+	local f_scopes = try within(list(value.scopes, decodeScopeLane), ".scopes")
+	local f_functions = try within(list(value.functions, decodeFunctionRow), ".functions")
+	local f_counters = try within(list(value.counters, decodeCounterValue), ".counters")
+	local f_previous = value.previous
+	if f_previous ~= nil and type(f_previous) ~= "number" then
+		return invalid(".previous", "expected a number")
+	end
+	local f_next = value.next
+	if f_next ~= nil and type(f_next) ~= "number" then
+		return invalid(".next", "expected a number")
+	end
+	return Result.ok(table.freeze({ seq = f_seq, index = f_index, at = f_at, dt = f_dt, cpuMs = f_cpuMs, gpuMs = f_gpuMs, budget = f_budget, cats = f_cats, cpu = f_cpu, tracked = f_tracked, gpu = f_gpu, scopes = f_scopes, functions = f_functions, counters = f_counters, previous = f_previous, next = f_next }))
+end
+
+decodeLane = function(value: unknown): Decoded<Lane>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_category = value.category
+	if type(f_category) ~= "string" then
+		return invalid(".category", "expected a string")
+	end
+	local f_start = value.start
+	if type(f_start) ~= "number" then
+		return invalid(".start", "expected a number")
+	end
+	local f_ms = value.ms
+	if type(f_ms) ~= "number" then
+		return invalid(".ms", "expected a number")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id, label = f_label, category = f_category, start = f_start, ms = f_ms, depth = f_depth }))
+end
+
+decodeGpuLane = function(value: unknown): Decoded<GpuLane>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_start = value.start
+	if type(f_start) ~= "number" then
+		return invalid(".start", "expected a number")
+	end
+	local f_ms = value.ms
+	if type(f_ms) ~= "number" then
+		return invalid(".ms", "expected a number")
+	end
+	return Result.ok(table.freeze({ label = f_label, start = f_start, ms = f_ms }))
+end
+
+decodeScopeLane = function(value: unknown): Decoded<ScopeLane>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_start = value.start
+	if type(f_start) ~= "number" then
+		return invalid(".start", "expected a number")
+	end
+	local f_ms = value.ms
+	if type(f_ms) ~= "number" then
+		return invalid(".ms", "expected a number")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	return Result.ok(table.freeze({ label = f_label, start = f_start, ms = f_ms, depth = f_depth }))
+end
+
+decodeFunctionRow = function(value: unknown): Decoded<FunctionRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_source = value.source
+	if type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_own = value.own
+	if type(f_own) ~= "number" then
+		return invalid(".own", "expected a number")
+	end
+	local f_total = value.total
+	if type(f_total) ~= "number" then
+		return invalid(".total", "expected a number")
+	end
+	local f_ownShare = value.ownShare
+	if type(f_ownShare) ~= "number" then
+		return invalid(".ownShare", "expected a number")
+	end
+	local f_share = value.share
+	if type(f_share) ~= "number" then
+		return invalid(".share", "expected a number")
+	end
+	local f_perFrame = value.perFrame
+	if type(f_perFrame) ~= "number" then
+		return invalid(".perFrame", "expected a number")
+	end
+	local f_samples = value.samples
+	if type(f_samples) ~= "number" then
+		return invalid(".samples", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, source = f_source, line = f_line, kind = f_kind, own = f_own, total = f_total, ownShare = f_ownShare, share = f_share, perFrame = f_perFrame, samples = f_samples }))
+end
+
+decodeCounterValue = function(value: unknown): Decoded<CounterValue>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_unit = value.unit
+	if type(f_unit) ~= "string" then
+		return invalid(".unit", "expected a string")
+	end
+	local f_value = value.value
+	if type(f_value) ~= "number" then
+		return invalid(".value", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id, label = f_label, unit = f_unit, value = f_value }))
+end
+
+decodeCalls = function(value: unknown): Decoded<Calls>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_mode = try within(decodeCallMode(value.mode), ".mode")
+	local f_rows = try within(list(value.rows, decodeCallRow), ".rows")
+	local f_opened = try within(texts(value.opened), ".opened")
+	local f_totalMs = value.totalMs
+	if type(f_totalMs) ~= "number" then
+		return invalid(".totalMs", "expected a number")
+	end
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	local f_perFrame = value.perFrame
+	if type(f_perFrame) ~= "number" then
+		return invalid(".perFrame", "expected a number")
+	end
+	local f_functions = try within(list(value.functions, decodeFunctionRow), ".functions")
+	return Result.ok(table.freeze({ mode = f_mode, rows = f_rows, opened = f_opened, totalMs = f_totalMs, frames = f_frames, perFrame = f_perFrame, functions = f_functions }))
+end
+
+decodeCallRow = function(value: unknown): Decoded<CallRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_key = value.key
+	if type(f_key) ~= "string" then
+		return invalid(".key", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_source = value.source
+	if type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_total = value.total
+	if type(f_total) ~= "number" then
+		return invalid(".total", "expected a number")
+	end
+	local f_own = value.own
+	if type(f_own) ~= "number" then
+		return invalid(".own", "expected a number")
+	end
+	local f_share = value.share
+	if type(f_share) ~= "number" then
+		return invalid(".share", "expected a number")
+	end
+	local f_ownShare = value.ownShare
+	if type(f_ownShare) ~= "number" then
+		return invalid(".ownShare", "expected a number")
+	end
+	local f_perFrame = value.perFrame
+	if type(f_perFrame) ~= "number" then
+		return invalid(".perFrame", "expected a number")
+	end
+	local f_samples = value.samples
+	if type(f_samples) ~= "number" then
+		return invalid(".samples", "expected a number")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	local f_children = value.children
+	if type(f_children) ~= "number" then
+		return invalid(".children", "expected a number")
+	end
+	local f_open = value.open
+	if type(f_open) ~= "boolean" then
+		return invalid(".open", "expected a boolean")
+	end
+	local f_match = value.match
+	if type(f_match) ~= "boolean" then
+		return invalid(".match", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ key = f_key, name = f_name, source = f_source, line = f_line, kind = f_kind, total = f_total, own = f_own, share = f_share, ownShare = f_ownShare, perFrame = f_perFrame, samples = f_samples, depth = f_depth, children = f_children, open = f_open, match = f_match }))
+end
+
+decodeFlame = function(value: unknown): Decoded<Flame>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_rects = try within(list(value.rects, decodeFlameRect), ".rects")
+	local f_crumbs = try within(list(value.crumbs, decodeCrumb), ".crumbs")
+	local f_totalMs = value.totalMs
+	if type(f_totalMs) ~= "number" then
+		return invalid(".totalMs", "expected a number")
+	end
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	local f_focus = value.focus
+	if f_focus ~= nil and type(f_focus) ~= "string" then
+		return invalid(".focus", "expected a string")
+	end
+	return Result.ok(table.freeze({ rects = f_rects, crumbs = f_crumbs, totalMs = f_totalMs, frames = f_frames, focus = f_focus }))
+end
+
+decodeFlameRect = function(value: unknown): Decoded<FlameRect>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_key = value.key
+	if type(f_key) ~= "string" then
+		return invalid(".key", "expected a string")
+	end
+	local f_depth = value.depth
+	if type(f_depth) ~= "number" then
+		return invalid(".depth", "expected a number")
+	end
+	local f_x = value.x
+	if type(f_x) ~= "number" then
+		return invalid(".x", "expected a number")
+	end
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	local f_total = value.total
+	if type(f_total) ~= "number" then
+		return invalid(".total", "expected a number")
+	end
+	local f_own = value.own
+	if type(f_own) ~= "number" then
+		return invalid(".own", "expected a number")
+	end
+	local f_source = value.source
+	if type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	return Result.ok(table.freeze({ key = f_key, depth = f_depth, x = f_x, width = f_width, name = f_name, kind = f_kind, total = f_total, own = f_own, source = f_source, line = f_line }))
+end
+
+decodeCrumb = function(value: unknown): Decoded<Crumb>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_key = value.key
+	if type(f_key) ~= "string" then
+		return invalid(".key", "expected a string")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_kind = value.kind
+	if type(f_kind) ~= "string" then
+		return invalid(".kind", "expected a string")
+	end
+	return Result.ok(table.freeze({ key = f_key, name = f_name, kind = f_kind }))
+end
+
+decodeScripts = function(value: unknown): Decoded<Scripts>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_scripts = try within(list(value.scripts, decodeScriptRow), ".scripts")
+	local f_lines = try within(list(value.lines, decodeLineRow), ".lines")
+	local f_totalMs = value.totalMs
+	if type(f_totalMs) ~= "number" then
+		return invalid(".totalMs", "expected a number")
+	end
+	local f_perFrame = value.perFrame
+	if type(f_perFrame) ~= "number" then
+		return invalid(".perFrame", "expected a number")
+	end
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	return Result.ok(table.freeze({ scripts = f_scripts, lines = f_lines, totalMs = f_totalMs, perFrame = f_perFrame, frames = f_frames }))
+end
+
+decodeScriptRow = function(value: unknown): Decoded<ScriptRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_source = value.source
+	if type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_own = value.own
+	if type(f_own) ~= "number" then
+		return invalid(".own", "expected a number")
+	end
+	local f_total = value.total
+	if type(f_total) ~= "number" then
+		return invalid(".total", "expected a number")
+	end
+	local f_native = value.native
+	if type(f_native) ~= "number" then
+		return invalid(".native", "expected a number")
+	end
+	local f_share = value.share
+	if type(f_share) ~= "number" then
+		return invalid(".share", "expected a number")
+	end
+	local f_totalShare = value.totalShare
+	if type(f_totalShare) ~= "number" then
+		return invalid(".totalShare", "expected a number")
+	end
+	local f_perFrame = value.perFrame
+	if type(f_perFrame) ~= "number" then
+		return invalid(".perFrame", "expected a number")
+	end
+	local f_hottest = if value.hottest == nil then nil else try within(decodeHotFunction(value.hottest), ".hottest")
+	return Result.ok(table.freeze({ source = f_source, own = f_own, total = f_total, native = f_native, share = f_share, totalShare = f_totalShare, perFrame = f_perFrame, hottest = f_hottest }))
+end
+
+decodeHotFunction = function(value: unknown): Decoded<HotFunction>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, line = f_line }))
+end
+
+decodeLineRow = function(value: unknown): Decoded<LineRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_source = value.source
+	if type(f_source) ~= "string" then
+		return invalid(".source", "expected a string")
+	end
+	local f_line = value.line
+	if type(f_line) ~= "number" then
+		return invalid(".line", "expected a number")
+	end
+	local f_functionName = value.functionName
+	if type(f_functionName) ~= "string" then
+		return invalid(".functionName", "expected a string")
+	end
+	local f_ms = value.ms
+	if type(f_ms) ~= "number" then
+		return invalid(".ms", "expected a number")
+	end
+	local f_perFrame = value.perFrame
+	if type(f_perFrame) ~= "number" then
+		return invalid(".perFrame", "expected a number")
+	end
+	local f_share = value.share
+	if type(f_share) ~= "number" then
+		return invalid(".share", "expected a number")
+	end
+	return Result.ok(table.freeze({ source = f_source, line = f_line, functionName = f_functionName, ms = f_ms, perFrame = f_perFrame, share = f_share }))
+end
+
+decodeScopes = function(value: unknown): Decoded<Scopes>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_rows = try within(list(value.rows, decodeScopeRow), ".rows")
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	return Result.ok(table.freeze({ rows = f_rows, frames = f_frames }))
+end
+
+decodeScopeRow = function(value: unknown): Decoded<ScopeRow>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_total = value.total
+	if type(f_total) ~= "number" then
+		return invalid(".total", "expected a number")
+	end
+	local f_perFrame = value.perFrame
+	if type(f_perFrame) ~= "number" then
+		return invalid(".perFrame", "expected a number")
+	end
+	local f_perCall = value.perCall
+	if type(f_perCall) ~= "number" then
+		return invalid(".perCall", "expected a number")
+	end
+	local f_calls = value.calls
+	if type(f_calls) ~= "number" then
+		return invalid(".calls", "expected a number")
+	end
+	local f_callsPerFrame = value.callsPerFrame
+	if type(f_callsPerFrame) ~= "number" then
+		return invalid(".callsPerFrame", "expected a number")
+	end
+	local f_frames = value.frames
+	if type(f_frames) ~= "number" then
+		return invalid(".frames", "expected a number")
+	end
+	local f_max = value.max
+	if type(f_max) ~= "number" then
+		return invalid(".max", "expected a number")
+	end
+	local f_share = value.share
+	if type(f_share) ~= "number" then
+		return invalid(".share", "expected a number")
+	end
+	return Result.ok(table.freeze({ label = f_label, total = f_total, perFrame = f_perFrame, perCall = f_perCall, calls = f_calls, callsPerFrame = f_callsPerFrame, frames = f_frames, max = f_max, share = f_share }))
+end
+
+decodeCounters = function(value: unknown): Decoded<Counters>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_counters = try within(list(value.counters, decodeCounterSeries), ".counters")
+	return Result.ok(table.freeze({ counters = f_counters }))
+end
+
+decodeCounterSeries = function(value: unknown): Decoded<CounterSeries>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_id = value.id
+	if type(f_id) ~= "string" then
+		return invalid(".id", "expected a string")
+	end
+	local f_label = value.label
+	if type(f_label) ~= "string" then
+		return invalid(".label", "expected a string")
+	end
+	local f_unit = value.unit
+	if type(f_unit) ~= "string" then
+		return invalid(".unit", "expected a string")
+	end
+	local f_group = value.group
+	if type(f_group) ~= "string" then
+		return invalid(".group", "expected a string")
+	end
+	local f_series = try within(numbers(value.series), ".series")
+	local f_latest = value.latest
+	if f_latest ~= nil and type(f_latest) ~= "number" then
+		return invalid(".latest", "expected a number")
+	end
+	local f_min = value.min
+	if f_min ~= nil and type(f_min) ~= "number" then
+		return invalid(".min", "expected a number")
+	end
+	local f_max = value.max
+	if f_max ~= nil and type(f_max) ~= "number" then
+		return invalid(".max", "expected a number")
+	end
+	local f_mean = value.mean
+	if type(f_mean) ~= "number" then
+		return invalid(".mean", "expected a number")
+	end
+	return Result.ok(table.freeze({ id = f_id, label = f_label, unit = f_unit, group = f_group, series = f_series, latest = f_latest, min = f_min, max = f_max, mean = f_mean }))
+end
+
+decodeSaving = function(value: unknown): Decoded<Saving>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "choosing" then
+		return Result.ok(table.freeze({ kind = "choosing" }))
+	elseif value.kind == "pending" then
+		local f_task = try within(TaskId.decode(value.task, ""), ".task")
+		return Result.ok(table.freeze({ kind = "pending", task = f_task }))
+	elseif value.kind == "saved" then
+		local f_path = value.path
+		if type(f_path) ~= "string" then
+			return invalid(".path", "expected a string")
+		end
+		local f_frames = value.frames
+		if type(f_frames) ~= "number" then
+			return invalid(".frames", "expected a number")
+		end
+		return Result.ok(table.freeze({ kind = "saved", path = f_path, frames = f_frames }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodeExporting = function(value: unknown): Decoded<Exporting>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "choosing" then
+		return Result.ok(table.freeze({ kind = "choosing" }))
+	elseif value.kind == "pending" then
+		local f_task = try within(TaskId.decode(value.task, ""), ".task")
+		return Result.ok(table.freeze({ kind = "pending", task = f_task }))
+	elseif value.kind == "exported" then
+		local f_path = value.path
+		if type(f_path) ~= "string" then
+			return invalid(".path", "expected a string")
+		end
+		return Result.ok(table.freeze({ kind = "exported", path = f_path }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodeOpening = function(value: unknown): Decoded<Opening>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.kind == "choosing" then
+		return Result.ok(table.freeze({ kind = "choosing" }))
+	elseif value.kind == "pending" then
+		local f_task = try within(TaskId.decode(value.task, ""), ".task")
+		return Result.ok(table.freeze({ kind = "pending", task = f_task }))
+	elseif value.kind == "opened" then
+		local f_label = value.label
+		if type(f_label) ~= "string" then
+			return invalid(".label", "expected a string")
+		end
+		return Result.ok(table.freeze({ kind = "opened", label = f_label }))
+	end
+	return invalid(".kind", "expected one of its kinds")
+end
+
+decodeCaptures = function(value: unknown): Decoded<Captures>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_folder = value.folder
+	if type(f_folder) ~= "string" then
+		return invalid(".folder", "expected a string")
+	end
+	local f_captures = try within(list(value.captures, decodeCaptureFile), ".captures")
+	return Result.ok(table.freeze({ folder = f_folder, captures = f_captures }))
+end
+
+decodeCaptureFile = function(value: unknown): Decoded<CaptureFile>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_path = value.path
+	if type(f_path) ~= "string" then
+		return invalid(".path", "expected a string")
+	end
+	local f_bytes = value.bytes
+	if type(f_bytes) ~= "number" then
+		return invalid(".bytes", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, path = f_path, bytes = f_bytes }))
+end
+
+decodeProfilerEvent = function(value: unknown): Decoded<ProfilerEvent>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	if value.what == "opened" then
+		local f_label = value.label
+		if type(f_label) ~= "string" then
+			return invalid(".label", "expected a string")
+		end
+		return Result.ok(table.freeze({ what = "opened", label = f_label }))
+	elseif value.what == "saved" then
+		local f_path = value.path
+		if type(f_path) ~= "string" then
+			return invalid(".path", "expected a string")
+		end
+		return Result.ok(table.freeze({ what = "saved", path = f_path }))
+	end
+	return invalid(".what", "expected one of its kinds")
+end
+
+-- Use these schemas to validate command targets and stored values.
+ProfilerHost.schema = table.freeze({
+	View = Runtime.Schema.make(function(value: unknown, at: string): Decoded<View>
+		return within(decodeView(value), at)
+	end),
+	Metric = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Metric>
+		return within(decodeMetric(value), at)
+	end),
+	Range = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Range>
+		return within(decodeRange(value), at)
+	end),
+	DetailQuery = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DetailQuery>
+		return within(decodeDetailQuery(value), at)
+	end),
+	DetailKind = Runtime.Schema.make(function(value: unknown, at: string): Decoded<DetailKind>
+		return within(decodeDetailKind(value), at)
+	end),
+	CallMode = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CallMode>
+		return within(decodeCallMode(value), at)
+	end),
+	Sort = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Sort>
+		return within(decodeSort(value), at)
+	end),
+	Control = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Control>
+		return within(decodeControl(value), at)
+	end),
+	Panel = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Panel>
+		return within(decodePanel(value), at)
+	end),
+	SourceSummary = Runtime.Schema.make(function(value: unknown, at: string): Decoded<SourceSummary>
+		return within(decodeSourceSummary(value), at)
+	end),
+	Timeline = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Timeline>
+		return within(decodeTimeline(value), at)
+	end),
+	Bucket = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Bucket>
+		return within(decodeBucket(value), at)
+	end),
+	Span = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Span>
+		return within(decodeSpan(value), at)
+	end),
+	Hitch = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Hitch>
+		return within(decodeHitch(value), at)
+	end),
+	Summary = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Summary>
+		return within(decodeSummary(value), at)
+	end),
+	Stats = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Stats>
+		return within(decodeStats(value), at)
+	end),
+	CategoryShare = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CategoryShare>
+		return within(decodeCategoryShare(value), at)
+	end),
+	Memory = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Memory>
+		return within(decodeMemory(value), at)
+	end),
+	Baseline = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Baseline>
+		return within(decodeBaseline(value), at)
+	end),
+	Detail = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Detail>
+		return within(decodeDetail(value), at)
+	end),
+	Breakdown = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Breakdown>
+		return within(decodeBreakdown(value), at)
+	end),
+	TrackRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<TrackRow>
+		return within(decodeTrackRow(value), at)
+	end),
+	GpuPass = Runtime.Schema.make(function(value: unknown, at: string): Decoded<GpuPass>
+		return within(decodeGpuPass(value), at)
+	end),
+	FrameDetail = Runtime.Schema.make(function(value: unknown, at: string): Decoded<FrameDetail>
+		return within(decodeFrameDetail(value), at)
+	end),
+	Lane = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Lane>
+		return within(decodeLane(value), at)
+	end),
+	GpuLane = Runtime.Schema.make(function(value: unknown, at: string): Decoded<GpuLane>
+		return within(decodeGpuLane(value), at)
+	end),
+	ScopeLane = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ScopeLane>
+		return within(decodeScopeLane(value), at)
+	end),
+	FunctionRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<FunctionRow>
+		return within(decodeFunctionRow(value), at)
+	end),
+	CounterValue = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CounterValue>
+		return within(decodeCounterValue(value), at)
+	end),
+	Calls = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Calls>
+		return within(decodeCalls(value), at)
+	end),
+	CallRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CallRow>
+		return within(decodeCallRow(value), at)
+	end),
+	Flame = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Flame>
+		return within(decodeFlame(value), at)
+	end),
+	FlameRect = Runtime.Schema.make(function(value: unknown, at: string): Decoded<FlameRect>
+		return within(decodeFlameRect(value), at)
+	end),
+	Crumb = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Crumb>
+		return within(decodeCrumb(value), at)
+	end),
+	Scripts = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Scripts>
+		return within(decodeScripts(value), at)
+	end),
+	ScriptRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ScriptRow>
+		return within(decodeScriptRow(value), at)
+	end),
+	HotFunction = Runtime.Schema.make(function(value: unknown, at: string): Decoded<HotFunction>
+		return within(decodeHotFunction(value), at)
+	end),
+	LineRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<LineRow>
+		return within(decodeLineRow(value), at)
+	end),
+	Scopes = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Scopes>
+		return within(decodeScopes(value), at)
+	end),
+	ScopeRow = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ScopeRow>
+		return within(decodeScopeRow(value), at)
+	end),
+	Counters = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Counters>
+		return within(decodeCounters(value), at)
+	end),
+	CounterSeries = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CounterSeries>
+		return within(decodeCounterSeries(value), at)
+	end),
+	Saving = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Saving>
+		return within(decodeSaving(value), at)
+	end),
+	Exporting = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Exporting>
+		return within(decodeExporting(value), at)
+	end),
+	Opening = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Opening>
+		return within(decodeOpening(value), at)
+	end),
+	Captures = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Captures>
+		return within(decodeCaptures(value), at)
+	end),
+	CaptureFile = Runtime.Schema.make(function(value: unknown, at: string): Decoded<CaptureFile>
+		return within(decodeCaptureFile(value), at)
+	end),
+	ProfilerEvent = Runtime.Schema.make(function(value: unknown, at: string): Decoded<ProfilerEvent>
+		return within(decodeProfilerEvent(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function ProfilerHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<Control, Failure>
+			local answer = transport.call("profiler.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Control> = within(decodeControl(answer.value), "profiler.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		configure = function(recording: boolean?, astra: boolean?, scopes: boolean?, intervalUs: number?, historySeconds: number?): Runtime.Result<Control, Failure>
+			local answer = transport.call("profiler.configure", { recording = recording, astra = astra, scopes = scopes, intervalUs = intervalUs, historySeconds = historySeconds })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Control> = within(decodeControl(answer.value), "profiler.configure")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		snapshot = function(source: string?, view: View, selection: Range?, frame: number?, detail: DetailQuery?, baseline: string?): Runtime.Result<Panel, Failure>
+			local answer = transport.call("profiler.snapshot", { source = source, view = view, selection = selection, frame = frame, detail = detail, baseline = baseline })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Panel> = within(decodePanel(answer.value), "profiler.snapshot")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		clear = function(source: string?): Runtime.Result<Control, Failure>
+			local answer = transport.call("profiler.clear", { source = source })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Control> = within(decodeControl(answer.value), "profiler.clear")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		save = function(source: string, range: Range?, quick: boolean, path: string?, background: boolean): Runtime.Result<Saving, Failure>
+			local answer = transport.call("profiler.save", { source = source, range = range, quick = quick, path = path, background = background })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Saving> = within(decodeSaving(answer.value), "profiler.save")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		exportTrace = function(source: string, range: Range?, path: string?, background: boolean): Runtime.Result<Exporting, Failure>
+			local answer = transport.call("profiler.exportTrace", { source = source, range = range, path = path, background = background })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Exporting> = within(decodeExporting(answer.value), "profiler.exportTrace")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		open = function(path: string?, background: boolean): Runtime.Result<Opening, Failure>
+			local answer = transport.call("profiler.open", { path = path, background = background })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Opening> = within(decodeOpening(answer.value), "profiler.open")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		captures = function(): Runtime.Result<Captures, Failure>
+			local answer = transport.call("profiler.captures", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Captures> = within(decodeCaptures(answer.value), "profiler.captures")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		onCapture = function(scope: Runtime.Scope, handler: (ProfilerEvent) -> ())
+			transport.subscribe("profiler", scope, function(event: unknown): Transport.Delivery
+				local decoded: Decoded<ProfilerEvent> = within(decodeProfilerEvent(event), "profiler")
+				if not decoded.ok then
+					return Transport.malformed(decoded.error)
+				end
+				handler(decoded.value)
+				return Transport.delivered
+			end)
+		end,
+	})
+end
+
+return table.freeze(ProfilerHost)

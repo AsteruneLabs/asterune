@@ -1,0 +1,692 @@
+--!strict
+
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Search = StudioUI.search
+local tr = StudioUI.tr
+local SearchModel = require("./SearchModel")
+local Runtime = require("@asterune/runtime")
+local SearchRanking = require("./SearchRanking")
+local SearchError = require("./SearchError")
+local DocumentHost = require("@studio-internal/host/generated/DocumentHost")
+local Language = require("@studio-internal/shell/Language")
+local LanguageHost = require("@studio-internal/host/generated/LanguageHost")
+local EmptyState = require("@studio-internal/ui/EmptyState")
+local InsertCatalog = require("@studio-internal/catalogs/InsertCatalog")
+local SceneSearch = require("@studio-internal/features/explorer/SceneSearch")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local SettingsCatalog = require("@studio-internal/features/settings/SettingsCatalog")
+local Find = require("@studio-internal/features/console/Find")
+local SearchSources = {}
+type Item = SearchModel.Item
+type Section = SearchModel.Section
+type Answer = SearchModel.Answer
+
+export type Requires = {
+	read shell: SearchModel.Shell,
+	read commands: () -> { Item },
+	read switchTo: (string, string?) -> (() -> ()),
+	read findAll: (string) -> (),
+	read options: () -> Find.Options,
+	read findText: Find.Search,
+	read insertable: () -> Runtime.Result<DocumentHost.Insertable, DocumentHost.Failure>,
+	read symbols: (number) -> Language.Query<{ LanguageHost.Symbol }>,
+	read subjects: SearchModel.HitSource,
+}
+export type Sources = {
+	read providers: { [string]: (string, number) -> Answer },
+	read object: (SceneSearch.Row, { number }?, number) -> Item,
+}
+
+local TEXT_LIMIT = 300
+local SCRIPT_CLASSES = { Script = true, ModuleScript = true, System = true }
+
+local SYMBOL_KINDS: { [string]: string } = {
+	["function"] = StudioUI.mark("editor.symbols.function"),
+	method = StudioUI.mark("editor.symbols.method"),
+	class = StudioUI.mark("editor.symbols.class"),
+	module = StudioUI.mark("editor.symbols.module"),
+	type = StudioUI.mark("editor.symbols.type"),
+	variable = StudioUI.mark("editor.symbols.variable"),
+	constant = StudioUI.mark("editor.symbols.constant"),
+	field = StudioUI.mark("editor.symbols.field"),
+}
+
+function SearchSources.create(deps: Requires): Sources
+	local shell = deps.shell
+	local function commands(body: string, limit: number): Answer
+		local query = Search.parse(body)
+		local items, total = SearchRanking.items(deps.commands(), query, limit)
+		return {
+			sections = { { id = "commands", label = tr("shell.labels.commands"), icon = "terminal", items = items, total = total } },
+			empty = if total == 0
+				then {
+					icon = "terminal",
+					badge = "close",
+					title = tr("shell.labels.no_command_matches"),
+					text = tr("shell.messages.no_command_matches_query", { query = body }),
+				}
+				else nil,
+		}
+	end
+
+
+	local function objectItem(row: SceneSearch.Row, marks: { number }?, score: number): Item
+		local id = row.id
+		local isScript = SCRIPT_CLASSES[row.class] == true
+		local trail = SceneSearch.trail(id)
+		local function reveal()
+			shell.selection.reveal({ id })
+		end
+		local function open()
+			shell.selection.activate(id)
+		end
+		return {
+			key = `object:{id}`,
+			title = row.name,
+			marks = marks,
+			detail = if #trail > 0 then table.concat(trail, " › ") else tr("shell.labels.top_place"),
+			icon = InsertCatalog.glyph(row.class, "box"),
+			tint = InsertCatalog.tint(row.class),
+			badge = row.class,
+			score = score,
+			verb = if isScript then tr("common.actions.open") else tr("common.actions.select_label"),
+			run = if isScript then open else reveal,
+			alternates = {
+				if isScript
+					then { label = tr("common.actions.select_label"), keys = "Ctrl+Enter", run = reveal }
+					else {
+						label = tr("shell.actions.select_frame"),
+						keys = "Ctrl+Enter",
+						run = function()
+							reveal()
+							shell.viewport.frameSelection()
+						end,
+					},
+				{
+					label = tr("shell.actions.add_selection"),
+					keys = "Shift+Enter",
+					run = function()
+						local next = table.clone(shell.selected())
+						if not table.find(next, id) then
+							next[#next + 1] = id
+						end
+						shell.selection.set(next)
+					end,
+				},
+			},
+		}
+	end
+
+	local function objects(body: string, limit: number, scripts: boolean?): Answer
+		local text = if scripts then `{body} is:script` else body
+		local query = Search.parse(text, SceneSearch.KEYS)
+		local found, total = SceneSearch.find(query, limit)
+		local items: { Item } = {}
+		for _, entry in found do
+			items[#items + 1] = objectItem(entry.row, entry.marks, entry.score)
+		end
+		local id = if scripts then "scripts" else "objects"
+		local section: Section = {
+			id = id,
+			label = if scripts then tr("common.labels.scripts") else tr("shell.labels.objects"),
+			icon = if scripts then "code" else "tree",
+			items = items,
+			total = total,
+		}
+		local sections = { section }
+		if not query.empty and total > 0 and not scripts then
+			local words = Search.trim(body)
+			sections[#sections + 1] = {
+				id = "objects-actions",
+				label = tr("shell.labels.every_match"),
+				items = {
+					{
+						key = "objects:selectAll",
+						title = tr("shell.actions.select_all_matches_count", { count = total }),
+						icon = "select-all",
+						score = 0,
+						verb = tr("common.actions.select_label"),
+						run = function()
+							shell.selection.set(SceneSearch.ids(query))
+						end,
+					},
+					{
+						key = "objects:filter",
+						title = tr("shell.messages.filter_explorer_query", { query = words }),
+						icon = "filter",
+						score = 0,
+						verb = tr("common.actions.filter"),
+						run = function()
+							shell.selection.filter(words)
+						end,
+					},
+				},
+				total = 2,
+			}
+		end
+		local suggestion: EmptyState.Props? = nil
+		if query.pending then
+			suggestion = {
+				icon = "filter",
+				title = tr("shell.messages.filter_value_required", { filter = query.pending }),
+				text = if query.pending == "is"
+					then tr("shell.messages.try_choices", { choices = `is:{table.concat(SceneSearch.KINDS, ", is:")}` })
+					else tr("shell.messages.enter_filter_such_example", { example = `{query.pending}:Door` }),
+			}
+		end
+		return {
+			sections = sections,
+			status = if query.empty then nil else Search.countText(total, if scripts then "script" else "match"),
+			empty = if total == 0
+				then suggestion or {
+					icon = if scripts then "code" else "tree",
+					badge = "close",
+					title = if scripts then tr("shell.labels.no_script_matches") else tr("shell.labels.no_object_matches"),
+					text = if query.empty
+						then tr("shell.labels.place_empty")
+						else tr("shell.messages.no_objects_match_query_place_with_query", { query = body }),
+					actions = if scripts or query.empty
+						then nil
+						else {
+							{
+								name = "PaletteTryText",
+								label = tr("shell.actions.search_inside_scripts"),
+								icon = "class/text-aa",
+								kind = "secondary",
+								run = deps.switchTo("text", body),
+							},
+						},
+				}
+				else nil,
+		}
+	end
+
+
+	local function textRanges(ranges: { { number } }?): { number }
+		local positions: { number } = {}
+		for _, range in ranges or {} do
+			for index = range[1], range[2] do
+				positions[#positions + 1] = index
+			end
+		end
+		return positions
+	end
+
+	local function text(body: string): Answer
+		local findOptions = deps.options()
+		local query = if findOptions.regex then body else Search.trim(body)
+		if Search.trim(body) == "" then
+			return {
+				sections = {},
+				empty = {
+					icon = "class/text-aa",
+					title = tr("common.actions.find_every_script"),
+					text = tr("shell.messages.search_text_options"),
+				},
+			}
+		end
+		local found = deps.findText(query, findOptions.caseSensitive == true, findOptions.wholeWord == true, findOptions.regex == true, TEXT_LIMIT)
+		if not found.ok then
+			return {
+				sections = {},
+				empty = { icon = "warning", tone = "warning", title = SearchError.message(SearchError.document(found.error)) },
+			}
+		end
+		local answer = found.value
+		if answer.error then
+			return {
+				sections = {},
+				invalid = true,
+				status = tr("common.labels.not_valid_pattern"),
+				empty = {
+					icon = "warning",
+					tone = "warning",
+					title = tr("common.labels.invalid_pattern"),
+					text = answer.error,
+				},
+			}
+		end
+		local items: { Item } = {}
+		for _, hit in answer.rows do
+			local id, line = hit.id, hit.line
+			local class = hit.class or "Script"
+			items[#items + 1] = {
+				key = `text:{id}:{line}`,
+				title = hit.text,
+				marks = textRanges(hit.ranges),
+				mono = true,
+				detail = `{hit.path or hit.script}:{line}`,
+				icon = InsertCatalog.glyph(class, "code"),
+				tint = InsertCatalog.tint(class),
+				badge = if (hit.count or 1) > 1 then tr("shell.counts.multiplier", { count = hit.count }) else nil,
+				score = 0,
+				verb = tr("common.actions.open"),
+				run = function()
+					shell.scripts.go(id, line)
+				end,
+				alternates = {
+					{
+						label = tr("shell.actions.show_all_find"),
+						keys = "Ctrl+Enter",
+						run = function()
+							deps.findAll(query)
+						end,
+					},
+				},
+			}
+		end
+		local status = if answer.total == 0
+			then tr("common.labels.no_matches")
+			else tr("shell.messages.matches_scripts", {
+				matches = Search.countText(answer.total, nil, answer.truncated and answer.total >= 10000),
+				scripts = answer.scripts,
+			})
+		return {
+			sections = {
+				{
+					id = "text",
+					label = tr("shell.labels.scripts"),
+					icon = "class/text-aa",
+					items = items,
+					total = #items,
+					more = answer.truncated,
+				},
+			},
+			status = status,
+			empty = if #items == 0
+				then {
+					icon = "class/text-aa",
+					badge = "close",
+					title = tr("shell.labels.no_matching_script_text"),
+					text = tr("shell.messages.no_project_references_query", { query = query }),
+				}
+				else nil,
+		}
+	end
+
+
+	local function line(body: string): Answer
+		local open = shell.scripts.current()
+		if not open then
+			return {
+				sections = {},
+				empty = { icon = "code", title = tr("common.labels.no_script_open"), text = tr("shell.messages.open_script_then_type_line_number") },
+			}
+		end
+		local number = tonumber(string.match(body, "^%s*(%d+)"))
+		local name = open.name or tr("shell.labels.script")
+		if not number then
+			return {
+				sections = {},
+				empty = { icon = "line-numbers", title = tr("shell.actions.go_line_name", { name = name }), text = tr("shell.labels.type_line_number") },
+			}
+		end
+		return {
+			sections = {
+				{
+					id = "line",
+					label = tr("shell.labels.line"),
+					items = {
+						{
+							key = "line",
+							title = tr("shell.actions.go_line_line", { line = number }),
+							detail = tr("shell.messages.name", { name = name }),
+							icon = "line-numbers",
+							score = 0,
+							verb = tr("common.actions.go"),
+							run = function()
+								shell.scripts.goToLine(number)
+							end,
+						},
+					},
+					total = 1,
+				},
+			},
+		}
+	end
+
+
+	local SYMBOL_ICONS: { [string]: string } = {
+		["function"] = "code",
+		method = "code",
+		class = "box",
+		module = "folder",
+		type = "book",
+		variable = "pin",
+		constant = "pin",
+		field = "key",
+	}
+
+	local function symbols(body: string, limit: number): Answer
+		local open = shell.scripts.current()
+		if not open then
+			return {
+				sections = {},
+				empty = { icon = "code", title = tr("common.labels.no_script_open"), text = tr("shell.messages.open_script_then_type_name") },
+			}
+		end
+		local items: { Item } = {}
+		local function walk(list: { LanguageHost.Symbol }, container: string?)
+			for _, symbol in list do
+				local line = symbol.line or 1
+				local column = symbol.column or 1
+				local kind: string = symbol.kind or "variable"
+				local marked = SYMBOL_KINDS[kind]
+				local kindName = if marked then tr(marked) else kind
+				items[#items + 1] = {
+					key = `symbol:{line}:{column}:{symbol.name}`,
+					title = symbol.name,
+					detail = if container
+						then tr("shell.messages.kind_container_line_line", { kind = kindName, container = container, line = line })
+						else tr("shell.messages.kind_line_line", { kind = kindName, line = line }),
+					icon = SYMBOL_ICONS[kind] or "pin",
+					mono = true,
+					score = 0,
+					verb = tr("common.actions.go"),
+					run = function()
+						shell.editor.goTo(line, column)
+					end,
+				}
+				if symbol.children then
+					walk(symbol.children, symbol.name)
+				end
+			end
+		end
+		local answer = deps.symbols(open.id)
+		if answer.kind == "failed" then
+			return {
+				sections = {},
+				empty = {
+					icon = "warning",
+					tone = "warning",
+					title = SearchError.message(SearchError.language(answer.error)),
+				},
+			}
+		elseif answer.kind == "done" then
+			walk(answer.value, nil)
+		end
+		local query = Search.parse(body)
+		local ranked, total = SearchRanking.items(items, query, limit)
+		return {
+			sections = {
+				{
+					id = "symbols",
+					label = if open.name then tr("shell.messages.symbols_name", { name = open.name }) else tr("shell.labels.symbols_script"),
+					icon = "class/brackets-curly",
+					items = ranked,
+					total = total,
+				},
+			},
+			empty = if total == 0
+				then {
+					icon = "class/brackets-curly",
+					badge = if #items > 0 then "close" else nil,
+					title = if #items > 0 then tr("shell.labels.no_symbol_matches") else tr("shell.labels.no_symbols"),
+					text = if #items > 0
+						then tr("shell.messages.no_results_match_query_name", { name = open.name or tr("shell.labels.script"), query = body })
+						else tr("shell.messages.script_outline_functions_locals_types"),
+				}
+				else nil,
+		}
+	end
+
+
+	local function insert(body: string, limit: number): Answer
+		local answer = deps.insertable()
+		if not answer.ok then
+			return { sections = {}, empty = { icon = "warning", tone = "warning", title = SearchError.message(SearchError.document(answer.error)) } }
+		end
+		local items: { Item } = {}
+		local seen: { [string]: boolean } = {}
+		for _, page in InsertCatalog.organize(answer.value).sections do
+			for _, group in page.groups do
+				for _, entry in group.entries do
+					local key = `insert:{entry.kind}:{entry.id}`
+					if seen[key] then
+						continue
+					end
+					seen[key] = true
+					items[#items + 1] = {
+						key = key,
+						title = entry.label,
+						detail = entry.summary or page.label,
+						icon = entry.icon,
+						tint = entry.tint,
+						badge = if not entry.allowed
+							then nil
+							else entry.badge or if entry.kind == "component" then tr("insert.labels.component") else nil,
+						disabled = not entry.allowed,
+						reason = if entry.allowed then nil else entry.badge,
+						score = 0,
+						verb = tr("common.actions.insert_label"),
+						run = function()
+							shell.edit.insertEntry(entry)
+						end,
+					}
+				end
+			end
+		end
+		local query = Search.parse(body)
+		local ranked, total = SearchRanking.items(items, query, limit)
+		return {
+			sections = { { id = "insert", label = tr("common.actions.insert"), icon = "plus", items = ranked, total = total } },
+			empty = if total == 0
+				then {
+					icon = "plus",
+					badge = "close",
+					title = tr("shell.labels.no_class_matches"),
+					text = tr("shell.messages.no_engine_class_matches_query", { query = body }),
+				}
+				else nil,
+		}
+	end
+
+
+	local function assets(body: string, limit: number): Answer
+		local held = shell.listAssets()
+		local items: { Item } = {}
+		for _, asset in (if held then held.assets else {}) do
+			local path = asset.path
+			local folder = asset.folder or ""
+			local look = AssetLooks.kind(asset.kind)
+			items[#items + 1] = {
+				key = `asset:{path}`,
+				title = asset.name,
+				detail = if folder == "" then tr("common.labels.assets") else string.gsub(folder, "/", " › "),
+				icon = look.icon,
+				tint = look.color,
+				badge = look.noun,
+				score = 0,
+				verb = tr("common.actions.show_label"),
+				run = function()
+					shell.chooseAsset(path, folder)
+				end,
+				alternates = {
+					{
+						label = tr("shell.labels.use_selection"),
+						keys = "Ctrl+Enter",
+						run = function()
+							shell.assets.use(path)
+						end,
+					},
+				},
+			}
+		end
+		local query = Search.parse(body)
+		local ranked, total = SearchRanking.items(items, query, limit)
+		return {
+			sections = { { id = "assets", label = tr("common.labels.assets"), icon = "assets", items = ranked, total = total } },
+			empty = if total == 0
+				then {
+					icon = "assets",
+					badge = if query.empty then nil else "close",
+					title = if query.empty then tr("common.labels.library_empty") else tr("shell.labels.no_asset_matches"),
+					text = if query.empty
+						then tr("shell.messages.import_images_audio_materials_assets_pane")
+						else tr("shell.messages.no_library_assets_match_query", { query = body }),
+				}
+				else nil,
+		}
+	end
+
+
+	local function scenes(body: string, limit: number): Answer
+		local game = shell.game()
+		local items: { Item } = {}
+		for _, place in (if game then game.scenes else {}) do
+			local key = place.key
+			items[#items + 1] = {
+				key = `scene:{key}`,
+				title = place.name,
+				detail = key,
+				icon = if place.kind == "prefab" then "class/cube" else "class/map-trifold",
+				badge = if place.current then tr("common.states.open")
+					elseif place.beside then tr("assets.scenes.beside")
+					elseif place.start then tr("project.labels.start")
+					else nil,
+				badgeTone = if place.current then "accent" else nil,
+				disabled = place.current == true,
+				score = 0,
+				verb = tr("common.actions.open"),
+				run = function()
+					shell.scenes.openScene(key)
+				end,
+			}
+		end
+		local query = Search.parse(body)
+		local ranked, total = SearchRanking.items(items, query, limit)
+		return {
+			sections = { { id = "scenes", label = tr("common.labels.places"), icon = "class/map-trifold", items = ranked, total = total } },
+			empty = if total == 0
+				then {
+					icon = "class/map-trifold",
+					title = if game then tr("shell.labels.no_place_matches") else tr("shell.labels.one_place_only"),
+					text = if game then tr("shell.messages.no_place_matches_query", { query = body }) else tr("shell.labels.single_place_project"),
+				}
+				else nil,
+		}
+	end
+
+
+	local function settings(body: string, limit: number): Answer
+		local context = shell.settings.context()
+		local items: { Item } = {}
+		for _, page in SettingsCatalog.pages(context) do
+			local pageId: string = page.id
+			items[#items + 1] = {
+				key = `settings:{pageId}`,
+				title = tr("shell.messages.page_settings", { page = page.label }),
+				detail = page.caption or tr("common.labels.settings"),
+				icon = page.icon or "gear",
+				score = 0,
+				verb = tr("common.actions.open"),
+				run = function()
+					shell.dialogs.openSettings(pageId)
+				end,
+			}
+		end
+		for _, entry in SettingsCatalog.entries(context) do
+			local spec = entry.spec
+			local pageId: string = entry.page.id
+			local function openPage()
+				shell.dialogs.openSettings(pageId)
+			end
+			local write = if spec.kind == "switch" and spec.disabled ~= true then spec.write else nil
+			local flips = write ~= nil
+			local on = spec.value == true
+			local subject = `setting:{pageId}:{spec.id}`
+			local alternates: { SearchModel.Action } = {
+				{ label = tr("open.labels.inspect"), keys = "Alt+Enter", run = function() shell.settings.inspect(subject) end },
+			}
+			if flips then
+				table.insert(alternates, 1, { label = tr("shell.actions.open_page_label"), keys = "Ctrl+Enter", run = openPage })
+			end
+			items[#items + 1] = {
+				key = subject,
+				title = spec.title,
+				detail = tr("shell.messages.page_where", { page = entry.page.label, where = spec.hint or entry.section.title or tr("common.labels.settings") }),
+				icon = spec.icon or entry.page.icon or "gear",
+				keywords = spec.keywords,
+				badge = if flips then (if on then tr("settings.agents.on") else tr("settings.agents.off")) else nil,
+				badgeTone = if flips and on then "accent" else nil,
+				score = 0,
+				verb = if flips then (if on then tr("common.actions.disable") else tr("common.actions.enable")) else tr("common.actions.open"),
+				keep = flips,
+				run = if write
+					then function()
+						write(not on)
+					end
+					else openPage,
+				alternates = alternates,
+			}
+		end
+		local query = Search.parse(body)
+		local ranked, total = SearchRanking.items(items, query, limit)
+		return {
+			sections = { { id = "settings", label = tr("common.labels.settings"), icon = "gear", items = ranked, total = total } },
+			empty = if total == 0
+				then {
+					icon = "gear",
+					badge = "close",
+					title = tr("shell.labels.no_setting_matches"),
+					text = tr("shell.messages.no_preference_matches_query", { query = body }),
+				}
+				else nil,
+		}
+	end
+
+	local function subjects(body: string, limit: number): Answer
+		local items: { Item } = {}
+		for _, hit in deps.subjects(body) do
+			local inspect = hit.inspect
+			items[#items + 1] = {
+				key = hit.key,
+				title = hit.title,
+				detail = hit.detail,
+				keywords = hit.keywords,
+				icon = hit.icon,
+				badge = hit.badge,
+				score = 0,
+				verb = hit.verb,
+				run = hit.run,
+				alternates = if inspect
+					then { { label = tr("open.labels.inspect"), keys = "Alt+Enter", run = inspect } }
+					else nil,
+			}
+		end
+		local query = Search.parse(body)
+		local ranked, total = SearchRanking.items(items, query, limit)
+		return {
+			sections = { { id = "subjects", label = tr("shell.labels.search_subjects"), icon = "sliders", items = ranked, total = total } },
+			empty = if total == 0
+				then { icon = "sliders", badge = "close", title = tr("common.labels.no_results"), text = tr("shell.messages.search_subjects_hint") }
+				else nil,
+		}
+	end
+
+	local providers: { [string]: (string, number) -> Answer } = {
+		subjects = subjects,
+		commands = commands,
+		objects = function(body: string, limit: number)
+			return objects(body, limit)
+		end,
+		scripts = function(body: string, limit: number)
+			return objects(body, limit, true)
+		end,
+		text = function(body: string)
+			return text(body)
+		end,
+		line = function(body: string)
+			return line(body)
+		end,
+		symbols = symbols,
+		insert = insert,
+		assets = assets,
+		scenes = scenes,
+		settings = settings,
+	}
+
+	return table.freeze({ providers = table.freeze(providers), object = objectItem })
+end
+
+return table.freeze(SearchSources)

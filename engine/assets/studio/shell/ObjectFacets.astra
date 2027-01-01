@@ -1,0 +1,352 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local MeshStatsOverlay = require("@studio-internal/features/viewport/MeshStatsOverlay")
+local Viewport = require("@studio-internal/features/viewport/Viewport")
+local Inspector = require("@studio-internal/features/inspector/Inspector")
+local Lighting = require("@studio-internal/features/lighting/Lighting")
+local Lineage = require("@studio-internal/features/lineage/Lineage")
+local Fracture = require("@studio-internal/features/fracture/Fracture")
+local CurvesHost = require("@studio-internal/host/generated/CurvesHost")
+local DocumentState = require("./DocumentState")
+local Subject = require("./Subject")
+local Runtime = require("@asterune/runtime")
+
+local tr, mark = I18n.tr, I18n.mark
+
+local ObjectFacets = {}
+
+type Row = { [string]: unknown }
+
+export type Parts = {
+	read inspector: Inspector.Service,
+	read viewport: Viewport.Service,
+	read lighting: Lighting.Service,
+	read lineage: Lineage.Service,
+	read fracture: Fracture.Service,
+	read curves: CurvesHost.Client,
+	read document: DocumentState.Reader,
+}
+
+local function fact(name: string, label: string, value: string): Row
+	return { name = name, label = label, kind = "text", value = value, readOnly = true }
+end
+
+local function metres(value: number): string
+	return I18n.plain(value, if math.abs(value) < 10 then 2 else 1)
+end
+
+function ObjectFacets.mesh(viewport: Viewport.Service): Inspector.Cards?
+	local stats = viewport.meshStats()
+	if not stats or stats.full.triangles == 0 then
+		return nil
+	end
+	local rows: { Row } = {}
+	if stats.objects > 1 then
+		table.insert(rows, fact("Mesh.objects", tr("inspector.mesh.objects"), I18n.number(stats.objects, 0)))
+	end
+	for _, row in {
+		fact("Mesh.lod", tr("inspector.mesh.detail"), MeshStatsOverlay.lodText(stats)),
+		fact("Mesh.triangles", tr("inspector.mesh.triangles"), if stats.drawn.triangles ~= stats.full.triangles
+			then tr("inspector.mesh.drawn_of", { drawn = I18n.number(stats.drawn.triangles, 0), full = I18n.number(stats.full.triangles, 0) })
+			else I18n.number(stats.full.triangles, 0)),
+		fact("Mesh.vertices", tr("inspector.mesh.vertices"), I18n.number(stats.full.vertices, 0)),
+	} do
+		table.insert(rows, row)
+	end
+	local size = stats.size
+	if #size == 3 then
+		table.insert(rows, fact("Mesh.size", tr("inspector.mesh.size"),
+			tr("shell.mesh_stats.size", { x = metres(size[1]), y = metres(size[2]), z = metres(size[3]) })))
+	end
+	table.insert(rows, fact("Mesh.materials", tr("inspector.mesh.materials"), tostring(stats.materials)))
+	table.insert(rows, fact("Mesh.memory", tr("inspector.mesh.memory"),
+		tr("inspector.mesh.memory_value", { mesh = I18n.bytes(stats.full.bytes), textures = I18n.bytes(stats.textureBytes) })))
+	table.insert(rows, fact("Mesh.collider", tr("inspector.mesh.collider"), I18n.list(stats.colliders)))
+	local lightmap = stats.lightmap
+	if lightmap and #lightmap == 2 then
+		table.insert(rows, fact("Mesh.lightmap", tr("inspector.mesh.lightmap"),
+			tr("inspector.mesh.texels", { width = lightmap[1], height = lightmap[2] })))
+	end
+	return { name = "Mesh", label = tr("inspector.mesh.card"), icon = "class/polygon", collapsed = true, properties = rows }
+end
+
+local STATE_LABELS: { [number]: string } = {
+	[Lighting.NOT_BAKED] = mark("inspector.lighting.not_baked"),
+	[Lighting.BAKING] = mark("inspector.lighting.baking"),
+	[Lighting.BAKED] = mark("inspector.lighting.baked"),
+	[Lighting.STALE] = mark("inspector.lighting.stale"),
+}
+
+local STALE_REASONS: { [string]: string } = {
+	resized = mark("inspector.lighting.why_resized"),
+	inputs = mark("inspector.lighting.why_inputs"),
+	missing = mark("inspector.lighting.why_missing"),
+	wrong_kind = mark("inspector.lighting.why_wrong_kind"),
+}
+
+local BAKE_CARDS: { { read key: string, read component: Lighting.BakeComponent, read label: string } } = {
+	{ key = "Lighting", component = "LightProbeVolume", label = mark("inspector.lighting.card") },
+	{ key = "Reflections", component = "ReflectionProbe", label = mark("inspector.lighting.reflections_card") },
+}
+
+function ObjectFacets.bake(
+	lighting: Lighting.Service, id: number, key: string, component: Lighting.BakeComponent, label: string
+): Inspector.Cards?
+	local status = lighting.statusOf(id, component)
+	if not status then
+		return nil
+	end
+	local baked = status.state == Lighting.BAKED or status.state == Lighting.STALE
+	local rows: { Row } = {
+		{
+			name = `{key}.state`, label = tr("inspector.lighting.state"), kind = "text", readOnly = true,
+			value = if status.state == Lighting.BAKING
+				then tr("inspector.lighting.progress", { percent = math.floor(status.progress * 100 + 0.5) })
+				else tr(STATE_LABELS[status.state] or mark("inspector.lighting.not_baked")),
+			action = if status.state ~= Lighting.BAKING
+				then { id = "bake", label = if baked then tr("inspector.lighting.bake_again") else tr("inspector.lighting.bake") }
+				else nil,
+		},
+	}
+	if baked then
+		table.insert(rows, fact(`{key}.probes`, tr("inspector.lighting.probes"), I18n.number(status.probes, 0)))
+		table.insert(rows, fact(`{key}.memory`, tr("inspector.mesh.memory"), I18n.bytes(status.bytes)))
+		if status.quality ~= "" then
+			table.insert(rows, fact(`{key}.quality`, tr("inspector.place.quality"), status.quality))
+		end
+		table.insert(rows, {
+			name = `{key}.clear`, label = tr("inspector.lighting.bake_file"), kind = "text", readOnly = true,
+			value = tr("inspector.lighting.kept"), action = { id = "clear", label = tr("inspector.lighting.clear") },
+		})
+	end
+	local why = STALE_REASONS[status.reason]
+	return {
+		name = key, label = tr(label), icon = "bake", properties = rows,
+		notes = if status.state == Lighting.STALE and why then { { text = tr(why), tone = "warning" } } else nil,
+	}
+end
+
+local function instanceRow(name: string, label: string, link: Lineage.Link): Row
+	local id = Subject.instanceId(link.subject)
+	return {
+		name = name, label = label, kind = "ref", readOnly = true,
+		value = { id = id }, target = { id = id, name = link.label, class = link.class },
+	}
+end
+
+local function assetRow(name: string, label: string, link: Lineage.Link): Row
+	return {
+		name = name, label = label, kind = "content", readOnly = true, value = link.subject,
+		target = { source = "project", name = link.label, contentId = link.subject },
+	}
+end
+
+local function linkRow(name: string, label: string, link: Lineage.Link): Row
+	return if Subject.kind(link.subject) == "instance" then instanceRow(name, label, link) else assetRow(name, label, link)
+end
+
+function ObjectFacets.destruction(parts: Parts, subject: string): Inspector.Cards?
+	local id = Subject.instanceId(subject)
+	local card = parts.document.get().card
+	if not id or not card or card.id ~= id then
+		return nil
+	end
+	local info = parts.lineage.of(subject)
+	local madeBy = if info then info.madeBy else nil
+	if madeBy and madeBy.relation == "piece" then
+		return {
+			name = "Destruction", label = tr("inspector.destruction.card"), icon = "class/cracked-block",
+			notes = { { text = tr("inspector.destruction.piece_note"), tone = "doc" } },
+			properties = {
+				instanceRow("Destruction.source", tr("inspector.destruction.cut_from"), madeBy),
+			},
+		}
+	end
+	if table.find(card.components, "Destructible") == nil then
+		return nil
+	end
+	local pieces = 0
+	if info then
+		for _, link in info.usedBy do
+			if link.relation == "piece" then
+				pieces += 1
+			end
+		end
+	end
+	return {
+		name = "Destruction", label = tr("inspector.destruction.card"), icon = "class/cracked-block",
+		properties = {
+			{
+				name = "Destruction.pieces", label = tr("inspector.destruction.pieces"), kind = "text", readOnly = true,
+				value = if pieces == 0 then tr("inspector.destruction.not_cut")
+					else I18n.number(pieces, 0) .. (if info and info.moreUsedBy > 0 then "+" else ""),
+				action = { id = "apply", label = if pieces == 0 then tr("inspector.destruction.fracture") else tr("inspector.destruction.again") },
+			},
+			{
+				name = "Destruction.preview", label = tr("inspector.destruction.break"), kind = "text", readOnly = true,
+				value = tr("inspector.destruction.in_view"), action = { id = "preview", label = tr("inspector.destruction.preview") },
+			},
+		},
+	}
+end
+
+function ObjectFacets.curve(parts: Parts, subject: string): Inspector.Cards?
+	local id = Subject.instanceId(subject)
+	if not id then
+		return nil
+	end
+	local answer = parts.curves.describe(id)
+	local curve = if answer.ok then answer.value else nil
+	if not curve then
+		return nil
+	end
+	local rows: { Row } = {
+		fact("CurveFacts.length", tr("inspector.curve.length"), tr("inspector.curve.metres", { length = metres(curve.length) })),
+		fact("CurveFacts.points", tr("inspector.curve.points"), I18n.number(#curve.points, 0)),
+		fact("CurveFacts.shape", tr("inspector.curve.shape"),
+			if curve.closed then tr("inspector.curve.closed", { kind = curve.kind }) else tr("inspector.curve.open", { kind = curve.kind })),
+	}
+	local info = parts.lineage.of(subject)
+	if info then
+		for index, link in info.usedBy do
+			if string.find(link.relation, "Curve", 1, true) then
+				table.insert(rows, instanceRow(`CurveFacts.follower{index}`, tr("inspector.curve.followed_by"), link))
+			end
+		end
+	end
+	return { name = "CurveFacts", label = tr("inspector.curve.card"), icon = "class/bezier-curve", properties = rows }
+end
+
+local FRESHNESS_NOTES: { [string]: string } = {
+	stale = mark("inspector.lineage.stale"),
+	building = mark("inspector.lineage.building"),
+	broken = mark("inspector.lineage.broken"),
+}
+
+function ObjectFacets.madeFrom(lineage: Lineage.Service, subject: string): Inspector.Cards?
+	local info = lineage.of(subject)
+	if not info then
+		return nil
+	end
+	local rows: { Row } = {}
+	local freshness = Lineage.freshness(info.freshness)
+	if freshness == "stale" then
+		table.insert(rows, {
+			name = "MadeFrom.refresh", label = tr("inspector.lineage.state"), kind = "text", readOnly = true,
+			value = tr("inspector.lineage.out_of_date"),
+			action = { id = "refresh", label = tr("lineage.actions.bring_up_to_date") },
+		})
+	end
+	for index, link in info.madeFrom do
+		table.insert(rows, linkRow(`MadeFrom.{index}`, link.relation, link))
+	end
+	if info.moreMadeFrom > 0 then
+		table.insert(rows, fact("MadeFrom.more", "", tr("inspector.lineage.more", { count = info.moreMadeFrom })))
+	end
+	if #rows == 0 then
+		return nil
+	end
+	local note = FRESHNESS_NOTES[freshness]
+	local notes = if note then { { text = tr(note, { reason = info.reason }), tone = "warning" } } else nil
+	return { name = "MadeFrom", label = tr("inspector.lineage.made_from"), icon = "class/stack", notes = notes, properties = rows }
+end
+
+function ObjectFacets.usedBy(lineage: Lineage.Service, subject: string): Inspector.Cards?
+	local info = lineage.of(subject)
+	if not info or #info.usedBy == 0 then
+		return nil
+	end
+	local rows: { Row } = {}
+	for index, link in info.usedBy do
+		if link.relation ~= "piece" then
+			table.insert(rows, linkRow(`UsedBy.{index}`, link.relation, link))
+		end
+	end
+	if info.moreUsedBy > 0 then
+		table.insert(rows, fact("UsedBy.more", "", tr("inspector.lineage.more", { count = info.moreUsedBy })))
+	end
+	if #rows == 0 then
+		return nil
+	end
+	return { name = "UsedBy", label = tr("inspector.lineage.used_by"), icon = "link", collapsed = #rows > 8, properties = rows }
+end
+
+function ObjectFacets.connect(parts: Parts, scope: Runtime.Scope)
+	local inspector, viewport, lineage = parts.inspector, parts.viewport, parts.lineage
+	local function instanceOnly(make: (id: number) -> Inspector.Cards?): (subject: string) -> Inspector.Cards?
+		return function(subject: string): Inspector.Cards?
+			local id = Subject.instanceId(subject)
+			return if id and Subject.kind(subject) == "instance" then make(id) else nil
+		end
+	end
+	inspector.registerFacet(scope, {
+		key = "Mesh",
+		cards = instanceOnly(function()
+			return ObjectFacets.mesh(viewport)
+		end),
+	})
+	viewport.subscribeMeshStats(scope, inspector.changed)
+	for _, card in BAKE_CARDS do
+		inspector.registerFacet(scope, {
+			key = card.key,
+			cards = instanceOnly(function(id: number)
+				return ObjectFacets.bake(parts.lighting, id, card.key, card.component, card.label)
+			end),
+			onAction = function(subject: string, _name: string, action: string)
+				local id = Subject.instanceId(subject)
+				if not id then
+					return
+				end
+				if action == "bake" then
+					parts.lighting.bake("ids", { id }, card.component)
+				elseif action == "clear" then
+					parts.lighting.clear("ids", { id }, card.component)
+				end
+			end,
+		})
+	end
+	parts.lighting.subscribe(scope, inspector.changed)
+	inspector.registerFacet(scope, {
+		key = "Destruction",
+		cards = function(subject: string)
+			return ObjectFacets.destruction(parts, subject)
+		end,
+		onAction = function(_subject: string, _name: string, action: string)
+			if action == "apply" then
+				parts.fracture.apply(nil)
+			elseif action == "preview" then
+				parts.fracture.preview()
+			end
+		end,
+	})
+	inspector.registerFacet(scope, {
+		key = "CurveFacts",
+		cards = function(subject: string)
+			return ObjectFacets.curve(parts, subject)
+		end,
+	})
+	inspector.registerFacet(scope, {
+		key = "MadeFrom",
+		cards = function(subject: string)
+			return ObjectFacets.madeFrom(lineage, subject)
+		end,
+		onAction = function(subject: string, _name: string, action: string)
+			if action ~= "refresh" then
+				return
+			end
+			local info = lineage.of(subject)
+			local madeBy = if info then info.madeBy else nil
+			lineage.refresh({ if madeBy and madeBy.relation == "output" then madeBy.subject else subject })
+		end,
+	})
+	inspector.registerFacet(scope, {
+		key = "UsedBy",
+		cards = function(subject: string)
+			return ObjectFacets.usedBy(lineage, subject)
+		end,
+	})
+	lineage.subscribe(scope, inspector.changed)
+end
+
+return table.freeze(ObjectFacets)

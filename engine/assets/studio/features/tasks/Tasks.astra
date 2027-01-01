@@ -1,0 +1,204 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local Commands = require("@studio-internal/shell/Commands")
+local Invalidate = require("@studio-internal/shell/Invalidate")
+local Transport = require("@studio-internal/host/Transport")
+local TasksHost = require("@studio-internal/host/generated/TasksHost")
+local TaskIds = require("@studio-internal/host/ids/TaskId")
+local Inbox = require("@studio-internal/features/inbox/Inbox")
+local TasksCommands = require("./TasksCommands")
+local TasksFeed = require("./TasksFeed")
+local TasksNotice = require("./TasksNotice")
+local TasksPlugins = require("./TasksPlugins")
+local TasksState = require("./TasksState")
+local TasksWaiters = require("./TasksWaiters")
+
+local Layer = Runtime.Layer
+local Result = Runtime.Result
+
+local Tasks = {}
+
+export type TaskId = TaskIds.TaskId
+export type TaskRow = TasksHost.TaskRow
+export type Snapshot = TasksHost.Snapshot
+export type Failure = TasksHost.Failure
+export type CancelOutcome = TasksHost.CancelOutcome
+export type Unfinished = TasksHost.Unfinished
+export type Reader = TasksState.Reader
+export type Job = TasksPlugins.Job
+export type Ending = TasksPlugins.Ending
+export type Notice = TasksNotice.Notice
+
+export type InboxPort = {
+	read feed: (scope: Runtime.Scope, feed: Inbox.Feed) -> (),
+	read announce: (key: string, quiet: boolean?) -> (),
+	read withdraw: (key: string) -> (),
+	read now: () -> number,
+}
+
+export type Requires = {
+	read host: TasksHost.Client,
+	read region: Invalidate.Region,
+	read commands: Commands.Registry,
+	read notify: (notice: Notice) -> (),
+	read inbox: InboxPort,
+	read taskbar: (state: TasksHost.TaskbarState, progress: number?) -> (),
+	read preferences: { read toasts: () -> boolean, read taskbar: () -> boolean },
+}
+
+export type Service = {
+	read state: Reader,
+	read listen: (scope: Runtime.Scope, listener: () -> ()) -> (),
+	read cancel: (id: TaskId) -> Runtime.Result<CancelOutcome, Failure>,
+	read cancelAll: () -> Runtime.Result<number, Failure>,
+	read retry: (id: TaskId) -> Runtime.Result<unknown, Failure>,
+	read dismiss: (id: TaskId) -> Runtime.Result<Runtime.Unit, Failure>,
+	read clear: (keepFailed: boolean) -> Runtime.Result<Runtime.Unit, Failure>,
+	read reveal: (id: TaskId) -> Runtime.Result<Runtime.Unit, Failure>,
+	read detail: (id: TaskId) -> { string }?,
+	read unfinished: () -> Runtime.Result<{ TasksHost.Unfinished }, Failure>,
+	read whenIdle: (essential: boolean, done: () -> ()) -> (),
+	read stopWaiting: () -> (),
+	read plugins: TasksPlugins.Plugins,
+	read onEnded: (scope: Runtime.Scope, handler: (row: TaskRow) -> ()) -> (),
+	read tick: (seconds: number) -> (),
+}
+
+local function startFailed(failure: Failure): Runtime.StartError
+	return Layer.startError("tasks", Transport.message(failure), failure)
+end
+
+Tasks.layer = Layer.make("tasks", function(deps: Requires, scope: Runtime.Scope): Runtime.Built<Service>
+	local state = TasksState.create(deps.region)
+	local reader = state.reader
+	local waiters = TasksWaiters.create(deps.host)
+	local plugins = TasksPlugins.create(deps.host, deps.notify)
+	local ended: Runtime.Signal<TaskRow> = Runtime.Signal.new("Tasks.ended")
+	scope:add(function()
+		ended:Destroy()
+	end)
+	local taskbarShown: boolean? = nil
+
+	local function syncTaskbar()
+		taskbarShown = deps.preferences.taskbar()
+		local taskbar = reader.snapshot().taskbar
+		if taskbarShown then
+			deps.taskbar(taskbar.state, taskbar.progress)
+		else
+			deps.taskbar("none", nil)
+		end
+	end
+
+	local function forgetToast(id: TaskId)
+		deps.inbox.withdraw(TasksNotice.key(id))
+	end
+
+	local function detail(id: TaskId): { string }?
+		local asked = deps.host.detail(id)
+		if not asked.ok then
+			local notice = TasksNotice.failure(asked.error)
+			if notice then
+				deps.notify(notice)
+			end
+			return nil
+		end
+		local found = asked.value
+		local lines: { string } = {}
+		local errorDetail = found.errorDetail
+		if errorDetail then
+			for piece in string.gmatch(errorDetail, "[^\n]+") do
+				table.insert(lines, piece)
+			end
+		end
+		local log = found.log
+		for index = math.max(1, #log - 5), #log do
+			table.insert(lines, log[index])
+		end
+		return lines
+	end
+
+	deps.inbox.feed(scope, TasksFeed.create(reader, {
+		run = function(command: string, id: TaskId)
+			deps.commands.run(command, "view", id)
+		end,
+		detail = detail,
+		clear = function()
+			deps.commands.run("tasks.clear", "view", false)
+		end,
+		cancelAll = function()
+			deps.commands.run("tasks.cancelAll", "view", nil)
+		end,
+		now = deps.inbox.now,
+		listen = deps.region.subscribe,
+	}))
+
+	local function apply(snapshot: Snapshot)
+		local news = state.replace(snapshot)
+		for _, row in news do
+			if TasksNotice.newsworthy(row) then
+				deps.inbox.announce(TasksNotice.key(row.id), not deps.preferences.toasts())
+			end
+			ended:Fire(row)
+		end
+		syncTaskbar()
+		waiters.settle()
+	end
+
+	deps.host.onSnapshot(scope, apply)
+	deps.host.onCancelRequested(scope, function(request: TasksHost.CancelRequest)
+		plugins.cancelRequested(request.id)
+	end)
+
+	local function start(): Runtime.Result<Runtime.Unit, Runtime.StartError>
+		local first = try deps.host.list() |> Result.mapError(startFailed)
+		state.seed(first)
+		syncTaskbar()
+		return Result.ok(Result.unit)
+	end
+
+	local service: Service = table.freeze({
+		state = reader,
+		listen = deps.region.subscribe,
+		cancel = deps.host.cancel,
+		cancelAll = deps.host.cancelAll,
+		retry = function(id: TaskId): Runtime.Result<unknown, Failure>
+			forgetToast(id)
+			return deps.host.retry(id)
+		end,
+		dismiss = function(id: TaskId): Runtime.Result<Runtime.Unit, Failure>
+			forgetToast(id)
+			return deps.host.dismiss(id)
+		end,
+		clear = function(keepFailed: boolean): Runtime.Result<Runtime.Unit, Failure>
+			for _, row in reader.snapshot().finished do
+				if not keepFailed or row.state ~= "failed" then
+					forgetToast(row.id)
+				end
+			end
+			return deps.host.clear(keepFailed)
+		end,
+		reveal = deps.host.reveal,
+		detail = detail,
+		unfinished = deps.host.unfinished,
+		whenIdle = waiters.add,
+		stopWaiting = waiters.clear,
+		plugins = plugins,
+		onEnded = function(own: Runtime.Scope, handler: (row: TaskRow) -> ())
+			own:connect(ended, handler)
+		end,
+		tick = function(seconds: number)
+			state.tick(seconds)
+			if taskbarShown ~= deps.preferences.taskbar() then
+				syncTaskbar()
+			end
+			plugins.flush()
+			waiters.settle()
+		end,
+	})
+
+	TasksCommands.register(scope, deps.commands, service, deps.notify)
+	return { service = service, start = start }
+end)
+
+return table.freeze(Tasks)

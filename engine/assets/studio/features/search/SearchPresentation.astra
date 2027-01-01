@@ -1,0 +1,189 @@
+--!strict
+
+local StudioUI = require("@studio-internal/ui/StudioUI")
+local Search = StudioUI.search
+local tr = StudioUI.tr
+local SearchModel = require("./SearchModel")
+local SearchQuery = require("./SearchQuery")
+local SearchSources = require("./SearchSources")
+local SearchState = require("./SearchState")
+local SceneSearch = require("@studio-internal/features/explorer/SceneSearch")
+local SearchPresentation = {}
+type Item = SearchModel.Item
+type Scope = SearchModel.Scope
+type Answer = SearchModel.Answer
+type Section = SearchModel.Section
+local SCOPES = SearchQuery.scopes
+local BY_ID = SearchQuery.byId
+
+export type Requires = {
+	read shell: SearchModel.Shell,
+	read catalog: () -> { Item },
+	read sources: SearchSources.Sources,
+	read setScope: (string, string?) -> (),
+	read recent: () -> { SearchState.Recent },
+}
+export type Presentation = {
+	read compute: (string, string) -> Answer,
+}
+
+local ALL_LIMIT = 5
+local SCOPE_LIMIT = 80
+local ALL_ORDER = { "commands", "objects", "scripts", "assets", "subjects", "scenes", "settings", "insert" }
+local ALL_BIAS: { [string]: number } = { commands = 6, objects = 4, scripts = 5, assets = 0, subjects = 1, places = 3, settings = 0, insert = -4 }
+
+function SearchPresentation.create(deps: Requires): Presentation
+	local function scopeRow(scope: Scope, body: string?): Item
+		return {
+			key = `scope:{scope.id}`,
+			title = if body and body ~= "" then tr("shell.messages.scope_query", { scope = scope.label, query = body }) else scope.label,
+			detail = scope.hint,
+			icon = scope.icon,
+			shortcut = scope.prefix,
+			score = 0,
+			verb = tr("common.actions.search_label"),
+			keep = true,
+			run = function()
+				deps.setScope(scope.id, body)
+			end,
+		}
+	end
+
+	local function suggestions(): { Item }
+		local picks: { string } = {}
+		if #deps.shell.selected() > 0 then
+			for _, id in { "ribbon:focus", "ribbon:duplicate", "ribbon:group", "ribbon:rename", "bar:reveal", "bar:selectClass" } do
+				picks[#picks + 1] = id
+			end
+		else
+			for _, id in { "ribbon:insert", "bar:objects", "bar:find", "ribbon:play" } do
+				picks[#picks + 1] = id
+			end
+		end
+		if deps.shell.scripts.current() then
+			table.insert(picks, 1, "bar:line")
+		end
+		local catalog = deps.catalog()
+		local byKey: { [string]: Item } = {}
+		for _, item in catalog do
+			byKey[item.key] = item
+		end
+		local out: { Item } = {}
+		for _, key in picks do
+			local item = byKey[key]
+			if item and not item.disabled then
+				out[#out + 1] = item
+			end
+		end
+		return out
+	end
+
+	local function home(): Answer
+		local recent = deps.recent()
+		local sections: { Section } = {}
+		if #recent > 0 then
+			local catalog = deps.catalog()
+			local byKey: { [string]: Item } = {}
+			for _, item in catalog do
+				byKey[item.key] = item
+			end
+			local items: { Item } = {}
+			for _, entry in recent do
+				local item = byKey[entry.key]
+				if not item then
+					local id = tonumber(string.match(entry.key, "^object:(%d+)$"))
+					local row = if id then SceneSearch.row(id) else nil
+					if row then
+						item = deps.sources.object(row, nil, 0)
+					end
+				end
+				if item then
+					items[#items + 1] = item
+				end
+			end
+			if #items > 0 then
+				sections[#sections + 1] = { id = "recent", label = tr("shell.labels.recent"), icon = "clock", items = items, total = #items }
+			end
+		end
+		local suggested = suggestions()
+		if #suggested > 0 then
+			sections[#sections + 1] = { id = "suggested", label = tr("shell.labels.suggested"), icon = "sparkle", items = suggested, total = #suggested }
+		end
+		local scopes: { Item } = {}
+		for _, scope in SCOPES do
+			if scope.id ~= "all" and not scope.hidden and (scope.id ~= "scenes" or deps.shell.game()) then
+				scopes[#scopes + 1] = scopeRow(scope)
+			end
+		end
+		sections[#sections + 1] = { id = "scopes", label = tr("shell.actions.search"), icon = "search", items = scopes, total = #scopes }
+		return { sections = sections }
+	end
+
+	local function everything(body: string): Answer
+		local ranked: { { section: Section, best: number, order: number } } = {}
+		local total = 0
+		for order, id in ALL_ORDER do
+			if id == "scenes" and deps.shell.game() == nil then
+				continue
+			end
+			local answer = deps.sources.providers[id](body, ALL_LIMIT)
+			local section = answer.sections[1]
+			if section and #section.items > 0 then
+				total += section.total
+				section.more = section.total > #section.items
+				local best = -math.huge
+				for _, item in section.items do
+					best = math.max(best, item.score)
+				end
+				ranked[#ranked + 1] = { section = section, best = best + (ALL_BIAS[id] or 0), order = order }
+			end
+		end
+		table.sort(ranked, function(a, b)
+			if a.best ~= b.best then
+				return a.best > b.best
+			end
+			return a.order < b.order
+		end)
+		local sections: { Section } = {}
+		for _, entry in ranked do
+			sections[#sections + 1] = entry.section
+		end
+		local words = Search.trim(body)
+		sections[#sections + 1] = {
+			id = "elsewhere",
+			label = tr("shell.labels.other_search_scopes"),
+			icon = "search",
+			items = {
+				scopeRow(BY_ID.text, words),
+				{
+					key = "all:filterExplorer",
+					title = tr("shell.messages.filter_explorer_query", { query = words }),
+					detail = tr("shell.labels.explorer"),
+					icon = "filter",
+					score = 0,
+					verb = tr("common.actions.filter"),
+					run = function()
+						deps.shell.selection.filter(words)
+					end,
+				},
+			},
+			total = 2,
+		}
+		return {
+			sections = sections,
+			status = if total > 0 then Search.countText(total, "result") else tr("common.labels.no_results"),
+		}
+	end
+
+	return table.freeze({
+		compute = function(scope: string, body: string): Answer
+			if scope == "all" then
+				return if Search.trim(body) == "" then home() else everything(body)
+			end
+			local provider = deps.sources.providers[scope]
+			return if provider then provider(body, SCOPE_LIMIT) else { sections = {} }
+		end,
+	})
+end
+
+return table.freeze(SearchPresentation)

@@ -1,0 +1,186 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local PluginsHost = require("@studio-internal/host/generated/PluginsHost")
+local InstanceId = require("@studio-internal/host/ids/InstanceId")
+
+local Changes = {}
+local Result, Schema = Runtime.Result, Runtime.Schema
+
+export type HostChange = PluginsHost.Change | { read kind: "reset", read everything: true, read revision: string }
+
+export type Entry<H> = {
+	read instance: H,
+	read properties: { string },
+	read attributes: { string },
+	read tags: { string },
+}
+
+export type Change<H> = {
+	read kind: "edit" | "undo" | "redo" | "preview" | "remote" | "reset",
+	read label: string,
+	read revision: number,
+	read everything: boolean,
+	read added: { H },
+	read removed: { H },
+	read changed: { Entry<H> },
+}
+
+type Fact = { read class: string, read ancestors: { InstanceId.InstanceId } }
+export type Facts<H> = { [H]: Fact? }
+
+export type Filter = {
+	read class: string?,
+	read properties: { string }?,
+	read attributes: (true | { string })?,
+	read tags: (true | { string })?,
+	read kinds: { string }?,
+	read under: InstanceId.InstanceId?,
+}
+
+export type FilterError = { read kind: "invalidFilter", read cause: unknown }
+
+local function names(what: { string }): ({ string }, { string }, { string })
+	local properties: { string } = {}
+	local attributes: { string } = {}
+	local tags: { string } = {}
+	for _, name in what do
+		local prefix = string.sub(name, 1, 1)
+		if prefix == "@" then
+			table.insert(attributes, string.sub(name, 2))
+		elseif prefix == "#" then
+			table.insert(tags, string.sub(name, 2))
+		else
+			table.insert(properties, name)
+		end
+	end
+	return table.freeze(properties), table.freeze(attributes), table.freeze(tags)
+end
+
+function Changes.project<H>(record: HostChange, named: (PluginsHost.InstanceAtChange) -> H): (Change<H>, Facts<H>)
+	local added: { H } = {}
+	local removed: { H } = {}
+	local changed: { Entry<H> } = {}
+	local facts: Facts<H> = {}
+	local revision = tonumber(string.match(record.revision, ":(%d+)$")) or 0
+	if record.kind == "reset" then
+		return table.freeze({
+			kind = "reset", label = "", revision = revision, everything = true,
+			added = table.freeze(added), removed = table.freeze(removed), changed = table.freeze(changed),
+		}), table.freeze(facts)
+	end
+	local function remember(item: PluginsHost.InstanceAtChange): H
+		local instance = named(item)
+		facts[instance] = { class = item.class, ancestors = item.ancestors }
+		return instance
+	end
+	for _, item in record.added do
+		table.insert(added, remember(item))
+	end
+	for _, item in record.removed do
+		table.insert(removed, remember(item))
+	end
+	for _, item in record.changed do
+		local properties, attributes, tags = names(item.what)
+		table.insert(changed, table.freeze({
+			instance = remember(item), properties = properties, attributes = attributes, tags = tags,
+		}))
+	end
+	return table.freeze({
+		kind = record.kind.kind, label = record.label, revision = revision, everything = record.everything,
+		added = table.freeze(added), removed = table.freeze(removed), changed = table.freeze(changed),
+	}), table.freeze(facts)
+end
+
+local stringField = Schema.optional(Schema.string())
+local listField = Schema.optional(Schema.array(Schema.string()))
+
+local function invalid(cause: unknown): FilterError
+	return table.freeze({ kind = "invalidFilter", cause = cause })
+end
+
+local function matcher(value: unknown, path: string): Runtime.Result<(true | { string })?, FilterError>
+	if value == true then
+		return Result.ok(true)
+	end
+	return listField.decode(if value == false then nil else value, path) |> Result.mapError(invalid)
+end
+
+function Changes.decodeFilter(value: unknown, identify: (unknown) -> number): Runtime.Result<Filter, FilterError>
+	if type(value) ~= "table" then
+		return Result.err(invalid("expected an observe filter"))
+	end
+	local class = try stringField.decode(value.class, "observe.class") |> Result.mapError(invalid)
+	local properties = try listField.decode(value.properties, "observe.properties") |> Result.mapError(invalid)
+	local kinds = try listField.decode(value.kinds, "observe.kinds") |> Result.mapError(invalid)
+	local attributes = try matcher(value.attributes, "observe.attributes")
+	local tags = try matcher(value.tags, "observe.tags")
+	local under: InstanceId.InstanceId? = nil
+	if value.under ~= nil then
+		local id = try Result.try(function(): number
+			return identify(value.under)
+		end) |> Result.mapError(invalid)
+		under = try InstanceId.decode(id, "observe.under") |> Result.mapError(invalid)
+	end
+	return Result.ok(table.freeze({
+		class = class, properties = properties, kinds = kinds, attributes = attributes, tags = tags, under = under,
+	}))
+end
+
+local function matches(names: { string }, wanted: (true | { string })?): boolean
+	if wanted == true then
+		return #names > 0
+	elseif wanted then
+		for _, name in names do
+			if table.find(wanted, name) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function Changes.filter<H>(change: Change<H>, facts: Facts<H>, filter: Filter, isA: (string, string) -> boolean): Change<H>?
+	if change.everything then
+		return change
+	end
+	local wantedClass, ancestor = filter.class, filter.under
+	local function fits(instance: H): boolean
+		local fact = assert(facts[instance], "change has no captured ancestry")
+		return (not wantedClass or fact.class == wantedClass or isA(fact.class, wantedClass))
+			and (not ancestor or table.find(fact.ancestors, ancestor) ~= nil)
+	end
+	local kinds = filter.kinds
+	local added: { H } = {}
+	local removed: { H } = {}
+	local changed: { Entry<H> } = {}
+	if not kinds or table.find(kinds, "added") then
+		for _, instance in change.added do
+			if fits(instance) then table.insert(added, instance) end
+		end
+	end
+	if not kinds or table.find(kinds, "removed") then
+		for _, instance in change.removed do
+			if fits(instance) then table.insert(removed, instance) end
+		end
+	end
+	if not kinds or table.find(kinds, "changed") then
+		local unrestricted = not filter.properties and not filter.attributes and not filter.tags
+		for _, entry in change.changed do
+			if fits(entry.instance) and (unrestricted or matches(entry.properties, filter.properties)
+				or matches(entry.attributes, filter.attributes) or matches(entry.tags, filter.tags))
+			then
+				table.insert(changed, entry)
+			end
+		end
+	end
+	if #added + #removed + #changed == 0 then
+		return nil
+	end
+	return table.freeze({
+		kind = change.kind, label = change.label, revision = change.revision, everything = false,
+		added = table.freeze(added), removed = table.freeze(removed), changed = table.freeze(changed),
+	})
+end
+
+return table.freeze(Changes)

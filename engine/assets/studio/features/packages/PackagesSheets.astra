@@ -1,0 +1,551 @@
+--!strict
+
+local Astrux = require("@asterune/astrux")
+local I18n = require("@studio-internal/i18n/I18n")
+local PackagesHost = require("@studio-internal/host/generated/PackagesHost")
+local SettingsKit = require("@studio-internal/features/settings/SettingsKit")
+local SettingsSheet = require("@studio-internal/features/settings/SettingsSheet")
+local SettingsSpecs = require("@studio-internal/features/settings/SettingsSpecs")
+local UI = require("@studio-internal/ui/StudioUI")
+local PackagesState = require("./PackagesState")
+
+local PackagesSheets = {}
+local tr = I18n.tr
+local t = UI.tokens
+
+type Spec = SettingsSpecs.Spec
+type Section = SettingsKit.SectionProps
+type Header = SettingsSheet.Header
+
+type UpdateSheet = { read kind: "update", read name: string?, read to: string?, read changes: { PackagesHost.Change }, read lost: { string } }
+type RemoveSheet = { read kind: "remove", read name: string, read uses: { PackagesHost.Use }, read neededBy: { string }, read copies: { string } }
+type VersionsSheet = { read kind: "versions", read url: string, read versions: { string } }
+type OfferSheet = { read kind: "offer", read offered: PackagesHost.Offered }
+type MakeSheet = {
+	read kind: "make",
+	read name: string,
+	read folder: string,
+	read moves: { PackagesHost.Move },
+	read instances: { PackagesHost.Use },
+	read requires: { PackagesHost.Rewrite },
+	read byHand: { PackagesHost.Line },
+}
+type PublishSheet = { read kind: "publish", read name: string, read version: string, read tag: string, read tests: boolean, read refused: string? }
+
+export type Actions = {
+	read patch: (PackagesState.WindowChange) -> (),
+	read offer: (PackagesState.Offer) -> (),
+	read apply: () -> (),
+	read dismiss: () -> (),
+	read create: (PackagesState.Create) -> boolean,
+	read planMake: (name: string, scenes: { string }, code: { string }) -> (),
+}
+
+local function fact(id: string, title: string, detail: string, hint: string?): Spec
+	return { id = id, kind = "fact", title = title, detail = detail, hint = hint }
+end
+
+local function joined(items: { string }, none: string): string
+	return if #items == 0 then none else table.concat(items, ", ")
+end
+
+local function button(name: string, label: string, icon: string, kind: ("primary" | "secondary")?, run: () -> (), disabled: boolean?): Astrux.Element
+	return UI.ToolButton({
+		key = name,
+		Name = name,
+		kind = kind or "secondary",
+		icon = icon,
+		label = label,
+		disabled = disabled,
+		onActivated = function() run() end,
+	})
+end
+
+function PackagesSheets.permissions(keys: { string }): string
+	local words: { string } = {}
+	for _, key in keys do
+		local word = if key == "http" then tr("packages.permissions.http")
+			elseif key == "storage" then tr("packages.permissions.storage")
+			elseif key == "network-remotes" then tr("packages.permissions.network_remotes")
+			else key
+		table.insert(words, word)
+	end
+	return joined(words, tr("packages.permissions.nothing_more"))
+end
+
+function PackagesSheets.changelog(text: string): string
+	local lines: { string } = {}
+	for line in string.gmatch(text, "[^\n]+") do
+		local heading = string.match(line, "^##+%s+(.*)$")
+		if heading then
+			heading = string.gsub(string.gsub(heading, "[%[%]]", ""), "%s+%-%s+", " · ")
+			table.insert(lines, heading)
+		elseif string.match(line, "%S") then
+			table.insert(lines, line)
+		end
+	end
+	return table.concat(lines, "\n")
+end
+
+function PackagesSheets.sourceLabel(source: string): string
+	return if source == "engine" then tr("packages.sources.engine")
+		elseif source == "git" then tr("packages.sources.git")
+		else tr("packages.sources.folder")
+end
+
+local function working(title: string): (Header, { Section })
+	return { title = title }, {
+		{
+			id = "working",
+			render = function(): Astrux.Element
+				return UI.Frame({
+					Name = "PackagesWorking",
+					Size = UDim2.new(1, 0, 0, 40),
+					children = {
+						UI.stack({ flow = "row", gap = 10, align = "center" }),
+						UI.Spinner({ key = "spin", LayoutOrder = 1, size = 16 }),
+						UI.Text({
+							key = "label",
+							LayoutOrder = 2,
+							Text = tr("packages.sheets.working"),
+							TextColor = t.color.textMuted,
+							AutomaticSize = Enum.AutomaticSize.XY,
+						}),
+					},
+				})
+			end,
+		},
+	}
+end
+
+local function update(actions: Actions, sheet: UpdateSheet): (Header, { Section })
+	local title = if sheet.to and sheet.name then tr("packages.sheets.move_title", { name = sheet.name, version = sheet.to })
+		elseif sheet.name then tr("packages.sheets.update_title", { name = sheet.name })
+		else tr("packages.sheets.update_all_title")
+	local sections: { Section } = {}
+	if #sheet.changes == 0 then
+		table.insert(sections, { id = "none", note = tr("packages.messages.up_to_date"), rows = {} })
+		return { title = title, actions = { button("SheetClose", tr("common.actions.close"), "close", nil, actions.dismiss) } }, sections
+	end
+	for index, change in sheet.changes do
+		local versions = if change.from and change.to then `{change.from} → {change.to}`
+			elseif change.to then tr("packages.sheets.brought_in", { version = change.to })
+			else tr("packages.sheets.dropped", { version = change.from or "" })
+		local rows: { Spec } = {
+			fact(`change{index}.version`, tr("packages.window.version"), versions, change.source),
+		}
+		local note: string? = nil
+		local tone: string? = nil
+		if #change.newPermissions > 0 then
+			note = tr("packages.sheets.new_permissions", { permissions = PackagesSheets.permissions(change.newPermissions) })
+			tone = "warning"
+		end
+		table.insert(sections, { id = `change{index}`, title = change.name, rows = rows, note = note, noteTone = tone })
+		local changelog = change.changelog
+		if changelog then
+			table.insert(sections, {
+				id = `changelog{index}`,
+				title = tr("packages.sheets.what_changed"),
+				note = PackagesSheets.changelog(changelog),
+				rows = {},
+			})
+		end
+	end
+	if #sheet.lost > 0 then
+		table.insert(sections, {
+			id = "lost",
+			title = tr("packages.sheets.lost_title"),
+			note = `{tr("packages.sheets.lost_note")}\n{table.concat(sheet.lost, "\n")}`,
+			noteTone = "warning",
+			rows = {},
+		})
+	end
+	return {
+		title = title,
+		actions = {
+			button("SheetApply", tr("packages.window.update"), "sync", "primary", actions.apply),
+			button("SheetCancel", tr("common.actions.cancel"), "close", nil, actions.dismiss),
+		},
+	}, sections
+end
+
+local USE_HINTS: { [string]: string } = {
+	instance = I18n.mark("packages.sheets.use_instance"),
+	require = I18n.mark("packages.sheets.use_require"),
+	feature = I18n.mark("packages.sheets.use_feature"),
+}
+
+local function remove(actions: Actions, sheet: RemoveSheet): (Header, { Section })
+	local sections: { Section } = {}
+	if #sheet.uses > 0 then
+		local rows: { Spec } = {}
+		for index, use in sheet.uses do
+			local hint = USE_HINTS[use.how]
+			table.insert(rows, fact(`use{index}`, `{use.file}:{use.line}`, if hint then tr(hint) else use.how))
+		end
+		table.insert(sections, {
+			id = "uses",
+			title = tr("packages.sheets.used_by"),
+			rows = rows,
+			note = tr("packages.sheets.uses_note"),
+			noteTone = "warning",
+		})
+	end
+	if #sheet.neededBy > 0 then
+		table.insert(sections, {
+			id = "needed",
+			note = tr("packages.sheets.still_needed", { packages = table.concat(sheet.neededBy, ", ") }),
+			noteTone = "warning",
+			rows = {},
+		})
+	end
+	if #sheet.copies > 0 then
+		table.insert(sections, {
+			id = "copies",
+			note = tr("packages.sheets.copies_stay", { folders = table.concat(sheet.copies, ", ") }),
+			rows = {},
+		})
+	end
+	if #sections == 0 then
+		table.insert(sections, { id = "unused", note = tr("packages.sheets.unused"), rows = {} })
+	end
+	return {
+		title = tr("packages.sheets.remove_title", { name = sheet.name }),
+		actions = {
+			button("SheetApply", tr("common.actions.remove"), "trash", "primary", actions.apply),
+			button("SheetCancel", tr("common.actions.cancel"), "close", nil, actions.dismiss),
+		},
+	}, sections
+end
+
+local function versions(actions: Actions, sheet: VersionsSheet): (Header, { Section })
+	local rows: { Spec } = {}
+	for index, version in sheet.versions do
+		table.insert(rows, {
+			id = `version.{version}`,
+			kind = "action",
+			title = version,
+			hint = if index == 1 then tr("packages.sheets.newest") else nil,
+			actions = {
+				{
+					label = tr("packages.sheets.choose"),
+					icon = "check",
+					kind = if index == 1 then "primary" else "secondary",
+					run = function() actions.offer({ kind = "git", url = sheet.url, version = version }) end,
+				},
+			},
+		})
+	end
+	return {
+		title = tr("packages.sheets.versions_title"),
+		actions = { button("SheetBack", tr("packages.sheets.back"), "arrow-left", nil, actions.dismiss) },
+	}, { { id = "versions", title = sheet.url, rows = rows, note = tr("packages.sheets.versions_note") } }
+end
+
+local function offered(actions: Actions, sheet: OfferSheet): (Header, { Section })
+	local package = sheet.offered
+	local rows: { Spec } = {
+		fact("version", tr("packages.window.version"), `{package.version} · {PackagesSheets.sourceLabel(package.source)}`, package.origin),
+	}
+	if package.description ~= "" then
+		table.insert(rows, fact("description", tr("packages.labels.description"), package.description))
+	end
+	table.insert(rows, fact("may", tr("packages.window.may_use"), PackagesSheets.permissions(package.permissions)))
+	table.insert(rows, fact("roles", tr("packages.window.roles"), joined(package.roles, tr("packages.labels.none")),
+		tr("packages.window.languages", { languages = joined(package.languages, tr("packages.labels.none")) })))
+	table.insert(rows, fact("features", tr("packages.labels.features"), joined(package.features, tr("packages.labels.none"))))
+	table.insert(rows, fact("depends", tr("packages.window.depends_on"), joined(package.dependencies, tr("packages.labels.none"))))
+	local refused = package.refused
+	return {
+		title = package.name,
+		actions = {
+			button("SheetApply", tr("packages.window.add"), "plus", "primary", actions.apply, refused ~= nil),
+			button("SheetBack", tr("packages.sheets.back"), "arrow-left", nil, actions.dismiss),
+		},
+	}, {
+		{
+			id = "offer",
+			rows = rows,
+			note = refused or tr("packages.sheets.offer_note"),
+			noteTone = if refused then "danger" else nil,
+		},
+	}
+end
+
+local function make(actions: Actions, sheet: MakeSheet): (Header, { Section })
+	local moves: { Spec } = {}
+	for index, move in sheet.moves do
+		table.insert(moves, fact(`move{index}`, move.from, move.to))
+	end
+	local sections: { Section } = { { id = "moves", title = tr("packages.sheets.moves"), rows = moves } }
+	if #sheet.instances > 0 then
+		local rows: { Spec } = {}
+		for index, use in sheet.instances do
+			table.insert(rows, fact(`instance{index}`, `{use.file}:{use.line}`, tr("packages.sheets.use_instance")))
+		end
+		table.insert(sections, {
+			id = "instances",
+			title = tr("packages.sheets.instances_follow"),
+			rows = rows,
+			note = tr("packages.sheets.instances_note", { name = sheet.name }),
+		})
+	end
+	if #sheet.requires > 0 then
+		local rows: { Spec } = {}
+		for index, rewrite in sheet.requires do
+			table.insert(rows, fact(`require{index}`, `{rewrite.file}:{rewrite.line}`, `→ {rewrite.to}`, rewrite.from))
+		end
+		table.insert(sections, { id = "requires", title = tr("packages.sheets.requires_rewritten"), rows = rows })
+	end
+	if #sheet.byHand > 0 then
+		local rows: { Spec } = {}
+		for index, line in sheet.byHand do
+			table.insert(rows, fact(`byHand{index}`, `{line.file}:{line.line}`, line.text))
+		end
+		table.insert(sections, {
+			id = "byHand",
+			title = tr("packages.sheets.check_by_hand"),
+			rows = rows,
+			note = tr("packages.sheets.by_hand_note"),
+			noteTone = "warning",
+		})
+	end
+	return {
+		title = tr("packages.sheets.make_title", { name = sheet.name }),
+		actions = {
+			button("SheetApply", tr("packages.sheets.move"), "box", "primary", actions.apply),
+			button("SheetCancel", tr("common.actions.cancel"), "close", nil, actions.dismiss),
+		},
+	}, sections
+end
+
+local function publish(actions: Actions, sheet: PublishSheet): (Header, { Section })
+	local refused = sheet.refused
+	return {
+		title = tr("packages.sheets.publish_title", { name = sheet.name }),
+		actions = {
+			button("SheetApply", tr("packages.sheets.publish"), "export", "primary", actions.apply, refused ~= nil),
+			button("SheetCancel", tr("common.actions.cancel"), "close", nil, actions.dismiss),
+		},
+	}, {
+		{
+			id = "publish",
+			rows = {
+				fact("version", tr("packages.window.version"), sheet.version),
+				fact("tag", tr("packages.sheets.tag"), sheet.tag, tr("packages.sheets.tag_hint")),
+				fact("checks", tr("packages.sheets.checks"),
+					if sheet.tests then tr("packages.sheets.checks_and_tests") else tr("packages.sheets.checks_only")),
+			},
+			note = refused or tr("packages.sheets.push_note", { tag = sheet.tag }),
+			noteTone = if refused then "danger" else nil,
+		},
+	}
+end
+
+function PackagesSheets.sheet(actions: Actions, sheet: PackagesHost.Sheet): (Header, { Section })
+	if sheet.kind == "working" then
+		return working(sheet.title)
+	elseif sheet.kind == "failed" then
+		return {
+			title = sheet.title,
+			actions = { button("SheetClose", tr("common.actions.close"), "close", nil, actions.dismiss) },
+		}, { { id = "failed", note = sheet.message, noteTone = "danger", rows = {} } }
+	elseif sheet.kind == "update" then
+		return update(actions, sheet)
+	elseif sheet.kind == "remove" then
+		return remove(actions, sheet)
+	elseif sheet.kind == "versions" then
+		return versions(actions, sheet)
+	elseif sheet.kind == "make" then
+		return make(actions, sheet)
+	elseif sheet.kind == "publish" then
+		return publish(actions, sheet)
+	else
+		return offered(actions, sheet)
+	end
+end
+
+local TABS: { { read id: PackagesState.AddTab, read label: string, read icon: string } } = {
+	{ id = "engine", label = I18n.mark("packages.add.engine"), icon = "box" },
+	{ id = "git", label = I18n.mark("packages.add.git"), icon = "download" },
+	{ id = "folder", label = I18n.mark("packages.add.folder"), icon = "folder" },
+	{ id = "new", label = I18n.mark("packages.add.new"), icon = "plus" },
+}
+
+local function text(id: string, title: string, value: string, placeholder: string, write: (string) -> ()): Spec
+	return {
+		id = id,
+		kind = "text",
+		title = title,
+		value = value,
+		placeholder = placeholder,
+		width = 320,
+		write = function(raw: unknown)
+			if type(raw) == "string" then write(raw) end
+		end,
+	}
+end
+
+local function switch(id: string, title: string, hint: string?, value: boolean, write: (boolean) -> ()): Spec
+	return {
+		id = id,
+		kind = "switch",
+		title = title,
+		hint = hint,
+		value = value,
+		controlName = `AddSwitch_{id}`,
+		write = function(raw: unknown)
+			if type(raw) == "boolean" then write(raw) end
+		end,
+	}
+end
+
+local function action(id: string, title: string, hint: string?, label: string, icon: string, run: () -> (), disabled: boolean?): Spec
+	return {
+		id = id,
+		kind = "action",
+		title = title,
+		hint = hint,
+		actions = { { label = label, icon = icon, kind = "primary", run = run, disabled = disabled } },
+	}
+end
+
+function PackagesSheets.add(actions: Actions, window: PackagesState.Window, tree: PackagesHost.Tree): (Header, { Section })
+	local tab = window.adding
+	local draft = window.draft
+	local function edit(change: PackagesState.DraftChange)
+		actions.patch({ draft = PackagesState.drafted(draft, change) })
+	end
+	local options: { SettingsSpecs.Option } = {}
+	for _, entry in TABS do
+		table.insert(options, { id = entry.id, label = tr(entry.label), icon = entry.icon })
+	end
+	local sections: { Section } = {
+		{
+			id = "tabs",
+			rows = {
+				{
+					id = "addTab",
+					kind = "segmented",
+					title = tr("packages.add.from"),
+					options = options,
+					value = tab,
+					width = 380,
+					write = function(raw: unknown)
+						if raw == "engine" or raw == "git" or raw == "folder" or raw == "new" then
+							actions.patch({ adding = raw })
+						end
+					end,
+				},
+			},
+		},
+	}
+	if tab == "engine" then
+		local rows: { Spec } = {}
+		for _, available in tree.available do
+			table.insert(rows, {
+				id = `engine.{available.name}`,
+				kind = "action",
+				title = available.name,
+				hint = if available.description ~= "" then available.description else nil,
+				actions = {
+					{
+						label = tr("packages.add.read"),
+						icon = "chevron",
+						run = function() actions.offer({ kind = "engine", name = available.name }) end,
+					},
+				},
+			})
+		end
+		table.insert(sections, {
+			id = "engine",
+			rows = rows,
+			note = if #rows == 0 then tr("packages.add.engine_all") else tr("packages.add.engine_note"),
+		})
+	elseif tab == "git" then
+		table.insert(sections, {
+			id = "git",
+			rows = {
+				text("url", tr("packages.add.url"), draft.url, "https://example.com/you/package.git", function(url)
+					edit({ url = url })
+				end),
+				action("findVersions", tr("packages.add.versions"), nil, tr("packages.add.find_versions"), "search", function()
+					actions.offer({ kind = "git", url = draft.url })
+				end, draft.url == ""),
+			},
+			note = tr("packages.add.git_note"),
+		})
+	elseif tab == "folder" then
+		table.insert(sections, {
+			id = "folder",
+			rows = {
+				text("path", tr("packages.add.path"), draft.path, "../my-package", function(path)
+					edit({ path = path })
+				end),
+				action("readFolder", tr("packages.add.its_manifest"), nil, tr("packages.add.read"), "chevron", function()
+					actions.offer({ kind = "folder", path = draft.path })
+				end, draft.path == ""),
+			},
+			note = tr("packages.add.folder_note"),
+		})
+	elseif #draft.scenes + #draft.code > 0 then
+		local rows: { Spec } = {
+			text("name", tr("packages.labels.name"), draft.name, "@me/grapple", function(name)
+				edit({ name = name })
+			end),
+		}
+		for _, key in draft.scenes do
+			table.insert(rows, fact(`scene.{key}`, key, tr("packages.add.a_scene")))
+		end
+		for _, path in draft.code do
+			table.insert(rows, fact(`code.{path}`, path, tr("packages.add.its_code")))
+		end
+		table.insert(rows, action("planMake", tr("packages.add.move_title"), tr("packages.add.move_hint"), tr("packages.add.work_out"), "chevron", function()
+			actions.planMake(draft.name, draft.scenes, draft.code)
+		end, draft.name == ""))
+		table.insert(sections, {
+			id = "moving",
+			title = tr("packages.add.moving_in"),
+			rows = rows,
+			note = tr("packages.add.moving_note"),
+		})
+	else
+		local rust = tree.language == "rust"
+		local rows: { Spec } = {
+			text("name", tr("packages.labels.name"), draft.name, "@me/grapple", function(name)
+				edit({ name = name })
+			end),
+			text("description", tr("packages.labels.description"), draft.description, tr("packages.add.description_placeholder"), function(description)
+				edit({ description = description })
+			end),
+			switch("runtime", tr("packages.add.runtime"), tr("packages.add.runtime_hint"), draft.runtime, function(on)
+				edit({ runtime = on })
+			end),
+			switch("editor", tr("packages.labels.studio_plugin"), tr("packages.add.editor_hint"), draft.editor, function(on)
+				edit({ editor = on })
+			end),
+		}
+		if rust then
+			table.insert(rows, switch("astra", "Astra", nil, draft.astra, function(on) edit({ astra = on }) end))
+			table.insert(rows, switch("rust", "Rust", nil, draft.rust, function(on) edit({ rust = on }) end))
+		end
+		local roles: { string } = {}
+		if draft.runtime then table.insert(roles, "runtime") end
+		if draft.editor then table.insert(roles, "editor") end
+		local languages: { string } = {}
+		if draft.astra or not rust then table.insert(languages, "astra") end
+		if rust and draft.rust then table.insert(languages, "rust") end
+		table.insert(rows, action("make", tr("packages.add.make_title"), tr("packages.add.make_hint"), tr("packages.add.make"), "check", function()
+			actions.create({ name = draft.name, description = draft.description, roles = roles, languages = languages })
+		end, draft.name == "" or #roles == 0 or #languages == 0))
+		table.insert(sections, { id = "new", rows = rows })
+	end
+	return {
+		title = tr("packages.add.title"),
+		actions = {
+			button("AddClose", tr("packages.sheets.back"), "arrow-left", nil, function() actions.patch({ adding = "none" }) end),
+		},
+	}, sections
+end
+
+return table.freeze(PackagesSheets)

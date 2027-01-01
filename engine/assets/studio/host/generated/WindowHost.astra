@@ -1,0 +1,565 @@
+--!strict
+
+-- Generated from crates/engine/src/shell/window_service.rs. Edit the Rust contract to make changes.
+-- Regenerate with `ASTERUNE_UPDATE_HOST_CONTRACT=1 cargo nextest run -p asterune-studio host_contract`.
+
+-- Controls window placement, title bar actions, menus, taskbar progress and UI scale.
+
+local Runtime = require("@asterune/runtime")
+local Transport = require("../Transport")
+
+local Result = Runtime.Result
+
+type Decoded<T> = Runtime.Decoded<T>
+
+export type Code = "malformed" | "noWindow" | "failed"
+export type Failure = Transport.Failure<Code>
+
+local CODES: { [string]: Code } = table.freeze({ malformed = "malformed", noWindow = "noWindow", failed = "failed" })
+
+-- An edge or corner of the window.
+export type Edge = "Left" | "Right" | "Top" | "Bottom" | "TopLeft" | "TopRight" | "BottomLeft" | "BottomRight"
+
+-- The window, as the interface lays itself out in it.
+export type WindowState = {
+	read width: number,
+	read height: number,
+	read scale: number,
+	read maximized: boolean,
+	read minimized: boolean,
+	read fullscreen: boolean,
+	read focused: boolean,
+	-- Corner radius in UI pixels.
+	read radius: number,
+}
+
+-- Window frame style for the current platform.
+export type Chrome = {
+	read platform: string,
+	read nativeButtons: boolean,
+	read style: string,
+	read title: string,
+	read inset: Inset,
+	read resize: boolean,
+	read menu: boolean,
+	read titlebar: Titlebar,
+}
+
+-- Room the platform keeps at the title bar's ends.
+export type Inset = {
+	read left: number,
+	read right: number,
+}
+
+export type Titlebar = {
+	-- The buttons at each end, in order (`minimize`, `maximize`, `close`).
+	read left: { string },
+	read right: { string },
+	-- Title bar actions for double-click and right-click.
+	read doubleClick: string,
+	read rightClick: string,
+}
+
+-- The screen the window is on.
+export type Monitor = {
+	read name: string?,
+	read width: number,
+	read height: number,
+	read x: number,
+	read y: number,
+	read scale: number,
+	-- In millihertz.
+	read refresh: number?,
+}
+
+-- Whether the desktop is set to dark (none until it is known).
+export type SystemTheme = {
+	read dark: boolean?,
+}
+
+export type Client = {
+	-- The window, as the interface lays itself out in it.
+	read state: () -> Runtime.Result<WindowState, Failure>,
+	-- Minimises the window.
+	read minimize: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Maximises the window.
+	read maximize: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Puts the window back from minimised or maximised.
+	read restore: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Maximises or restores the window: whether it is maximised now.
+	read toggleMaximize: () -> Runtime.Result<boolean, Failure>,
+	-- Closes the window (the interface has answered for unsaved work).
+	read close: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Shows the interface (it was built behind the splash).
+	read reveal: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The UI has accepted the close request and is waiting for user confirmation.
+	read holdClose: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The person kept the window open.
+	read cancelClose: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Fullscreen on or off: whether it is on now.
+	read setFullscreen: (fullscreen: boolean?) -> Runtime.Result<boolean, Failure>,
+	-- Moves the window with the pointer (a press on a drawn title bar).
+	read beginDrag: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Resizes the window from an edge with the pointer.
+	read beginResize: (edge: Edge) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The window's title.
+	read setTitle: (title: string) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Background color before the first UI frame, in sRGB from 0 to 1.
+	read setBackground: (r: number?, g: number?, b: number?, a: number?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The hairline around a frameless window.
+	read setEdge: (r: number?, g: number?, b: number?, a: number?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The platform's window menu, where the pointer is.
+	read showMenu: () -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Background work's progress on the taskbar button or dock icon.
+	read setProgress: (state: string, progress: number?, app: string?) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- The platform's menu bar (macOS's): whether there is one to set.
+	read setMenu: (menus: unknown) -> Runtime.Result<boolean, Failure>,
+	-- Returns platform window frame settings.
+	read chrome: () -> Runtime.Result<Chrome, Failure>,
+	-- Reads the desktop's title bar settings again.
+	read refreshChrome: () -> Runtime.Result<Chrome, Failure>,
+	-- The screen the window is on.
+	read monitor: () -> Runtime.Result<Monitor?, Failure>,
+	-- Studio's interface size, on top of the screen's (0.5–3).
+	read setZoom: (zoom: number) -> Runtime.Result<Runtime.Unit, Failure>,
+	-- Whether the desktop is set to dark.
+	read systemTheme: () -> Runtime.Result<SystemTheme, Failure>,
+}
+
+local WindowHost = {}
+
+local function invalid<T>(path: string, message: string): Decoded<T>
+	return Result.err({ path = path, message = message })
+end
+
+local function within<T>(decoded: Decoded<T>, at: string): Decoded<T>
+	if decoded.ok then
+		return decoded
+	end
+	return invalid(at .. decoded.error.path, decoded.error.message)
+end
+
+local function boolean(value: unknown): Decoded<boolean>
+	if type(value) == "boolean" then
+		return Result.ok(value)
+	end
+	return invalid("", "expected a boolean")
+end
+
+local function optional<T>(value: unknown, item: (unknown) -> Decoded<T>): Decoded<T?>
+	if value == nil then
+		return Result.ok(nil)
+	end
+	return item(value)
+end
+
+-- Optional entries can leave holes before the last numeric key.
+local function extent(value: { [unknown]: unknown }): number
+	local count = 0
+	for key in value do
+		if type(key) == "number" and key > count then
+			count = key
+		end
+	end
+	return count
+end
+
+local function texts(value: unknown): Decoded<{ string }>
+	if type(value) ~= "table" then
+		return invalid("", "expected an array")
+	end
+	local count = extent(value)
+	local out: { string } = table.create(count)
+	for index = 1, count do
+		local entry = value[index]
+		if type(entry) ~= "string" then
+			return invalid(`[{index}]`, "expected a string")
+		end
+		out[index] = entry
+	end
+	return Result.ok(table.freeze(out))
+end
+
+local decodeEdge: (value: unknown) -> Decoded<Edge>
+local decodeWindowState: (value: unknown) -> Decoded<WindowState>
+local decodeChrome: (value: unknown) -> Decoded<Chrome>
+local decodeInset: (value: unknown) -> Decoded<Inset>
+local decodeTitlebar: (value: unknown) -> Decoded<Titlebar>
+local decodeMonitor: (value: unknown) -> Decoded<Monitor>
+local decodeSystemTheme: (value: unknown) -> Decoded<SystemTheme>
+
+local EdgeValues: { [string]: Edge } = table.freeze({ ["Left"] = "Left", ["Right"] = "Right", ["Top"] = "Top", ["Bottom"] = "Bottom", ["TopLeft"] = "TopLeft", ["TopRight"] = "TopRight", ["BottomLeft"] = "BottomLeft", ["BottomRight"] = "BottomRight" })
+decodeEdge = function(value: unknown): Decoded<Edge>
+	local found = if type(value) == "string" then EdgeValues[value] else nil
+	if found then
+		return Result.ok(found)
+	end
+	return invalid("", "expected one of its values")
+end
+
+decodeWindowState = function(value: unknown): Decoded<WindowState>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_scale = value.scale
+	if type(f_scale) ~= "number" then
+		return invalid(".scale", "expected a number")
+	end
+	local f_maximized = value.maximized
+	if type(f_maximized) ~= "boolean" then
+		return invalid(".maximized", "expected a boolean")
+	end
+	local f_minimized = value.minimized
+	if type(f_minimized) ~= "boolean" then
+		return invalid(".minimized", "expected a boolean")
+	end
+	local f_fullscreen = value.fullscreen
+	if type(f_fullscreen) ~= "boolean" then
+		return invalid(".fullscreen", "expected a boolean")
+	end
+	local f_focused = value.focused
+	if type(f_focused) ~= "boolean" then
+		return invalid(".focused", "expected a boolean")
+	end
+	local f_radius = value.radius
+	if type(f_radius) ~= "number" then
+		return invalid(".radius", "expected a number")
+	end
+	return Result.ok(table.freeze({ width = f_width, height = f_height, scale = f_scale, maximized = f_maximized, minimized = f_minimized, fullscreen = f_fullscreen, focused = f_focused, radius = f_radius }))
+end
+
+decodeChrome = function(value: unknown): Decoded<Chrome>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_platform = value.platform
+	if type(f_platform) ~= "string" then
+		return invalid(".platform", "expected a string")
+	end
+	local f_nativeButtons = value.nativeButtons
+	if type(f_nativeButtons) ~= "boolean" then
+		return invalid(".nativeButtons", "expected a boolean")
+	end
+	local f_style = value.style
+	if type(f_style) ~= "string" then
+		return invalid(".style", "expected a string")
+	end
+	local f_title = value.title
+	if type(f_title) ~= "string" then
+		return invalid(".title", "expected a string")
+	end
+	local f_inset = try within(decodeInset(value.inset), ".inset")
+	local f_resize = value.resize
+	if type(f_resize) ~= "boolean" then
+		return invalid(".resize", "expected a boolean")
+	end
+	local f_menu = value.menu
+	if type(f_menu) ~= "boolean" then
+		return invalid(".menu", "expected a boolean")
+	end
+	local f_titlebar = try within(decodeTitlebar(value.titlebar), ".titlebar")
+	return Result.ok(table.freeze({ platform = f_platform, nativeButtons = f_nativeButtons, style = f_style, title = f_title, inset = f_inset, resize = f_resize, menu = f_menu, titlebar = f_titlebar }))
+end
+
+decodeInset = function(value: unknown): Decoded<Inset>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_left = value.left
+	if type(f_left) ~= "number" then
+		return invalid(".left", "expected a number")
+	end
+	local f_right = value.right
+	if type(f_right) ~= "number" then
+		return invalid(".right", "expected a number")
+	end
+	return Result.ok(table.freeze({ left = f_left, right = f_right }))
+end
+
+decodeTitlebar = function(value: unknown): Decoded<Titlebar>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_left = try within(texts(value.left), ".left")
+	local f_right = try within(texts(value.right), ".right")
+	local f_doubleClick = value.doubleClick
+	if type(f_doubleClick) ~= "string" then
+		return invalid(".doubleClick", "expected a string")
+	end
+	local f_rightClick = value.rightClick
+	if type(f_rightClick) ~= "string" then
+		return invalid(".rightClick", "expected a string")
+	end
+	return Result.ok(table.freeze({ left = f_left, right = f_right, doubleClick = f_doubleClick, rightClick = f_rightClick }))
+end
+
+decodeMonitor = function(value: unknown): Decoded<Monitor>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_name = value.name
+	if f_name ~= nil and type(f_name) ~= "string" then
+		return invalid(".name", "expected a string")
+	end
+	local f_width = value.width
+	if type(f_width) ~= "number" then
+		return invalid(".width", "expected a number")
+	end
+	local f_height = value.height
+	if type(f_height) ~= "number" then
+		return invalid(".height", "expected a number")
+	end
+	local f_x = value.x
+	if type(f_x) ~= "number" then
+		return invalid(".x", "expected a number")
+	end
+	local f_y = value.y
+	if type(f_y) ~= "number" then
+		return invalid(".y", "expected a number")
+	end
+	local f_scale = value.scale
+	if type(f_scale) ~= "number" then
+		return invalid(".scale", "expected a number")
+	end
+	local f_refresh = value.refresh
+	if f_refresh ~= nil and type(f_refresh) ~= "number" then
+		return invalid(".refresh", "expected a number")
+	end
+	return Result.ok(table.freeze({ name = f_name, width = f_width, height = f_height, x = f_x, y = f_y, scale = f_scale, refresh = f_refresh }))
+end
+
+decodeSystemTheme = function(value: unknown): Decoded<SystemTheme>
+	if type(value) ~= "table" then
+		return invalid("", "expected a table")
+	end
+	local f_dark = value.dark
+	if f_dark ~= nil and type(f_dark) ~= "boolean" then
+		return invalid(".dark", "expected a boolean")
+	end
+	return Result.ok(table.freeze({ dark = f_dark }))
+end
+
+-- Use these schemas to validate command targets and stored values.
+WindowHost.schema = table.freeze({
+	Edge = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Edge>
+		return within(decodeEdge(value), at)
+	end),
+	WindowState = Runtime.Schema.make(function(value: unknown, at: string): Decoded<WindowState>
+		return within(decodeWindowState(value), at)
+	end),
+	Chrome = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Chrome>
+		return within(decodeChrome(value), at)
+	end),
+	Inset = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Inset>
+		return within(decodeInset(value), at)
+	end),
+	Titlebar = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Titlebar>
+		return within(decodeTitlebar(value), at)
+	end),
+	Monitor = Runtime.Schema.make(function(value: unknown, at: string): Decoded<Monitor>
+		return within(decodeMonitor(value), at)
+	end),
+	SystemTheme = Runtime.Schema.make(function(value: unknown, at: string): Decoded<SystemTheme>
+		return within(decodeSystemTheme(value), at)
+	end),
+})
+
+-- Calls return a Result. Event handlers receive only validated payloads.
+function WindowHost.client(transport: Transport.Transport): Client
+	return table.freeze({
+		state = function(): Runtime.Result<WindowState, Failure>
+			local answer = transport.call("window.state", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<WindowState> = within(decodeWindowState(answer.value), "window.state")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		minimize = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.minimize", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.minimize")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		maximize = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.maximize", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.maximize")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		restore = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.restore", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.restore")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		toggleMaximize = function(): Runtime.Result<boolean, Failure>
+			local answer = transport.call("window.toggleMaximize", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "window.toggleMaximize")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		close = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.close", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.close")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		reveal = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.reveal", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.reveal")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		holdClose = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.holdClose", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.holdClose")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		cancelClose = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.cancelClose", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.cancelClose")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setFullscreen = function(fullscreen: boolean?): Runtime.Result<boolean, Failure>
+			local answer = transport.call("window.setFullscreen", { fullscreen = fullscreen })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "window.setFullscreen")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		beginDrag = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.beginDrag", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.beginDrag")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		beginResize = function(edge: Edge): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.beginResize", { edge = edge })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.beginResize")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setTitle = function(title: string): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.setTitle", { title = title })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.setTitle")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setBackground = function(r: number?, g: number?, b: number?, a: number?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.setBackground", { r = r, g = g, b = b, a = a })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.setBackground")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setEdge = function(r: number?, g: number?, b: number?, a: number?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.setEdge", { r = r, g = g, b = b, a = a })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.setEdge")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		showMenu = function(): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.showMenu", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.showMenu")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setProgress = function(state: string, progress: number?, app: string?): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.setProgress", { state = state, progress = progress, app = app })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.setProgress")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setMenu = function(menus: unknown): Runtime.Result<boolean, Failure>
+			local answer = transport.call("window.setMenu", { menus = menus })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<boolean> = within(boolean(answer.value), "window.setMenu")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		chrome = function(): Runtime.Result<Chrome, Failure>
+			local answer = transport.call("window.chrome", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Chrome> = within(decodeChrome(answer.value), "window.chrome")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		refreshChrome = function(): Runtime.Result<Chrome, Failure>
+			local answer = transport.call("window.refreshChrome", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Chrome> = within(decodeChrome(answer.value), "window.refreshChrome")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		monitor = function(): Runtime.Result<Monitor?, Failure>
+			local answer = transport.call("window.monitor", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Monitor?> = within(optional(answer.value, decodeMonitor), "window.monitor")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		setZoom = function(zoom: number): Runtime.Result<Runtime.Unit, Failure>
+			local answer = transport.call("window.setZoom", { zoom = zoom })
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<Runtime.Unit> = within(Result.ok(Runtime.unit), "window.setZoom")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+		systemTheme = function(): Runtime.Result<SystemTheme, Failure>
+			local answer = transport.call("window.systemTheme", nil)
+			if not answer.ok then
+				return Transport.refusal(answer.error, CODES)
+			end
+			local decoded: Decoded<SystemTheme> = within(decodeSystemTheme(answer.value), "window.systemTheme")
+			return decoded |> Result.mapError(Transport.invalidReply<<Code>>)
+		end,
+	})
+end
+
+return table.freeze(WindowHost)

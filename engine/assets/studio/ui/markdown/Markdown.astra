@@ -1,0 +1,345 @@
+--!strict
+
+local Runtime = require("@asterune/runtime")
+local MarkdownBlocks = require("./MarkdownBlocks")
+local MarkdownText = require("./MarkdownText")
+local MarkdownTypes = require("./MarkdownTypes")
+
+local Markdown = {}
+
+export type Inline = MarkdownTypes.Inline
+export type Block = MarkdownTypes.Block
+export type ListItem = MarkdownTypes.ListItem
+export type Footnote = MarkdownTypes.Footnote
+export type Document = MarkdownTypes.Document
+export type Options = MarkdownTypes.Options
+export type Align = MarkdownTypes.Align
+export type Task = MarkdownTypes.Task
+export type Prop = MarkdownTypes.Prop
+export type Props = MarkdownTypes.Props
+
+function Markdown.parse(source: string, options: Options?): Document
+	return MarkdownBlocks.parse(source, options)
+end
+
+Markdown.language = MarkdownTypes.language
+
+local function inlineText(inlines: { Inline }, out: { string })
+	for _, inline in inlines do
+		if inline.kind == "text" or inline.kind == "code" then
+			table.insert(out, inline.text)
+		elseif inline.kind == "softBreak" then
+			table.insert(out, " ")
+		elseif inline.kind == "lineBreak" then
+			table.insert(out, "\n")
+		elseif
+			inline.kind == "emphasis"
+			or inline.kind == "strong"
+			or inline.kind == "strikethrough"
+			or inline.kind == "link"
+			or inline.kind == "image"
+			or inline.kind == "component"
+		then
+			inlineText(inline.children, out)
+		elseif inline.kind == "footnoteReference" then
+			table.insert(out, `[{inline.index}]`)
+		end
+	end
+end
+
+function Markdown.inlineText(inlines: { Inline }): string
+	local out: { string } = {}
+	inlineText(inlines, out)
+	return table.concat(out)
+end
+
+local function blockText(blocks: { Block }, out: { string })
+	for _, block in blocks do
+		if block.kind == "paragraph" or block.kind == "heading" then
+			table.insert(out, Markdown.inlineText(block.children))
+		elseif block.kind == "blockQuote" or block.kind == "component" then
+			blockText(block.children, out)
+		elseif block.kind == "list" then
+			for _, item in block.items do
+				blockText(item.children, out)
+			end
+		elseif block.kind == "codeBlock" then
+			table.insert(out, (string.gsub(block.text, "\n$", "")))
+		elseif block.kind == "table" then
+			local cells: { string } = {}
+			for _, cell in block.head do
+				table.insert(cells, Markdown.inlineText(cell))
+			end
+			table.insert(out, table.concat(cells, "\t"))
+			for _, row in block.rows do
+				table.clear(cells)
+				for _, cell in row do
+					table.insert(cells, Markdown.inlineText(cell))
+				end
+				table.insert(out, table.concat(cells, "\t"))
+			end
+		end
+	end
+end
+
+function Markdown.text(document: Document): string
+	local out: { string } = {}
+	blockText(document.blocks, out)
+	return table.concat(out, "\n")
+end
+
+local FILTERED: { [string]: boolean } = table.freeze({
+	title = true,
+	textarea = true,
+	style = true,
+	xmp = true,
+	iframe = true,
+	noembed = true,
+	noframes = true,
+	script = true,
+	plaintext = true,
+})
+
+local function filterTags(html: string, gfm: boolean): string
+	if not gfm then
+		return html
+	end
+	return (string.gsub(html, "<(/?)(%a+)", function(slash: string, name: string): string?
+		if FILTERED[string.lower(name)] then
+			return `&lt;{slash}{name}`
+		end
+		return nil
+	end))
+end
+
+type Writer = {
+	out: { string },
+	gfm: boolean,
+	plain: boolean,
+}
+
+local function write(w: Writer, s: string)
+	table.insert(w.out, s)
+end
+
+local function cr(w: Writer)
+	local last = w.out[#w.out]
+	if last and string.sub(last, -1) ~= "\n" then
+		table.insert(w.out, "\n")
+	end
+end
+
+local escape = MarkdownText.escapeHtml
+
+local function inlinesHtml(w: Writer, inlines: { Inline })
+	for _, inline in inlines do
+		if inline.kind == "text" then
+			write(w, escape(inline.text))
+		elseif inline.kind == "softBreak" then
+			write(w, "\n")
+		elseif inline.kind == "lineBreak" then
+			if w.plain then
+				cr(w)
+			else
+				write(w, "<br />\n")
+			end
+		elseif inline.kind == "code" then
+			if w.plain then
+				write(w, escape(inline.text))
+			else
+				write(w, `<code>{escape(inline.text)}</code>`)
+			end
+		elseif inline.kind == "html" then
+			if not w.plain then
+				write(w, filterTags(inline.text, w.gfm))
+			end
+		elseif inline.kind == "emphasis" or inline.kind == "strong" or inline.kind == "strikethrough" then
+			local tag = if inline.kind == "emphasis" then "em" elseif inline.kind == "strong" then "strong" else "del"
+			if not w.plain then
+				write(w, `<{tag}>`)
+			end
+			inlinesHtml(w, inline.children)
+			if not w.plain then
+				write(w, `</{tag}>`)
+			end
+		elseif inline.kind == "link" then
+			if w.plain then
+				inlinesHtml(w, inline.children)
+			else
+				local title = if inline.title ~= "" then ` title="{escape(inline.title)}"` else ""
+				write(w, `<a href="{escape(inline.destination)}"{title}>`)
+				inlinesHtml(w, inline.children)
+				write(w, "</a>")
+			end
+		elseif inline.kind == "image" then
+			if w.plain then
+				inlinesHtml(w, inline.children)
+			else
+				write(w, `<img src="{escape(inline.destination)}" alt="`)
+				w.plain = true
+				inlinesHtml(w, inline.children)
+				w.plain = false
+				local title = if inline.title ~= "" then ` title="{escape(inline.title)}"` else ""
+				write(w, `"{title} />`)
+			end
+		elseif inline.kind == "footnoteReference" then
+			if w.plain then
+				write(w, tostring(inline.index))
+			else
+				local suffix = if inline.ref > 1 then `-{inline.ref}` else ""
+				write(
+					w,
+					`<sup class="footnote-ref"><a href="#fn-{escape(inline.label)}" id="fnref-{escape(inline.label)}{suffix}" data-footnote-ref>{inline.index}</a></sup>`
+				)
+			end
+		elseif inline.kind == "component" then
+			if not w.plain then
+				write(w, `<{inline.name}>`)
+			end
+			inlinesHtml(w, inline.children)
+			if not w.plain then
+				write(w, `</{inline.name}>`)
+			end
+		else
+			Runtime.absurd(inline)
+		end
+	end
+end
+
+local blocksHtml: (w: Writer, blocks: { Block }, tight: boolean) -> ()
+
+local ALIGN_ATTRIBUTE: { [Align]: string } = table.freeze({
+	none = "",
+	left = ' align="left"',
+	center = ' align="center"',
+	right = ' align="right"',
+})
+
+local function blockHtml(w: Writer, block: Block, tight: boolean)
+	if block.kind == "paragraph" then
+		if tight then
+			inlinesHtml(w, block.children)
+		else
+			cr(w)
+			write(w, "<p>")
+			inlinesHtml(w, block.children)
+			write(w, "</p>")
+			cr(w)
+		end
+	elseif block.kind == "heading" then
+		cr(w)
+		write(w, `<h{block.level}>`)
+		inlinesHtml(w, block.children)
+		write(w, `</h{block.level}>`)
+		cr(w)
+	elseif block.kind == "thematicBreak" then
+		cr(w)
+		write(w, "<hr />")
+		cr(w)
+	elseif block.kind == "blockQuote" then
+		cr(w)
+		write(w, "<blockquote>")
+		cr(w)
+		blocksHtml(w, block.children, false)
+		cr(w)
+		write(w, "</blockquote>")
+		cr(w)
+	elseif block.kind == "list" then
+		local tag = if block.ordered then "ol" else "ul"
+		cr(w)
+		if block.ordered and block.start ~= 1 then
+			write(w, `<ol start="{block.start}">`)
+		else
+			write(w, `<{tag}>`)
+		end
+		cr(w)
+		for _, item in block.items do
+			write(w, "<li>")
+			if item.task ~= "none" then
+				write(w, if item.task == "done" then '<input checked="" disabled="" type="checkbox"> ' else '<input disabled="" type="checkbox"> ')
+			end
+			blocksHtml(w, item.children, block.tight)
+			write(w, "</li>")
+			cr(w)
+		end
+		write(w, `</{tag}>`)
+		cr(w)
+	elseif block.kind == "codeBlock" then
+		cr(w)
+		local language = MarkdownTypes.language(block.info)
+		if language then
+			write(w, `<pre><code class="language-{escape(language)}">`)
+		else
+			write(w, "<pre><code>")
+		end
+		write(w, escape(block.text))
+		write(w, "</code></pre>")
+		cr(w)
+	elseif block.kind == "html" then
+		cr(w)
+		write(w, filterTags(block.text, w.gfm))
+		cr(w)
+	elseif block.kind == "table" then
+		cr(w)
+		write(w, "<table>\n<thead>\n<tr>\n")
+		for column, cell in block.head do
+			write(w, `<th{ALIGN_ATTRIBUTE[block.align[column]]}>`)
+			inlinesHtml(w, cell)
+			write(w, "</th>\n")
+		end
+		write(w, "</tr>\n</thead>\n")
+		if #block.rows > 0 then
+			write(w, "<tbody>\n")
+			for _, row in block.rows do
+				write(w, "<tr>\n")
+				for column, cell in row do
+					write(w, `<td{ALIGN_ATTRIBUTE[block.align[column]]}>`)
+					inlinesHtml(w, cell)
+					write(w, "</td>\n")
+				end
+				write(w, "</tr>\n")
+			end
+			write(w, "</tbody>\n")
+		end
+		write(w, "</table>\n")
+	elseif block.kind == "component" then
+		cr(w)
+		write(w, `<{block.name}>`)
+		cr(w)
+		blocksHtml(w, block.children, false)
+		cr(w)
+		write(w, `</{block.name}>`)
+		cr(w)
+	else
+		Runtime.absurd(block)
+	end
+end
+
+blocksHtml = function(w: Writer, blocks: { Block }, tight: boolean)
+	for _, block in blocks do
+		blockHtml(w, block, tight)
+	end
+end
+
+function Markdown.html(document: Document, options: Options?): string
+	local w: Writer = { out = {}, gfm = not options or options.gfm ~= false, plain = false }
+	blocksHtml(w, document.blocks, false)
+	if #document.footnotes > 0 then
+		cr(w)
+		write(w, '<section class="footnotes" data-footnotes>\n<ol>\n')
+		for _, footnote in document.footnotes do
+			write(w, `<li id="fn-{escape(footnote.label)}">\n`)
+			blocksHtml(w, footnote.children, false)
+			for ref = 1, footnote.refs do
+				local suffix = if ref > 1 then `-{ref}` else ""
+				write(w, `<a href="#fnref-{escape(footnote.label)}{suffix}" class="footnote-backref">↩</a>`)
+			end
+			cr(w)
+			write(w, "</li>\n")
+		end
+		write(w, "</ol>\n</section>\n")
+	end
+	return table.concat(w.out)
+end
+
+return table.freeze(Markdown)

@@ -1,0 +1,168 @@
+--!strict
+
+local Document = require("@studio-internal/shell/Document")
+local LiveHost = require("@studio-internal/host/generated/LiveHost")
+local LiveTypes = require("./LiveTypes")
+local PropertyModel = require("@studio-internal/features/properties/PropertyModel")
+local Transport = require("@studio-internal/host/Transport")
+
+local LiveWorld = {}
+
+type Row = LiveTypes.Row
+
+export type World = {
+	read refresh: () -> (),
+	read select: (id: number?) -> (),
+	read toggle: (id: number) -> (),
+	read collapseAll: () -> (),
+	read setQuery: (query: string) -> (),
+	read setProperty: (name: string, value: unknown, generation: number?) -> (),
+	read forget: () -> (),
+}
+
+local function rowOf(node: LiveHost.TreeRow): Row
+	return {
+		id = node.id,
+		name = node.name,
+		class = node.class,
+		depth = node.depth,
+		expanded = node.expanded,
+		children = node.children,
+	}
+end
+
+function LiveWorld.create(context: LiveTypes.Context): World
+	local model, host = context.model, context.host
+	local held: { key: string?, rows: { Row } } = { key = nil, rows = {} }
+
+	local function refreshTree()
+		local ids: { number } = {}
+		for id, isOpen in model.open do
+			if isOpen then
+				ids[#ids + 1] = id
+			end
+		end
+		local read = host.tree(ids, held.key, context.process())
+		if not read.ok then
+			context.say(Transport.message(read.error))
+			return
+		end
+		local answer = read.value
+		if answer.key == "" then
+			held = { key = nil, rows = {} }
+		elseif answer.key ~= held.key then
+			local rows: { Row }
+			local plan = answer.plan
+			if plan then
+				rows = Document.replay(held.rows, plan, rowOf)
+			else
+				local sent = answer.rows or {}
+				rows = table.create(#sent)
+				for index, node in sent do
+					rows[index] = rowOf(node)
+				end
+			end
+			held = { key = answer.key, rows = rows }
+		end
+		model.tree = held.rows
+		model.frame = answer.frame
+	end
+
+	local function refreshProperties()
+		local id = model.selected
+		if not id then
+			model.groups = {}
+			model.path = nil
+			model.gone = false
+			return
+		end
+		local answer = host.properties(id, context.process())
+		model.groups = if answer.ok then PropertyModel.groups(answer.value.groups) else {}
+		model.gone = answer.ok and answer.value.gone
+		local path = host.path(id, context.process())
+		model.path = if path.ok then path.value else nil
+	end
+
+	local function refreshFound()
+		if model.query == "" then
+			model.found = {}
+			model.foundMore = false
+			return
+		end
+		local answer = host.search(model.query, context.process())
+		model.found = if answer.ok then answer.value.rows else {}
+		model.foundMore = answer.ok and answer.value.more
+	end
+
+	local function subjectOf(id: number): { name: string, class: string }?
+		for _, row in model.tree do
+			if row.id == id then
+				return { name = row.name, class = row.class }
+			end
+		end
+		for _, row in model.found do
+			if row.id == id then
+				return { name = row.name, class = row.class }
+			end
+		end
+		return nil
+	end
+
+	return table.freeze({
+		refresh = function()
+			refreshTree()
+			refreshProperties()
+			refreshFound()
+		end,
+		select = function(id: number?)
+			model.selected = id
+			model.subject = if id then subjectOf(id) else nil
+			refreshProperties()
+			context.redraw()
+		end,
+		toggle = function(id: number)
+			local open = table.clone(model.open)
+			open[id] = not open[id]
+			model.open = table.freeze(open)
+			refreshTree()
+			context.redraw()
+		end,
+		collapseAll = function()
+			model.open = {}
+			refreshTree()
+			context.redraw()
+		end,
+		setQuery = function(query: string)
+			model.query = query
+			refreshFound()
+			context.redraw()
+		end,
+		setProperty = function(name: string, value: unknown, generation: number?)
+			local id = model.selected
+			if not id then
+				return
+			end
+			local answer = host.set(id, name, value, context.process(), generation)
+			local problem = if answer.ok then nil else Transport.message(answer.error)
+			model.problem = problem
+			refreshProperties()
+			context.say(problem)
+			context.redraw()
+		end,
+		forget = function()
+			model.tree = {}
+			model.open = {}
+			model.selected = nil
+			model.subject = nil
+			model.groups = {}
+			model.path = nil
+			model.gone = false
+			model.found = {}
+			model.foundMore = false
+			model.frame = nil
+			held = { key = nil, rows = {} }
+		end,
+	})
+end
+
+return table.freeze(LiveWorld)

@@ -1,0 +1,319 @@
+--!strict
+
+local I18n = require("@studio-internal/i18n/I18n")
+local StudioRibbon = require("@studio-internal/catalogs/ribbon/StudioRibbon")
+local StudioShortcuts = require("@studio-internal/catalogs/StudioShortcuts")
+local Items = require("@studio-internal/catalogs/ribbon/RibbonItems")
+local HomeLinks = require("@studio-internal/home/HomeLinks")
+local Commands = require("@studio-internal/shell/Commands")
+local MenuEntry = require("@studio-internal/shell/MenuEntry")
+local Runtime = require("@asterune/runtime")
+local NativeMenuState = require("./NativeMenuState")
+
+local tr = I18n.tr
+local NativeMenuSpec = {}
+
+export type Shell = {
+	read screen: Instance,
+	read selected: () -> boolean,
+	read openInsertHere: () -> (),
+	read ribbonContext: () -> StudioRibbon.Context,
+	read hasDocument: () -> boolean,
+}
+
+local COVERED_GROUPS: { [string]: boolean } = { file = true, edit = true }
+
+export type Spec = {
+	id: string?,
+	title: string?,
+	key: string?,
+	enabled: boolean?,
+	checked: boolean?,
+	hint: string?,
+	header: boolean?,
+	role: string?,
+	keys: boolean?,
+	items: { Spec }?,
+}
+
+local function shortcutCombo(id: string): string?
+	for _, shortcut in StudioShortcuts.LIST do
+		if shortcut.id == id then
+			return if shortcut.combo ~= "" then shortcut.combo else nil
+		end
+	end
+	return nil
+end
+
+function NativeMenuSpec.build(
+	shell: Shell, commands: Commands.Registry, menuScope: Runtime.Scope, serial: number
+): ({ Spec }, NativeMenuState.Invocations)
+	local function anchorFor(id: string): Instance?
+		local screen = shell.screen
+		return screen:FindFirstChild(`Ribbon_{id}`, true) or screen:FindFirstChild("EngineViewport", true)
+	end
+
+	local actions: { [string]: MenuEntry.Invocation } = {}
+	local used: { [string]: number } = {}
+	local function register(path: string, invocation: MenuEntry.Invocation?): string
+		local count = (used[path] or 0) + 1
+		used[path] = count
+		local id = if count > 1 then `{path}#{count}` else path
+		if invocation then
+			actions[id] = if table.isfrozen(invocation) then invocation else table.freeze(invocation)
+		end
+		return id
+	end
+
+	local function command(id: string, title: string, enabled: boolean?): Spec
+		return {
+			id = register(`cmd:{id}`, { id = id }),
+			title = title,
+			key = shortcutCombo(id),
+			enabled = enabled ~= false and commands.available(id, "nativeMenu", nil).kind == "ready",
+		}
+	end
+
+	local function bind(path: string, title: string, run: (() -> ())?, enabled: boolean?): string
+		if not run then
+			return register(path, nil)
+		end
+		local id = register(path, nil)
+		local commandId = `native.ribbon.{serial}.{id}`
+		commands.register(menuScope, {
+			id = commandId,
+			title = title,
+			icon = "menu",
+			available = function(): Commands.Availability
+				return if enabled == false then Commands.blocked(I18n.mark("shell.reasons.not_this_target")) else Commands.ready
+			end,
+			run = run,
+		}, Commands.nothing)
+		actions[id] = table.freeze({ id = commandId })
+		return id
+	end
+
+	local function action(path: string, title: string, run: (() -> ())?, key: string?): Spec
+		return { id = bind(path, title, run, true), title = title, key = key, enabled = run ~= nil }
+	end
+
+	local function role(name: string, title: string, key: string?): Spec
+		return { role = name, title = title, key = key }
+	end
+
+	local SEPARATOR: Spec = {}
+
+	local context = shell.ribbonContext()
+
+	local function entries(path: string, list: { MenuEntry.Entry }): { Spec }
+		local specs: { Spec } = {}
+		for _, entry in list do
+			if not entry.label then
+				specs[#specs + 1] = SEPARATOR
+				continue
+			end
+			local id = `{path}/{entry.id or entry.label}`
+			local spec: Spec = {
+				title = entry.label,
+				checked = entry.checked == true,
+				hint = entry.hint,
+				key = entry.combo,
+			}
+			if entry.items then
+				spec.items = entries(id, entry.items)
+			else
+				local invocation = entry.command
+				if invocation then
+					spec.id = register(id, invocation)
+					spec.enabled = entry.disabled ~= true
+						and commands.available(invocation.id, "nativeMenu", invocation.target).kind == "ready"
+				else
+					spec.id = bind(id, entry.label, entry.run, not entry.disabled)
+					spec.enabled = entry.disabled ~= true and entry.run ~= nil
+				end
+			end
+			specs[#specs + 1] = spec
+		end
+		return specs
+	end
+
+	local function ribbonItem(path: string, item: StudioRibbon.Item): Spec?
+		if item.kind == "slider" then
+			return nil
+		end
+		local id = `{path}/{item.id}`
+		local hint = if item.disabled then item.why or item.hint else item.hint
+		if item.kind == "segments" and item.options then
+			local options: { Spec } = {}
+			local pick = item.onPick
+			for _, option in item.options do
+				options[#options + 1] = {
+					id = bind(
+						`{id}/{option.id}`,
+						option.label,
+						if pick and not item.disabled
+							then function()
+								pick(option.id)
+							end
+							else nil,
+						not item.disabled
+					),
+					title = option.label,
+					checked = item.chosen == option.id,
+					enabled = pick ~= nil and item.disabled ~= true,
+				}
+			end
+			return { title = item.label, hint = hint, items = options }
+		end
+		local menuName = item.menuName
+		if menuName and not item.run then
+			local list = StudioRibbon.menu(menuName, context)
+			return { title = item.label, hint = hint, items = entries(id, list) }
+		end
+		local run = item.run
+		if not run and item.id == "insert" then
+			run = shell.openInsertHere
+		elseif not run and item.onMenu then
+			local onMenu = item.onMenu
+			run = function()
+				local anchor = anchorFor(item.id)
+				if anchor then
+					onMenu(anchor)
+				end
+			end
+		end
+		local commandId = item.command
+		local invocation = if commandId then { id = commandId } else nil
+		return {
+			id = if invocation then register(id, invocation) else bind(id, item.label, run, not item.disabled),
+			title = if item.menu and not item.run then `{item.label}…` else item.label,
+			key = Items.comboFor(item.id),
+			checked = item.active == true,
+			enabled = item.disabled ~= true and (if commandId then commands.available(commandId, "nativeMenu", nil).kind == "ready" else run ~= nil),
+			hint = hint,
+		}
+	end
+
+	local function tabMenu(tab: string): Spec?
+		local specs: { Spec } = {}
+		for _, group in StudioRibbon.groups(tab, context) do
+			if tab == "Home" and COVERED_GROUPS[group.id] then
+				continue
+			end
+			local items: { Spec } = {}
+			for _, item in group.items do
+				local spec = ribbonItem(`ribbon:{tab}/{group.id}`, item)
+				if spec then
+					items[#items + 1] = spec
+				end
+			end
+			if #items == 0 then
+				continue
+			end
+			if #specs > 0 then
+				specs[#specs + 1] = SEPARATOR
+			end
+			specs[#specs + 1] = { title = group.label, header = true }
+			table.move(items, 1, #items, #specs + 1, specs)
+		end
+		if #specs == 0 then
+			return nil
+		end
+		return { title = StudioRibbon.label(tab), items = specs }
+	end
+
+	local selected = shell.selected()
+	local menus: { Spec } = {
+		{
+			title = "Asterune Studio",
+			keys = true,
+			items = {
+				command("native.about", tr("shell.menubar.about")),
+				SEPARATOR,
+				{
+					id = register("app:settings", { id = "native.settings" }),
+					title = tr("shell.menubar.settings"), key = "Ctrl+Comma", enabled = true,
+				},
+				SEPARATOR,
+				role("services", tr("common.labels.services")),
+				SEPARATOR,
+				role("hide", tr("shell.menubar.hide"), "Ctrl+KeyH"),
+				role("hideOthers", tr("shell.menubar.hide_others"), "Ctrl+Alt+KeyH"),
+				role("showAll", tr("shell.menubar.show_all")),
+				SEPARATOR,
+				command("exit", tr("shell.menubar.quit")),
+			},
+		},
+		{
+			title = tr("common.labels.file"),
+			items = {
+				command("newProject", tr("home.menu.new_project")),
+				command("openProject", tr("home.menu.open_project")),
+				command("goHome", tr("home.actions.go_home")),
+				SEPARATOR,
+				command("save", tr("common.actions.save")),
+				action("file:export", `{tr("common.actions.export")}…`, Items.dialog(context, "export")),
+				command("versionHistory", tr("session.labels.version_history")),
+				command("native.projectSettings", tr("settings.project.project_settings_menu")),
+				command("packages.window", `{tr("packages.labels.packages")}…`),
+				SEPARATOR,
+				command("import", `{tr("common.actions.import")}…`),
+				SEPARATOR,
+				command("closeTab", tr("shell.menubar.close_tab"), shell.hasDocument()),
+			},
+		},
+		{
+			title = tr("common.actions.edit"),
+			items = {
+				command("undo", tr("common.actions.undo")),
+				command("redo", tr("common.actions.redo")),
+				SEPARATOR,
+				command("cut", tr("common.actions.cut"), selected),
+				command("copy", tr("common.actions.copy"), selected),
+				command("paste", tr("common.actions.paste"), context.canPaste ~= false),
+				command("duplicate", tr("common.actions.duplicate"), selected),
+				command("delete", tr("common.actions.delete"), selected),
+				command("selectAll", tr("shell.actions.select_all")),
+				SEPARATOR,
+				command("group", tr("common.actions.group"), selected),
+				command("ungroup", tr("common.actions.ungroup"), selected),
+				SEPARATOR,
+				command("commandBar", tr("shell.menubar.command_bar")),
+				command("goToObject", tr("shell.menubar.go_to_object")),
+				command("findInScripts", tr("shell.actions.find_scripts")),
+			},
+		},
+	}
+	for _, tab in StudioRibbon.tabs(context) do
+		local menu = tabMenu(tab)
+		if menu then
+			menus[#menus + 1] = menu
+		end
+	end
+	menus[#menus + 1] = {
+		title = tr("common.labels.window"),
+		role = "window",
+		keys = true,
+		items = {
+			role("minimize", tr("shell.menubar.minimize"), "Ctrl+KeyM"),
+			role("zoom", tr("shell.menubar.zoom")),
+			SEPARATOR,
+			{
+				id = register("window:fullscreen", { id = "native.fullscreen" }),
+				title = tr("shell.labels.full_screen"), key = shortcutCombo("fullscreen"), enabled = true,
+			},
+			SEPARATOR,
+			role("front", tr("shell.menubar.bring_all_to_front")),
+		},
+	}
+	local help: { Spec } = {}
+	for _, link in HomeLinks do
+		if link.url then
+			help[#help + 1] = command(`native.help.{link.id}`, tr(link.label))
+		end
+	end
+	menus[#menus + 1] = { title = tr("shell.menubar.help"), role = "help", items = help }
+	return menus, table.freeze(actions)
+end
+
+return table.freeze(NativeMenuSpec)

@@ -1,0 +1,389 @@
+--!strict
+
+local Text = game:GetService("Text")
+
+local CoreUI = require("@asterune/ui")
+local Astrux = require("@asterune/astrux")
+local UI = require("@studio-internal/ui/StudioUI")
+local AssetCatalog = require("./AssetCatalog")
+local AssetDrag = require("./AssetDrag")
+local AssetLooks = require("@studio-internal/shell/AssetLooks")
+local tr = UI.tr
+
+local ToolButton = UI.ToolButton
+local t = UI.tokens
+
+local AssetLocation = {}
+
+export type Step = { read path: string, read label: string, read look: AssetLooks.Look }
+
+type Navigation = {
+	read rootLabel: string, read rootLook: AssetLooks.Look,
+	read lookOf: ((string) -> AssetLooks.Look)?, read childrenOf: ((string) -> { string })?,
+	read dragger: AssetDrag.Dragger?, read report: CoreUI.Report?,
+	read onGo: (string) -> (), read onBrowse: (string, Instance?) -> (),
+	read onHidden: ({ Step }, Instance?) -> (),
+}
+
+export type Props = Navigation & {
+	read key: string?, read canImport: boolean?, read path: string?,
+	read sortLabel: string?, read view: string?, 
+	read folderLabel: string?, read Position: UDim2?, read Size: UDim2?,
+	read search: UI.BarSearch,
+	read onCrumbContext: ((string, Instance) -> ())?,
+	read onSortMenu: (Instance?) -> (), read onView: (string) -> (),
+	read onDetails: () -> (), read onImport: () -> (),
+}
+
+export type TrailProps = Navigation & {
+	read key: string, read Name: string, read prefix: string, read folders: { string }, read room: number,
+	read onContext: ((string, Instance) -> ())?,
+}
+
+export type CrumbProps = {
+	read key: string, read Name: string, read order: number, read path: string,
+	read look: AssetLooks.Look, read label: string, read current: boolean,
+	read width: number?,
+	read onGo: () -> (), read onContext: ((Instance) -> ())?,
+	read dragger: AssetDrag.Dragger?, read report: CoreUI.Report?,
+}
+
+export type SeparatorProps = {
+	read key: string, read Name: string, read order: number,
+	read onBrowse: ((Instance?) -> ())?, read report: CoreUI.Report?,
+}
+
+local SEPARATOR = 14
+local ELLIPSIS = 24
+local CRUMB_MIN = 48
+local TEXT_PAD = 7
+local TRAIL_MIN = 120
+local TRAIL_MAX = 240
+
+local function unheard() end
+
+local measured: { [string]: number } = {}
+local function textWidth(text: string, size: number, weight: Enum.FontWeight): number
+	local key = `{size}\0{weight.Name}\0{text}`
+	local held = measured[key]
+	if held then
+		return held
+	end
+	local width = math.ceil(Text:GetTextSize(text, size, weight, Vector2.new(4096, 0)).X)
+	measured[key] = width
+	return width
+end
+
+local function buttonWidth(label: string?, icon: boolean, chevron: boolean?): number
+	if not label then
+		return UI.metrics.barControl
+	end
+	return textWidth(label, t.type.caption, t.font.semibold)
+		+ TEXT_PAD * 2
+		+ (if icon then t.size.iconSmall + t.space.xs else 0)
+		+ (if chevron then 10 + t.space.xs else 0)
+end
+
+local function currentWidth(label: string): number
+	return textWidth(label, t.type.body - 1, t.font.semibold) + TEXT_PAD * 2 + t.size.iconSmall + t.space.xs + 2
+end
+
+local function crumbsWidth(labels: { string }): number
+	local total = 0
+	for index, label in labels do
+		total += (if index == #labels then currentWidth(label) else buttonWidth(label, true)) + SEPARATOR
+	end
+	return total
+end
+
+local Crumb = Astrux.component<<CrumbProps>>("AssetLocation.Crumb", function(self)
+	local hostRef = Astrux.ref<<GuiObject>>()
+	AssetDrag.trackTarget(self, hostRef, function(props)
+		return props.dragger, `crumb:{props.path}`, props.path
+	end)
+
+	return function(props)
+		local onContext = props.onContext
+		local width = props.width
+		if props.current then
+			return UI.Frame({
+				key = props.key,
+				Name = props.Name,
+				LayoutOrder = props.order,
+				AutomaticSize = if width then nil else Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(width or 0, UI.metrics.barControl),
+				[Astrux.Ref] = hostRef,
+				[Astrux.Event.InputBegan] = if onContext
+					then function(input: InputObject)
+						if input.UserInputType == Enum.UserInputType.MouseButton2 and hostRef.current then
+							onContext(hostRef.current)
+						end
+					end
+					else nil,
+				children = {
+					UI.stack({ gap = t.space.xs + 2, align = "center" }),
+					UI.inset({ x = TEXT_PAD }),
+					UI.Icon({
+						key = "glyph",
+						Name = "CellGlyph",
+						name = props.look.icon,
+						color = props.look.color,
+						LayoutOrder = 1,
+						Size = UDim2.fromOffset(t.size.iconSmall, t.size.iconSmall),
+					}),
+					UI.Text({
+						key = "label",
+						Name = "CellLabel",
+						LayoutOrder = 2,
+						Text = props.label,
+						TextSize = t.type.body - 1,
+						FontWeight = t.font.semibold,
+						TextColor = t.color.text,
+						AutomaticSize = if width then nil else Enum.AutomaticSize.X,
+						Grow = if width then 1 else nil,
+						Size = UDim2.new(0, 0, 1, 0),
+						TextTruncate = if width then Enum.TextTruncate.AtEnd else nil,
+						TextYAlignment = Enum.TextYAlignment.Center,
+					}),
+				},
+			})
+		end
+		return ToolButton({
+			key = props.key,
+			Name = props.Name,
+			LayoutOrder = props.order,
+			icon = props.look.icon,
+			glyphColor = props.look.color,
+			label = props.label,
+			size = UI.metrics.barControl,
+			hostRef = hostRef,
+			onActivated = props.onGo,
+			onAlternate = props.onContext,
+			onHint = props.report,
+			hint = { label = props.label, detail = tr("assets.labels.navigate_location") },
+		})
+	end
+end)
+
+local Separator = Astrux.view<<SeparatorProps>>("AssetLocation.Separator", function(props)
+	return ToolButton({
+		key = props.key,
+		Name = props.Name,
+		LayoutOrder = props.order,
+		icon = "chevron",
+		size = UI.metrics.barControl,
+		width = SEPARATOR,
+		glyphSize = 10,
+		onActivated = props.onBrowse,
+		onHint = props.report,
+		hint = if props.onBrowse then { label = tr("assets.labels.folders_inside") } else nil,
+	})
+end)
+
+local Trail = Astrux.view<<TrailProps>>("AssetLocation.Trail", function(props)
+	local trail: { Astrux.Element? } = { UI.stack({ flow = "row", gap = 0, align = "center" }) }
+	local order = 0
+	local function add(element: Astrux.Element)
+		order += 1
+		trail[#trail + 1] = element
+	end
+	local lookOf, childrenOf = props.lookOf, props.childrenOf
+	local onHidden, onGo, onContext, onBrowse = props.onHidden, props.onGo, props.onContext, props.onBrowse
+	local steps: { Step } = { { path = "", label = props.rootLabel, look = props.rootLook } }
+	for _, path in props.folders do
+		local label = AssetCatalog.leaf(path)
+		steps[#steps + 1] = {
+			path = path,
+			label = label,
+			look = if lookOf then lookOf(path) else AssetLooks.folder(label, nil),
+		}
+	end
+	local labels: { string } = {}
+	for index, step in steps do
+		labels[index] = step.label
+	end
+	local total = crumbsWidth(labels)
+	local hidden: { Step } = {}
+	local first = 2
+	while total > props.room and first < #steps do
+		if #hidden == 0 then
+			total += ELLIPSIS + SEPARATOR
+		end
+		total -= buttonWidth(steps[first].label, true) + SEPARATOR
+		hidden[#hidden + 1] = steps[first]
+		first += 1
+	end
+	local last = #steps
+	for index, step in steps do
+		if index > 1 and index < first then
+			continue
+		end
+		if index == first and #hidden > 0 then
+			add(ToolButton({
+				key = "ellipsis",
+				Name = "CrumbHidden",
+				LayoutOrder = order + 1,
+				label = "…",
+				size = UI.metrics.barControl,
+				onActivated = function(anchor: Instance?)
+					onHidden(hidden, anchor)
+				end,
+				onHint = props.report,
+				hint = { label = tr("assets.labels.path_suffix") },
+			}))
+			add(Separator({ key = "sep-ellipsis", Name = "CrumbSeam", order = order + 1 }))
+		end
+		local current = index == last
+		add(Crumb({
+			key = `crumb:{step.path}`,
+			Name = `{props.prefix}{step.label}`,
+			order = order + 1,
+			path = step.path,
+			label = step.label,
+			look = step.look,
+			current = current,
+			width = if current and total > props.room
+				then math.max(currentWidth(step.label) - (total - props.room), CRUMB_MIN)
+				else nil,
+			dragger = props.dragger,
+			report = props.report,
+			onGo = function()
+				onGo(step.path)
+			end,
+			onContext = if onContext
+				then function(anchor: Instance)
+					onContext(step.path, anchor)
+				end
+				else nil,
+		}))
+		local inside = if childrenOf then childrenOf(step.path) else {}
+		if index < last or #inside > 0 then
+			add(Separator({
+				key = `sep:{step.path}`,
+				Name = `CrumbMenu_{step.label}`,
+				order = order + 1,
+				report = props.report,
+				onBrowse = if #inside > 0
+					then function(anchor: Instance?)
+						onBrowse(step.path, anchor)
+					end
+					else nil,
+			}))
+		end
+	end
+	return UI.Frame({ key = "trail", Name = props.Name, Size = UDim2.fromScale(1, 1), children = { trail } })
+end)
+
+AssetLocation.Location = Astrux.view<<Props>>("AssetLocation.Location", function(props)
+	local report = props.report or unheard
+	local folders: { string } = {}
+	local path = props.path or ""
+	while path ~= "" do
+		table.insert(folders, 1, path)
+		path = AssetCatalog.parent(path)
+	end
+	local importLabel = tr("common.actions.import")
+	local labels: { string } = { props.rootLabel }
+	for index, folder in folders do
+		labels[index + 1] = AssetCatalog.leaf(folder)
+	end
+	local items: { UI.BarItem } = {
+		{
+			id = "trail",
+			kind = "custom",
+			name = "AssetsCrumbs",
+			grow = true,
+			minWidth = math.clamp(crumbsWidth(labels), TRAIL_MIN, TRAIL_MAX),
+			pinned = true,
+			render = function(room: number)
+				return Trail({
+					key = "trail",
+					Name = "LibraryTrail",
+					prefix = "LibraryCrumb_",
+					folders = folders,
+					room = room,
+					rootLabel = props.rootLabel,
+					rootLook = props.rootLook,
+					lookOf = props.lookOf,
+					childrenOf = props.childrenOf,
+					dragger = props.dragger,
+					report = report,
+					onGo = props.onGo,
+					onBrowse = props.onBrowse,
+					onHidden = props.onHidden,
+					onContext = props.onCrumbContext,
+				})
+			end,
+		},
+		{
+			id = "search",
+			kind = "search",
+			name = "AssetsSearch",
+			zone = "end",
+			group = "find",
+			width = 240,
+			minWidth = 150,
+			search = props.search,
+		},
+		{
+			id = "sort",
+			name = "AssetsSort",
+			zone = "end",
+			group = "find",
+			priority = 40,
+			look = "secondary",
+			icon = "class/sliders-horizontal",
+			label = props.sortLabel,
+			chevron = true,
+			hint = { label = tr("assets.labels.sort_filter"), detail = props.sortLabel },
+			onActivated = props.onSortMenu,
+		},
+		{
+			id = "view",
+			kind = "choice",
+			name = "AssetsView",
+			zone = "end",
+			group = "view",
+			label = tr("common.labels.layout"),
+			value = if props.view == "list" then "list" else "grid",
+			onChoose = props.onView,
+			choices = {
+				{ id = "grid", name = "AssetsViewGrid", icon = "grid", hint = tr("common.labels.tiles") },
+				{ id = "list", name = "AssetsViewList", icon = "class/list", hint = tr("common.labels.list") },
+			},
+		},
+		{
+			id = "details",
+			name = "AssetsDetailsToggle",
+			zone = "end",
+			group = "view",
+			priority = 30,
+			icon = "info",
+			hint = { label = tr("assets.actions.show_in_inspector") },
+			onActivated = props.onDetails,
+		},
+	}
+	if props.canImport ~= false then
+		items[#items + 1] = {
+			id = "import",
+			name = "LibraryImport",
+			zone = "end",
+			group = "import",
+			pinned = true,
+			look = "primary",
+			icon = "import",
+			label = importLabel,
+			hint = { label = importLabel, detail = tr("assets.messages.folder", { folder = props.folderLabel }), shortcut = "Ctrl+I" },
+			onActivated = props.onImport,
+		}
+	end
+	return UI.PanelBar({
+		key = "location",
+		Name = "AssetsLocation",
+		Position = props.Position,
+		Size = props.Size,
+		items = items,
+	})
+end)
+
+return table.freeze(AssetLocation)
