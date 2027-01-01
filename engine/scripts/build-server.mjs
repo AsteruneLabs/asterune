@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { run } from "./_run.mjs";
+import { buildQuickPrograms } from "./_quick.mjs";
 import { writeLicenses } from "./_licenses.mjs";
 import { playerTarget, templateBinary, templatesDirectory, writeTemplateDescriptor } from "./_player-templates.mjs";
 
@@ -24,9 +25,10 @@ const outRoot =
     ? path.resolve(args[outIndex + 1])
     : path.join(root, templatesDirectory(PRODUCT));
 
-const cargoProfile = profile === "release" ? "dist" : "dev";
-const cargoArgs = ["build", "-p", "asterune-server", "--profile", cargoProfile];
-await run("cargo", cargoArgs, { cwd: repo });
+const quick = profile === "release" && args.includes("--quick");
+const cargoProfile = quick ? "release" : profile === "release" ? "dist" : "dev";
+if (quick) await buildQuickPrograms(repo);
+else await run("cargo", ["build", "-p", "asterune-server", "--profile", cargoProfile], { cwd: repo });
 
 const binary = templateBinary(target, PRODUCT);
 const built = path.join(repo, "target", cargoProfile === "dev" ? "debug" : cargoProfile, binary);
@@ -38,7 +40,7 @@ if (!binary.endsWith(".exe")) {
   await fs.chmod(staged, 0o755);
 }
 
-await writeLicenses({ repo, program: "server", target, directory: stagedDir });
+await writeLicenses({ repo, program: "server", target, directory: stagedDir, quick });
 
 const bytes = await fs.readFile(staged);
 const descriptor = await writeTemplateDescriptor(stagedDir, {

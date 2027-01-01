@@ -19,32 +19,27 @@ env:
   ASTERUNE_VERSION: ${{ inputs.version }}
   ASTERUNE_OFFICIAL: "1"
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # .cargo/config.toml leaves two processors free, which is half of a runner.
+  CARGO_BUILD_JOBS: default
 
 jobs:
-  templates:
-    name: Templates (${{ matrix.target }})
+  players:
+    name: Player (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
       matrix:
         include:
-          - { os: ubuntu-22.04, target: linux-x86_64, server: true }
+          - { os: ubuntu-22.04, target: linux-x86_64 }
           - { os: macos-15, target: macos-aarch64 }
           - { os: macos-15-intel, target: macos-x86_64 }
-          - { os: windows-2022, target: windows-x86_64, server: true }
+          - { os: windows-2022, target: windows-x86_64 }
     steps:
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config cmake clang mold \
-            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
-            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
-            libzstd-dev libsqlite3-dev libgit2-dev
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -61,42 +56,58 @@ jobs:
       - name: Build player template
         shell: bash
         run: node engine/scripts/build-player.mjs --out "$PWD/player-templates"
-      - name: Build server template
-        if: matrix.server
-        shell: bash
-        run: node engine/scripts/build-server.mjs --out "$PWD/server-templates"
       - uses: actions/upload-artifact@v7
         with:
           name: player-template-${{ matrix.target }}
           path: player-templates/${{ matrix.target }}
           if-no-files-found: error
+
+  servers:
+    name: Server (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x86_64 }
+          - { os: windows-2022, target: windows-x86_64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/setup
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Record commit SHA
+        shell: bash
+        run: echo "ASTERUNE_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Build server template
+        shell: bash
+        run: node engine/scripts/build-server.mjs --out "$PWD/server-templates"
       - uses: actions/upload-artifact@v7
-        if: matrix.server
         with:
           name: server-template-${{ matrix.target }}
           path: server-templates/${{ matrix.target }}
           if-no-files-found: error
 
   web:
-    name: Web player template
+    name: Web player
     runs-on: ubuntu-24.04
     steps:
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config cmake clang llvm mold \
-            libasound2-dev libudev-dev libfontconfig-dev libssl-dev libzstd-dev
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup
         with:
+          packages: llvm
           targets: wasm32-unknown-unknown
           components: rust-src
       - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Record commit SHA
+        shell: bash
         run: echo "ASTERUNE_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Build player template
         run: node engine/scripts/build-player.mjs --web --out "$PWD/player-templates"
@@ -106,9 +117,77 @@ jobs:
           path: player-templates/web
           if-no-files-found: error
 
+  programs:
+    name: Studio and CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x86_64, exe: "" }
+          - { os: macos-15, target: macos-aarch64, exe: "" }
+          - { os: macos-15-intel, target: macos-x86_64, exe: "" }
+          - { os: windows-2022, target: windows-x86_64, exe: ".exe" }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/setup
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Record commit SHA
+        shell: bash
+        run: echo "ASTERUNE_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Pack the SDK for Rust games
+        shell: bash
+        env:
+          ARCHIVE: ${{ github.workspace }}/target/asterune-sdk.tar.zst
+        run: |
+          node engine/scripts/pack-sdk.mjs "$ARCHIVE"
+          echo "ASTERUNE_SDK_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+      - name: Build Studio
+        shell: bash
+        run: node engine/scripts/build-studio.mjs --require "" --out "$PWD/programs/studio"
+      - name: Build CLI, launcher, and release tool
+        shell: bash
+        run: |
+          cargo build --release -p asterune-cli -p asterune-launcher -p asterune-release
+          for name in asterune asterune-launcher asterune-release; do
+            cp "target/release/$name${{ matrix.exe }}" programs/
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs-${{ matrix.target }}
+          path: |
+            programs
+            !programs/studio/materials
+            !programs/studio/packages
+          if-no-files-found: error
+          compression-level: 1
+
+  rust-game:
+    name: Rust game with the packed SDK
+    needs: programs
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@v8
+        with:
+          name: programs-linux-x86_64
+          path: programs
+      - name: Create and check a game
+        run: |
+          chmod +x programs/asterune
+          programs/asterune new "$RUNNER_TEMP/rust-game" --yes
+          programs/asterune check "$RUNNER_TEMP/rust-game" --role offline
+
   package:
     name: Package (${{ matrix.target }})
-    needs: [templates, web]
+    needs: [players, servers, web, programs]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -162,36 +241,26 @@ jobs:
         with:
           name: server-template-windows-x86_64
           path: server-templates/windows-x86_64
-      - name: Pack the SDK for Rust games
-        shell: bash
-        env:
-          ARCHIVE: ${{ github.workspace }}/target/asterune-sdk.tar.zst
-        run: |
-          node engine/scripts/pack-sdk.mjs "$ARCHIVE"
-          echo "ASTERUNE_SDK_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
-      - name: Build Studio
+      - uses: actions/download-artifact@v8
+        with:
+          name: programs-${{ matrix.target }}
+          path: programs
+      - name: Package Studio with its templates
         shell: bash
         run: |
-          chmod +x player-templates/*/asterune-player* server-templates/*/asterune-server* || true
-          node engine/scripts/build-studio.mjs --require "${{ matrix.target }},web" \
+          chmod +x programs/asterune* programs/studio/asterune-studio* \
+            player-templates/*/asterune-player* server-templates/*/asterune-server* || true
+          node engine/scripts/build-studio.mjs --studio programs/studio --require "${{ matrix.target }},web" \
             --templates "$PWD/player-templates" --server-templates "$PWD/server-templates" \
             --out "$PWD/dist/studio"
-      - name: Build CLI, launcher, and release tool
-        shell: bash
-        run: cargo build --release -p asterune-cli -p asterune-launcher -p asterune-release
-      - name: Build a Rust game with the packed SDK
-        if: runner.os == 'Linux'
-        run: |
-          target/release/asterune new "$RUNNER_TEMP/rust-game" --yes
-          target/release/asterune check "$RUNNER_TEMP/rust-game" --role offline
       - name: Package
         shell: bash
         run: |
           node engine/scripts/package.mjs --target "${{ matrix.target }}" \
             --studio "$PWD/dist/studio" \
-            --cli "target/release/asterune${{ matrix.exe }}" \
-            --launcher "target/release/asterune-launcher${{ matrix.exe }}" \
-            --release-tool "target/release/asterune-release${{ matrix.exe }}" \
+            --cli "programs/asterune${{ matrix.exe }}" \
+            --launcher "programs/asterune-launcher${{ matrix.exe }}" \
+            --release-tool "programs/asterune-release${{ matrix.exe }}" \
             ${APPIMAGETOOL:+--appimagetool "$APPIMAGETOOL"} \
             --out "$PWD/dist/release"
       - uses: actions/upload-artifact@v7

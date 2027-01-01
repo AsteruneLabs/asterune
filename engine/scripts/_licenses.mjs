@@ -1,5 +1,5 @@
 import path from "node:path";
-import { run } from "./_run.mjs";
+import { releaseTool } from "./_quick.mjs";
 
 export const LICENSES_FILE = "asterune-licenses.txt";
 
@@ -11,9 +11,9 @@ const TRIPLES = {
   web: "wasm32-unknown-unknown",
 };
 
-export async function writeLicenses({ repo, program, target, features, directory }) {
-  const args = ["run", "-q", "-p", "asterune-release", "--", "licenses", path.join(repo, "crates", program)];
+export async function writeLicenses({ repo, program, target, features, directory, quick = false }) {
+  const args = ["licenses", path.join(repo, "crates", program)];
   args.push("--target", TRIPLES[target] ?? target, "--out", path.join(directory, LICENSES_FILE));
   if (features) args.push("--features", features.join(","));
-  await run("cargo", args, { cwd: repo });
+  await releaseTool({ repo, quick, args });
 }

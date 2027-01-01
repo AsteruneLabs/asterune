@@ -64,7 +64,9 @@ When adding a test that creates a renderer or GPU device, including indirect ren
 
 ## Continuous integration
 
-`engine-checks.yml` runs `test.mjs --cpu` on GitHub's runners, which have no GPU. Run the renderer tests on a machine with one before merging a rendering change and before each release:
+`engine-checks.yml` runs `test.mjs --cpu` on GitHub's runners, which have no GPU, for the `engine`, `studio`, and `rest` scopes. Together these cover every crate in the workspace. Its jobs build from scratch, side by side.
+
+Run the renderer tests on a machine with a GPU before merging a rendering change and before each release:
 
 ```sh
 node engine/scripts/test.mjs -- -E 'group(gpu)'

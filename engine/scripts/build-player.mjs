@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { capture, hideLocalPaths, run } from "./_run.mjs";
+import { hideLocalPaths, run } from "./_run.mjs";
+import { buildQuickPrograms, quickCargoArgs, releaseTool } from "./_quick.mjs";
 import { playerBinary, playerTarget, writeTemplateDescriptor } from "./_player-templates.mjs";
 import { writeLicenses } from "./_licenses.mjs";
 import { stageShaderCompiler } from "./_shader-compiler.mjs";
@@ -23,18 +24,20 @@ if (!target) {
 const profile = args.includes("--debug") ? "debug" : "release";
 const presetIndex = args.indexOf("--preset");
 const preset = presetIndex >= 0 ? args[presetIndex + 1] : "full";
-const composition = JSON.parse(
-  await capture("cargo", ["run", "-q", "-p", "asterune-cli", "--", "modules", "template", preset, "--json"], {
-    cwd: repo,
-  }),
-);
 const outIndex = args.indexOf("--out");
 const outRoot =
   outIndex >= 0 && args[outIndex + 1]
     ? path.resolve(args[outIndex + 1])
     : path.join(root, "player-templates");
 
-const quick = args.includes("--quick");
+const quick = profile === "release" && args.includes("--quick");
+const together = quick && !web;
+if (together && (preset !== "full" || check)) {
+  console.error("[build-player] --quick builds the full player; leave out --preset and --check");
+  process.exit(1);
+}
+if (together) await buildQuickPrograms(repo);
+const composition = JSON.parse(await releaseTool({ repo, quick: together, args: ["template", preset] }));
 const cargoProfile = check || profile === "debug" ? "dev" : quick ? "release" : web ? "web" : "shipping";
 const linkTimeOptimized = cargoProfile === "web" || cargoProfile === "shipping";
 const features = web ? webFeatures(composition.features) : composition.features;
@@ -42,8 +45,7 @@ const cargoArgs = [
   check ? "check" : "build",
   "-p",
   "asterune-player",
-  "--profile",
-  cargoProfile,
+  ...(quick && !check ? quickCargoArgs : ["--profile", cargoProfile]),
   "--no-default-features",
   "--features",
   features.join(","),
@@ -57,7 +59,7 @@ if (profile === "release" && !quick) {
 }
 if (web) webEnvironment(env, { release: check || linkTimeOptimized });
 if (check) env.RUSTFLAGS = [env.RUSTFLAGS, "-Dwarnings"].filter(Boolean).join(" ");
-await run("cargo", cargoArgs, { cwd: repo, env });
+if (!together) await run("cargo", cargoArgs, { cwd: repo, env });
 if (check) process.exit(0);
 
 const binary = playerBinary(target);
@@ -80,7 +82,7 @@ if (target.startsWith("windows-")) {
   await fs.chmod(staged, 0o755);
 }
 
-await writeLicenses({ repo, program: "player", target, features, directory: stagedDir });
+await writeLicenses({ repo, program: "player", target, features, directory: stagedDir, quick: together });
 
 const symbols = path.join(stagedDir, "symbols");
 await fs.rm(symbols, { recursive: true, force: true });

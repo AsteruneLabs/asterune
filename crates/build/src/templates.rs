@@ -25,6 +25,12 @@ pub fn features(modules: &[Module]) -> Vec<&'static str> {
         .collect()
 }
 
+pub fn description(preset: Preset) -> serde_json::Value {
+    let modules = modules(preset);
+    let ids: Vec<&str> = modules.iter().map(|module| module.id()).collect();
+    serde_json::json!({ "preset": preset.id(), "modules": ids, "features": features(&modules) })
+}
+
 const FEATURES: &[(Module, &str)] = &[
     (Module::Astra, "astra"),
     (Module::AstraShell, "astra-shell"),

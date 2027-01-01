@@ -201,15 +201,11 @@ fn template(preset: &str, json: bool) -> Result<()> {
                     .join(", ")
             )
         })?;
-    let modules = asterune_build::templates::modules(preset);
-    let features = asterune_build::templates::features(&modules);
     if json {
-        let ids: Vec<&str> = modules.iter().map(|module| module.id()).collect();
-        outln!(
-            "{}",
-            serde_json::json!({ "preset": preset.id(), "modules": ids, "features": features })
-        );
+        outln!("{}", asterune_build::templates::description(preset));
     } else {
+        let features =
+            asterune_build::templates::features(&asterune_build::templates::modules(preset));
         outln!("{}", features.join(","));
     }
     Ok(())

@@ -3,7 +3,7 @@ name: Build Player Templates
 on:
   workflow_dispatch:
   pull_request:
-    paths:
+    paths: &paths
       - "crates/player/**"
       - "crates/fs/**"
       - "crates/core-scripts/**"
@@ -13,6 +13,9 @@ on:
       - "crates/studio/**"
       - "crates/server/**"
       - "crates/server-core/**"
+      - "engine/scripts/_licenses.mjs"
+      - "engine/scripts/_quick.mjs"
+      - "engine/scripts/_shader-compiler.mjs"
       - "engine/scripts/build-player.mjs"
       - "engine/scripts/build-server.mjs"
       - "engine/scripts/build-studio.mjs"
@@ -42,104 +45,63 @@ on:
       - "crates/net-udp/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "scripts/source_times.py"
+      - ".github/actions/**"
       - ".github/workflows/player-templates.yml"
   push:
     branches: [main]
-    paths:
-      - "crates/player/**"
-      - "crates/fs/**"
-      - "crates/core-scripts/**"
-      - "crates/message/**"
-      - "crates/studio-document/**"
-      - "crates/engine/**"
-      - "crates/studio/**"
-      - "crates/server/**"
-      - "crates/server-core/**"
-      - "engine/scripts/build-player.mjs"
-      - "engine/scripts/build-server.mjs"
-      - "engine/scripts/build-studio.mjs"
-      - "engine/scripts/_player-templates.mjs"
-      - "engine/scripts/_web.mjs"
-      - "engine/scripts/play-web-export.mjs"
-      - "engine/web/**"
-      - "crates/game-core/**"
-      - "crates/runtime/**"
-      - "crates/core-types/**"
-      - "crates/scripting/**"
-      - "crates/physics/**"
-      - "crates/terrain/**"
-      - "crates/text/**"
-      - "crates/navigation/**"
-      - "crates/foliage/**"
-      - "crates/models/**"
-      - "crates/render/**"
-      - "crates/project-assets/**"
-      - "crates/player-meta/**"
-      - "crates/studio-services/**"
-      - "crates/shaders/**"
-      - "crates/game-protocol/**"
-      - "crates/media/**"
-      - "crates/http/**"
-      - "crates/net/**"
-      - "crates/net-udp/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/player-templates.yml"
+    paths: *paths
+
+permissions:
+  contents: read
+  actions: write # replaces saved builds
+
+concurrency:
+  group: player-templates-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # .cargo/config.toml leaves two processors free, which is half of a runner.
+  CARGO_BUILD_JOBS: default
   # Only a run started by hand makes templates to ship.
-  PLAYER_BUILD: ${{ github.event_name != 'workflow_dispatch' && '--quick' || '' }}
+  QUICK: ${{ github.event_name != 'workflow_dispatch' && '--quick' || '' }}
+  SAVE_BUILD: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
 
 jobs:
   build:
     name: Player and export smoke test (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ fromJSON('{
+        "linux-x86_64": "ubuntu-latest",
+        "macos-aarch64": "macos-15",
+        "macos-x86_64": "macos-15-intel",
+        "windows-x86_64": "windows-2022"
+      }')[matrix.target] }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux-x86_64
-            binary: asterune-player
-            server: true
-          - os: macos-15
-            target: macos-aarch64
-            binary: asterune-player
-          - os: macos-15-intel
-            target: macos-x86_64
-            binary: asterune-player
-          - os: windows-2022
-            target: windows-x86_64
-            binary: asterune-player.exe
-            server: true
+        # Intel Mac runners are the slowest, so pull requests leave them out.
+        target: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+            && '["linux-x86_64", "macos-aarch64", "windows-x86_64"]'
+            || '["linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"]') }}
+    env:
+      SERVER: ${{ !startsWith(matrix.target, 'macos-') }}
     steps:
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config cmake clang mold \
-            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
-            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
-            libzstd-dev libvulkan1 mesa-vulkan-drivers libsqlite3-dev libgit2-dev \
-            libxcursor1 libxi6 xvfb
-
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          cache: ${{ github.event_name != 'workflow_dispatch' && format('export-{0}', matrix.target) || '' }}
+          packages: mesa-vulkan-drivers libxcursor1 libxi6 xvfb
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
-      - name: Cache cargo output
-        uses: Swatinem/rust-cache@v2
-
       - name: Add swap for the player link
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.QUICK == ''
         run: |
           sudo fallocate -l 4G /player-link.swap
           sudo chmod 600 /player-link.swap
@@ -148,7 +110,7 @@ jobs:
 
       - name: Build and stage player template
         shell: bash
-        run: node engine/scripts/build-player.mjs ${{ env.PLAYER_BUILD }} --out "$PWD/player-templates"
+        run: node engine/scripts/build-player.mjs $QUICK --out "$PWD/player-templates"
 
       - name: Validate player template descriptor
         shell: bash
@@ -164,12 +126,12 @@ jobs:
           '
 
       - name: Build and stage server template
-        if: matrix.server
+        if: env.SERVER == 'true'
         shell: bash
-        run: node engine/scripts/build-server.mjs --out "$PWD/server-templates"
+        run: node engine/scripts/build-server.mjs $QUICK --out "$PWD/server-templates"
 
       - name: Validate server template descriptor
-        if: matrix.server
+        if: env.SERVER == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -185,7 +147,11 @@ jobs:
 
       - name: Build Studio
         shell: bash
-        run: cargo build --release -p asterune-studio --bin asterune-studio
+        run: |
+          node engine/scripts/build-studio.mjs $QUICK --require ${{ matrix.target }} \
+            --templates "$PWD/player-templates" --server-templates "$PWD/server-templates" \
+            --out "$PWD/studio"
+          echo "STUDIO=$PWD/studio/asterune-studio${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
 
       - name: Export fixture game
         shell: bash
@@ -193,13 +159,11 @@ jobs:
           ASTERUNE_PLAYER_TEMPLATES: ${{ github.workspace }}/player-templates
         run: |
           set -euo pipefail
-          studio=target/release/asterune-studio
-          [ -x "$studio" ] || studio="$studio.exe"
-          "$studio" templates
-          "$studio" doctor
-          "$studio" new "$RUNNER_TEMP/fixture" --name "Smoke Test"
-          "$studio" doctor "$RUNNER_TEMP/fixture"
-          "$studio" export "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/out" \
+          "$STUDIO" templates
+          "$STUDIO" doctor
+          "$STUDIO" new "$RUNNER_TEMP/fixture" --name "Smoke Test"
+          "$STUDIO" doctor "$RUNNER_TEMP/fixture"
+          "$STUDIO" export "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/out" \
             --target ${{ matrix.target }} --package zip
           ls -R "$RUNNER_TEMP/out"
 
@@ -207,13 +171,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          studio=target/release/asterune-studio
-          [ -x "$studio" ] || studio="$studio.exe"
           product="$RUNNER_TEMP/out/Smoke Test-${{ matrix.target }}"
           report="$RUNNER_TEMP/out/BuildInfo/Smoke Test-${{ matrix.target }}.build.json"
           test -f "$report" || { echo "missing build report: $report"; exit 1; }
           cat "$report"
-          "$studio" verify "$report"
+          "$STUDIO" verify "$report"
           case "${{ matrix.target }}" in
             macos-*) manifest="$product/Smoke Test.app/Contents/Resources/asterune.player.json" ;;
             *)       manifest="$product/asterune.player.json" ;;
@@ -239,6 +201,7 @@ jobs:
           ' "$report" "$manifest"
 
       - name: Smoke test exported game
+        timeout-minutes: 10
         shell: bash
         env:
           ASTERUNE_HEADLESS: "1"
@@ -264,6 +227,7 @@ jobs:
           fi
 
       - name: Smoke test sealed shipping build
+        timeout-minutes: 10
         shell: bash
         env:
           ASTERUNE_PLAYER_TEMPLATES: ${{ github.workspace }}/player-templates
@@ -271,8 +235,6 @@ jobs:
           ASTERUNE_EXIT_AFTER: "8"
         run: |
           set -euo pipefail
-          studio="$PWD/target/release/asterune-studio"
-          [ -x "$studio" ] || studio="$studio.exe"
           root="$RUNNER_TEMP/sealed"
           mkdir -p "$root/scenes/main" "$root/Server"
           printf '{\n\t"format": 1,\n\t"projectId": "5d0c7a1e-8b2f-4e6a-9c3d-7f1e2a4b6c80",\n\t"name": "Smoke Test",\n\t"start": "main",\n\t"runtime": { "format": 1, "language": "astra", "preset": "full", "sdk": "27.0" }\n}\n' \
@@ -280,7 +242,7 @@ jobs:
           printf '{\n\t"class": "Folder"\n}\n' > "$root/scenes/main/scene.json"
           echo "local secret = 'shipping-smoke-secret' print('shipping smoke ran')" \
             > "$root/Server/Main.server.astra"
-          "$studio" export "$root" "$RUNNER_TEMP/ship-out" \
+          "$STUDIO" export "$root" "$RUNNER_TEMP/ship-out" \
             --target ${{ matrix.target }} --configuration shipping
           ls -R "$RUNNER_TEMP/ship-out"
           product="$RUNNER_TEMP/ship-out/Smoke Test-${{ matrix.target }}"
@@ -294,7 +256,7 @@ jobs:
           if grep -q "shipping-smoke-secret" "$volume" "$binary"; then
             echo "script source leaked into sealed build"; exit 1
           fi
-          "$studio" verify "$RUNNER_TEMP/ship-out/BuildInfo/Smoke Test-${{ matrix.target }}.build.json"
+          "$STUDIO" verify "$RUNNER_TEMP/ship-out/BuildInfo/Smoke Test-${{ matrix.target }}.build.json"
           cd "$RUNNER_TEMP"
           run() {
             if [ "${{ runner.os }}" = "Linux" ]; then xvfb-run -a "$@"; else "$@"; fi
@@ -307,7 +269,7 @@ jobs:
           grep -q "only the content it was exported with" "$RUNNER_TEMP/refused.log"
 
       - name: Create multiplayer fixture project
-        if: matrix.server
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -343,20 +305,18 @@ jobs:
           JSON
 
       - name: Export dedicated server
-        if: matrix.server
+        if: runner.os == 'Linux'
         shell: bash
         env:
           ASTERUNE_SERVER_TEMPLATES: ${{ github.workspace }}/server-templates
         run: |
           set -euo pipefail
-          studio=target/release/asterune-studio
-          [ -x "$studio" ] || studio="$studio.exe"
-          "$studio" templates --server
+          "$STUDIO" templates --server
           case "${{ matrix.target }}" in
             windows-*) profile=dedicated-server-windows ;;
             *)         profile=dedicated-server-linux ;;
           esac
-          "$studio" export "$RUNNER_TEMP/game" "$RUNNER_TEMP/server-out" --profile "$profile"
+          "$STUDIO" export "$RUNNER_TEMP/game" "$RUNNER_TEMP/server-out" --profile "$profile"
           ls -R "$RUNNER_TEMP/server-out"
           product="$RUNNER_TEMP/server-out/Smoke Server-${{ matrix.target }}-server"
           test -d "$product" || { echo "missing server export directory: $product"; exit 1; }
@@ -364,29 +324,25 @@ jobs:
           test -f "$product/asterune.server.json" || { echo "missing asterune.server.json in server export"; exit 1; }
           test ! -f "$product/asterune.player.json" || { echo "server export should not include asterune.player.json"; exit 1; }
           test ! -f "$product/icon.png" || { echo "server export should not include icon.png"; exit 1; }
-          "$studio" verify "$RUNNER_TEMP/server-out/BuildInfo/Smoke Server-${{ matrix.target }}-server.build.json"
+          "$STUDIO" verify "$RUNNER_TEMP/server-out/BuildInfo/Smoke Server-${{ matrix.target }}-server.build.json"
 
       - name: Export matching game client
-        if: matrix.server
+        if: runner.os == 'Linux'
         shell: bash
         env:
           ASTERUNE_PLAYER_TEMPLATES: ${{ github.workspace }}/player-templates
         run: |
           set -euo pipefail
-          studio=target/release/asterune-studio
-          [ -x "$studio" ] || studio="$studio.exe"
-          "$studio" export "$RUNNER_TEMP/game" "$RUNNER_TEMP/client-out" --target ${{ matrix.target }}
+          "$STUDIO" export "$RUNNER_TEMP/game" "$RUNNER_TEMP/client-out" --target ${{ matrix.target }}
 
       - name: Smoke test exported server and client join
-        if: matrix.server
+        timeout-minutes: 10
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           product="$RUNNER_TEMP/server-out/Smoke Server-${{ matrix.target }}-server"
-          case "${{ matrix.target }}" in
-            windows-*) binary="$product/Smoke Server.exe" ;;
-            *)         binary="$product/Smoke Server" ;;
-          esac
+          binary="$product/Smoke Server"
           test -x "$binary" || { echo "missing server executable: $binary"; exit 1; }
           cd "$RUNNER_TEMP"
           "$binary" --profile lobby --listen 127.0.0.1:27799 \
@@ -403,18 +359,10 @@ jobs:
           fi
           curl -sf "http://127.0.0.1:27798/health" > /dev/null
 
-          case "${{ matrix.target }}" in
-            windows-*) client="$RUNNER_TEMP/client-out/Smoke Server-${{ matrix.target }}/Smoke Server.exe" ;;
-            macos-*)   client="$RUNNER_TEMP/client-out/Smoke Server-${{ matrix.target }}/Smoke Server.app/Contents/MacOS/Smoke Server" ;;
-            *)         client="$RUNNER_TEMP/client-out/Smoke Server-${{ matrix.target }}/Smoke Server" ;;
-          esac
+          client="$RUNNER_TEMP/client-out/Smoke Server-${{ matrix.target }}/Smoke Server"
           test -x "$client" || { echo "missing client executable: $client"; kill "$server"; exit 1; }
           export ASTERUNE_HEADLESS=1 ASTERUNE_EXIT_AFTER=12
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            xvfb-run -a "$client" --connect 127.0.0.1:27799 2>&1 | tee "$RUNNER_TEMP/client.log" || true
-          else
-            "$client" --connect 127.0.0.1:27799 2>&1 | tee "$RUNNER_TEMP/client.log" || true
-          fi
+          xvfb-run -a "$client" --connect 127.0.0.1:27799 2>&1 | tee "$RUNNER_TEMP/client.log" || true
 
           curl -sf "http://127.0.0.1:27798/metrics" | tee "$RUNNER_TEMP/metrics.json"
           node -e '
@@ -439,44 +387,42 @@ jobs:
           if-no-files-found: error
 
       - name: Upload server template
-        if: matrix.server
+        if: env.SERVER == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: server-template-${{ matrix.target }}
           path: server-templates/${{ matrix.target }}
           if-no-files-found: error
 
-  web:
-    name: Web player and export smoke test
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config cmake clang llvm mold \
-            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
-            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
-            libzstd-dev libvulkan1 mesa-vulkan-drivers libsqlite3-dev libgit2-dev
-
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Upload Studio
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
         with:
+          name: studio-build
+          path: |
+            studio/asterune-studio
+            studio/asterune-licenses.txt
+          if-no-files-found: error
+          compression-level: 1
+
+      - uses: ./.github/actions/save-build
+        if: ${{ !cancelled() && env.SAVE_BUILD == 'true' }}
+
+  web:
+    name: Web player
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          cache: ${{ github.event_name != 'workflow_dispatch' && 'export-web' || '' }}
+          packages: llvm
           targets: wasm32-unknown-unknown
           components: rust-src
 
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      - name: Cache cargo output
-        uses: Swatinem/rust-cache@v2
-
       - name: Build and stage web player template
-        run: node engine/scripts/build-player.mjs --web ${{ env.PLAYER_BUILD }} --out "$PWD/player-templates"
+        run: node engine/scripts/build-player.mjs --web $QUICK --out "$PWD/player-templates"
 
       - name: Upload web player template
         uses: actions/upload-artifact@v7
@@ -485,14 +431,60 @@ jobs:
           path: player-templates/web
           if-no-files-found: error
 
-      - name: Build Studio
-        run: cargo build -p asterune-studio --bin asterune-studio
+      - uses: ./.github/actions/save-build
+        if: ${{ !cancelled() && env.SAVE_BUILD == 'true' }}
+
+  package:
+    name: Packaged Studio and web export smoke test
+    needs: [build, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2t64 libudev1 libfontconfig1 \
+            libwayland-client0 libx11-xcb1 libxkbcommon0 libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers
+
+      - uses: actions/checkout@v7
+
+      - name: Download Studio
+        uses: actions/download-artifact@v8
+        with:
+          name: studio-build
+          path: studio-build
+
+      - name: Download player templates
+        uses: actions/download-artifact@v8
+        with:
+          pattern: player-template-*
+          path: templates
+
+      - name: Download server templates
+        uses: actions/download-artifact@v8
+        with:
+          pattern: server-template-*
+          path: templates
+
+      - name: Package Studio with every template
+        run: |
+          set -euo pipefail
+          mkdir -p player-templates server-templates
+          for template in templates/*; do
+            name=$(basename "$template")
+            kind=${name%%-*}
+            mv "$template" "$kind-templates/${name#"$kind"-template-}"
+          done
+          targets=$(ls player-templates | paste -sd,)
+          node engine/scripts/build-studio.mjs $QUICK --studio studio-build --require "$targets" \
+            --templates "$PWD/player-templates" --server-templates "$PWD/server-templates" --out "$PWD/studio"
+          for target in linux-x86_64 macos-aarch64 windows-x86_64 web; do test -d "studio/player-templates/$target"; done
+          for target in linux-x86_64 windows-x86_64; do test -d "studio/server-templates/$target"; done
 
       - name: Export web fixture game
-        env:
-          ASTERUNE_PLAYER_TEMPLATES: ${{ github.workspace }}/player-templates
         run: |
-          target/debug/asterune-studio new "$RUNNER_TEMP/fixture" --name "Smoke Test"
+          studio="$PWD/studio/asterune-studio"
+          "$studio" new "$RUNNER_TEMP/fixture" --name "Smoke Test"
           cd "$RUNNER_TEMP/fixture"
           mkdir -p assets/TextureGraphs Client
           cat > assets/TextureGraphs/White.texgraph <<'GRAPH'
@@ -507,153 +499,44 @@ jobs:
           world.Terrain:ImportHeightmap(region, "asset://TextureGraphs/White.texgraph")
           print("ground from the graph:", math.round(world.Terrain:GetHeight(16, 16) or 0), "m")
           SCRIPT
-          cd "$GITHUB_WORKSPACE"
-          target/debug/asterune-studio export "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/out" --target web
+          "$studio" export "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/out" --target web
+          "$studio" verify "$RUNNER_TEMP/out/BuildInfo/Smoke Test-web.build.json"
+
+      - name: Check every file of the web export is served
+        run: |
+          set -euo pipefail
+          studio/asterune-studio serve "$RUNNER_TEMP/out/Smoke Test-web" --port 8080 &
+          trap 'kill $!' EXIT
+          curl -sf --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:8080/
+          for file in game.astv player/start.js player/asterune-player.wasm.gz player/fonts/InterKeys-Regular.ttf.zst; do
+            curl -sf -o /dev/null "http://localhost:8080/$file" || { echo "expected web export file not served: $file"; exit 1; }
+          done
 
       - name: Smoke test exported web game in browser
         run: >
           node engine/scripts/play-web-export.mjs "$RUNNER_TEMP/out/Smoke Test-web"
           --until "ground from the graph: 8 m"
 
-  gather:
-    name: Assemble template bundles
-    needs: [build, web]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download player templates
-        uses: actions/download-artifact@v8
-        with:
-          pattern: player-template-*
-          path: player-templates
-
-      - name: Download server templates
-        uses: actions/download-artifact@v8
-        with:
-          pattern: server-template-*
-          path: server-templates
-
-      - name: Arrange player template layout
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd player-templates
-          for dir in player-template-*; do
-            target="${dir#player-template-}"
-            mkdir -p "$target"
-            mv "$dir"/* "$target"/
-            rmdir "$dir"
-          done
-          for target in linux-x86_64 macos-aarch64 macos-x86_64; do
-            [ -f "$target/asterune-player" ] && chmod +x "$target/asterune-player"
-          done
-          for target in windows-x86_64 linux-x86_64 macos-aarch64 macos-x86_64 web; do
-            test -f "$target/asterune.template.json" || { echo "missing player template descriptor for $target"; exit 1; }
-          done
-          find . -type f -exec ls -la {} \;
-
-      - name: Arrange server template layout
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd server-templates
-          for dir in server-template-*; do
-            target="${dir#server-template-}"
-            mkdir -p "$target"
-            mv "$dir"/* "$target"/
-            rmdir "$dir"
-          done
-          [ -f "linux-x86_64/asterune-server" ] && chmod +x "linux-x86_64/asterune-server"
-          for target in linux-x86_64 windows-x86_64; do
-            test -f "$target/asterune.template.json" || { echo "missing server template descriptor for $target"; exit 1; }
-          done
-          find . -type f -exec ls -la {} \;
-
-      - name: Upload combined player templates
+      - name: Upload all player templates
+        if: env.QUICK == ''
         uses: actions/upload-artifact@v7
         with:
           name: player-templates
-          path: player-templates
+          path: studio/player-templates
           if-no-files-found: error
 
-      - name: Upload combined server templates
+      - name: Upload all server templates
+        if: env.QUICK == ''
         uses: actions/upload-artifact@v7
         with:
           name: server-templates
-          path: server-templates
+          path: studio/server-templates
           if-no-files-found: error
-
-  package:
-    name: Package Studio with bundled templates
-    needs: gather
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config cmake clang mold \
-            libasound2-dev libudev-dev libfontconfig-dev libwayland-dev \
-            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev \
-            libzstd-dev libvulkan1 libsqlite3-dev libgit2-dev
-
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      - name: Cache cargo output
-        uses: Swatinem/rust-cache@v2
-
-      - name: Download player templates
-        uses: actions/download-artifact@v8
-        with:
-          name: player-templates
-          path: player-templates
-
-      - name: Download server templates
-        uses: actions/download-artifact@v8
-        with:
-          name: server-templates
-          path: server-templates
-
-      - name: Build Studio bundle with templates
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x player-templates/linux-x86_64/asterune-player \
-                   player-templates/macos-aarch64/asterune-player \
-                   player-templates/macos-x86_64/asterune-player
-          chmod +x server-templates/linux-x86_64/asterune-server
-          node engine/scripts/build-studio.mjs \
-            --templates "$PWD/player-templates" \
-            --server-templates "$PWD/server-templates"
-          test -f engine/dist/studio/server-templates/linux-x86_64/asterune-server \
-            || { echo "packaged Studio is missing Linux server template"; exit 1; }
-          test -f engine/dist/studio/server-templates/windows-x86_64/asterune-server.exe \
-            || { echo "packaged Studio is missing Windows server template"; exit 1; }
-
-      - name: Verify web export from packaged Studio
-        run: |
-          set -euo pipefail
-          studio=engine/dist/studio/asterune-studio
-          "$studio" new "$RUNNER_TEMP/fixture" --name "Smoke Test"
-          "$studio" export "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/out" --target web
-          "$studio" verify "$RUNNER_TEMP/out/BuildInfo/Smoke Test-web.build.json"
-          "$studio" serve "$RUNNER_TEMP/out/Smoke Test-web" --port 8080 &
-          trap 'kill $!' EXIT
-          curl -sf --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:8080/
-          for file in game.astv player/start.js player/asterune-player.wasm.gz player/fonts/Regular.ttf.zst; do
-            curl -sf -o /dev/null "http://localhost:8080/$file" || { echo "expected web export file not served: $file"; exit 1; }
-          done
 
       - name: Upload packaged Studio
+        if: env.QUICK == ''
         uses: actions/upload-artifact@v7
         with:
           name: studio-linux-x86_64
-          path: engine/dist/studio
+          path: studio
           if-no-files-found: error

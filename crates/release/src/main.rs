@@ -75,6 +75,7 @@ fn run(args: &[String]) -> Result<()> {
         "check-tag" => check_tag(rest),
         "files" => files_command(rest),
         "licenses" => licenses(rest),
+        "template" => template(rest),
         "deltas" => deltas(rest),
         "sums" => sums(rest),
         "sign" => {
@@ -89,6 +90,17 @@ fn run(args: &[String]) -> Result<()> {
         }
         other => bail!("unknown command {other:?}\n\n{}", include_str!("usage.txt")),
     }
+}
+
+fn template(args: &[String]) -> Result<()> {
+    let [preset] = args else {
+        bail!("template needs one preset");
+    };
+    let preset = asterune_build::Preset::parse(preset)
+        .filter(|preset| asterune_build::templates::PRESETS.contains(preset))
+        .with_context(|| format!("no player template is published for {preset:?}"))?;
+    println!("{}", asterune_build::templates::description(preset));
+    Ok(())
 }
 
 fn licenses(args: &[String]) -> Result<()> {

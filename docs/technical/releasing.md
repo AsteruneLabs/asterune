@@ -49,7 +49,7 @@ Nightly notes are generated automatically by the workflow from commits since the
 
 | Workflow | Trigger | Behavior |
 | --- | --- | --- |
-| `build.yml` | Called by `release.yml` and `nightly.yml` | Builds player and server templates on each native OS and the web player on Linux, then builds Studio, the CLI, and the launcher with `ASTERUNE_OFFICIAL=1`, splits debug info, and packages artifacts via `engine/scripts/package.mjs`. Linux builds also produce a Flatpak bundle. |
+| `build.yml` | Called by `release.yml` and `nightly.yml` | Builds the players, the servers, the web player, and the programs (Studio, the CLI, and the launcher) in parallel jobs on each native OS with `ASTERUNE_OFFICIAL=1`, then splits debug info and packages artifacts via `engine/scripts/package.mjs`. Linux builds also produce a Flatpak bundle. |
 | `publish.yml` | Called by `release.yml` and `nightly.yml` | Generates binary deltas from the last 3 channel builds, creates `SHA256SUMS` and `.minisig`, attaches build-provenance attestations, uploads debug symbols to the telemetry server, creates the GitHub release (prerelease for beta/nightly, draft for stable), and updates the manifest for beta/nightly. |
 | `manifest.yml` | Release published, or manual dispatch | Adds the release to `channels/<channel>.json` in `AsteruneLabs/asterune-updates`, signs and pushes it, and requests a reload from `updates.asterune.com`. Manual dispatch accepts a starting `rollout` percentage. |
 | `channels.yml` | Weekly (Monday), or manual dispatch | Runs `yank`, `rollout`, or `refresh` against a channel. Every Monday it re-signs all manifests so none expire. |
