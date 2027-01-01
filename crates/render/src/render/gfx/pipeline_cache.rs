@@ -135,10 +135,12 @@ pub(crate) struct Pool<'scope> {
 struct PoolState<'scope> {
     jobs: std::collections::VecDeque<Box<dyn FnOnce() + Send + 'scope>>,
     closed: bool,
+    failed: bool,
+    panic: Option<Box<dyn std::any::Any + Send>>,
 }
 
 pub(crate) struct Slot<T> {
-    rx: std::sync::mpsc::Receiver<asterune_platform::thread::Result<T>>,
+    rx: std::sync::mpsc::Receiver<T>,
 }
 
 impl<'scope> Pool<'scope> {
@@ -150,6 +152,8 @@ impl<'scope> Pool<'scope> {
             std::sync::Mutex::new(PoolState {
                 jobs: std::collections::VecDeque::new(),
                 closed: false,
+                failed: false,
+                panic: None,
             }),
             std::sync::Condvar::new(),
         ));
@@ -190,41 +194,54 @@ impl<'scope> Pool<'scope> {
         build: impl FnOnce() -> T + Send + 'scope,
     ) -> Slot<T> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let job = move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build));
-            let _ = tx.send(result);
+        let queue = std::sync::Arc::clone(&self.queue);
+        let job = move || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+            Ok(built) => {
+                let _ = tx.send(built);
+            }
+            Err(panic) => {
+                let mut state = queue.0.lock().unwrap();
+                state.failed = true;
+                state.panic.get_or_insert(panic);
+                state.jobs.clear();
+            }
         };
         if !asterune_platform::HAS_THREADS {
             job();
             return Slot { rx };
         }
         let (lock, cv) = &*self.queue;
-        lock.lock().unwrap().jobs.push_back(Box::new(job));
-        cv.notify_one();
+        let mut state = lock.lock().unwrap();
+        if !state.failed {
+            state.jobs.push_back(Box::new(job));
+            cv.notify_one();
+        }
         Slot { rx }
     }
 
     pub(crate) fn join<T>(&self, slot: Slot<T>) -> T {
         let turn = WHILE_WAITING.with_borrow(Clone::clone);
-        let result = if let Some(turn) = turn {
+        let built = if let Some(turn) = turn {
             loop {
                 match slot.rx.try_recv() {
-                    Ok(result) => break result,
+                    Ok(built) => break Some(built),
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         turn();
                         asterune_platform::thread::sleep(TURN);
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        panic!("pipeline builder worker exited unexpectedly");
-                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
                 }
             }
         } else {
-            slot.rx
-                .recv()
-                .expect("pipeline builder worker exited unexpectedly")
+            slot.rx.recv().ok()
         };
-        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        built.unwrap_or_else(|| {
+            let panic = self.queue.0.lock().unwrap().panic.take();
+            match panic {
+                Some(panic) => std::panic::resume_unwind(panic),
+                None => panic!("pipeline builder worker exited unexpectedly"),
+            }
+        })
     }
 }
 
@@ -658,6 +675,29 @@ mod tests {
                 assert_ne!(pool.join(slot), joining);
             }
         });
+    }
+
+    #[test]
+    fn pool_failure_drops_queued_jobs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ran = AtomicUsize::new(0);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            asterune_platform::thread::scope(|scope| {
+                let pool = Pool::new(scope, 1);
+                let (start, started) = std::sync::mpsc::channel::<()>();
+                let failing = pool.submit(move || {
+                    started.recv().unwrap();
+                    panic!("shader rejected");
+                });
+                let queued = pool.submit(|| ran.fetch_add(1, Ordering::SeqCst));
+                start.send(()).unwrap();
+                pool.join(queued);
+                pool.join(failing);
+            });
+        }));
+        let panic = caught.expect_err("the failure reaches the caller");
+        assert_eq!(panic.downcast_ref(), Some(&"shader rejected"));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 
     #[test]
