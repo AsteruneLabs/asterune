@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { capture, run } from "./_run.mjs";
 import { LICENSES_FILE, writeLicenses } from "./_licenses.mjs";
 import { playerBinary, templateBinary, templatesDirectory } from "./_player-templates.mjs";
+import { SHADER_COMPILER } from "./_shader-compiler.mjs";
 import { splitSymbols } from "./_symbols.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -84,7 +85,13 @@ async function which(tool) {
 async function appFolder(into) {
   await fs.mkdir(into, { recursive: true });
   await fs.copyFile(path.join(studioDir, studioExe), path.join(into, studioExe));
-  if (os_ !== "windows") await fs.chmod(path.join(into, studioExe), 0o755);
+  if (os_ === "windows") {
+    const compiler = path.join(studioDir, SHADER_COMPILER);
+    if (!(await exists(compiler))) fail(`${studioDir} holds no ${SHADER_COMPILER}; build-studio.mjs stages it`);
+    await fs.copyFile(compiler, path.join(into, SHADER_COMPILER));
+  } else {
+    await fs.chmod(path.join(into, studioExe), 0o755);
+  }
   const licenses = path.join(studioDir, LICENSES_FILE);
   if (!(await exists(licenses))) fail(`${studioDir} holds no ${LICENSES_FILE}; build-studio.mjs writes it`);
   await fs.copyFile(licenses, path.join(into, LICENSES_FILE));

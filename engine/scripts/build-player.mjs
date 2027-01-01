@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { capture, hideLocalPaths, run } from "./_run.mjs";
 import { playerBinary, playerTarget, writeTemplateDescriptor } from "./_player-templates.mjs";
 import { writeLicenses } from "./_licenses.mjs";
+import { stageShaderCompiler } from "./_shader-compiler.mjs";
 import { WEB_TRIPLE, stageWebProgram, webCargoArgs, webEnvironment, webFeatures } from "./_web.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -73,7 +74,9 @@ if (web) {
 } else {
   await fs.copyFile(built, staged);
 }
-if (!web && !binary.endsWith(".exe")) {
+if (target.startsWith("windows-")) {
+  await stageShaderCompiler({ repo, directory: stagedDir });
+} else if (!web) {
   await fs.chmod(staged, 0o755);
 }
 

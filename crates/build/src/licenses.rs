@@ -32,6 +32,7 @@ const STANDARD: &[(&str, &[&str])] = &[
 
 struct Bundled {
     with: &'static str,
+    on: &'static str,
     title: &'static str,
     texts: &'static [&'static str],
 }
@@ -39,26 +40,31 @@ struct Bundled {
 const BUNDLED: &[Bundled] = &[
     Bundled {
         with: "",
+        on: "",
         title: "Rust standard library (https://www.rust-lang.org)",
         texts: &["Copyright (c) The Rust Project Contributors\n", MIT],
     },
     Bundled {
         with: "asterune-luau-vm",
+        on: "",
         title: "Luau (https://luau.org)",
         texts: &[include_str!("../../luau-vm/tests/conformance/LICENSE.txt")],
     },
     Bundled {
         with: "asterune-luau",
+        on: "",
         title: "mlua (https://github.com/mlua-rs/mlua)",
         texts: &[include_str!("../../luau/LICENSE-MLUA")],
     },
     Bundled {
         with: "asterune-text",
+        on: "",
         title: "IBM Plex fonts (https://github.com/IBM/plex)",
         texts: &[include_str!("../../text/assets/fonts/fallback/OFL.txt")],
     },
     Bundled {
         with: "asterune-text",
+        on: "",
         title: "Inter font (https://github.com/rsms/inter)",
         texts: &[include_str!(
             "../../text/assets/fonts/fallback/Inter-OFL.txt"
@@ -66,6 +72,7 @@ const BUNDLED: &[Bundled] = &[
     },
     Bundled {
         with: "asterune-text",
+        on: "",
         title: "Bricolage Grotesque font (https://github.com/ateliertriay/bricolage)",
         texts: &[include_str!(
             "../../text/assets/fonts/BricolageGrotesque-OFL.txt"
@@ -73,11 +80,13 @@ const BUNDLED: &[Bundled] = &[
     },
     Bundled {
         with: "asterune-render",
+        on: "",
         title: "SMAA (https://github.com/iryoku/smaa)",
         texts: &[include_str!("../../render/data/smaa/LICENSE.txt")],
     },
     Bundled {
         with: "asterune-render",
+        on: "",
         title: "Depth of field from Godot Engine (https://godotengine.org)",
         texts: &[
             "Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md).\n\
@@ -87,6 +96,7 @@ const BUNDLED: &[Bundled] = &[
     },
     Bundled {
         with: "asterune-render",
+        on: "",
         title: "Sharpening from AMD FidelityFX, by way of Bevy (https://bevy.org)",
         texts: &[
             "Copyright (c) 2022 Advanced Micro Devices, Inc. All rights reserved.\n",
@@ -95,20 +105,29 @@ const BUNDLED: &[Bundled] = &[
     },
     Bundled {
         with: "asterune-project-assets",
+        on: "",
         title: "Phosphor icons (https://phosphoricons.com)",
         texts: &[include_str!("../../../engine/assets/icons/class/LICENSE")],
     },
     Bundled {
         with: "asterune-project-assets",
+        on: "",
         title: "Twemoji (https://github.com/jdecked/twemoji)",
         texts: &[include_str!("../../../engine/assets/emoji/LICENSE")],
     },
     Bundled {
         with: "asterune-engine",
+        on: "",
         title: "VR hand models (https://github.com/immersive-web/webxr-input-profiles)",
         texts: &[include_str!(
             "../../../engine/packages/asterune/vr/art/LICENSE.md"
         )],
+    },
+    Bundled {
+        with: "asterune-render",
+        on: "windows",
+        title: "DirectX Shader Compiler (https://github.com/microsoft/DirectXShaderCompiler)",
+        texts: &[include_str!("../licenses/DirectXShaderCompiler.txt")],
     },
 ];
 
@@ -144,8 +163,9 @@ pub fn collect(program: &Program) -> Result<Notices, BuildError> {
         .flatten()
         .filter_map(Package::read)
         .filter(|package| wanted.contains(&(package.name.clone(), package.version.clone())));
-    Ok(write(packages.collect(), |crate_name| {
-        crate_name.is_empty() || wanted.iter().any(|(name, _)| name == crate_name)
+    Ok(write(packages.collect(), |bundled| {
+        program.triple.contains(bundled.on)
+            && (bundled.with.is_empty() || wanted.iter().any(|(name, _)| name == bundled.with))
     }))
 }
 
@@ -390,9 +410,9 @@ impl Texts {
     }
 }
 
-fn write(mut packages: Vec<Package>, includes: impl Fn(&str) -> bool) -> Notices {
+fn write(mut packages: Vec<Package>, includes: impl Fn(&Bundled) -> bool) -> Notices {
     let mut texts = Texts::default();
-    for bundled in BUNDLED.iter().filter(|bundled| includes(bundled.with)) {
+    for bundled in BUNDLED.iter().filter(|bundled| includes(bundled)) {
         texts.add(bundled.title, &bundled.texts.join("\n"));
     }
     packages.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
@@ -529,6 +549,23 @@ mod tests {
             notices.without_text,
             ["odd 1.2.3 (https://crates.io/crates/odd/1.2.3) (Custom-1.0)"]
         );
+    }
+
+    #[test]
+    fn shader_compiler_notice_covers_windows_only() {
+        let covered = |triple| {
+            collect(&Program {
+                directory: &Path::new(env!("CARGO_MANIFEST_DIR")).join("../render"),
+                triple,
+                features: None,
+                config: None,
+            })
+            .unwrap()
+            .text
+            .contains("- DirectX Shader Compiler ")
+        };
+        assert!(covered("x86_64-pc-windows-msvc"));
+        assert!(!covered("x86_64-unknown-linux-gnu"));
     }
 
     #[test]

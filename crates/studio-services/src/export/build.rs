@@ -916,6 +916,28 @@ fn copy_redistributables(project: &Path, target: ExportTarget, binary_dir: &Path
     Ok(())
 }
 
+/// Direct3D's built-in compiler rejects some engine shaders, and is what runs without this file.
+pub(super) const SHADER_COMPILER: &str = "dxcompiler.dll";
+
+fn copy_shader_compiler(template: &Path, into: &Path) -> Result<()> {
+    let studio = std::env::current_exe().unwrap_or_default();
+    let found = [template, &studio]
+        .map(|program| program.with_file_name(SHADER_COMPILER))
+        .into_iter()
+        .find(|file| asterune_platform::fs::is_file(file));
+    match found {
+        Some(from) => fs::copy(&from, into.join(SHADER_COMPILER))
+            .map(|_| ())
+            .with_context(|| from.display().to_string()),
+        None => {
+            tracing::warn!(
+                "{SHADER_COMPILER} is missing; the exported game cannot start on PCs without Vulkan"
+            );
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn licenses_of(program: &Path) -> PathBuf {
     program.with_file_name(licenses::FILE)
 }
@@ -965,6 +987,9 @@ pub(super) fn write_target(
     })?;
 
     write_licenses(template, &resources_dir)?;
+    if prepared.product == Product::Client && target.os() == TargetOs::Windows {
+        copy_shader_compiler(template, &binary_dir)?;
+    }
 
     let binary = binary_dir.join(match target.os() {
         TargetOs::Windows => format!("{name}.exe"),

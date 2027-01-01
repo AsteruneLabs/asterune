@@ -167,6 +167,9 @@ fn stage_product(
     fs::write(dir.join(TemplateDescriptor::FILE), descriptor.to_json()).unwrap();
     let notices = format!("notices of the {} {}", target.key(), product.crate_name());
     fs::write(dir.join(LICENSES), notices).unwrap();
+    if target == ExportTarget::WindowsX86_64 && product == Product::Client {
+        fs::write(dir.join("dxcompiler.dll"), b"compiler").unwrap();
+    }
     if target == ExportTarget::Web {
         for folder in ["snippets/engine", "fonts"] {
             fs::create_dir_all(dir.join(folder)).unwrap();
@@ -852,6 +855,50 @@ fn export_ships_template_license_notices() {
             format!("notices of the {} asterune-player", target.key())
         );
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shader_compiler_ships_beside_windows_client_only() {
+    let root = scratch("shader-compiler");
+    let project = game_project(&root.join("project"));
+    let out = root.join("out");
+    export(
+        &project,
+        &OpenScenes::default(),
+        &stage(&root.join("templates")),
+        &ExportRequest {
+            directory: out.clone(),
+            targets: vec![ExportTarget::LinuxX86_64, ExportTarget::WindowsX86_64],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let windows = out.join("Tower-windows-x86_64");
+    assert!(windows.join("Tower.exe").is_file());
+    assert_eq!(
+        fs::read(windows.join("dxcompiler.dll")).unwrap(),
+        b"compiler"
+    );
+    assert!(!out.join("Tower-linux-x86_64/dxcompiler.dll").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn windows_template_without_shader_compiler_warns() {
+    let root = scratch("shader-compiler-missing");
+    let target = ExportTarget::WindowsX86_64;
+    let player = stage_one(&root, target, PlayerProfile::Release);
+    let caveats = || {
+        Templates::locate_from(Some(&root), None, PlayerProfile::Release)
+            .template(target)
+            .unwrap()
+            .caveats()
+            .len()
+    };
+    assert_eq!(caveats(), 0);
+    fs::remove_file(player.with_file_name("dxcompiler.dll")).unwrap();
+    assert_eq!(caveats(), 1);
     fs::remove_dir_all(root).unwrap();
 }
 

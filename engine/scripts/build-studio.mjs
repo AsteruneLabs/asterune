@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { run } from "./_run.mjs";
 import { writeLicenses } from "./_licenses.mjs";
+import { stageShaderCompiler } from "./_shader-compiler.mjs";
 import {
   expectedCompatibility,
   playerBinary,
@@ -117,7 +118,9 @@ if (cargoProfile === "studio" && process.platform === "win32") {
 } else if (cargoProfile === "studio" && process.platform === "darwin") {
   await fs.cp(path.join(built, `${executable}.dSYM`), path.join(outRoot, `${executable}.dSYM`), { recursive: true });
 }
-if (process.platform !== "win32") {
+if (process.platform === "win32") {
+  await stageShaderCompiler({ repo, directory: outRoot });
+} else {
   await fs.chmod(path.join(outRoot, executable), 0o755);
 }
 

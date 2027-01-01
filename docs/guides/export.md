@@ -48,9 +48,9 @@ out/
     symbols/MyGame-linux-x86_64/   debug symbols for crash symbolication
 ```
 
-- **Windows**: Produces `MyGame.exe` and `MyGame.astv`, with the game icon and version metadata embedded in the executable for Explorer and Task Manager.
+- **Windows**: Produces `MyGame.exe`, `MyGame.astv`, and `dxcompiler.dll`, with the game icon and version metadata embedded in the executable for Explorer and Task Manager.
 - **macOS**: Produces `MyGame.app` with the volume placed in `Contents/Resources/`.
-- **Single executable (`--embed`)**: Appends the `.astv` volume directly to the Windows or Linux executable so the build ships as a single file.
+- **Single executable (`--embed`)**: Appends the `.astv` volume directly to the Windows or Linux executable so the build ships as a single file. On Windows, keep `dxcompiler.dll` beside the executable: without it, the game cannot start on PCs that have no Vulkan driver.
 
 Distribute the target folder (or `.app` bundle) intact. Keep `BuildInfo/` internal; do not ship it to players.
 
