@@ -10,7 +10,7 @@ Asterune publishes three release channels. You can install them side by side as 
 
 Version numbers follow `YY.R.P`: release branch year (`YY`), release number within that year (`R`), and patch number (`P`). Projects pin the `YY.R` SDK version (such as `"26.1"`), which patch releases never break. Local source builds report `26.2.0-dev` on the `dev` channel and do not check for updates.
 
-Each channel uses a distinct icon tint, configuration directory (`Asterune Studio Beta` beside `Asterune Studio` in the OS config folder), and recent-projects list, while sharing the projects folder. Builds update only within their own channel; **Settings → Updates** links to download pages for other channels so switching between channels is always a separate install. A project can be open in only one Studio instance across all channels because project locks are stored in the Stable config directory.
+Stable has a plain icon, and Beta and Nightly a striped one. Each channel has its own configuration directory (`Asterune Studio Beta` beside `Asterune Studio` in the OS config folder) and recent-projects list, while sharing the projects folder. Builds update only within their own channel; **Settings → Updates** links to download pages for other channels so switching between channels is always a separate install. A project can be open in only one Studio instance across all channels because project locks are stored in the Stable config directory.
 
 ## Studio update behavior
 

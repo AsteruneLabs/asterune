@@ -79,6 +79,14 @@ const BUNDLED: &[Bundled] = &[
         )],
     },
     Bundled {
+        with: "asterune-studio",
+        on: "windows",
+        title: "Funnel Display font (https://github.com/Dicotype/Funnel)",
+        texts: &[include_str!(
+            "../../../engine/platform/installer/fonts/FunnelDisplay-OFL.txt"
+        )],
+    },
+    Bundled {
         with: "asterune-render",
         on: "",
         title: "SMAA (https://github.com/iryoku/smaa)",

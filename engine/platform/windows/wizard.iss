@@ -29,6 +29,8 @@ var
 
 function AddFontResource(Name: String; Flags: LongWord; Reserved: LongWord): Integer;
   external 'AddFontResourceExW@gdi32.dll stdcall';
+function RemoveFontResource(Name: String; Flags: LongWord; Reserved: LongWord): Boolean;
+  external 'RemoveFontResourceExW@gdi32.dll stdcall';
 function SetTimer(Window, Id, Every, Callback: LongWord): LongWord;
   external 'SetTimer@user32.dll stdcall';
 function KillTimer(Window, Id: LongWord): Boolean;
@@ -49,6 +51,11 @@ procedure LoadFont(Name: String);
 begin
   ExtractTemporaryFile(Name);
   AddFontResource(ExpandConstant('{tmp}\') + Name, FR_PRIVATE, 0);
+end;
+
+procedure UnloadFont(Name: String);
+begin
+  RemoveFontResource(ExpandConstant('{tmp}\') + Name, FR_PRIVATE, 0);
 end;
 
 function Words(Left, Top, Size: Integer; FontName: String; Color: TColor): TLabel;
@@ -119,6 +126,7 @@ end;
 
 procedure PressNext(Sender: TObject);
 begin
+  WizardForm.ActiveControl := WizardForm.NextButton;
   WizardForm.NextButton.OnClick(WizardForm.NextButton);
 end;
 
@@ -146,6 +154,16 @@ begin
     WizardForm.DirEdit.Text := Chosen;
     Folder.Caption := MinimizePathName(Chosen, Folder.Font, ScaleX(440));
   end;
+end;
+
+{ Enter presses the hidden Next button even when one of our buttons has the focus. }
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := WizardForm.ActiveControl <> FolderButton;
+  if not Result then
+    PressFolder(FolderButton)
+  else if WizardForm.ActiveControl = CloseButton then
+    WizardForm.RunList.Checked[0] := False;
 end;
 
 procedure ShowStandardPage(Standard: Boolean);
@@ -233,15 +251,18 @@ begin
   Shortcut.Checked := FileExists(ExpandConstant('{userdesktop}\{#AppName}.lnk'));
   Track := Picture('progress-track.png', Margin, 272, 480, 6);
   Fill := Picture('progress-fill.png', Margin, 272, 480, 6);
-  Fill.Stretch := False;
 
   TimerId := SetTimer(0, 0, 33, CreateCallback(@Tick));
 end;
 
 procedure DeinitializeSetup;
 begin
-  if TimerId <> 0 then
-    KillTimer(0, TimerId);
+  if TimerId = 0 then
+    Exit;
+  KillTimer(0, TimerId);
+  UnloadFont('FunnelDisplay-SemiBold.ttf');
+  UnloadFont('IBMPlexSans-Regular.ttf');
+  UnloadFont('IBMPlexSans-SemiBold.ttf');
 end;
 
 procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
