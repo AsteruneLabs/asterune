@@ -15,7 +15,8 @@ use super::{GlyphMask, GlyphRequest, TextTone};
 use crate::FontId;
 
 const INK_LEVELS: u8 = 4;
-const MARGIN: i32 = 1;
+/// Smoothing thickens glyphs by more than a pixel past their bounds.
+const MARGIN: i32 = 3;
 
 pub(super) struct Failed;
 
@@ -79,6 +80,10 @@ impl Rasterizer {
     }
 
     pub(super) fn rasterize(&mut self, request: GlyphRequest) -> Result<Option<GlyphMask>, Failed> {
+        Ok(self.draw(request)?.and_then(crop))
+    }
+
+    pub(super) fn draw(&mut self, request: GlyphRequest) -> Result<Option<GlyphMask>, Failed> {
         let font = self.font(request.font, request.font_size).ok_or(Failed)?;
         let mut glyph = request.glyph_id;
         let glyph = NonNull::from(&mut glyph);
@@ -134,6 +139,28 @@ impl Rasterizer {
             coverage,
         }))
     }
+}
+
+fn crop(mask: GlyphMask) -> Option<GlyphMask> {
+    let width = mask.width as usize;
+    let inked = |row: &[u8]| row.iter().any(|&value| value > 0);
+    let rows: Vec<&[u8]> = mask.coverage.chunks_exact(width).collect();
+    let first = rows.iter().position(|row| inked(row))?;
+    let last = rows.iter().rposition(|row| inked(row))?;
+    let rows = &rows[first..=last];
+    let left = (0..width).find(|&x| rows.iter().any(|row| row[x] > 0))?;
+    let right = (0..width).rfind(|&x| rows.iter().any(|row| row[x] > 0))?;
+    Some(GlyphMask {
+        left: mask.left + left as i32,
+        top: mask.top - first as i32,
+        width: (right - left + 1) as u32,
+        height: rows.len() as u32,
+        coverage: rows
+            .iter()
+            .flat_map(|row| &row[left..=right])
+            .copied()
+            .collect(),
+    })
 }
 
 /// `defaults write -g AppleFontSmoothing -int 0` turns smoothing off. It is on when unset.

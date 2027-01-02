@@ -138,7 +138,7 @@ fn smoothed_glyphs_fit_their_masks() {
         for offset in [0, 12] {
             let ink = system.ink_level([1.0; 3]);
             let mask = system
-                .rasterize(GlyphRequest { offset, ink, ..at })
+                .draw(GlyphRequest { offset, ink, ..at })
                 .ok()
                 .flatten()
                 .unwrap();
