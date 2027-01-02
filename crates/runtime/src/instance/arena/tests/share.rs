@@ -200,3 +200,27 @@ fn differences_track_writes_between_queries() {
     assert_eq!(arena.differences(&copy).only_here, vec![made]);
     assert_eq!(copy.differences(&arena).only_there, vec![made]);
 }
+
+#[test]
+fn system_fonts_mark_only_text_of_their_arena() {
+    use crate::gui::{GuiObjectComponent, GuiObjectKind};
+
+    let marked = |arena: &mut InstanceArena| {
+        let component = GuiObjectComponent::new(GuiObjectKind::TextLabel);
+        let id = arena.allocate(
+            ClassId::TextLabel,
+            "Label",
+            InstanceComponent::GuiObject(component),
+        );
+        let InstanceComponent::GuiObject(gui) = &arena.get(id).unwrap().component else {
+            panic!("a label is a GUI object");
+        };
+        gui.text.as_ref().unwrap().system_font
+    };
+    let mut game = InstanceArena::new();
+    let mut interface = InstanceArena::new();
+    interface.use_system_fonts();
+    assert!(!marked(&mut game));
+    assert!(marked(&mut interface));
+    assert!(marked(&mut interface.share()));
+}

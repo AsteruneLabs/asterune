@@ -681,7 +681,8 @@ English copy is edited centrally, without changing source references.
   Memoized translated views include `I18n.revision()` in their props.
   Catalogs, coverage, plural rules and message caches are reused across
   selections; **Read again** drops those caches and rereads user translations.
-- Scripts. IBM Plex Sans draws Latin, Greek and Cyrillic; behind it the
+- Scripts. The system's interface font, or IBM Plex Sans where there is none,
+  draws the letters it has; behind it the
   engine's text layout (`game-core` `text_metrics`) falls back to IBM Plex
   Sans Arabic, Hebrew, JP, KR, SC and TC, shapes those runs with HarfRust,
   breaks lines between ideographs (UAX #14) and orders right-to-left text with
