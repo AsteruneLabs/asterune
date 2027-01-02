@@ -92,7 +92,7 @@ node engine/scripts/build-player.mjs --preset basic-3d     # player-templates/<t
 node engine/scripts/build-player.mjs --preset standard-3d  # player-templates/<target>/standard-3d/
 ```
 
-Release templates compile under the `shipping` Cargo profile with whole-program optimization, stripped paths, and debug symbols extracted to an adjacent `symbols/` directory (copied into each export's `BuildInfo/`). Descriptor `features` list `volume` (volume playback) and `key-slot` (sealed builds); older templates lacking these features trigger a rebuild warning during preflight.
+Release templates compile under the `shipping` Cargo profile with ThinLTO across crates, stripped paths, and debug symbols extracted to an adjacent `symbols/` directory (copied into each export's `BuildInfo/`). Descriptor `features` list `volume` (volume playback) and `key-slot` (sealed builds); older templates lacking these features trigger a rebuild warning during preflight.
 
 Windows player templates and Studio include Microsoft's `dxcompiler.dll`, which `engine/scripts/_shader-compiler.mjs` downloads and verifies. PCs without a Vulkan driver run on Direct3D 12, whose built-in shader compiler rejects some engine shaders.
 
