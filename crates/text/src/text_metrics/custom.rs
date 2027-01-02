@@ -178,7 +178,11 @@ fn read(source: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn check(bytes: &[u8]) -> Result<u32, String> {
-    let font = skrifa::FontRef::new(bytes)
+    check_at(bytes, 0)
+}
+
+pub(super) fn check_at(bytes: &[u8], index: u32) -> Result<u32, String> {
+    let font = skrifa::FontRef::from_index(bytes, index)
         .map_err(|error| format!("not a TrueType or OpenType font ({error})"))?;
     font.head()
         .map_err(|_| "the font has no head table".to_owned())?;

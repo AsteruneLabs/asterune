@@ -6,7 +6,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::{Error, Interface, Result};
 
 use super::{GlyphMask, GlyphRequest, TextTone};
-use crate::FontId;
+use crate::{FontFile, FontId};
 
 const DPI: f32 = 96.0;
 
@@ -53,7 +53,7 @@ impl Rasterizer {
         let (factory, loader) = (&self.factory, &self.loader);
         self.faces
             .entry(font)
-            .or_insert_with(|| open_face(factory, loader, font.bytes()))
+            .or_insert_with(|| open_face(factory, loader, font.file()))
             .clone()
     }
 
@@ -135,14 +135,14 @@ impl Drop for Rasterizer {
 fn open_face(
     factory: &IDWriteFactory5,
     loader: &IDWriteInMemoryFontFileLoader,
-    bytes: &'static [u8],
+    font: FontFile,
 ) -> Result<IDWriteFontFace3> {
     unsafe {
         // Without an owner DirectWrite copies the font.
         let file = loader.CreateInMemoryFontFileReference(
             factory,
-            bytes.as_ptr().cast(),
-            bytes.len() as u32,
+            font.bytes.as_ptr().cast(),
+            font.bytes.len() as u32,
             factory,
         )?;
         let mut supported = false.into();
@@ -158,8 +158,28 @@ fn open_face(
         if !supported.as_bool() {
             return Err(Error::from_hresult(E_FAIL));
         }
+        if !font.axes.is_empty() {
+            let axes: Vec<DWRITE_FONT_AXIS_VALUE> = font
+                .axes
+                .iter()
+                .map(|(tag, value)| DWRITE_FONT_AXIS_VALUE {
+                    axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(tag.to_be_bytes())),
+                    value: *value,
+                })
+                .collect();
+            return factory
+                .cast::<IDWriteFactory6>()?
+                .CreateFontResource(&file, font.index)?
+                .CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &axes)?
+                .cast();
+        }
         factory
-            .CreateFontFace(face_type, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS_NONE)?
+            .CreateFontFace(
+                face_type,
+                &[Some(file)],
+                font.index,
+                DWRITE_FONT_SIMULATIONS_NONE,
+            )?
             .cast()
     }
 }

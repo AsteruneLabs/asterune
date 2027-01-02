@@ -360,6 +360,7 @@ pub struct InstanceArena {
     gui_layouts: RwLock<GuiLayoutMemo>,
     identity: u64,
     gui_write_trace: Option<HashMap<InstanceId, u32>>,
+    system_fonts: bool,
     pub(super) poses: crate::instance::object::PoseTable,
     pub(super) builtin_log: objects::ComponentLog,
     builtin_stamps: u64,
@@ -486,6 +487,7 @@ impl InstanceArena {
             gui_layouts: RwLock::new(GuiLayoutMemo::default()),
             identity: next_identity(),
             gui_write_trace: None,
+            system_fonts: false,
             poses: Default::default(),
             builtin_log: objects::ComponentLog::starting_at(0),
             builtin_stamps: 0,
@@ -494,6 +496,15 @@ impl InstanceArena {
             builtin_index_revision: AtomicU64::new(u64::MAX),
             frames_to_convert: Vec::new(),
         }
+    }
+
+    /// Lets text made from now on use the operating system's fonts while they are switched on.
+    pub fn use_system_fonts(&mut self) {
+        self.system_fonts = true;
+    }
+
+    pub fn uses_system_fonts(&self) -> bool {
+        self.system_fonts
     }
 
     pub fn share(&self) -> InstanceArena {
@@ -532,6 +543,7 @@ impl InstanceArena {
             gui_layouts: RwLock::new(Default::default()),
             identity: next_identity(),
             gui_write_trace: None,
+            system_fonts: self.system_fonts,
             poses: self.poses.share(),
             builtin_log: objects::ComponentLog::starting_at(self.mutation_revision),
             builtin_stamps: self.builtin_stamps,
@@ -658,7 +670,15 @@ impl InstanceArena {
             (ClassId::Object, InstanceComponent::None) => {
                 InstanceComponent::Object(Default::default())
             }
-            (_, component) => component,
+            (_, mut component) => {
+                if self.system_fonts
+                    && let InstanceComponent::GuiObject(gui) = &mut component
+                    && let Some(text) = &mut gui.text
+                {
+                    text.system_font = true;
+                }
+                component
+            }
         };
         InstanceNode {
             id,

@@ -26,10 +26,11 @@ pub(super) fn needed(text: &str, range: Range<usize>, faces: Faces<'_>) -> bool 
         if bidi_relevant(character) {
             return true;
         }
-        (Writing::of(character).is_some() || is_symbol(character)) && {
-            let (face, _) = faces.at(range.start + offset, &mut hint);
-            !face_data(face).covers(character)
-        }
+        let (face, _) = faces.at(range.start + offset, &mut hint);
+        (Writing::of(character).is_some()
+            || is_symbol(character)
+            || matches!(face, GuiFontFace::System(_)))
+            && !face_data(face).covers(character)
     })
 }
 
@@ -263,6 +264,12 @@ fn choose_font(
     han: FallbackScript,
 ) -> FontId {
     let primary = FontId::from(face);
+    if let GuiFontFace::System(system) = face
+        && !face_data(face).covers(character)
+        && face_data(system.bundled()).covers(character)
+    {
+        return FontId::from(system.bundled());
+    }
     if let Some(writing) = Writing::of(character) {
         if face_data(face).covers(character) {
             return primary;

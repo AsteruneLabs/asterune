@@ -458,6 +458,11 @@ pub struct SetZoom {
     pub zoom: f64,
 }
 
+#[derive(Deserialize, AstraType)]
+pub struct SetSystemFont {
+    pub on: bool,
+}
+
 /// The platform's menu bar, as the interface describes it: `{ title,
 /// items, keys?, role? }` each, each item `{ id, title, key?, enabled?,
 /// checked?, hint?, header?, role?, items? }` and `{}` a rule.
@@ -585,6 +590,11 @@ pub static WINDOW: Domain<ShellWindowService, HostFailure> = Domain {
         operation!("window.setZoom" => "setZoom", "Studio's interface size, on top of the screen's (0.5–3).", SetZoom => Nothing,
             |service: &ShellWindowService, request: SetZoom| {
                 service.set_zoom(request.zoom);
+                Ok::<_, HostFailure>(Nothing)
+            }, HostFailure::malformed),
+        operation!("window.setSystemFont" => "setSystemFont", "Draws Studio's interface in the system's fonts, or in IBM Plex.", SetSystemFont => Nothing,
+            |_: &ShellWindowService, request: SetSystemFont| {
+                asterune_game_core::text_metrics::set_system_fonts(request.on);
                 Ok::<_, HostFailure>(Nothing)
             }, HostFailure::malformed),
         operation!("window.systemTheme" => "systemTheme", "Whether the desktop is set to dark.", () => SystemTheme,

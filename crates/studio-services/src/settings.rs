@@ -60,6 +60,7 @@ const STARTUP: &[&str] = &["home", "last"];
 const DENSITIES: &[&str] = &["compact", "default", "roomy"];
 const CORNERS: &[&str] = &["square", "default", "soft"];
 const PANELS: &[&str] = &["ruled", "floating"];
+const FONTS: &[&str] = &["plex", "system"];
 const LABELS: &[&str] = &["mono", "sans"];
 const VIEWPORT_BARS: &[&str] = &["glass", "solid"];
 const LOG_DETAILS: &[&str] = &["normal", "verbose"];
@@ -168,6 +169,13 @@ const DEFAULTS: &[(&str, Kind)] = &[
         },
     ),
     ("appearance.customTheme", Kind::Layout),
+    (
+        "appearance.font",
+        Kind::Choice {
+            default: "plex",
+            choices: FONTS,
+        },
+    ),
     (
         "appearance.density",
         Kind::Choice {

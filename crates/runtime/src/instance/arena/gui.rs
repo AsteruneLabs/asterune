@@ -288,7 +288,11 @@ impl InstanceArena {
     }
 
     pub(crate) fn gui_layout_memo(&self) -> (&RwLock<GuiLayoutMemo>, u64) {
-        (&self.gui_layouts, self.gui_topology_revision)
+        let fonts = crate::text_metrics::font_generation();
+        (
+            &self.gui_layouts,
+            self.gui_topology_revision.wrapping_add(fonts),
+        )
     }
 
     pub fn gui_special_ids(&self) -> Arc<crate::gui::GuiSpecialIds> {

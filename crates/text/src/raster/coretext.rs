@@ -2,13 +2,13 @@ use std::ffi::c_void;
 use std::ptr::{NonNull, null, null_mut};
 
 use objc2_core_foundation::{
-    CFData, CFPreferencesGetAppIntegerValue, CFRetained, CFString, CGPoint, CGRect,
-    kCFPreferencesCurrentApplication,
+    CFData, CFDictionary, CFNumber, CFPreferencesGetAppIntegerValue, CFRetained, CFString, CGPoint,
+    CGRect, kCFPreferencesCurrentApplication,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGFont, CGImageAlphaInfo,
 };
-use objc2_core_text::{CTFont, CTFontOrientation};
+use objc2_core_text::{CTFont, CTFontDescriptor, CTFontOrientation, kCTFontVariationAttribute};
 use rustc_hash::FxHashMap;
 
 use super::{GlyphMask, GlyphRequest, TextTone};
@@ -70,11 +70,16 @@ impl Rasterizer {
             .faces
             .entry(font)
             .or_insert_with(|| {
-                let data = CFData::from_static_bytes(font.bytes());
+                let data = CFData::from_static_bytes(font.file().bytes);
                 CGFont::with_data_provider(&*CGDataProvider::with_cf_data(Some(&data))?)
             })
             .as_deref()?;
-        let ready = unsafe { CTFont::with_graphics_font(face, f64::from(size), null(), None) };
+        let mut ready = unsafe { CTFont::with_graphics_font(face, f64::from(size), null(), None) };
+        let axes = font.file().axes;
+        if !axes.is_empty() {
+            let varied = variation(axes);
+            ready = unsafe { ready.copy_with_attributes(f64::from(size), null(), Some(&varied)) };
+        }
         self.sized = Some((font, size, ready.clone()));
         Some(ready)
     }
@@ -138,6 +143,24 @@ impl Rasterizer {
             height: height as u32,
             coverage,
         }))
+    }
+}
+
+fn variation(axes: &[(skrifa::Tag, f32)]) -> CFRetained<CTFontDescriptor> {
+    let tags: Vec<_> = axes
+        .iter()
+        .map(|(tag, _)| CFNumber::new_i64(i64::from(u32::from_be_bytes(tag.to_be_bytes()))))
+        .collect();
+    let values: Vec<_> = axes
+        .iter()
+        .map(|(_, value)| CFNumber::new_f64(f64::from(*value)))
+        .collect();
+    let tags: Vec<&CFNumber> = tags.iter().map(|tag| &**tag).collect();
+    let values: Vec<&CFNumber> = values.iter().map(|value| &**value).collect();
+    let axes = CFDictionary::from_slices(&tags, &values);
+    unsafe {
+        let attributes = CFDictionary::from_slices(&[kCTFontVariationAttribute], &[&*axes]);
+        CTFontDescriptor::with_attributes(attributes.as_opaque())
     }
 }
 

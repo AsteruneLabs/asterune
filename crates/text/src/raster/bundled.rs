@@ -31,16 +31,22 @@ impl Rasterizer {
         }
         let slot = self.fonts.get_mut(font.index())?;
         if slot.is_none() {
-            *slot = FontRef::from_index(font.bytes(), 0);
+            let file = font.file();
+            *slot = FontRef::from_index(file.bytes, file.index as usize);
         }
         *slot
     }
 
     pub(super) fn rasterize(&mut self, request: GlyphRequest) -> Option<GlyphMask> {
         let font = self.font(request.font)?;
+        let axes = request.font.file().axes;
         let mut scaler = self
             .scale
             .builder(font)
+            .variations(
+                axes.iter()
+                    .map(|(tag, value)| (u32::from_be_bytes(tag.to_be_bytes()), *value)),
+            )
             .size(f32::from(request.font_size))
             .hint(true)
             .build();

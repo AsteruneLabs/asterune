@@ -2,13 +2,15 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use super::system::{self, FontFile};
 use super::{GuiFontFace, custom, font_bytes};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FontId(u8);
 
 impl FontId {
-    pub const COUNT: usize = GuiFontFace::ALL.len() + FALLBACK_COUNT;
+    pub(super) const SYSTEM_START: usize = GuiFontFace::ALL.len() + FALLBACK_COUNT;
+    pub const COUNT: usize = Self::SYSTEM_START + GuiFontFace::ALL.len();
 
     pub fn index(self) -> usize {
         usize::from(self.0)
@@ -25,13 +27,29 @@ impl FontId {
     }
 
     pub fn face(self) -> Option<GuiFontFace> {
-        match self.custom_font() {
-            Some(font) => Some(GuiFontFace::Custom(font)),
-            None => GuiFontFace::ALL.get(self.index()).copied(),
+        if let Some(font) = self.custom_font() {
+            return Some(GuiFontFace::Custom(font));
+        }
+        if let Some(at) = self.index().checked_sub(Self::SYSTEM_START) {
+            return GuiFontFace::ALL.get(at).map(|face| face.on_system());
+        }
+        GuiFontFace::ALL.get(self.index()).copied()
+    }
+
+    pub fn file(self) -> FontFile {
+        if let Some(GuiFontFace::System(face)) = self.face()
+            && let Some(file) = system::file(face)
+        {
+            return file;
+        }
+        FontFile {
+            bytes: self.bytes(),
+            index: 0,
+            axes: &[],
         }
     }
 
-    pub fn bytes(self) -> &'static [u8] {
+    fn bytes(self) -> &'static [u8] {
         match self.face() {
             Some(face) => font_bytes(face),
             None if self.index() >= Self::COUNT => &[],
@@ -69,6 +87,7 @@ impl From<GuiFontFace> for FontId {
     fn from(face: GuiFontFace) -> FontId {
         match face {
             GuiFontFace::Custom(font) => FontId::custom(font),
+            GuiFontFace::System(face) if !system::is_used(face) => face.bundled().into(),
             face => FontId(face.index() as u8),
         }
     }
@@ -178,22 +197,22 @@ pub mod page {
     }
 }
 
-pub fn fallback_font(script: FallbackScript, face: GuiFontFace) -> FontId {
-    let wanted = face.weight();
-    let rank = |weight: u32| {
-        let heavier = wanted > 500;
-        let wrong_side = if heavier {
-            weight < wanted
-        } else {
-            weight > wanted
-        };
-        (wrong_side, weight.abs_diff(wanted))
+/// Lower is the closer stand-in, as CSS picks weights.
+pub(super) fn weight_rank(wanted: u32, weight: u32) -> (bool, u32) {
+    let wrong_side = if wanted > 500 {
+        weight < wanted
+    } else {
+        weight > wanted
     };
+    (wrong_side, weight.abs_diff(wanted))
+}
+
+pub fn fallback_font(script: FallbackScript, face: GuiFontFace) -> FontId {
     let (at, _) = FALLBACKS
         .iter()
         .enumerate()
         .filter(|(_, fallback)| fallback.script == script)
-        .min_by_key(|(_, fallback)| rank(fallback.weight))
+        .min_by_key(|(_, fallback)| weight_rank(face.weight(), fallback.weight))
         .expect("every fallback script has a font");
     FontId((GuiFontFace::ALL.len() + at) as u8)
 }
@@ -308,8 +327,12 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub fn set_han_region(region: HanRegion) {
     let value = region as u8;
     if HAN_REGION.swap(value, Ordering::Relaxed) != value {
-        GENERATION.fetch_add(1, Ordering::Relaxed);
+        fonts_changed();
     }
+}
+
+pub(super) fn fonts_changed() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn han_region() -> HanRegion {
@@ -349,7 +372,7 @@ mod tests {
     fn every_fallback_unpacks_into_font() {
         for font in FontId::all().filter(|font| font.face().is_none()) {
             assert!(
-                skrifa::FontRef::new(font.bytes()).is_ok(),
+                skrifa::FontRef::new(font.file().bytes).is_ok(),
                 "{font:?} is not a font"
             );
         }

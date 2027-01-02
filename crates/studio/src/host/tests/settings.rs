@@ -500,6 +500,18 @@ fn settings_pages_filter_rows_by_category() {
     );
     assert_eq!(settings::resolved()["appearance.density"], json!("default"));
 
+    assert_eq!(settings::resolved()["appearance.font"], json!("plex"));
+    for font in ["system", "plex"] {
+        let fonts = asterune_text::fallback_generation();
+        assert!(
+            probe.press(&format!("Tile_appearance.font_{font}"), 12),
+            "{:?}",
+            probe.logs
+        );
+        assert_eq!(settings::resolved()["appearance.font"], json!(font));
+        assert_eq!(asterune_text::fallback_generation(), fonts + 1);
+    }
+
     assert!(probe.press("Rail_viewport", 20));
     assert!(
         probe.press("Select_editor.snapRotate", 12),

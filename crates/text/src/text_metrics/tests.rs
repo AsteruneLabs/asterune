@@ -277,6 +277,7 @@ fn regular() -> crate::FaceSpec {
         italic: false,
         mono: false,
         custom: None,
+        system: false,
     }
 }
 

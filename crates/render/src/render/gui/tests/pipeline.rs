@@ -1131,6 +1131,7 @@ fn rich_text_markup_distinguishes_layouts() {
                     italic: false,
                     mono: false,
                     custom: None,
+                    system: false,
                 },
                 faces: Vec::new(),
                 fade: 1.0,

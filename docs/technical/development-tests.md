@@ -49,9 +49,20 @@ Pipelines the renderer creates only on first use are registered next to their co
 
 ## Interface text
 
-Studio draws text with DirectWrite on Windows and Core Text on macOS, following the user's ClearType contrast and gamma, or the Mac's `AppleFontSmoothing` setting, which is on unless the user turned it off. Linux, the web, and exported games use the engine's own rasterizer, so a game looks the same everywhere. Both live in `crates/text/src/raster`.
+Studio draws text with DirectWrite on Windows and Core Text on macOS, following the user's ClearType contrast and gamma, or the Mac's `AppleFontSmoothing` setting, which is on unless the user turned it off. Linux, the web, and exported games use the engine's own rasterizer. Both live in `crates/text/src/raster`.
 
-CI runs the rasterizer tests on Windows and macOS and attaches a picture to each run (`text-Windows` and `text-macOS`) with the engine's text on the left and the system's on the right. To draw it locally:
+Studio's interface uses IBM Plex unless Settings > Appearance > Interface font is set to System, which draws it in the system's own fonts (`crates/text/src/text_metrics/system.rs`):
+
+| System | Interface | Code |
+| --- | --- | --- |
+| Windows 11 | Segoe UI Variable | Consolas |
+| Windows 10 | Segoe UI | Consolas |
+| macOS | San Francisco | SF Mono |
+| Linux | The desktop's interface font (KDE, or GNOME's `font-name`) | The desktop's monospace font |
+
+Letters the font lacks, and fonts that cannot be found, come from IBM Plex. Studio in a browser cannot read the computer's fonts, so it does not offer the setting. Game text is always IBM Plex, in Studio's viewport too, so it matches the exported game: only worlds that call `use_system_fonts` on their instances, as Studio's interface does, mark their text for the system's fonts.
+
+CI runs the rasterizer tests on Windows and macOS, compares line widths with the system's own, and attaches a picture to each run (`text-Windows`, `text-Windows-11`, and `text-macOS`) with the engine's text on the left and the system's on the right. To draw it locally:
 
 ```sh
 cargo run -p asterune-text --features raster --example text_specimen text.png

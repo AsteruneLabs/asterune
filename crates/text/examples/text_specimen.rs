@@ -1,7 +1,7 @@
 //! Writes a picture of interface text: the engine's own look on the left, the system's on the right.
 
 use asterune_text::raster::{GlyphRasterizer, GlyphRequest, TextTone};
-use asterune_text::{GuiFontFace, TextStyle, layout_text};
+use asterune_text::{GuiFontFace, TextStyle, layout_text, set_system_fonts};
 use image::{Rgb, RgbImage};
 
 const COLUMN: u32 = 380;
@@ -60,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: text_specimen <file.png>")?;
+    set_system_fonts(true);
     let block = ROW * ROWS.len() as u32 + 16;
     let blocks = COLORS.len() as u32;
     let mut picture = RgbImage::new(COLUMN * 2 * 2, block * blocks * 3);
@@ -77,9 +78,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 for (row, (face, size, text)) in ROWS.into_iter().enumerate() {
+                    let face = if system { face.on_system() } else { face };
+                    let mut style = TextStyle::from_face(face, f32::from(size));
                     let size = size * scale as u16;
+                    style.font_size = size;
+                    style.letter_spacing *= scale as f32;
                     let baseline = down + (8 + ROW * row as u32 + 17) * scale;
-                    let layout = layout_text(text, TextStyle::new(face, size), None);
+                    let layout = layout_text(text, style, None);
                     for glyph in &layout.lines[0].glyphs {
                         let quarters = ((12 * scale) as f32 + glyph.x) * 4.0;
                         let quarters = quarters.round() as i32;
