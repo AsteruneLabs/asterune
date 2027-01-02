@@ -28,7 +28,7 @@ jobs:
     name: Player (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-22.04, target: linux-x86_64 }
@@ -46,13 +46,6 @@ jobs:
       - name: Record commit SHA
         shell: bash
         run: echo "ASTERUNE_BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - name: Add swap for the player link
-        if: runner.os == 'Linux'
-        run: |
-          sudo fallocate -l 4G /player-link.swap
-          sudo chmod 600 /player-link.swap
-          sudo mkswap /player-link.swap
-          sudo swapon /player-link.swap
       - name: Build player template
         shell: bash
         run: node engine/scripts/build-player.mjs --out "$PWD/player-templates"
@@ -66,7 +59,7 @@ jobs:
     name: Server (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-22.04, target: linux-x86_64 }
@@ -118,16 +111,19 @@ jobs:
           if-no-files-found: error
 
   programs:
-    name: Studio and CLI (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.program }} (${{ matrix.target }})
+    runs-on: >-
+      ${{ fromJSON('{
+        "linux-x86_64": "ubuntu-22.04",
+        "macos-aarch64": "macos-15",
+        "macos-x86_64": "macos-15-intel",
+        "windows-x86_64": "windows-2022"
+      }')[matrix.target] }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, target: linux-x86_64, exe: "" }
-          - { os: macos-15, target: macos-aarch64, exe: "" }
-          - { os: macos-15-intel, target: macos-x86_64, exe: "" }
-          - { os: windows-2022, target: windows-x86_64, exe: ".exe" }
+        program: [Studio, CLI]
+        target: [linux-x86_64, macos-aarch64, macos-x86_64, windows-x86_64]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -147,18 +143,21 @@ jobs:
           node engine/scripts/pack-sdk.mjs "$ARCHIVE"
           echo "ASTERUNE_SDK_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
       - name: Build Studio
+        if: matrix.program == 'Studio'
         shell: bash
         run: node engine/scripts/build-studio.mjs --require "" --out "$PWD/programs/studio"
       - name: Build CLI, launcher, and release tool
+        if: matrix.program == 'CLI'
         shell: bash
         run: |
           cargo build --release -p asterune-cli -p asterune-launcher -p asterune-release
+          mkdir programs
           for name in asterune asterune-launcher asterune-release; do
-            cp "target/release/$name${{ matrix.exe }}" programs/
+            cp "target/release/$name${{ runner.os == 'Windows' && '.exe' || '' }}" programs/
           done
       - uses: actions/upload-artifact@v7
         with:
-          name: programs-${{ matrix.target }}
+          name: programs-${{ matrix.target }}-${{ matrix.program }}
           path: |
             programs
             !programs/studio/materials
@@ -177,7 +176,7 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: actions/download-artifact@v8
         with:
-          name: programs-linux-x86_64
+          name: programs-linux-x86_64-CLI
           path: programs
       - name: Create and check a game
         run: |
@@ -185,12 +184,70 @@ jobs:
           programs/asterune new "$RUNNER_TEMP/rust-game" --yes
           programs/asterune check "$RUNNER_TEMP/rust-game" --role offline
 
+  exports:
+    name: Exported games (${{ matrix.target }})
+    needs: [players, servers, web, programs]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux-x86_64 }
+          - { os: macos-15, target: macos-aarch64 }
+          - { os: macos-15-intel, target: macos-x86_64 }
+          - { os: windows-2022, target: windows-x86_64 }
+    steps:
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2t64 libudev1 libfontconfig1 \
+            libwayland-client0 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libvulkan1 mesa-vulkan-drivers xauth xvfb
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          name: player-template-${{ matrix.target }}
+          path: player-templates/${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: player-template-web
+          path: player-templates/web
+      - uses: actions/download-artifact@v8
+        if: runner.os == 'Linux'
+        with:
+          name: server-template-linux-x86_64
+          path: server-templates/linux-x86_64
+      - uses: actions/download-artifact@v8
+        with:
+          name: programs-${{ matrix.target }}-Studio
+          path: programs
+      - name: Package Studio with its templates
+        shell: bash
+        run: |
+          chmod +x programs/studio/asterune-studio* player-templates/*/asterune-player* \
+            server-templates/*/asterune-server* || true
+          node engine/scripts/build-studio.mjs --studio programs/studio --require "${{ matrix.target }},web" \
+            --templates "$PWD/player-templates" --server-templates "$PWD/server-templates" --out "$PWD/studio"
+          echo "STUDIO=$PWD/studio/asterune-studio${{ runner.os == 'Windows' && '.exe' || '' }}" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/test-exports
+        with:
+          target: ${{ matrix.target }}
+      - uses: ./.github/actions/test-web-export
+        if: runner.os == 'Linux'
+
   package:
     name: Package (${{ matrix.target }})
     needs: [players, servers, web, programs]
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-22.04, target: linux-x86_64, exe: "" }
@@ -243,8 +300,9 @@ jobs:
           path: server-templates/windows-x86_64
       - uses: actions/download-artifact@v8
         with:
-          name: programs-${{ matrix.target }}
+          pattern: programs-${{ matrix.target }}-*
           path: programs
+          merge-multiple: true
       - name: Package Studio with its templates
         shell: bash
         run: |

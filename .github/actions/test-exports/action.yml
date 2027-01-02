@@ -1,0 +1,235 @@
+name: Test exported games
+description: Exports games with a packaged Studio and runs them; on Linux, a client also joins an exported server
+
+inputs:
+  target:
+    description: Target to export for, which has to be this machine
+    required: true
+
+# Reads STUDIO (the Studio executable) from the environment, and the templates
+# from player-templates/ and server-templates/ in the workspace.
+runs:
+  using: composite
+  steps:
+    - name: Export fixture game
+      shell: bash
+      env:
+        ASTERUNE_PLAYER_TEMPLATES: ${{ github.workspace }}/player-templates
+      run: |
+        set -euo pipefail
+        "$STUDIO" templates
+        "$STUDIO" doctor
+        "$STUDIO" new "$RUNNER_TEMP/fixture" --name "Smoke Test"
+        "$STUDIO" doctor "$RUNNER_TEMP/fixture"
+        "$STUDIO" export "$RUNNER_TEMP/fixture" "$RUNNER_TEMP/out" \
+          --target ${{ inputs.target }} --package zip
+        ls -R "$RUNNER_TEMP/out"
+
+    - name: Validate export build report
+      shell: bash
+      run: |
+        set -euo pipefail
+        product="$RUNNER_TEMP/out/Smoke Test-${{ inputs.target }}"
+        report="$RUNNER_TEMP/out/BuildInfo/Smoke Test-${{ inputs.target }}.build.json"
+        test -f "$report" || { echo "missing build report: $report"; exit 1; }
+        cat "$report"
+        "$STUDIO" verify "$report"
+        case "${{ inputs.target }}" in
+          macos-*) manifest="$product/Smoke Test.app/Contents/Resources/asterune.player.json" ;;
+          *)       manifest="$product/asterune.player.json" ;;
+        esac
+        node -e '
+          const fs = require("node:fs");
+          const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          if (r.target !== "${{ inputs.target }}") throw new Error(`unexpected report target: ${r.target}`);
+          if (!r.buildId) throw new Error("missing buildId in build report");
+          if (!r.outputs.length) throw new Error("build report lists no outputs");
+          if (r.packages.length !== 1) throw new Error("expected 1 zip package in build report");
+          const zip = r.packages[0];
+          if (zip.format !== "zip") throw new Error(`unexpected package format: ${zip.format}`);
+          if (!fs.existsSync(zip.path)) throw new Error(`missing package file: ${zip.path}`);
+          const bytes = fs.statSync(zip.path).size;
+          if (bytes !== zip.bytes) throw new Error(`package size mismatch: actual ${bytes}, reported ${zip.bytes}`);
+          const sha = require("node:crypto").createHash("sha256")
+            .update(fs.readFileSync(zip.path)).digest("hex");
+          if (sha !== zip.sha256) throw new Error("package sha256 mismatch against build report");
+          // Verify the build ID is propagated into the player manifest for crash correlation.
+          const manifest = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          if (manifest.buildId !== r.buildId) throw new Error("player manifest buildId does not match build report");
+        ' "$report" "$manifest"
+
+    - name: Smoke test exported game
+      shell: bash
+      env:
+        ASTERUNE_HEADLESS: "1"
+        ASTERUNE_EXIT_AFTER: "8"
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/out"
+        case "${{ inputs.target }}" in
+          windows-*) product="$out/Smoke Test-${{ inputs.target }}/Smoke Test.exe" ;;
+          macos-*)   product="$out/Smoke Test-${{ inputs.target }}/Smoke Test.app/Contents/MacOS/Smoke Test" ;;
+          *)         product="$out/Smoke Test-${{ inputs.target }}/Smoke Test" ;;
+        esac
+        test -x "$product" || { echo "missing exported executable: $product"; exit 1; }
+        cd "$RUNNER_TEMP"
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          xvfb-run -a "$product" 2>&1 | tee "$RUNNER_TEMP/run.log"
+        else
+          "$product" 2>&1 | tee "$RUNNER_TEMP/run.log"
+        fi
+        if grep -qiE "asterune\.com|api/media|ticket|astassetid|MarketplaceService|AchievementService|HostCapabilities" \
+            "$RUNNER_TEMP/run.log"; then
+          echo "exported game referenced hosted platform services:"; cat "$RUNNER_TEMP/run.log"; exit 1
+        fi
+
+    - name: Smoke test sealed shipping build
+      shell: bash
+      env:
+        ASTERUNE_PLAYER_TEMPLATES: ${{ github.workspace }}/player-templates
+        ASTERUNE_HEADLESS: "1"
+        ASTERUNE_EXIT_AFTER: "8"
+      run: |
+        set -euo pipefail
+        root="$RUNNER_TEMP/sealed"
+        mkdir -p "$root/scenes/main" "$root/Server"
+        printf '{\n\t"format": 1,\n\t"projectId": "5d0c7a1e-8b2f-4e6a-9c3d-7f1e2a4b6c80",\n\t"name": "Smoke Test",\n\t"start": "main",\n\t"runtime": { "format": 1, "language": "astra", "preset": "full", "sdk": "27.0" }\n}\n' \
+          > "$root/asterune.json"
+        printf '{\n\t"class": "Folder"\n}\n' > "$root/scenes/main/scene.json"
+        echo "local secret = 'shipping-smoke-secret' print('shipping smoke ran')" \
+          > "$root/Server/Main.server.astra"
+        "$STUDIO" export "$root" "$RUNNER_TEMP/ship-out" \
+          --target ${{ inputs.target }} --configuration shipping
+        ls -R "$RUNNER_TEMP/ship-out"
+        product="$RUNNER_TEMP/ship-out/Smoke Test-${{ inputs.target }}"
+        case "${{ inputs.target }}" in
+          windows-*) binary="$product/Smoke Test.exe"; volume="$product/Smoke Test.astv" ;;
+          macos-*)   binary="$product/Smoke Test.app/Contents/MacOS/Smoke Test"; volume="$product/Smoke Test.app/Contents/Resources/Smoke Test.astv" ;;
+          *)         binary="$product/Smoke Test"; volume="$product/Smoke Test.astv" ;;
+        esac
+        test -f "$volume" || { echo "missing sealed volume: $volume"; exit 1; }
+        test ! -e "$product/asterune.player.json" || { echo "shipping build should not include loose asterune.player.json"; exit 1; }
+        if grep -q "shipping-smoke-secret" "$volume" "$binary"; then
+          echo "script source leaked into sealed build"; exit 1
+        fi
+        "$STUDIO" verify "$RUNNER_TEMP/ship-out/BuildInfo/Smoke Test-${{ inputs.target }}.build.json"
+        cd "$RUNNER_TEMP"
+        run() {
+          if [ "${{ runner.os }}" = "Linux" ]; then xvfb-run -a "$@"; else "$@"; fi
+        }
+        run "$binary" 2>&1 | tee "$RUNNER_TEMP/ship.log"
+        grep -q "sealed" "$RUNNER_TEMP/ship.log" || { echo "player did not load sealed volume"; exit 1; }
+        if run "$binary" --game "$RUNNER_TEMP/out/Smoke Test-${{ inputs.target }}/place.astx" > "$RUNNER_TEMP/refused.log" 2>&1; then
+          echo "shipping player unexpectedly accepted external --game argument"; cat "$RUNNER_TEMP/refused.log"; exit 1
+        fi
+        grep -q "only the content it was exported with" "$RUNNER_TEMP/refused.log"
+
+    - name: Create multiplayer fixture project
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="$RUNNER_TEMP/game"
+        mkdir -p "$root/scenes/lobby" "$root/scenes/arena"
+        cat > "$root/asterune.json" <<'JSON'
+        {
+          "format": 1,
+          "projectId": "0b7f2c48-1f3e-4a0d-9b51-6b9a4c2d8e70",
+          "name": "Smoke Server",
+          "start": "lobby",
+          "runtime": { "format": 1, "language": "astra", "preset": "full", "sdk": "27.0" }
+        }
+        JSON
+        printf '{\n\t"class": "Folder"\n}\n' > "$root/scenes/lobby/scene.json"
+        printf '{\n\t"class": "Folder",\n\t"about": { "tags": ["arena"] }\n}\n' > "$root/scenes/arena/scene.json"
+        echo "print('lobby')" > "$root/scenes/lobby/Main.server.astra"
+        echo "print('arena')" > "$root/scenes/arena/Main.server.astra"
+        cat > "$root/asterune.server.json" <<'JSON'
+        {
+          "formatVersion": 1,
+          "profiles": {
+            "lobby": { "label": "Lobby", "places": ["lobby"], "maxPlayers": 32 },
+            "match": {
+              "label": "Match",
+              "places": ["arena"],
+              "maxPlayers": 8,
+              "lifecycle": "session",
+              "idleShutdownSeconds": 45
+            }
+          }
+        }
+        JSON
+
+    - name: Export dedicated server
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        ASTERUNE_SERVER_TEMPLATES: ${{ github.workspace }}/server-templates
+      run: |
+        set -euo pipefail
+        "$STUDIO" templates --server
+        case "${{ inputs.target }}" in
+          windows-*) profile=dedicated-server-windows ;;
+          *)         profile=dedicated-server-linux ;;
+        esac
+        "$STUDIO" export "$RUNNER_TEMP/game" "$RUNNER_TEMP/server-out" --profile "$profile"
+        ls -R "$RUNNER_TEMP/server-out"
+        product="$RUNNER_TEMP/server-out/Smoke Server-${{ inputs.target }}-server"
+        test -d "$product" || { echo "missing server export directory: $product"; exit 1; }
+        test -f "$product/game.server.astg" || { echo "missing game.server.astg in server export"; exit 1; }
+        test -f "$product/asterune.server.json" || { echo "missing asterune.server.json in server export"; exit 1; }
+        test ! -f "$product/asterune.player.json" || { echo "server export should not include asterune.player.json"; exit 1; }
+        test ! -f "$product/icon.png" || { echo "server export should not include icon.png"; exit 1; }
+        "$STUDIO" verify "$RUNNER_TEMP/server-out/BuildInfo/Smoke Server-${{ inputs.target }}-server.build.json"
+
+    - name: Export matching game client
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        ASTERUNE_PLAYER_TEMPLATES: ${{ github.workspace }}/player-templates
+      run: |
+        set -euo pipefail
+        "$STUDIO" export "$RUNNER_TEMP/game" "$RUNNER_TEMP/client-out" --target ${{ inputs.target }}
+
+    - name: Smoke test exported server and client join
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        product="$RUNNER_TEMP/server-out/Smoke Server-${{ inputs.target }}-server"
+        binary="$product/Smoke Server"
+        test -x "$binary" || { echo "missing server executable: $binary"; exit 1; }
+        cd "$RUNNER_TEMP"
+        "$binary" --profile lobby --listen 127.0.0.1:27799 \
+          --status 127.0.0.1:27798 > "$RUNNER_TEMP/server.log" 2>&1 &
+        server=$!
+        ready=""
+        for _ in $(seq 1 60); do
+          if curl -sf "http://127.0.0.1:27798/ready" > /dev/null; then ready=yes; break; fi
+          if ! kill -0 "$server" 2>/dev/null; then break; fi
+          sleep 1
+        done
+        if [ -z "$ready" ]; then
+          echo "dedicated server failed to become ready:"; cat "$RUNNER_TEMP/server.log"; kill "$server" 2>/dev/null || true; exit 1
+        fi
+        curl -sf "http://127.0.0.1:27798/health" > /dev/null
+
+        client="$RUNNER_TEMP/client-out/Smoke Server-${{ inputs.target }}/Smoke Server"
+        test -x "$client" || { echo "missing client executable: $client"; kill "$server"; exit 1; }
+        export ASTERUNE_HEADLESS=1 ASTERUNE_EXIT_AFTER=12
+        xvfb-run -a "$client" --connect 127.0.0.1:27799 2>&1 | tee "$RUNNER_TEMP/client.log" || true
+
+        curl -sf "http://127.0.0.1:27798/metrics" | tee "$RUNNER_TEMP/metrics.json"
+        node -e '
+          const m = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+          if (!(m.joins >= 1)) throw new Error(`expected at least 1 client join, got ${m.joins}`);
+        ' "$RUNNER_TEMP/metrics.json"
+
+        kill "$server"
+        wait "$server"
+        cat "$RUNNER_TEMP/server.log"
+        if grep -qiE "asterune\.com|api/media|ticket|astassetid|MarketplaceService|AchievementService|HostCapabilities" \
+            "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/client.log"; then
+          echo "exported multiplayer session referenced hosted platform services:"
+          cat "$RUNNER_TEMP/server.log" "$RUNNER_TEMP/client.log"; exit 1
+        fi
