@@ -3,6 +3,7 @@
 local HomeHost = require("@studio-internal/host/generated/HomeHost")
 local Model = require("./HomeState")
 local Astrux = require("@asterune/astrux")
+local CoreUI = require("@asterune/ui")
 local SearchInput = require("@studio-internal/ui/SearchInput")
 local Measure = require("@studio-internal/ui/setup/Measure")
 local UI = require("@studio-internal/ui/StudioUI")
@@ -15,11 +16,14 @@ local StudioWindow = require("@studio-internal/shell/Window")
 local tr = UI.tr
 
 local t = UI.tokens
+local LayoutReads = CoreUI.LayoutReads
 
 local LINK_ROW = 72
 local FIRST_WIDTH = 1640
 
 export type LearnProps = {
+	read looks: number,
+	read enters: (() -> boolean)?,
 	read data: HomeHost.State,
 	read onHint: Model.ReportHint?,
 	read onNew: (string?) -> (),
@@ -127,50 +131,103 @@ local function projectHandlers(props: PageProps, project: HomeHost.RecentProject
 	}
 end
 
-local function projectCards(props: PageProps, key: string, name: string, order: number, list: { HomeHost.RecentProject }, width: number): Astrux.Element
-	return grid(key, name, order, width, #list, CARD_LEAST, function(index: number, cellWidth: number): Astrux.Element
-		local project = list[index]
-		return HomeCards.ProjectCard({
-			key = project.path,
-			index = index,
-			order = index,
-			project = project,
-			width = cellWidth,
-			now = props.data.now,
-			onHint = props.onHint,
-			chosen = props.selected == project.path,
-			actions = projectHandlers(props, project),
+type Window = { read top: number, read most: number, read height: number, read enters: () -> boolean }
+
+-- Only the rows in view exist; the space the others would fill stays empty.
+local function inView(window: Window, count: number, step: number): (number, number)
+	local first = math.clamp(math.floor((window.top - t.space.xs) / step), 0, math.max(0, count - 1))
+	return first, math.min(first + math.min(math.ceil(window.height / step) + 1, window.most), count)
+end
+
+local function rowsInView(
+	name: string,
+	arrows: Enum.ArrowKeys,
+	window: Window,
+	count: number,
+	height: number,
+	spacing: number,
+	row: (number) -> { Astrux.Element }
+): Astrux.Element
+	local step = height + spacing
+	local first, last = inView(window, count, step)
+	local rows: { Astrux.Element } = {}
+	for index = first + 1, last do
+		rows[#rows + 1] = UI.Frame({
+			key = `row-{index}`,
+			LayoutOrder = index,
+			Position = UDim2.fromOffset(0, (index - 1) * step),
+			Size = UDim2.new(1, 0, 0, height),
+			children = row(index),
 		})
+	end
+	return UI.Frame({
+		key = "list",
+		Name = name,
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, math.max(0, count * step - spacing)),
+		FocusScope = Enum.FocusScope.Group,
+		ArrowKeys = arrows,
+		children = { rows },
+	})
+end
+
+local function columnsOf(width: number): number
+	return math.max(1, math.floor((width + GRID_GAP) / (CARD_LEAST + GRID_GAP)))
+end
+
+local function cardWidthOf(width: number): number
+	local columns = columnsOf(width)
+	return math.max(1, math.floor((width - GRID_GAP * (columns - 1)) / columns))
+end
+
+local function rowStep(layout: string, width: number): number
+	return if layout == "list"
+		then HomeCards.ROW + t.space.xxs
+		else HomeCards.cardHeight(cardWidthOf(width)) + GRID_GAP
+end
+
+local function projectCards(props: PageProps, list: { HomeHost.RecentProject }, width: number, window: Window): Astrux.Element
+	local columns, cardWidth = columnsOf(width), cardWidthOf(width)
+	return rowsInView("ProjectsList", Enum.ArrowKeys.Both, window, math.ceil(#list / columns), HomeCards.cardHeight(cardWidth), GRID_GAP, function(line: number): { Astrux.Element }
+		local cells: { Astrux.Element } = {
+			UI.stack({ flow = "row", gap = GRID_GAP, align = "start" }),
+		}
+		for index = (line - 1) * columns + 1, math.min(line * columns, #list) do
+			local project = list[index]
+			cells[#cells + 1] = HomeCards.ProjectCard({
+				key = project.path,
+				index = index,
+				order = index,
+				project = project,
+				width = cardWidth,
+				looks = props.looks,
+				enters = window.enters,
+				ago = HomeCards.ago(project, props.data.now),
+				onHint = props.onHint,
+				chosen = props.selected == project.path,
+				actions = projectHandlers(props, project),
+			})
+		end
+		return cells
 	end)
 end
 
-local function projectRows(props: PageProps, key: string, name: string, order: number, list: { HomeHost.RecentProject }): Astrux.Element
-	local rows: { Astrux.Element } = {
-		UI.stack({ flow = "column", gap = t.space.xxs, align = "stretch" }),
-	}
-	for index, project in list do
-		rows[#rows + 1] = HomeCards.ProjectRow({
+local function projectRows(props: PageProps, list: { HomeHost.RecentProject }, window: Window): Astrux.Element
+	return rowsInView("ProjectsList", Enum.ArrowKeys.Vertical, window, #list, HomeCards.ROW, t.space.xxs, function(index: number): { Astrux.Element }
+		local project = list[index]
+		return { HomeCards.ProjectRow({
 			key = project.path,
 			index = index,
 			order = index,
 			project = project,
-			now = props.data.now,
+			looks = props.looks,
+			ago = HomeCards.ago(project, props.data.now),
 			homeFolder = props.data.homeFolder,
 			onHint = props.onHint,
 			chosen = props.selected == project.path,
 			actions = projectHandlers(props, project),
-		})
-	end
-	return UI.Frame({
-		key = key,
-		Name = name,
-		LayoutOrder = order,
-		Size = UDim2.new(1, 0, 0, 0),
-		AutomaticSize = Enum.AutomaticSize.Y,
-		FocusScope = Enum.FocusScope.Group,
-		ArrowKeys = Enum.ArrowKeys.Vertical,
-		children = { rows },
-	})
+		}) }
+	end)
 end
 
 local function templates(props: LearnProps, order: number, width: number): Astrux.Element
@@ -182,6 +239,8 @@ local function templates(props: LearnProps, order: number, width: number): Astru
 			order = index,
 			template = template,
 			width = cellWidth,
+			looks = props.looks,
+			enters = props.enters,
 			chosen = false,
 			summary = true,
 			onHint = props.onHint,
@@ -294,6 +353,38 @@ local FILTERS = {
 local ProjectsList = Astrux.component<<ProjectListProps>>("HomePages.ProjectsList", function(self)
 	local ref = Astrux.ref<<GuiObject>>()
 	local sizeOfRef = Measure.size(self, ref)
+	local viewRef = Astrux.ref<<ScrollingFrame>>()
+	local top = self.state(0)
+	local step = 1
+	local scrolled = false
+	local function enters(): boolean
+		local given = self.props().props.enters
+		return not scrolled and (given == nil or given())
+	end
+	-- A new page fills in over a few frames, so none waits for all of it.
+	local fills = self.state(0)
+	local made, wanted, batch = 0, 0, 1
+	local madeFor = ""
+	LayoutReads.watch(self.scope, function()
+		if made < wanted and not LayoutReads.settling() then
+			return function()
+				made += batch
+				fills.set(fills.get() + 1)
+			end
+		end
+		local view = viewRef.current
+		local at = if view then view.CanvasPosition.Y else 0
+		if math.floor((at - t.space.xs) / step) == math.floor((top.get() - t.space.xs) / step) then
+			return nil
+		end
+		return function()
+			scrolled = true
+			top.set(at)
+		end
+	end)
+	self.afterDraw(function()
+		scrolled = false
+	end)
 
 	return function(props: ProjectListProps)
 		local page = props.props
@@ -304,9 +395,22 @@ local ProjectsList = Astrux.component<<ProjectListProps>>("HomePages.ProjectsLis
 		local width = if measured.X > 0 then measured.X - t.space.xxl - right else 640
 		if first then
 			width = math.min(width, FIRST_WIDTH)
+		else
+			step = rowStep(props.layout, width)
 		end
-		local body: Astrux.Element
-		if first then
+		local rows = if props.layout == "list" then #shown else math.ceil(#shown / columnsOf(width))
+		wanted = math.min(rows, math.ceil(measured.Y / step) + 1)
+		local opened = `{props.layout}-{page.filter}`
+		if madeFor ~= opened then
+			madeFor = opened
+			batch = if props.layout == "list" then 4 else 1
+			made = batch * 2
+		end
+		local window: Window = { top = top.get(), most = made, height = measured.Y, enters = enters }
+		local body: Astrux.Element?
+		if measured.X <= 0 then
+			body = nil
+		elseif first then
 			body = UI.Frame({
 				key = "first",
 				Name = "HomeFirstStart",
@@ -337,9 +441,9 @@ local ProjectsList = Astrux.component<<ProjectListProps>>("HomePages.ProjectsLis
 				},
 			})
 		elseif props.layout == "list" then
-			body = projectRows(page, "list", "ProjectsList", 1, shown)
+			body = projectRows(page, shown, window)
 		else
-			body = projectCards(page, "list", "ProjectsList", 1, shown, width)
+			body = projectCards(page, shown, width, window)
 		end
 		return UI.Frame({
 			Name = "ProjectsBody",
@@ -351,6 +455,7 @@ local ProjectsList = Astrux.component<<ProjectListProps>>("HomePages.ProjectsLis
 				UI.ScrollArea({
 					key = `scroll-{props.layout}-{page.filter}`,
 					Name = "ProjectsScroll",
+					[Astrux.Ref] = viewRef,
 					Size = UDim2.fromScale(1, 1),
 					ground = t.color.surface,
 					children = {
@@ -371,6 +476,101 @@ local ProjectsList = Astrux.component<<ProjectListProps>>("HomePages.ProjectsLis
 	end
 end)
 
+type ToolbarProps = {
+	read key: string,
+	read looks: number,
+	read query: string,
+	read searchFocus: number,
+	read filter: Model.Filter,
+	read layout: string,
+	read sort: string,
+	read counts: { read [string]: number },
+	read found: number?,
+	read onFilter: (string) -> (),
+	read onQuery: (string) -> (),
+	read onView: (string?, string?) -> (),
+	read onHint: Model.ReportHint?,
+}
+
+local function drawToolbar(props: ToolbarProps): Astrux.Child
+	local filterItems: { { id: string, name: string, label: string } } = {}
+	for _, entry in FILTERS do
+		if entry.id == "all" or props.counts[entry.id] > 0 then
+			filterItems[#filterItems + 1] = {
+				id = entry.id,
+				name = `ProjectsFilter_{entry.id}`,
+				label = `{tr(entry.label)}  {UI.I18n.number(props.counts[entry.id])}`,
+			}
+		end
+	end
+
+	return UI.Frame({
+		Name = "ProjectsToolbar",
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, t.size.md),
+		children = {
+			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
+			UI.Segmented({
+				key = "filter",
+				Name = "ProjectsFilter",
+				LayoutOrder = 1,
+				value = props.filter,
+				items = filterItems,
+				onChange = props.onFilter,
+			}),
+			SearchInput.SearchField({
+				key = `search-{props.searchFocus}`,
+				Name = "ProjectsSearch",
+				LayoutOrder = 3,
+				Grow = 1,
+				boxName = "ProjectsSearchBox",
+				placeholder = tr("home.actions.search_projects"),
+				value = props.query,
+				delay = 0.05,
+				autoFocus = props.searchFocus > 0,
+				Size = UDim2.new(0, 0, 0, t.size.md),
+				count = props.found,
+				onChange = props.onQuery,
+				onSubmit = props.onQuery,
+			}),
+			UI.Select({
+				key = "sort",
+				Name = "ProjectsSort",
+				LayoutOrder = 4,
+				width = 124,
+				Size = UDim2.fromOffset(124, t.size.md),
+				value = props.sort,
+				items = {
+					{ id = "recent", label = tr("home.labels.sort_recent") },
+					{ id = "name", label = tr("home.labels.sort_name") },
+					{ id = "location", label = tr("home.labels.sort_location") },
+				},
+				onChange = function(id: string)
+					props.onView(nil, id)
+				end,
+			}),
+			UI.Segmented({
+				key = "layout",
+				Name = "ProjectsLayout",
+				LayoutOrder = 5,
+				value = props.layout,
+				onHint = props.onHint,
+				items = {
+					{ id = "grid", name = "Tab_grid", icon = "grid", hint = { label = tr("home.labels.view_grid") } },
+					{ id = "list", name = "Tab_list", icon = "class/list", hint = { label = tr("home.labels.view_list") } },
+				},
+				onChange = function(id: string)
+					props.onView(id, nil)
+				end,
+			}),
+		},
+	})
+end
+
+local Toolbar = Astrux.component<<ToolbarProps>>("HomePages.Toolbar", function()
+	return drawToolbar
+end, { equal = CoreUI.alike })
+
 HomePages.ProjectsPage = Astrux.view<<Props>>("HomePages.ProjectsPage", function(given: Props)
 	local props = given.props
 	local data = props.data
@@ -385,78 +585,20 @@ HomePages.ProjectsPage = Astrux.view<<Props>>("HomePages.ProjectsPage", function
 		end
 	end
 
-	local filterItems: { { id: string, name: string, label: string } } = {}
-	for _, entry in FILTERS do
-		if entry.id == "all" or counts[entry.id] > 0 then
-			filterItems[#filterItems + 1] = {
-				id = entry.id,
-				name = `ProjectsFilter_{entry.id}`,
-				label = `{tr(entry.label)}  {UI.I18n.number(counts[entry.id])}`,
-			}
-		end
-	end
-
-	local bar = UI.Frame({
+	local bar = Toolbar({
 		key = "bar",
-		Name = "ProjectsToolbar",
-		LayoutOrder = 3,
-		Size = UDim2.new(1, 0, 0, t.size.md),
-		children = {
-			UI.stack({ flow = "row", gap = t.space.sm, align = "center" }),
-			UI.Segmented({
-				key = "filter",
-				Name = "ProjectsFilter",
-				LayoutOrder = 1,
-				value = filter,
-				items = filterItems,
-				onChange = props.onFilter,
-			}),
-			SearchInput.SearchField({
-				key = `search-{props.searchFocus or 0}`,
-				Name = "ProjectsSearch",
-				LayoutOrder = 3,
-				Grow = 1,
-				boxName = "ProjectsSearchBox",
-				placeholder = tr("home.actions.search_projects"),
-				value = props.query or "",
-				delay = 0.05,
-				autoFocus = (props.searchFocus or 0) > 0,
-				Size = UDim2.new(0, 0, 0, t.size.md),
-				count = if list.searching then #shown else nil,
-				onChange = props.onQuery,
-				onSubmit = props.onQuery,
-			}),
-			UI.Select({
-				key = "sort",
-				Name = "ProjectsSort",
-				LayoutOrder = 4,
-				width = 124,
-				Size = UDim2.fromOffset(124, t.size.md),
-				value = sort,
-				items = {
-					{ id = "recent", label = tr("home.labels.sort_recent") },
-					{ id = "name", label = tr("home.labels.sort_name") },
-					{ id = "location", label = tr("home.labels.sort_location") },
-				},
-				onChange = function(id: string)
-					props.onView(nil, id)
-				end,
-			}),
-			UI.Segmented({
-				key = "layout",
-				Name = "ProjectsLayout",
-				LayoutOrder = 5,
-				value = layout,
-				onHint = props.onHint,
-				items = {
-					{ id = "grid", name = "Tab_grid", icon = "grid", hint = { label = tr("home.labels.view_grid") } },
-					{ id = "list", name = "Tab_list", icon = "class/list", hint = { label = tr("home.labels.view_list") } },
-				},
-				onChange = function(id: string)
-					props.onView(id, nil)
-				end,
-			}),
-		},
+		looks = props.looks,
+		query = props.query,
+		searchFocus = props.searchFocus,
+		filter = filter,
+		layout = layout,
+		sort = sort,
+		counts = counts,
+		found = if list.searching then #shown else nil,
+		onFilter = props.onFilter,
+		onQuery = props.onQuery,
+		onView = props.onView,
+		onHint = props.onHint,
 	})
 
 	local actions = HomeCards.actions({

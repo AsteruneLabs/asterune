@@ -34,6 +34,7 @@ Default gameplay behaviors are implemented as Rust core scripts using the same p
 - [Tokens](../../engine/assets/scripts/ui/Tokens.astra): Colors, typography, spacing, radii, and motion constants.
 - [Variants](../../engine/assets/scripts/ui/Variants.astra) and [Pressable](../../engine/assets/scripts/ui/Pressable.astra): Control palettes and interaction state tracking.
 - [UIBench](../../engine/assets/scripts/devtools/CoreScripts/UIBench.astra): Visual capture cases for component states (add a case here when modifying component visuals).
+- Home and setup frame times: Run `cargo test --release -p asterune-studio --lib home_bench -- --ignored --nocapture` to print CPU and GPU time per frame for each interaction. `HOME_BENCH_ONLY=setup` or `home` runs one part, and `HOME_BENCH_SIZE=<width>x<height>` sets the window size.
 
 ### Keyboard, screen readers, and contrast
 

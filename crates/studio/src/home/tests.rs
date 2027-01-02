@@ -826,6 +826,43 @@ fn hover_preserves_card_button_positions() {
 }
 
 #[test]
+fn project_list_makes_only_rows_in_view() {
+    let scratch = Scratch::new("long-list");
+    for index in 0..40 {
+        scratch.project(&format!("Game {index}"));
+    }
+    let (_host, mut probe) = mount(HomeHost::new(false), false);
+    assert!(probe.press("Tab_list", 12));
+    let rows = |probe: &ShellProbe| {
+        let mut rows: Vec<usize> = probe
+            .names_with_prefix("Recent_")
+            .iter()
+            .map(|name| name["Recent_".len()..].parse().unwrap())
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let [x, y, width, height] = probe.rect("ProjectsScroll").unwrap();
+    let [_, _, _, row] = probe.rect("Recent_1").unwrap();
+    let fit = (height / row).ceil() as usize;
+    let first = rows(&probe);
+    assert_eq!(first[0], 1);
+    assert!((fit - 1..=fit + 1).contains(&first.len()), "{first:?}");
+    for _ in 0..40 {
+        probe.scroll_at((x + width / 2.0, y + height / 2.0), -3.0, 1);
+    }
+    probe.step(12);
+    let last = rows(&probe);
+    assert_eq!(last.last(), Some(&40));
+    assert!(last.len() <= fit + 1, "{last:?}");
+    let bottom = probe.rect("Recent_40").unwrap();
+    assert!(
+        bottom[1] + bottom[3] <= y + height,
+        "the last row can be scrolled into view"
+    );
+}
+
+#[test]
 fn project_list_persists_layout_and_sort_order() {
     let scratch = Scratch::new("view");
     scratch.project("Apple Hunt");
@@ -1504,4 +1541,191 @@ fn invite_link_opens_home_on_invite() {
         "the invite asks for a name: {:?}",
         probe.text_under("HomeCollaborate")
     );
+}
+
+/// Frame costs of Home and the setup: `HOME_BENCH_SIZE=1920x1080`, and
+/// `HOME_BENCH_ONLY=<part of a name>` for some of them.
+#[test]
+#[ignore]
+fn home_bench() {
+    let size = std::env::var("HOME_BENCH_SIZE")
+        .ok()
+        .and_then(|size| {
+            let (width, height) = size.split_once('x')?;
+            Some((width.parse().ok()?, height.parse().ok()?))
+        })
+        .unwrap_or((1920, 1080));
+    let only = std::env::var("HOME_BENCH_ONLY").unwrap_or_default();
+    const DT: f32 = 1.0 / 60.0;
+    let open = || {
+        let host: Rc<dyn HostBridge> = Rc::new(HomeHost::new(false));
+        let started = std::time::Instant::now();
+        let mut probe = shell::probe(&config(), host, size, 1, false).expect("mount");
+        eprintln!(
+            "{:<22}{:>8.1} ms",
+            "mount",
+            started.elapsed().as_secs_f32() * 1000.0
+        );
+        probe.open_window().expect("a graphics device");
+        for _ in 0..90 {
+            probe.window_frame(DT).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        probe
+    };
+    let run = |probe: &mut ShellProbe,
+               name: &str,
+               frames: usize,
+               each: &mut dyn FnMut(&mut ShellProbe, usize)| {
+        if !name.contains(&only) {
+            for at in 0..frames {
+                each(probe, at);
+                probe.window_frame(DT).unwrap();
+            }
+            return;
+        }
+        let costs: Vec<shell::WindowFrame> = (0..frames)
+            .map(|at| {
+                each(probe, at);
+                probe.window_frame(DT).unwrap()
+            })
+            .collect();
+        let at = |part: fn(&shell::WindowFrame) -> f32| {
+            let mut all: Vec<f32> = costs.iter().map(part).collect();
+            all.sort_by(f32::total_cmp);
+            (
+                all[all.len() / 2],
+                all[all.len() * 95 / 100],
+                all[all.len() - 1],
+            )
+        };
+        let drawn = costs.iter().filter(|cost| cost.drew).count();
+        let mut line = format!("{name:<22}{drawn:>4}/{frames:<4}");
+        for (label, part) in [
+            (
+                "script",
+                (|cost| cost.script) as fn(&shell::WindowFrame) -> f32,
+            ),
+            ("layout", |cost| cost.layout),
+            ("build", |cost| cost.build),
+            ("paint", |cost| cost.paint),
+            ("cpu", shell::WindowFrame::cpu),
+            ("gpu", |cost| cost.gpu),
+        ] {
+            let (mid, high, most) = at(part);
+            line += &format!(" {label} {mid:5.2}/{high:5.2}/{most:5.1}");
+        }
+        eprintln!("{line}");
+    };
+    let sweep = |from: (f32, f32), to: (f32, f32), frames: usize| {
+        move |probe: &mut ShellProbe, at: usize| {
+            let t = at as f32 / frames as f32;
+            probe.move_pointer((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+        }
+    };
+    let press = |name: &'static str| {
+        move |probe: &mut ShellProbe, at: usize| {
+            if at == 0 {
+                assert!(probe.activate(name), "{name} is there");
+            }
+        }
+    };
+    let (wide, tall) = (size.0 as f32, size.1 as f32);
+
+    eprintln!("median/95th/worst ms at {}x{}", size.0, size.1);
+    if only.is_empty() || only.starts_with("setup") {
+        let scratch = Scratch::new("bench-setup");
+        crate::settings::pin_for_test(Some(scratch.state.join("studio.json")));
+        let mut probe = open();
+        run(&mut probe, "setup.welcome", 90, &mut |_, _| {});
+        run(&mut probe, "setup.to-look", 100, &mut press("SetupNext"));
+        run(&mut probe, "setup.look", 90, &mut |_, _| {});
+        run(
+            &mut probe,
+            "setup.pointer",
+            90,
+            &mut sweep((wide * 0.1, tall * 0.5), (wide * 0.9, tall * 0.5), 90),
+        );
+        run(
+            &mut probe,
+            "setup.theme",
+            100,
+            &mut press("SetupTheme_paper"),
+        );
+        run(
+            &mut probe,
+            "setup.to-workflow",
+            100,
+            &mut press("SetupNext"),
+        );
+        run(&mut probe, "setup.to-privacy", 100, &mut press("SetupNext"));
+        run(
+            &mut probe,
+            "setup.level",
+            60,
+            &mut press("SetupTelemetry_3"),
+        );
+        run(&mut probe, "setup.finale", 168, &mut press("SetupFinish"));
+        run(&mut probe, "setup.home-after", 60, &mut |_, _| {});
+        crate::settings::pin_for_test(None);
+    }
+    if only.starts_with("setup") {
+        return;
+    }
+    let scratch = Scratch::new("bench-home");
+    for index in 0..40 {
+        let root = scratch.project(&format!("Game {index}"));
+        let picture = super::thumbnails::path(&root);
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        image::RgbImage::from_fn(640, 360, |x, y| {
+            image::Rgb([(x / 3) as u8, (y / 2) as u8, (index * 6) as u8])
+        })
+        .save(&picture)
+        .unwrap();
+        if index < 4 {
+            projects::pin(&root, true).unwrap();
+        }
+    }
+    let mut probe = open();
+    run(&mut probe, "home.idle", 60, &mut |_, _| {});
+    run(
+        &mut probe,
+        "home.pointer",
+        180,
+        &mut sweep((wide * 0.2, tall * 0.3), (wide * 0.7, tall * 0.9), 180),
+    );
+    run(
+        &mut probe,
+        "home.rail",
+        90,
+        &mut sweep((100.0, tall * 0.05), (100.0, tall * 0.95), 90),
+    );
+    run(&mut probe, "home.scroll", 120, &mut |probe, at| {
+        probe.scroll_at(
+            (wide * 0.4, tall * 0.6),
+            if at < 60 { -1.0 } else { 1.0 },
+            0,
+        );
+    });
+    run(&mut probe, "home.search", 60, &mut |probe, at| {
+        if at % 6 == 0 {
+            probe.set_text("ProjectsSearchBox", &"Game 1"[..(at / 6 + 1).min(6)], 0);
+        }
+    });
+    probe.set_text("ProjectsSearchBox", "", 0);
+    run(&mut probe, "home.list", 60, &mut press("Tab_list"));
+    run(&mut probe, "home.grid", 60, &mut press("Tab_grid"));
+    run(&mut probe, "home.learn", 60, &mut press("HomePage_learn"));
+    run(
+        &mut probe,
+        "home.projects",
+        60,
+        &mut press("HomePage_projects"),
+    );
+    run(&mut probe, "home.new", 60, &mut press("RailNewProject"));
+    run(&mut probe, "home.new-type", 60, &mut |probe, at| {
+        if at % 6 == 0 {
+            probe.set_text("NewProjectNameBox", &"My Kart Game"[..at / 6 + 1], 0);
+        }
+    });
 }
