@@ -26,11 +26,26 @@ UninstallDisplayIcon={app}\{#Launcher}
 UninstallDisplayName={#AppName}
 Compression=lzma2/ultra64
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dark hidebevels
+WizardBackImageFile={#Art}\setup-{#Look}-100.png,{#Art}\setup-{#Look}-150.png,{#Art}\setup-{#Look}-200.png
+WizardBackColor=#171425
+WizardImageFile=
+WizardSmallImageFile=
+DisableWelcomePage=no
+DisableReadyPage=yes
 CloseApplications=yes
 RestartApplications=no
 
+[Messages]
+SetupWindowTitle=%1
+
 [Files]
+Source: "{#Art}\fonts\FunnelDisplay-SemiBold.ttf"; Flags: dontcopy
+Source: "{#PlexFonts}\IBMPlexSans-Regular.ttf"; Flags: dontcopy
+Source: "{#PlexFonts}\IBMPlexSans-SemiBold.ttf"; Flags: dontcopy
+Source: "{#Art}\button-*.png"; Flags: dontcopy
+Source: "{#Art}\progress-*.png"; Flags: dontcopy
+Source: "{#IconPng}"; DestName: "icon.png"; Flags: dontcopy
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
@@ -41,10 +56,7 @@ Root: HKCU; Subkey: "Software\Classes\asterune\shell\open\command"; ValueType: s
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#Launcher}"
-Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#Launcher}"; Tasks: desktopicon
-
-[Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#Launcher}"; Check: WantsShortcut
 
 [Run]
 Filename: "{app}\{#Launcher}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
@@ -56,3 +68,6 @@ Type: files; Name: "{app}\*.old"
 Type: files; Name: "{app}\*.new"
 Type: files; Name: "{app}\state.json.tmp"
 Type: filesandordirs; Name: "{app}\locks"
+
+[Code]
+#include "wizard.iss"
