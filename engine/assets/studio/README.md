@@ -311,9 +311,11 @@ half counting what it would find there.
   the camera's feel (including `camera.fov`), the editor's options, the look
   (`appearance.*`: `StudioTokens.apply`, then its `repaint` port draws the shell
   afresh), reduced motion (`Motion.reduced` lands every tween at once), the
-  keymaps and the interface size (`appearance.scale` → the engine's
+  keymaps, the interface size (`appearance.scale` → the engine's
   `window.setZoom`, on top of the screen's scale; games keep the player's
-  `uiScale`). The *Match system* theme (`appearance.theme = "system"`) draws
+  `uiScale`), and the interface font (`appearance.font` →
+  `window.setSystemFont`; caches of measured text clear in `onThemeChange`).
+  The *Match system* theme (`appearance.theme = "system"`) draws
   Ink or Paper from `window.systemTheme` (read off the UI thread every few
   seconds: the portal/gsettings on Linux, `AppleInterfaceStyle` on macOS,
   `AppsUseLightTheme` on Windows) and follows it while Studio runs.
@@ -681,8 +683,8 @@ English copy is edited centrally, without changing source references.
   Memoized translated views include `I18n.revision()` in their props.
   Catalogs, coverage, plural rules and message caches are reused across
   selections; **Read again** drops those caches and rereads user translations.
-- Scripts. The system's interface font, or IBM Plex Sans where there is none,
-  draws the letters it has; behind it the
+- Scripts. IBM Plex Sans draws Latin, Greek and Cyrillic, or the system's
+  interface font if the user chose it (`appearance.font`); behind it the
   engine's text layout (`game-core` `text_metrics`) falls back to IBM Plex
   Sans Arabic, Hebrew, JP, KR, SC and TC, shapes those runs with HarfRust,
   breaks lines between ideographs (UAX #14) and orders right-to-left text with

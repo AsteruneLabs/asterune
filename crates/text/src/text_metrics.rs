@@ -21,7 +21,7 @@ pub use layout::{
     layout_rich_text, layout_text, layout_with_faces, line_ranges, round_font_size,
     selection_between,
 };
-pub use system::{FontFile, use_system_fonts};
+pub use system::{FontFile, set_system_fonts};
 
 use crate::{GUI_LINE_SPACING, GuiFontFace, TextProperties};
 
@@ -539,5 +539,6 @@ inventory::submit! {
         custom_font_source: custom::source,
         custom_font_weight: custom::weight,
         font_bytes,
+        font_generation: fallback_generation,
     }
 }

@@ -498,7 +498,7 @@ impl InstanceArena {
         }
     }
 
-    /// Gives text made from now on the operating system's fonts.
+    /// Lets text made from now on use the operating system's fonts while they are switched on.
     pub fn use_system_fonts(&mut self) {
         self.system_fonts = true;
     }

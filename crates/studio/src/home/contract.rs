@@ -179,6 +179,7 @@ pub(super) struct Look {
     panels: String,
     labels: String,
     bars: String,
+    font: String,
     scale: f64,
 }
 
@@ -220,6 +221,7 @@ impl Look {
             panels: text("appearance.panels"),
             labels: text("appearance.labels"),
             bars: text("appearance.viewportBars"),
+            font: text("appearance.font"),
             scale: preferences["appearance.scale"].as_f64().unwrap_or(1.0),
         }
     }

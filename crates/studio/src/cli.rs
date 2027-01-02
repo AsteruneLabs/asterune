@@ -7,12 +7,17 @@ use asterune_studio_services::cli::{
 
 mod window;
 
+fn prepare_window() {
+    crate::i18n::prepare();
+    asterune_text::raster::use_system_text();
+    let font = &crate::settings::resolved()["appearance.font"];
+    asterune_text::set_system_fonts(font == "system");
+}
+
 pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     crate::compress_textures();
     let Some(command) = args.next() else {
-        crate::i18n::prepare();
-        asterune_text::raster::use_system_text();
-        asterune_text::use_system_fonts();
+        prepare_window();
         return window::home(std::iter::empty());
     };
     let command = command
@@ -26,9 +31,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         crate::logging::start_command();
     }
     if matches!(command.as_str(), "open" | "home") {
-        crate::i18n::prepare();
-        asterune_text::raster::use_system_text();
-        asterune_text::use_system_fonts();
+        prepare_window();
     }
     match command.as_str() {
         "open" => window::open(args),

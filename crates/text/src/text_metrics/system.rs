@@ -35,20 +35,27 @@ type Sources = [Option<Source>; FACES];
 static WANTED: AtomicBool = AtomicBool::new(false);
 static FONTS: OnceLock<Fonts> = OnceLock::new();
 
-/// Gives interface text the operating system's fonts. They are read in the background, and the
-/// first text to need one waits for them.
-pub fn use_system_fonts() {
-    WANTED.store(true, Ordering::Relaxed);
-    let _ = std::thread::Builder::new()
-        .name("system-fonts".to_owned())
-        .spawn(|| fonts().iter().flatten().count());
+/// Draws interface text in the operating system's fonts, or the bundled ones. The system's are
+/// read in the background, and the first text to need one waits for them.
+pub fn set_system_fonts(on: bool) {
+    if WANTED.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    super::fallback::fonts_changed();
+    if on {
+        let _ = std::thread::Builder::new()
+            .name("system-fonts".to_owned())
+            .spawn(|| fonts().iter().flatten().count());
+    }
 }
 
+pub(super) fn is_used(face: SystemFace) -> bool {
+    WANTED.load(Ordering::Relaxed) && fonts()[face.index()].is_some()
+}
+
+/// Also answers after a switch back to the bundled fonts, for text laid out before it.
 pub(super) fn file(face: SystemFace) -> Option<FontFile> {
-    if !WANTED.load(Ordering::Relaxed) {
-        return None;
-    }
-    fonts()[face.index()]
+    FONTS.get()?[face.index()]
 }
 
 fn fonts() -> &'static Fonts {

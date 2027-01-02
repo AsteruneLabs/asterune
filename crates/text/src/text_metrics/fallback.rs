@@ -87,7 +87,7 @@ impl From<GuiFontFace> for FontId {
     fn from(face: GuiFontFace) -> FontId {
         match face {
             GuiFontFace::Custom(font) => FontId::custom(font),
-            GuiFontFace::System(face) if system::file(face).is_none() => face.bundled().into(),
+            GuiFontFace::System(face) if !system::is_used(face) => face.bundled().into(),
             face => FontId(face.index() as u8),
         }
     }
@@ -327,8 +327,12 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 pub fn set_han_region(region: HanRegion) {
     let value = region as u8;
     if HAN_REGION.swap(value, Ordering::Relaxed) != value {
-        GENERATION.fetch_add(1, Ordering::Relaxed);
+        fonts_changed();
     }
+}
+
+pub(super) fn fonts_changed() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn han_region() -> HanRegion {

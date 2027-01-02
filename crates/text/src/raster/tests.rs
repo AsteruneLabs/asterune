@@ -1,5 +1,5 @@
 use super::{GlyphMask, GlyphRasterizer, GlyphRequest};
-use crate::{GuiFontFace, TextStyle, layout_text, use_system_fonts};
+use crate::{GuiFontFace, TextStyle, layout_text, set_system_fonts};
 
 fn request(text: &str, face: GuiFontFace, font_size: u16) -> GlyphRequest {
     let glyph = &layout_text(text, TextStyle::new(face, font_size), None).lines[0].glyphs[0];
@@ -66,7 +66,7 @@ fn system() -> super::system::Rasterizer {
 }
 
 fn samples() -> impl Iterator<Item = (String, GlyphRequest)> {
-    use_system_fonts();
+    set_system_fonts(true);
     [
         GuiFontFace::Regular,
         GuiFontFace::SemiBold,
@@ -259,7 +259,7 @@ fn font_smoothing_thickens_light_ink_most() {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn assert_lines_as_wide_as(theirs: impl Fn(GuiFontFace, f32, &str) -> Option<f32>) {
-    use_system_fonts();
+    set_system_fonts(true);
     let mut wrong = Vec::new();
     for face in GuiFontFace::ALL {
         assert_ne!(

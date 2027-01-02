@@ -1,7 +1,7 @@
 //! Writes a picture of interface text: the engine's own look on the left, the system's on the right.
 
 use asterune_text::raster::{GlyphRasterizer, GlyphRequest, TextTone};
-use asterune_text::{GuiFontFace, TextStyle, layout_text, use_system_fonts};
+use asterune_text::{GuiFontFace, TextStyle, layout_text, set_system_fonts};
 use image::{Rgb, RgbImage};
 
 const COLUMN: u32 = 380;
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: text_specimen <file.png>")?;
-    use_system_fonts();
+    set_system_fonts(true);
     let block = ROW * ROWS.len() as u32 + 16;
     let blocks = COLORS.len() as u32;
     let mut picture = RgbImage::new(COLUMN * 2 * 2, block * blocks * 3);

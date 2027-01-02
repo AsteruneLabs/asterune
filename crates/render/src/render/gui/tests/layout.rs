@@ -1,5 +1,5 @@
 use asterune_runtime::gui::{
-    GuiClip, GuiLayerComponent, GuiLayoutRect, GuiObjectComponent, GuiObjectKind,
+    GuiClip, GuiClipRect, GuiLayerComponent, GuiLayoutRect, GuiObjectComponent, GuiObjectKind,
 };
 use asterune_runtime::instance::{ClassId, InstanceArena, InstanceComponent};
 use asterune_runtime::reflection::UDimValue;
@@ -146,4 +146,26 @@ fn transparent_label_emits_text_run() {
     assert!(data.quads.is_empty());
     assert_eq!(data.text_runs.len(), 1);
     assert_eq!(data.text_runs[0].text, "Hello World");
+}
+
+#[test]
+fn font_switch_drops_cached_layouts() {
+    use asterune_runtime::gui::resolve_gui_layout_shared;
+
+    let mut arena = InstanceArena::new();
+    let label = arena.allocate(
+        ClassId::TextLabel,
+        "Label",
+        InstanceComponent::GuiObject(GuiObjectComponent::new(GuiObjectKind::TextLabel)),
+    );
+    let canvas = GuiClipRect {
+        x: 0.0,
+        y: 0.0,
+        w: 100.0,
+        h: 100.0,
+    };
+    let before = resolve_gui_layout_shared(&arena, label, canvas, true);
+    asterune_text::set_system_fonts(true);
+    let after = resolve_gui_layout_shared(&arena, label, canvas, true);
+    assert!(!std::sync::Arc::ptr_eq(&before, &after));
 }

@@ -77,7 +77,7 @@ mod desktop {
 #[cfg(not(any(windows, target_os = "macos")))]
 mod stand_in {
     use crate::{
-        FaceSpec, FontId, GuiFontFace, TextStyle, layout_text, rich_text, use_system_fonts,
+        FaceSpec, FontId, GuiFontFace, TextStyle, layout_text, rich_text, set_system_fonts,
     };
     use crate::{layout_rich_text, measure_text_face};
     use skrifa::MetadataProvider;
@@ -97,7 +97,7 @@ mod stand_in {
 
     #[test]
     fn capitals_sit_where_bundled_ones_do() {
-        use_system_fonts();
+        set_system_fonts(true);
         let (ours, theirs) = (GuiFontFace::Regular, GuiFontFace::Regular.on_system());
         assert_ne!(FontId::from(ours), FontId::from(theirs));
         assert!((capital_middle(ours) - capital_middle(theirs)).abs() < 0.01);
@@ -108,7 +108,7 @@ mod stand_in {
 
     #[test]
     fn missing_letters_come_from_bundled_face() {
-        use_system_fonts();
+        set_system_fonts(true);
         let face = GuiFontFace::SemiBold.on_system();
         let layout = layout_text("aЖ語", TextStyle::from_face(face, 20.0), None);
         let glyphs = &layout.lines[0].glyphs;
@@ -120,7 +120,7 @@ mod stand_in {
 
     #[test]
     fn missing_style_uses_regular_and_missing_family_stays_bundled() {
-        use_system_fonts();
+        set_system_fonts(true);
         let bytes = |face: GuiFontFace| FontId::from(face).file().bytes.as_ptr();
         let regular = GuiFontFace::Regular.on_system();
         assert_eq!(bytes(GuiFontFace::Italic.on_system()), bytes(regular));
@@ -132,7 +132,7 @@ mod stand_in {
 
     #[test]
     fn system_spec_applies_to_rich_runs() {
-        use_system_fonts();
+        set_system_fonts(true);
         let rich = rich_text::parse("a<b>b</b>").unwrap();
         let fonts = |system| {
             let spec = FaceSpec {
@@ -156,7 +156,7 @@ mod stand_in {
 
     #[test]
     fn measured_width_matches_layout() {
-        use_system_fonts();
+        set_system_fonts(true);
         let face = GuiFontFace::Bold.on_system();
         let measured = measure_text_face("AVATAR To", 20.0, 0.0, face)[0];
         let layout = layout_text("AVATAR To", TextStyle::from_face(face, 20.0), None);

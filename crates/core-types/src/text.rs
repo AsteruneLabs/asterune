@@ -88,6 +88,7 @@ pub struct TextBackend {
     pub custom_font_source: fn(CustomFont) -> String,
     pub custom_font_weight: fn(CustomFont) -> u32,
     pub font_bytes: fn(GuiFontFace) -> &'static [u8],
+    pub font_generation: fn() -> u64,
 }
 
 inventory::collect!(TextBackend);
@@ -104,6 +105,7 @@ static HEADLESS: TextBackend = TextBackend {
     custom_font_source: |_| String::new(),
     custom_font_weight: |_| 400,
     font_bytes: |_| &[],
+    font_generation: || 0,
 };
 
 fn backend() -> &'static TextBackend {
@@ -118,6 +120,11 @@ fn backend() -> &'static TextBackend {
 
 pub fn custom_font(source: &str) -> Option<CustomFont> {
     (backend().custom_font)(source)
+}
+
+/// Grows each time text has to be measured again because other fonts are in use.
+pub fn font_generation() -> u64 {
+    (backend().font_generation)()
 }
 
 pub fn measure_properties(text: &TextProperties, max_width: f32) -> [f32; 2] {
