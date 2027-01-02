@@ -49,7 +49,7 @@ Four optimized profiles are configured in the workspace:
 | `release` (`--release`) | Fast optimized iteration for the gallery, benchmarks, and testing a place at representative speed | `opt-level = 3`, incremental, 256 codegen units, no local ThinLTO |
 | `dist` (`--profile dist`) | Distributed dedicated server and Android builds, base profile for `studio`, and final performance benchmarks | Cargo release defaults: non-incremental, 16 codegen units, local ThinLTO |
 | `studio` | Distributed Studio builds (`build-studio.mjs`) | `dist` with `limited` debug info for workspace crates so crash report backtraces include full function paths, inlined frames, and source lines |
-| `shipping` | Exported game player (`build-player.mjs`) | `dist` with fat LTO, 1 codegen unit, split and stripped symbols |
+| `shipping` | Exported game player (`build-player.mjs`) | `dist` with ThinLTO across crates, split and stripped symbols |
 
 `release` recompiles only modified codegen units, so a one-line edit in `asterune-game-core` rebuilds the Astra benchmark in seconds rather than minutes, at a small runtime cost compared to `dist`. `build-server.mjs` and `build-android.mjs` use `dist` for release builds, `build-studio.mjs` uses `studio`, and `--debug` selects `dev`. `--quick` builds use `release`.
 
