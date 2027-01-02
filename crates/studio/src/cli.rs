@@ -11,6 +11,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     crate::compress_textures();
     let Some(command) = args.next() else {
         crate::i18n::prepare();
+        asterune_text::raster::use_system_text();
         return window::home(std::iter::empty());
     };
     let command = command
@@ -25,6 +26,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if matches!(command.as_str(), "open" | "home") {
         crate::i18n::prepare();
+        asterune_text::raster::use_system_text();
     }
     match command.as_str() {
         "open" => window::open(args),

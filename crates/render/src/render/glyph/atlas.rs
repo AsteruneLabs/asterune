@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
-use asterune_text::{FontId, GuiFontFace};
-use swash::FontRef;
-use swash::scale::{Render, ScaleContext, Source};
-use swash::zeno::{Format, Vector};
+use asterune_text::FontId;
+use asterune_text::raster::{GlyphRasterizer, GlyphRequest, TextTone};
 
 use crate::assets::icons::VECTOR_SOURCES;
 use crate::render::glyph::vector::{
@@ -24,6 +22,7 @@ pub struct GlyphKey {
     pub glyph_id: u16,
     pub font_size: u16,
     pub phase: u8,
+    pub ink: u8,
 }
 
 pub fn phase_count(font_size: u16) -> u8 {
@@ -60,8 +59,7 @@ fn atlas_uv_rect(x: u32, y: u32, width: usize, height: usize) -> [f32; 4] {
 }
 
 pub struct GlyphAtlas {
-    fonts: Fonts,
-    scale: ScaleContext,
+    rasterizer: GlyphRasterizer,
     pub(super) texture: wgpu::Texture,
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -82,33 +80,9 @@ struct CachedGlyph {
     usage: usize,
 }
 
-#[derive(Default)]
-struct Fonts {
-    opened: Vec<Option<FontRef<'static>>>,
-}
-
-impl Fonts {
-    fn get(&mut self, font: FontId) -> Option<FontRef<'static>> {
-        let wanted = FontId::COUNT.max(font.index() + 1);
-        if self.opened.len() < wanted {
-            self.opened.resize(wanted, None);
-        }
-        let slot = self.opened.get_mut(font.index())?;
-        if slot.is_none() {
-            *slot = FontRef::from_index(font.bytes(), 0);
-        }
-        *slot
-    }
-}
-
 impl GlyphAtlas {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self> {
-        let mut fonts = Fonts::default();
-        for face in GuiFontFace::ALL {
-            fonts
-                .get(face.into())
-                .with_context(|| format!("failed to parse bundled GUI font {face:?}"))?;
-        }
+        let rasterizer = GlyphRasterizer::new().map_err(anyhow::Error::msg)?;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gui_glyph_atlas"),
             size: wgpu::Extent3d {
@@ -156,8 +130,7 @@ impl GlyphAtlas {
             ..Default::default()
         });
         Ok(Self {
-            fonts,
-            scale: ScaleContext::new(),
+            rasterizer,
             texture,
             view,
             sampler,
@@ -179,6 +152,14 @@ impl GlyphAtlas {
 
     pub fn sampler(&self) -> &wgpu::Sampler {
         &self.sampler
+    }
+
+    pub fn tone(&self) -> TextTone {
+        self.rasterizer.tone()
+    }
+
+    pub fn ink_level(&self, color: [f32; 3]) -> u8 {
+        self.rasterizer.ink_level(color)
     }
 
     #[cfg(test)]
@@ -216,7 +197,7 @@ impl GlyphAtlas {
         font_size: u16,
         phase: u8,
     ) -> Result<GlyphEntry> {
-        self.get_glyph_with_usage(queue, font.into(), glyph_id, font_size, phase)
+        self.get_glyph_with_usage(queue, font.into(), glyph_id, font_size, phase, 0)
             .map(|(entry, _)| entry)
     }
 
@@ -227,6 +208,7 @@ impl GlyphAtlas {
         glyph_id: u16,
         font_size: u16,
         phase: u8,
+        ink: u8,
     ) -> Result<(GlyphEntry, usize)> {
         let font_size = font_size.max(1);
         let key = GlyphKey {
@@ -234,6 +216,7 @@ impl GlyphAtlas {
             glyph_id,
             font_size,
             phase: phase % phase_count(font_size).max(1),
+            ink,
         };
         self.use_counter = self.use_counter.wrapping_add(1);
         if let Some(cached) = self.glyph_cache.get_mut(&key) {
@@ -241,8 +224,7 @@ impl GlyphAtlas {
             return Ok((cached.entry, cached.usage));
         }
 
-        let Some((mut entry, coverage)) = Self::rasterize(&mut self.fonts, &mut self.scale, key)
-        else {
+        let Some((mut entry, coverage)) = self.rasterize(key) else {
             let entry = GlyphEntry {
                 uv_rect: WHITE_UV_RECT,
                 size: [0.0, 0.0],
@@ -278,34 +260,22 @@ impl GlyphAtlas {
         Ok((entry, usage))
     }
 
-    fn rasterize(
-        fonts: &mut Fonts,
-        scale: &mut ScaleContext,
-        key: GlyphKey,
-    ) -> Option<(GlyphEntry, Vec<u8>)> {
-        let phases = f32::from(phase_count(key.font_size));
-        let offset = f32::from(key.phase) / phases;
-        let mut scaler = scale
-            .builder(fonts.get(key.font)?)
-            .size(f32::from(key.font_size))
-            .hint(true)
-            .build();
-        let image = Render::new(&[Source::Outline])
-            .format(Format::Alpha)
-            .offset(Vector::new(offset, 0.0))
-            .render(&mut scaler, key.glyph_id)?;
-        let placement = image.placement;
-        if placement.width == 0 || placement.height == 0 {
-            return None;
-        }
+    fn rasterize(&mut self, key: GlyphKey) -> Option<(GlyphEntry, Vec<u8>)> {
+        let mask = self.rasterizer.rasterize(GlyphRequest {
+            font: key.font,
+            glyph_id: key.glyph_id,
+            font_size: key.font_size,
+            offset: key.phase * (16 / phase_count(key.font_size)),
+            ink: key.ink,
+        })?;
         Some((
             GlyphEntry {
                 uv_rect: WHITE_UV_RECT,
-                size: [placement.width as f32, placement.height as f32],
-                left: placement.left as f32,
-                top: placement.top as f32,
+                size: [mask.width as f32, mask.height as f32],
+                left: mask.left as f32,
+                top: mask.top as f32,
             },
-            image.data,
+            mask.coverage,
         ))
     }
 
@@ -369,9 +339,7 @@ impl GlyphAtlas {
         self.generation = self.generation.wrapping_add(1);
 
         for (key, last_used) in recent {
-            let Some((mut entry, coverage)) =
-                Self::rasterize(&mut self.fonts, &mut self.scale, key)
-            else {
+            let Some((mut entry, coverage)) = self.rasterize(key) else {
                 continue;
             };
             let (width, height) = (entry.size[0] as u32, entry.size[1] as u32);

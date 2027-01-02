@@ -912,6 +912,7 @@ fn retained_visible_text_survives_glyph_lru_eviction() {
         glyph_id: text_metrics::layout_text(text, style, None).lines[0].glyphs[0].glyph_id,
         font_size: style.font_size,
         phase: 0,
+        ink: 0,
     };
     let (visible, stale, other) = (glyph("A"), glyph("B"), glyph("C"));
     let mut data = GuiRenderData::default();
@@ -1330,4 +1331,68 @@ fn incremental_text_patch_matches_cold_render() {
     };
     assert_eq!(rendered[1], cold_patched);
     assert_eq!(rendered[2], cold_resized);
+}
+
+#[test]
+fn system_tone_corrects_coverage_by_ink() {
+    use asterune_text::raster::TextTone;
+
+    let _lease = GpuLease::acquire();
+    let draw = |ink: f32, tone| {
+        let mut data = GuiRenderData::default();
+        data.text_runs.push(GuiTextRun {
+            effect: None,
+            after_quad: 0,
+            rect: [2.0, 2.0, 124.0, 60.0],
+            text: "Sage 08".to_owned(),
+            style: TextStyle::new(GuiFontFace::DEFAULT, 28),
+            color: [ink, ink, ink, 1.0],
+            max_visible: None,
+            rich: None,
+            wrapped: false,
+            x_alignment: TextXAlignment::Left,
+            y_alignment: TextYAlignment::Top,
+            rotation_degrees: 0.0,
+            rotation_origin: [0.0; 2],
+            clip_rect: None,
+            gradient: None,
+            clip_mask: None,
+            transform: None,
+        });
+        crate::render::gui::expand::TEXT_TONE.with(|set| set.set(Some(tone)));
+        let paper = 1.0 - ink;
+        let pixels = render_gui_to_rgba(&data, (128, 64), [paper, paper, paper, 1.0]);
+        crate::render::gui::expand::TEXT_TONE.with(|set| set.set(None));
+        pixels.map(|pixels| {
+            let coverage = |pixel: &[u8]| (f32::from(pixel[0]) / 255.0 - paper).abs();
+            pixels.chunks_exact(4).map(coverage).collect::<Vec<_>>()
+        })
+    };
+    let linear = TextTone::System {
+        gamma_ratios: [0.0; 4],
+        contrast: 0.0,
+    };
+    let windows = TextTone::System {
+        gamma_ratios: [0.148_054_42, -0.894_594_55, 1.475_908, -0.324_668_26],
+        contrast: 1.0,
+    };
+    // What DirectWrite's formula makes of half coverage at its default settings.
+    for (ink, expected) in [(0.0, 0.462), (1.0, 0.694)] {
+        let (Some(plain), Some(corrected)) = (draw(ink, linear), draw(ink, windows)) else {
+            return;
+        };
+        let halves: Vec<f32> = plain
+            .iter()
+            .zip(&corrected)
+            .filter(|(plain, _)| (**plain - 0.5).abs() < 0.02)
+            .map(|(_, corrected)| *corrected)
+            .collect();
+        assert!(!halves.is_empty());
+        for half in halves {
+            assert!(
+                (half - expected).abs() < 0.03,
+                "ink {ink}: {half} is not {expected}"
+            );
+        }
+    }
 }
