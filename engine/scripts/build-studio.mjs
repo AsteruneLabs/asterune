@@ -156,8 +156,7 @@ for (const target of required) {
 
 const serverTemplatesRoot = path.resolve(valueOf("--server-templates") ?? path.join(root, "server-templates"));
 const staged = [];
-const serverTargets = required.filter((target) => target !== "web");
-for (const target of serverTargets) {
+for (const target of ALL_TARGETS.filter((target) => target !== "web")) {
   const from = path.join(serverTemplatesRoot, target);
   const binary = templateBinary(target, "dedicated-server");
   if (!(await fs.stat(path.join(from, binary)).then(() => true).catch(() => false))) continue;
@@ -178,9 +177,10 @@ if (staged.length > 0) {
 console.log(
   `[build-studio] Studio (${profile}), ${required.length} player templates and ${staged.length} server templates at ${outRoot}`,
 );
-if (staged.length < serverTargets.length) {
+const missingServers = required.filter((target) => target !== "web" && !staged.includes(target));
+if (missingServers.length > 0) {
   console.log(
-    `[build-studio] no dedicated-server template for ${serverTargets.filter((target) => !staged.includes(target)).join(", ")};` +
+    `[build-studio] no dedicated-server template for ${missingServers.join(", ")};` +
       ` stage one with node engine/scripts/build-server.mjs. Client exports are unaffected.`,
   );
 }
