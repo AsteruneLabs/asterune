@@ -933,7 +933,7 @@ pub(crate) fn configure_surface(
     surface.configure(device, config);
 }
 
-fn configuration(
+pub(crate) fn configuration(
     format: wgpu::TextureFormat,
     capabilities: Option<&wgpu::SurfaceCapabilities>,
     (width, height): (u32, u32),
@@ -1184,7 +1184,7 @@ pub(crate) fn synced_present_mode(
     }
 }
 
-pub(super) fn create_offscreen_target(
+pub(crate) fn create_offscreen_target(
     device: &wgpu::Device,
     config: &wgpu::SurfaceConfiguration,
 ) -> wgpu::Texture {

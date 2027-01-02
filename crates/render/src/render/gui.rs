@@ -1,4 +1,5 @@
 mod backdrop;
+mod damage;
 mod effects;
 mod expand;
 pub(crate) mod gfx_bridge;

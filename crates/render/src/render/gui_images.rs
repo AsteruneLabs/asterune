@@ -200,6 +200,7 @@ pub(crate) struct GuiImages {
     shelves: Vec<Vec<Shelf>>,
     frame: u64,
     replaced: bool,
+    rewrites: u64,
     jobs: Sender<Job>,
     answers: Receiver<Answer>,
     in_flight: usize,
@@ -345,6 +346,7 @@ impl GuiImages {
             shelves: vec![Vec::new()],
             frame: 0,
             replaced: false,
+            rewrites: 0,
             jobs,
             answers,
             in_flight: 0,
@@ -364,6 +366,11 @@ impl GuiImages {
 
     pub(crate) fn take_replaced(&mut self) -> bool {
         std::mem::take(&mut self.replaced)
+    }
+
+    /// Counts changes to pictures that may already be drawn.
+    pub(crate) fn rewrites(&self) -> u64 {
+        self.rewrites
     }
 
     pub fn resolve(
@@ -604,6 +611,7 @@ impl GuiImages {
         if size.0 == 0 || size.1 == 0 {
             return;
         }
+        self.rewrites += 1;
         let frame = self.frame;
         if let Some(Entry {
             state:
@@ -662,6 +670,7 @@ impl GuiImages {
             return;
         }
         self.editable.insert(content.to_owned(), revision);
+        self.rewrites += 1;
         let frame = self.frame;
         match self.entries.get_mut(content) {
             Some(Entry {
@@ -791,6 +800,7 @@ impl GuiImages {
     }
 
     fn repack(&mut self, _device: &wgpu::Device, queue: &wgpu::Queue, first: &HashSet<String>) {
+        self.rewrites += 1;
         self.shelves = vec![Vec::new(); self.pages as usize];
         self.editable
             .retain(|content, _| !content.trim().starts_with(video_frames::LIVE_SCHEME));

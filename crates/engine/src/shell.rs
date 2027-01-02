@@ -36,7 +36,7 @@ use asterune_game_core::{gui, scripting};
 use asterune_luau_contract::{AstraType, Domain, Nothing, operation};
 pub use document_view::contract::{EntityInspection, EntityWorld};
 use document_view::{DocumentView, Gesture, Hole};
-pub use offscreen::{FocusStopView, ShellProbe, probe};
+pub use offscreen::{FocusStopView, ShellProbe, WindowFrame, probe};
 pub use play_view::PLAY_VIEW;
 use serde::Deserialize;
 use window_service::ShellWindowService;
@@ -429,12 +429,15 @@ struct Pace {
     focused: bool,
     occluded: bool,
     unfocused_lively: bool,
+    /// Waits out a frame that showed nothing new, which no vsync paced.
+    unpresented: bool,
 }
 
 const GC_HELD_AT_MOST: Duration = Duration::from_secs(3);
 const ACTIVE_GRACE: Duration = Duration::from_millis(250);
 const IDLE_HEARTBEAT: Duration = Duration::from_millis(100);
 const IDLE_REDRAW: Duration = Duration::from_secs(1);
+const FALLBACK_REFRESH: Duration = Duration::from_micros(16_667);
 
 impl Pace {
     fn effects(&self, animating: bool) -> (bool, bool) {
@@ -452,6 +455,7 @@ impl Pace {
             focused: true,
             occluded: false,
             unfocused_lively: false,
+            unpresented: false,
         }
     }
 
@@ -866,9 +870,14 @@ impl ShellState {
 
     fn next_frame_at(&self) -> Option<Instant> {
         if self.pace.active {
-            self.settings
-                .frame_interval()
-                .map(|interval| self.pace.last_frame_at + interval)
+            let asked = self.settings.frame_interval();
+            let refresh = self.display_frame.unwrap_or(FALLBACK_REFRESH);
+            let interval = if self.pace.unpresented {
+                Some(asked.map_or(refresh, |asked| asked.max(refresh)))
+            } else {
+                asked
+            };
+            interval.map(|interval| self.pace.last_frame_at + interval)
         } else {
             Some(self.pace.last_frame_at + IDLE_HEARTBEAT)
         }
@@ -1136,16 +1145,13 @@ impl ShellState {
             mark("revealing");
         }
         let layouts = self.gui.layout_generation();
-        let draw = revealing
-            || active
-            || effects
-            || layouts != self.pace.drawn_layouts
-            || now.duration_since(self.pace.last_drawn_at) >= IDLE_REDRAW;
+        let overdue = now.duration_since(self.pace.last_drawn_at) >= IDLE_REDRAW;
+        let draw = revealing || active || effects || layouts != self.pace.drawn_layouts || overdue;
+        self.pace.unpresented = !draw;
         if !draw {
             return Ok(false);
         }
         self.pace.drawn_layouts = layouts;
-        self.pace.last_drawn_at = now;
 
         let radius = if self.gfx.transparent_window() {
             window_chrome::corner_radius()
@@ -1155,25 +1161,12 @@ impl ShellState {
         self.gfx.set_window_shape(self.window_service.shape(radius));
 
         let viewport = self.gfx.gui_viewport();
-        let gui_render_data = {
-            let world = self.world.borrow();
-            let layouts = self.gui.layouts();
-            GuiRenderData::from_screen_layouts_with_world_layers(
-                world.instances(),
-                &layouts.layers().collect::<Vec<_>>(),
-                viewport,
-                GuiInteraction {
-                    hovered: self.gui.active_hovered(),
-                    pressed: self.gui.pressed(),
-                    focused: self.gui.focused_text_box(),
-                    focus_ring: crate::render::GuiFocusRing::of(&world),
-                    caret_visible: ((self.elapsed * 2.0) as u32).is_multiple_of(2),
-                    composition: self.gui.composition(),
-                },
-                Mat4::IDENTITY,
-                &WorldLayerCamera::unobstructed(Vec3::ZERO),
-            )
-        };
+        let gui_render_data = interface_picture(
+            &self.world.borrow(),
+            &self.gui,
+            viewport,
+            ((self.elapsed * 2.0) as u32).is_multiple_of(2),
+        );
 
         let background = self.window_service.background();
         let skipped = self.gfx.frames_skipped();
@@ -1195,10 +1188,22 @@ impl ShellState {
                 (animating, gfx.render_timings().acquire_ms as f32)
             }
             ShellGfx::Ui(ui) => {
-                ui.render_gui(&gui_render_data, background)?;
-                (false, ui.acquire_ms() as f32)
+                let force = revealing || overdue || !self.first_drawn;
+                let presented = ui.render_gui(&gui_render_data, background, force)?;
+                self.pace.unpresented = !presented;
+                (
+                    false,
+                    if presented {
+                        ui.acquire_ms() as f32
+                    } else {
+                        0.0
+                    },
+                )
             }
         };
+        if !self.pace.unpresented {
+            self.pace.last_drawn_at = now;
+        }
         self.particles_animating = animating;
         if self.gfx.frames_skipped() == skipped {
             self.trace_first_frames();
@@ -1316,6 +1321,30 @@ impl ShellState {
             tracing::warn!("Host rejected viewport rect: {error}");
         }
     }
+}
+
+fn interface_picture(
+    world: &World,
+    gui: &GuiRouter,
+    viewport: (u32, u32),
+    caret_visible: bool,
+) -> GuiRenderData {
+    let layouts = gui.layouts();
+    GuiRenderData::from_screen_layouts_with_world_layers(
+        world.instances(),
+        &layouts.layers().collect::<Vec<_>>(),
+        viewport,
+        GuiInteraction {
+            hovered: gui.active_hovered(),
+            pressed: gui.pressed(),
+            focused: gui.focused_text_box(),
+            focus_ring: crate::render::GuiFocusRing::of(world),
+            caret_visible,
+            composition: gui.composition(),
+        },
+        Mat4::IDENTITY,
+        &WorldLayerCamera::unobstructed(Vec3::ZERO),
+    )
 }
 
 struct StageMarks {

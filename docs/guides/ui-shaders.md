@@ -93,7 +93,15 @@ The `params` uniform struct exposes the `Effect` component's properties: `progre
 
 When **Reduce motion** is active, or on software adapters such as llvmpipe or WARP, `time()` stays at `0` and `elapsed()` jumps to `Duration`, displaying the final settled state immediately without continuous redraws.
 
-The UI renderer redraws on demand. It schedules continuous frames only while a visible shader calls `time()`, or calls `elapsed()` / `progress()` before reaching `Duration`. Shaders reading only `params` incur no idle redraw cost. In unfocused windows, animated UI shaders throttle to roughly 10 FPS; hidden or minimized windows stop rendering completely.
+The UI renderer redraws on demand. It schedules continuous frames only while a visible shader calls `time()`, or calls `elapsed()` / `progress()` before reaching `Duration`. Shaders reading only `params` incur no idle redraw cost. Studio's Home and setup draw again only the parts of the window that changed, so a shader with a small box costs little while it runs.
+
+A slow background does not need every frame. Declare how many times a second `time()` may move on, and the frames in between cost nothing:
+
+```wgsl
+const REDRAW_RATE: f32 = 30.0;
+```
+
+In unfocused windows, animated UI shaders throttle to roughly 10 FPS; hidden or minimized windows stop rendering completely.
 
 ### Backdrop and layer sampling
 

@@ -9,19 +9,20 @@ use asterune_runtime::instance::{
 use asterune_runtime::reflection::UDimValue;
 
 use crate::render::gui::effects::{CLOCK_PERIOD, Job, compile, reads, since, validate};
+use crate::render::gui::expand::{render_gui_clocked_sequence, render_gui_window_sequence};
 use crate::render::gui::render_gui_to_rgba;
 use crate::render::gui::types::GuiRenderData;
 
 const SIZE: (u32, u32) = (128, 64);
 const GREY: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
 
-struct Scene {
-    arena: InstanceArena,
+pub(super) struct Scene {
+    pub(super) arena: InstanceArena,
     screen: InstanceId,
 }
 
 impl Scene {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut arena = InstanceArena::new();
         let ui = arena.allocate(ClassId::PlayerUI, "UI", InstanceComponent::None);
         let screen = arena.allocate(
@@ -33,7 +34,12 @@ impl Scene {
         Self { arena, screen }
     }
 
-    fn frame(&mut self, parent: Option<InstanceId>, rect: [i32; 4], color: [f32; 3]) -> InstanceId {
+    pub(super) fn frame(
+        &mut self,
+        parent: Option<InstanceId>,
+        rect: [i32; 4],
+        color: [f32; 3],
+    ) -> InstanceId {
         let udim = |offset| UDimValue { scale: 0.0, offset };
         let mut frame = GuiObjectComponent::new(GuiObjectKind::Frame);
         frame.position = [udim(rect[0]), udim(rect[1])];
@@ -49,7 +55,7 @@ impl Scene {
         id
     }
 
-    fn shader(&mut self, source: &str) -> InstanceId {
+    pub(super) fn shader(&mut self, source: &str) -> InstanceId {
         self.arena.allocate(
             ClassId::GuiShader,
             "Shader",
@@ -59,7 +65,7 @@ impl Scene {
         )
     }
 
-    fn effect(
+    pub(super) fn effect(
         &mut self,
         on: InstanceId,
         shader: Option<InstanceId>,
@@ -730,7 +736,7 @@ fn catalogue_shaders_validate() {
     ] {
         assert!(names.contains(&name), "{name} is read: {names:?}");
     }
-    assert_eq!(names.len(), 19 + 8 + 2, "{names:?}");
+    assert_eq!(names.len(), 19 + 9 + 2, "{names:?}");
     for (name, _, source) in &catalogue {
         if let Err(error) = validate(source) {
             panic!("{name}: {error}");
@@ -779,4 +785,29 @@ fn software_renderer_disables_effect_animation() {
     crate::render::gui::expand::AS_SOFTWARE.with(|software| software.set(false));
     assert!(pixel(&moving, 28, 22)[0] < 8);
     assert!(near(pixel(&still.unwrap(), 28, 22), [255, 0, 0, 255]));
+}
+
+#[test]
+fn redraw_rate_steps_time() {
+    let mut scene = Scene::new();
+    let frame = scene.frame(None, [8, 8, 40, 30], [0.0, 0.0, 0.0]);
+    let shader = scene.shader(
+        "const REDRAW_RATE: f32 = 2.0;\nfn shade(input: EffectInput) -> vec4<f32> {\n    return vec4<f32>(time() / 10.0, 0.0, 0.0, 1.0);\n}\n",
+    );
+    scene.effect(frame, Some(shader), EffectTarget::Fill, |_| {});
+    let data = scene.data();
+    let timed = [3.0, 3.4, 3.6].map(|at| (at, data.clone()));
+    let Some(shown) = render_gui_window_sequence(&timed, SIZE, GREY) else {
+        return;
+    };
+    let (drawn, ..) = render_gui_clocked_sequence(&timed, SIZE, GREY).expect("the same adapter");
+    for frames in [shown, drawn] {
+        let red = [0, 1, 2].map(|at| pixel(&frames[at], 28, 22)[0]);
+        assert_eq!(red[0], red[1], "3.0 s is still shown at 3.4 s");
+        assert!(
+            red[2].abs_diff(89) <= 2,
+            "3.5 s is shown at 3.6 s: {}",
+            red[2]
+        );
+    }
 }

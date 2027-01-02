@@ -73,7 +73,7 @@ impl Gfx {
     pub(in crate::render) fn take_window(&mut self, ui: UiGfx) {
         let built_for = (self.config.width, self.config.height);
         let size = (ui.config.width, ui.config.height);
-        self.target = RenderTarget::Surface(ui.surface);
+        self.target = ui.target;
         self.config = ui.config;
         self.present_modes = ui.present_modes;
         self.gui = ui.gui;

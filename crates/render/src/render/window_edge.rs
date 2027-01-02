@@ -144,6 +144,7 @@ impl Pipelines {
 #[derive(Default)]
 pub(crate) struct WindowEdgeLayer {
     shape: Cell<Option<WindowShape>>,
+    changed: Cell<bool>,
     transparent: Cell<bool>,
     pipelines: RefCell<Option<Pipelines>>,
 }
@@ -157,7 +158,13 @@ impl WindowEdgeLayer {
     }
 
     pub(crate) fn set_shape(&self, shape: Option<WindowShape>) {
-        self.shape.set(shape);
+        if self.shape.replace(shape) != shape {
+            self.changed.set(true);
+        }
+    }
+
+    pub(crate) fn take_changed(&self) -> bool {
+        self.changed.take()
     }
 
     pub(crate) fn is_transparent(&self) -> bool {

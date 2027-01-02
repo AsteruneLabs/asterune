@@ -49,11 +49,18 @@ pub(super) fn render_gui_clocked_sequence(
     viewport: (u32, u32),
     background: [f32; 4],
 ) -> Option<(Vec<Vec<u8>>, usize, usize)> {
+    clocked(frames, |data| {
+        render_gui_sequence_to_rgba(data, viewport, background)
+    })
+}
+
+#[cfg(test)]
+fn clocked<T>(frames: &[(f32, GuiRenderData)], render: impl FnOnce(&[GuiRenderData]) -> T) -> T {
     let _lease = crate::render::gpu_lease::GpuLease::acquire();
     SEQUENCE_CLOCKS
         .with(|clocks| *clocks.borrow_mut() = frames.iter().map(|(at, _)| *at).collect());
     let data: Vec<GuiRenderData> = frames.iter().map(|(_, data)| data.clone()).collect();
-    let drawn = render_gui_sequence_to_rgba(&data, viewport, background);
+    let drawn = render(&data);
     SEQUENCE_CLOCKS.with(|clocks| clocks.borrow_mut().clear());
     super::effects::set_gui_clock(None);
     drawn
@@ -65,6 +72,30 @@ pub(super) fn render_gui_sequence_with_clipping(
     viewport: (u32, u32),
     background: [f32; 4],
     optimize: bool,
+) -> Option<(Vec<Vec<u8>>, usize, usize)> {
+    capture_gui_sequence(frames, viewport, background, optimize, false)
+}
+
+/// Each frame as a window keeping its picture shows it.
+#[cfg(test)]
+pub(super) fn render_gui_window_sequence(
+    frames: &[(f32, GuiRenderData)],
+    viewport: (u32, u32),
+    background: [f32; 4],
+) -> Option<Vec<Vec<u8>>> {
+    clocked(frames, |data| {
+        capture_gui_sequence(data, viewport, background, true, true)
+    })
+    .map(|(frames, ..)| frames)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn capture_gui_sequence(
+    frames: &[GuiRenderData],
+    viewport: (u32, u32),
+    background: [f32; 4],
+    optimize: bool,
+    window: bool,
 ) -> Option<(Vec<Vec<u8>>, usize, usize)> {
     let _lease = crate::render::gpu_lease::GpuLease::acquire();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -105,6 +136,11 @@ pub(super) fn render_gui_sequence_with_clipping(
             gui.prepare(&device, &queue, viewport, data, &[], &[])
                 .expect("prepare GUI capture");
         }
+        if window && !gui.plan_window(background) {
+            let shown = captures.last().cloned();
+            captures.push(shown.expect("the first frame draws"));
+            continue;
+        }
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gui_capture_target"),
             size: wgpu::Extent3d {
@@ -116,7 +152,9 @@ pub(super) fn render_gui_sequence_with_clipping(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -146,7 +184,11 @@ pub(super) fn render_gui_sequence_with_clipping(
                 ..Default::default()
             });
         }
-        gui.draw_over(&device, &queue, &mut encoder, &view, &target);
+        if window {
+            gui.draw_window(&device, &queue, &mut encoder, &target, background, true);
+        } else {
+            gui.draw_over(&device, &queue, &mut encoder, &view, &target);
+        }
         let bytes_per_row = width * 4;
         let readback = crate::render::buffers::readback(
             &device,
@@ -833,12 +875,14 @@ pub(super) struct EffectPlan {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct LayerPlan {
+    pub(super) element: u64,
     pub(super) content: std::ops::Range<usize>,
     pub(super) bounds: [u32; 4],
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct GuiLayerBatches {
+    pub(super) element: u64,
     pub(super) batches: Vec<GuiBatch>,
     pub(super) bounds: [u32; 4],
     pub(super) row: u32,
@@ -1178,6 +1222,7 @@ pub(super) fn prepare_instances_into(
                 },
             );
             layers.push(GuiLayerBatches {
+                element: layer.element,
                 batches: Vec::new(),
                 bounds: layer.bounds,
                 row: plan.row,
