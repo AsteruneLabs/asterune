@@ -1,5 +1,5 @@
 use super::{GlyphMask, GlyphRasterizer, GlyphRequest};
-use crate::{FontId, GuiFontFace, TextStyle, layout_text};
+use crate::{GuiFontFace, TextStyle, layout_text};
 
 fn request(text: &str, face: GuiFontFace, font_size: u16) -> GlyphRequest {
     let glyph = &layout_text(text, TextStyle::new(face, font_size), None).lines[0].glyphs[0];
@@ -65,47 +65,101 @@ fn system() -> super::system::Rasterizer {
     super::system::Rasterizer::new().expect("the system's text library must open")
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-#[test]
-fn system_glyph_sits_where_bundled_one_does() {
-    let mut bundled = GlyphRasterizer::with_system_text(false).unwrap();
-    let mut system = system();
-    for face in [
+fn samples() -> impl Iterator<Item = (String, GlyphRequest)> {
+    [
         GuiFontFace::Regular,
         GuiFontFace::SemiBold,
         GuiFontFace::Italic,
         GuiFontFace::Mono,
-    ] {
-        for size in [11, 13, 26, 64, 220] {
-            for text in ["H", "g", "j", "W", "É", "語", "م"] {
-                let at = request(text, face, size);
-                let expected = bundled.rasterize(at).unwrap();
-                let mask = system
-                    .rasterize(at)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| panic!("{text} {face:?} {size} drew nothing"));
-                let (ours, theirs) = (ink_box(&expected), ink_box(&mask));
-                for (ours, theirs) in ours.into_iter().zip(theirs) {
-                    assert!(
-                        (ours - theirs).abs() <= 1,
-                        "{text} {face:?} {size}: {theirs} is not near {ours}"
-                    );
-                }
-                let ratio = weight(&mask) / weight(&expected);
-                assert!(
-                    (0.8..1.6).contains(&ratio),
-                    "{text} {face:?} {size}: {ratio} of the ink"
-                );
+    ]
+    .into_iter()
+    .flat_map(|face| [11, 13, 26, 64, 220].map(|size| (face, size)))
+    .flat_map(|(face, size)| {
+        ["H", "g", "j", "W", "É", "語", "م"]
+            .map(|text| (format!("{text} {face:?} {size}"), request(text, face, size)))
+    })
+}
+
+fn assert_follows_outlines(mut rasterize: impl FnMut(GlyphRequest) -> Option<GlyphMask>) {
+    use skrifa::MetadataProvider;
+    use skrifa::instance::{LocationRef, Size};
+
+    let mut wrong = Vec::new();
+    for (name, at) in samples() {
+        let outline = skrifa::FontRef::new(at.font.bytes())
+            .unwrap()
+            .glyph_metrics(Size::new(f32::from(at.font_size)), LocationRef::default())
+            .bounds(skrifa::GlyphId::from(at.glyph_id))
+            .unwrap();
+        let Some(mask) = rasterize(at) else {
+            wrong.push(format!("{name} drew nothing"));
+            continue;
+        };
+        let [left, top, right, bottom] = ink_box(&mask).map(|edge| edge as f32);
+        let edges = [
+            left - outline.x_min,
+            top - outline.y_max,
+            right + 1.0 - outline.x_max,
+            bottom - 1.0 - outline.y_min,
+        ];
+        if edges.iter().any(|edge| edge.abs() > 1.25) {
+            wrong.push(format!("{name} is off by {edges:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn bundled_glyphs_follow_font_outlines() {
+    let mut bundled = GlyphRasterizer::with_system_text(false).unwrap();
+    assert_follows_outlines(|at| bundled.rasterize(at));
+}
+
+#[cfg(windows)]
+#[test]
+fn system_glyphs_follow_font_outlines() {
+    let mut system = system();
+    assert_follows_outlines(|at| system.rasterize(at).ok().flatten());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn system_glyphs_follow_font_outlines() {
+    let mut system = super::system::Rasterizer::with_smoothing(false).unwrap();
+    assert_follows_outlines(|at| system.rasterize(at).ok().flatten());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn smoothed_glyphs_fit_their_masks() {
+    let mut system = super::system::Rasterizer::with_smoothing(true).unwrap();
+    let mut clipped = Vec::new();
+    for (name, at) in samples() {
+        for offset in [0, 12] {
+            let ink = system.ink_level([1.0; 3]);
+            let mask = system
+                .rasterize(GlyphRequest { offset, ink, ..at })
+                .ok()
+                .flatten()
+                .unwrap();
+            let width = mask.width as usize;
+            let rim = mask.coverage.iter().enumerate().filter(|(at, _)| {
+                let (x, y) = (at % width, at / width);
+                x == 0 || y == 0 || x + 1 == width || y + 1 == mask.height as usize
+            });
+            let most = rim.map(|(_, value)| *value).max().unwrap();
+            if most > 0 {
+                clipped.push(format!("{name} +{offset}: {most} at the rim"));
             }
         }
     }
+    assert!(clipped.is_empty(), "{}", clipped.join("\n"));
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn system_rejects_unknown_font() {
-    let missing = FontId::from(GuiFontFace::Custom(crate::CustomFont::from_slot(0)));
+    let missing = crate::FontId::from(GuiFontFace::Custom(crate::CustomFont::from_slot(0)));
     let at = GlyphRequest {
         font: missing,
         ..request("H", GuiFontFace::Regular, 14)
