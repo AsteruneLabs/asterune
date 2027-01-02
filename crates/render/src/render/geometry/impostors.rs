@@ -42,7 +42,7 @@ const IMPOSTOR_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Un
 const IMPOSTOR_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const IMPOSTOR_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const IMPOSTOR_VIEW_STRIDE: u64 = 256;
-const IMPOSTOR_CAPTURE_SAMPLES: u32 = 4;
+pub(in crate::render) const IMPOSTOR_CAPTURE_SAMPLES: u32 = 4;
 const IMPOSTOR_DEPTH_REACH: f32 = 1.1;
 const MATERIAL_TABLE_BINDING: u32 = 22;
 

@@ -6,6 +6,7 @@ use naga::back::{hlsl, msl, spv};
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use rayon::prelude::*;
 
+use crate::render::geometry::impostors::IMPOSTOR_CAPTURE_SAMPLES;
 use crate::render::gfx::{Gfx, device::open_device};
 
 pub(in crate::render) struct OnDemand(pub(in crate::render) fn(&Gfx));
@@ -75,25 +76,29 @@ impl Shader {
     }
 }
 
+fn override_values(name: &str, kind: &naga::TypeInner) -> Vec<f64> {
+    match (name, kind) {
+        (_, naga::TypeInner::Scalar(naga::Scalar::BOOL)) => vec![0.0, 1.0],
+        ("CAPTURE_SAMPLE", _) => (0..IMPOSTOR_CAPTURE_SAMPLES).map(f64::from).collect(),
+        _ => panic!("list the values the renderer gives the override {name}"),
+    }
+}
+
 fn constant_choices(module: &naga::Module) -> Vec<naga::back::PipelineConstants> {
     let mut choices = vec![naga::back::PipelineConstants::default()];
     for (_, constant) in module.overrides.iter() {
-        let boolean = matches!(
-            module.types[constant.ty].inner,
-            naga::TypeInner::Scalar(naga::Scalar::BOOL)
-        );
-        if let Some(name) = constant.name.as_ref().filter(|_| boolean) {
-            choices = choices
-                .into_iter()
-                .flat_map(|choice| {
-                    [0.0, 1.0].map(|value| {
-                        let mut choice = choice.clone();
-                        choice.insert(name.clone(), value);
-                        choice
-                    })
+        let name = constant.name.as_ref().expect("WGSL names every override");
+        let values = override_values(name, &module.types[constant.ty].inner);
+        choices = choices
+            .iter()
+            .flat_map(|choice| {
+                values.iter().map(|value| {
+                    let mut choice = choice.clone();
+                    choice.insert(name.clone(), *value);
+                    choice
                 })
-                .collect();
-        }
+            })
+            .collect();
     }
     choices
 }
