@@ -75,6 +75,29 @@ impl Shader {
     }
 }
 
+fn constant_choices(module: &naga::Module) -> Vec<naga::back::PipelineConstants> {
+    let mut choices = vec![naga::back::PipelineConstants::default()];
+    for (_, constant) in module.overrides.iter() {
+        let boolean = matches!(
+            module.types[constant.ty].inner,
+            naga::TypeInner::Scalar(naga::Scalar::BOOL)
+        );
+        if let Some(name) = constant.name.as_ref().filter(|_| boolean) {
+            choices = choices
+                .into_iter()
+                .flat_map(|choice| {
+                    [0.0, 1.0].map(|value| {
+                        let mut choice = choice.clone();
+                        choice.insert(name.clone(), value);
+                        choice
+                    })
+                })
+                .collect();
+        }
+    }
+    choices
+}
+
 fn assert_entry_points(
     check: impl Fn(&naga::Module, &ModuleInfo, &naga::EntryPoint, &str) -> Result<(), String> + Sync,
 ) {
@@ -87,20 +110,21 @@ fn assert_entry_points(
                 Ok(parsed) => parsed,
                 Err(error) => return vec![format!("{label}: {error}")],
             };
+            let constants = constant_choices(&module);
             let check = |entry: &naga::EntryPoint| {
-                let (module, info) = naga::back::pipeline_constants::process_overrides(
-                    &module,
-                    &info,
-                    Some((entry.stage, &entry.name)),
-                    &Default::default(),
-                )
-                .map_err(|error| error.to_string())?;
-                check(
-                    &module,
-                    &info,
-                    entry,
-                    &format!("{index}-{label}-{}", entry.name),
-                )
+                for (choice, constants) in constants.iter().enumerate() {
+                    let (module, info) = naga::back::pipeline_constants::process_overrides(
+                        &module,
+                        &info,
+                        Some((entry.stage, &entry.name)),
+                        constants,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let file = format!("{index}-{label}-{}-{choice}", entry.name);
+                    check(&module, &info, entry, &file)
+                        .map_err(|error| format!("{constants:?}: {error}"))?;
+                }
+                Ok::<_, String>(())
             };
             module
                 .entry_points

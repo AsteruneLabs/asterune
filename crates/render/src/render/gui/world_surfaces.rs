@@ -259,11 +259,9 @@ struct ScenePanelPipeline {
 }
 
 check_on_demand!(|gfx| {
-    ScenePanelPipeline::new(
-        &gfx.device,
-        &gfx.camera_bgl,
-        crate::render::scene_sample_count(),
-    );
+    let samples = crate::render::scene_sample_count();
+    PanelPipeline::new(&gfx.device, gfx.frame_format(), samples);
+    ScenePanelPipeline::new(&gfx.device, &gfx.camera_bgl, samples);
 });
 
 impl ScenePanelPipeline {

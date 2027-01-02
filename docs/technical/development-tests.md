@@ -45,7 +45,7 @@ The engine suite also verifies delivery staging, chunk assembly, and remote char
 
 `node engine/scripts/check-shaders.mjs` compiles every built-in shader on x86-64 Linux without a GPU. It builds the renderer on wgpu's `noop` backend, which checks each shader against its pipeline layout, translates every entry point to SPIR-V, Metal, and HLSL, and compiles the HLSL with Microsoft's `dxc`. CI runs it on every engine change.
 
-Pipelines the renderer creates only on first use are registered next to their constructor with `check_on_demand!`. The check names any shader file that no pipeline covers.
+Pipelines the renderer creates only on first use are registered next to their constructor with `check_on_demand!`. The check names any shader file that no pipeline covers. It cannot find a missing shader that is written inline in Rust, so always register those.
 
 ## Profiles and scheduling
 
