@@ -657,15 +657,15 @@ fn import_dialog_reports_and_writes() {
         "with no menu asking what kind of file first"
     );
     assert!(
-        settle(&mut probe, "AssetImportName_0"),
-        "the dialog opens on the files picked"
+        settle(&mut probe, "AssetImportRow_1"),
+        "the dialog lists each file once it is read"
     );
     assert!(probe.holds("ImportDialog"));
     assert!(
         !probe.holds("ImportRail"),
         "one row needs no list beside it"
     );
-    assert!(probe.holds("AssetImportRow_0") && probe.holds("AssetImportRow_1"));
+    assert!(probe.holds("AssetImportName_0"));
     assert!(
         !probe.holds("AssetImportName_1"),
         "a refused file gets no name field"
