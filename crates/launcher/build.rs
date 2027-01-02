@@ -13,16 +13,14 @@ fn windows_icon(checkout: &std::path::Path) {
         .ok()
         .filter(|version| !version.trim().is_empty())
         .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
-    let channel = if version.contains("-beta.") {
-        "beta"
-    } else if version.contains("-nightly.") {
-        "nightly"
+    let look = if version.contains('-') {
+        "devel"
     } else {
         "stable"
     };
     let icon = checkout
         .join("engine/platform/icons")
-        .join(channel)
+        .join(look)
         .join("icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     #[cfg(target_os = "windows")]
