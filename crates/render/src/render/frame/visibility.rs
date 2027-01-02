@@ -29,6 +29,8 @@ pub(crate) struct HiddenArea {
     eyes: [Option<Mesh>; 2],
 }
 
+check_on_demand!(|gfx| drop(HiddenArea::new(&gfx.device)));
+
 impl HiddenArea {
     fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

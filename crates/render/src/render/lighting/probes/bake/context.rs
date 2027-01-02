@@ -31,6 +31,8 @@ pub(crate) struct BakeKit {
     pub(crate) integrate_layout: wgpu::BindGroupLayout,
 }
 
+check_on_demand!(|gfx| drop(BakeKit::new(gfx)));
+
 impl BakeKit {
     pub(crate) fn new(gfx: &Gfx) -> Self {
         let device = &gfx.device;

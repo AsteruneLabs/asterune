@@ -258,6 +258,14 @@ struct ScenePanelPipeline {
     sampler: wgpu::Sampler,
 }
 
+check_on_demand!(|gfx| {
+    ScenePanelPipeline::new(
+        &gfx.device,
+        &gfx.camera_bgl,
+        crate::render::scene_sample_count(),
+    );
+});
+
 impl ScenePanelPipeline {
     fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, samples: u32) -> Self {
         let shader =

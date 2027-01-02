@@ -100,6 +100,14 @@ struct Pipelines {
     held_capacity: usize,
 }
 
+check_on_demand!(|gfx| {
+    Pipelines::new(
+        &gfx.device,
+        gfx.config.format,
+        crate::render::scene_sample_count(),
+    );
+});
+
 impl Pipelines {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
         let shader = crate::render::builtin_shaders::module(

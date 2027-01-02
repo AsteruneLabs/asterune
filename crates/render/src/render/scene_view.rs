@@ -169,6 +169,11 @@ struct GeometryKey {
     size: [i32; 3],
 }
 
+check_on_demand!(|gfx| {
+    SceneViews::new(gfx);
+    WorldBlit::new(&gfx.device);
+});
+
 impl SceneViews {
     pub(super) fn new(gfx: &Gfx) -> Self {
         let (atlas, atlas_view) = create_atlas(&gfx.device, ATLAS_MIN_SIDE);

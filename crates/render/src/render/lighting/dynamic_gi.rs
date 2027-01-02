@@ -973,6 +973,11 @@ impl DynamicGi {
     }
 }
 
+check_on_demand!(|gfx| {
+    let mut encoder = gfx.device.create_command_encoder(&Default::default());
+    gfx.dump_gi_probes(&mut encoder, [[0.0; 4]; 3]);
+});
+
 impl Gfx {
     fn ensure_dynamic_gi(&mut self, config: GiConfig) {
         if self.dynamic_gi.config != Some(config) {

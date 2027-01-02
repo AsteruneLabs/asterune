@@ -241,6 +241,11 @@ pub(super) type Job = Box<dyn FnOnce() -> Option<EffectPipeline> + Send>;
 
 const KEPT_SLOTS: usize = 256;
 
+check_on_demand!(|gfx| {
+    let source = module_source(asterune_runtime::instance::GUI_SHADER_TEMPLATE);
+    crate::render::builtin_shaders::module(&gfx.device, "gui_effect_shader", source);
+});
+
 pub(super) struct EffectPipelines {
     layout: wgpu::PipelineLayout,
     format: wgpu::TextureFormat,

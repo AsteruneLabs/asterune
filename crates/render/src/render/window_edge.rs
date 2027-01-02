@@ -50,6 +50,8 @@ struct Pipelines {
     written: Cell<Option<EdgeUniform>>,
 }
 
+check_on_demand!(|gfx| drop(Pipelines::new(&gfx.device, gfx.config.format)));
+
 impl Pipelines {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader =
