@@ -580,6 +580,7 @@ fn ejecting_comparing_and_update_report() {
         "Client/Features/@me/kit/hud/Bar.client.astra"
     );
     assert!(eject::Piece::parse("@me/kit/../secrets").is_err());
+    crate::blobs::flush_background();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -717,6 +718,7 @@ fn package_build_includes_project_content() {
             .0
             .contains("'Hud'")
     );
+    crate::blobs::flush_background();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1560,6 +1562,7 @@ fn package_move_includes_dependencies_atomically() {
         std::fs::read_to_string(game.join("Server/Uses.server.astra")).unwrap(),
         "require(\"@shared/Net\")\n"
     );
+    crate::blobs::flush_background();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1605,6 +1608,7 @@ fn cycle_through_package_scenes_is_error() {
         "{:?}",
         files.warnings
     );
+    crate::blobs::flush_background();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1683,6 +1687,7 @@ fn moved_or_copied_scene_keeps_overrides() {
         names_in(&game, "main").contains(&"BigLever".to_owned()),
         "and on the project's copy"
     );
+    crate::blobs::flush_background();
     std::fs::remove_dir_all(root).unwrap();
 }
 
