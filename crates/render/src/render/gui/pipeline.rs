@@ -182,7 +182,7 @@ pub(crate) struct GuiPipeline {
     effect_rows: usize,
     effect_table: Vec<[f32; 4]>,
     uploaded_effect_table: Vec<[f32; 4]>,
-    effect_pipelines: EffectPipelines,
+    pub(super) effect_pipelines: EffectPipelines,
     frame_pipelines: Vec<Arc<EffectPipeline>>,
     layer_layout: wgpu::BindGroupLayout,
     no_layer: wgpu::BindGroup,

@@ -417,6 +417,12 @@ pub(crate) struct ProbeCapturer {
     terrain_pipeline: OnceCell<wgpu::RenderPipeline>,
 }
 
+#[cfg(feature = "render-terrain")]
+check_on_demand!(|gfx| {
+    let capturer = &gfx.reflection_probes.capturer;
+    capturer.terrain_pipeline(&gfx.device, &gfx.terrain.layout);
+});
+
 impl ProbeCapturer {
     pub(crate) fn new(
         device: &wgpu::Device,

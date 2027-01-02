@@ -5,6 +5,8 @@ use crate::render::gui::types::GuiRenderData;
 use crate::render::gui_images::{self, GuiImages};
 use crate::render::scene_view::SceneViews;
 
+check_on_demand!(|gfx| drop(PanelMips::new(&gfx.device, gfx.gui_surface_format)));
+
 impl Gfx {
     pub fn viewport_size(&self) -> (u32, u32) {
         self.gui_target

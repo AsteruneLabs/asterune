@@ -242,8 +242,11 @@ pub(super) type Job = Box<dyn FnOnce() -> Option<EffectPipeline> + Send>;
 const KEPT_SLOTS: usize = 256;
 
 check_on_demand!(|gfx| {
-    let source = module_source(asterune_runtime::instance::GUI_SHADER_TEMPLATE);
-    crate::render::builtin_shaders::module(&gfx.device, "gui_effect_shader", source);
+    let source = asterune_runtime::instance::GUI_SHADER_TEMPLATE;
+    let EffectPipelines { layout, format, .. } = &gfx.gui.effect_pipelines;
+    let built = build(&gfx.device, layout, *format, source);
+    let error = crate::render::shader_reports::compile_result(source).flatten();
+    assert!(built.is_some(), "gui_effect_shader: {error:?}");
 });
 
 pub(super) struct EffectPipelines {
