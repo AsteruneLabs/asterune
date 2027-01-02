@@ -1364,8 +1364,13 @@ fn system_tone_corrects_coverage_by_ink() {
         let pixels = render_gui_to_rgba(&data, (128, 64), [paper, paper, paper, 1.0]);
         crate::render::gui::expand::TEXT_TONE.with(|set| set.set(None));
         pixels.map(|pixels| {
-            let coverage = |pixel: &[u8]| (f32::from(pixel[0]) / 255.0 - paper).abs();
-            pixels.chunks_exact(4).map(coverage).collect::<Vec<_>>()
+            let coverage = |pixel: &[u8; 4]| (f32::from(pixel[0]) / 255.0 - paper).abs();
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(coverage)
+                .collect::<Vec<_>>()
         })
     };
     let linear = TextTone::System {
