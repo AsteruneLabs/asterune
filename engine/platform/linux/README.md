@@ -4,10 +4,10 @@ Freedesktop metadata that is not tied to one package format.
 
 Studio's entry here is the one a build run out of the repository installs.
 Packaged builds write their own, one per channel (`com.asterune.Studio`,
-`….Studio.Beta`, `….Studio.Nightly`, each with its tinted icon from
-`../icons/`): `engine/scripts/package.mjs` puts it in the tarball (with
-`install-desktop-entry.sh`), the AppImage, the deb and the rpm, and
-`../flatpak/studio.yml.in` in the Flatpak.
+`….Studio.Beta`, `….Studio.Nightly`): `engine/scripts/package.mjs` puts it in
+the tarball (with `install-desktop-entry.sh`), the AppImage, the deb and the
+rpm, and `../flatpak/studio.yml.in` in the Flatpak. Stable releases use the
+plain icon from `../icons/`, and everything else the striped `devel` one.
 
 ## Why the entry exists at all
 

@@ -10,7 +10,8 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const APPS = [
   {
     id: "com.asterune.Studio",
-    dir: path.join(root, "platform", "linux"),
+    entry: path.join(root, "platform", "linux", "com.asterune.Studio.desktop"),
+    icon: path.join(root, "platform", "icons", "devel", "icon.svg"),
   },
 ];
 
@@ -27,11 +28,8 @@ async function install() {
   for (const app of APPS) {
     const entry = `${app.id}.desktop`;
     const icon = `${app.id}.svg`;
-    await fs.copyFile(
-      path.join(app.dir, entry),
-      path.join(applicationsDir, entry),
-    );
-    await fs.copyFile(path.join(app.dir, icon), path.join(iconsDir, icon));
+    await fs.copyFile(app.entry, path.join(applicationsDir, entry));
+    await fs.copyFile(app.icon, path.join(iconsDir, icon));
     console.log(`[install-desktop-entries] installed ${app.id}`);
   }
 }

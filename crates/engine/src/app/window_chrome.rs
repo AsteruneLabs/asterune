@@ -746,13 +746,8 @@ fn icon() -> Option<Icon> {
 }
 
 const STUDIO_ICON_RGBA: &[u8] = match asterune_version::BUILD.channel {
-    asterune_version::Channel::Beta => {
-        include_bytes!("../../../../engine/assets/branding/asterune-icon-256-beta.rgba")
-    }
-    asterune_version::Channel::Nightly => {
-        include_bytes!("../../../../engine/assets/branding/asterune-icon-256-nightly.rgba")
-    }
-    asterune_version::Channel::Stable | asterune_version::Channel::Dev => ICON_RGBA,
+    asterune_version::Channel::Stable => ICON_RGBA,
+    _ => include_bytes!("../../../../engine/assets/branding/asterune-icon-256-devel.rgba"),
 };
 
 fn studio_icon() -> Option<Icon> {

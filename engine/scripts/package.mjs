@@ -51,12 +51,13 @@ const channel = /-beta\.\d+$/.test(version)
 
 const IDENTITY = {
   stable: { name: "Asterune Studio", slug: "asterune-studio", id: "com.asterune.Studio", icon: "stable", guid: "8E6A1C2D-3F4B-4E5A-9B7C-1D2E3F4A5B60" },
-  dev: { name: "Asterune Studio", slug: "asterune-studio", id: "com.asterune.Studio", icon: "stable", guid: "8E6A1C2D-3F4B-4E5A-9B7C-1D2E3F4A5B60" },
-  beta: { name: "Asterune Studio Beta", slug: "asterune-studio-beta", id: "com.asterune.Studio.Beta", icon: "beta", guid: "4C2B7E19-8A6D-4F3E-B1C2-7D8E9F0A1B21" },
-  nightly: { name: "Asterune Studio Nightly", slug: "asterune-studio-nightly", id: "com.asterune.Studio.Nightly", icon: "nightly", guid: "D3F5A8B1-2C4E-4A6B-8D9F-0E1A2B3C4D52" },
+  dev: { name: "Asterune Studio", slug: "asterune-studio", id: "com.asterune.Studio", icon: "devel", guid: "8E6A1C2D-3F4B-4E5A-9B7C-1D2E3F4A5B60" },
+  beta: { name: "Asterune Studio Beta", slug: "asterune-studio-beta", id: "com.asterune.Studio.Beta", icon: "devel", guid: "4C2B7E19-8A6D-4F3E-B1C2-7D8E9F0A1B21" },
+  nightly: { name: "Asterune Studio Nightly", slug: "asterune-studio-nightly", id: "com.asterune.Studio.Nightly", icon: "devel", guid: "D3F5A8B1-2C4E-4A6B-8D9F-0E1A2B3C4D52" },
 };
 const app = IDENTITY[channel];
 const iconDir = path.join(root, "platform", "icons", app.icon);
+const installerArt = path.join(root, "platform", "installer");
 const studioExe = os_ === "windows" ? "asterune-studio.exe" : "asterune-studio";
 const stem = `Asterune-Studio-${version}-${target}`;
 
