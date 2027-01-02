@@ -44,6 +44,7 @@ export type LinksProps = {
 
 export type RailProps = {
 	key: string,
+	looks: number,
 	data: HomeHost.State,
 	page: Model.Page,
 	onPage: (Model.Page) -> (),
@@ -70,6 +71,7 @@ type FeedbackProps = {
 
 export type Props = HomePages.PageProps & FeedbackProps & {
 	read chrome: HomeChrome.Chrome,
+	read looks: number,
 	read page: Model.Page,
 	read onPage: (Model.Page) -> (),
 	read onCopyVersion: () -> (),
@@ -85,8 +87,20 @@ export type Props = HomePages.PageProps & FeedbackProps & {
 }
 
 export type MainProps = {
-	view: Props,
-	page: HomePages.PageProps,
+	read key: string,
+	read page: Model.Page,
+	read props: HomePages.PageProps,
+	read feedback: FeedbackProps,
+	read collaborate: Collaborate.Service?,
+	read collaborateState: unknown,
+}
+
+export type CardsProps = {
+	read key: string,
+	read hidden: boolean,
+	read still: boolean,
+	read rail: RailProps,
+	read main: MainProps,
 }
 
 HomeView.LAYER = UI.popoverLayer
@@ -255,6 +269,23 @@ local function pinnedRoom(height: number, pages: number, foot: number): number
 	return math.clamp(math.floor((height - head - heading - below) / (RAIL_PROJECT + RAIL_GAP)), 0, RAIL_PINNED)
 end
 
+local function sameUpdates(a: HomeUpdates.Props?, b: HomeUpdates.Props?): boolean
+	if not a or not b then
+		return a == b
+	end
+	local one, two = a.action, b.action
+	return a.problem == b.problem
+		and Runtime.Equal.deep(a.card, b.card)
+		and (one and one.label) == (two and two.label)
+		and (one and one.disabled) == (two and two.disabled)
+end
+
+local function sameRail(before: RailProps, after: RailProps): boolean
+	local now = table.clone(after)
+	now.updates = before.updates
+	return sameUpdates(before.updates, after.updates) and CoreUI.alike(before, now)
+end
+
 local Rail = Astrux.component<<RailProps>>("HomeView.Rail", function(self)
 	local ref = Astrux.ref<<GuiObject>>()
 	local sizeOfRef = Measure.size(self, ref)
@@ -399,7 +430,7 @@ local Rail = Astrux.component<<RailProps>>("HomeView.Rail", function(self)
 			},
 		})
 	end
-end)
+end, { equal = sameRail })
 
 
 local function notice(props: FeedbackProps): Astrux.Element?
@@ -457,15 +488,15 @@ local Scrolling = Astrux.component<<MainProps>>("HomeView.Scrolling", function(s
 		local measured = sizeOfColumnRef()
 		local width = if measured.X > 0 then measured.X else COLUMN - t.space.xxl * 2
 
-		local page = props.view.page
-		local collaborate = props.view.collaborate
+		local page = props.page
+		local collaborate = props.collaborate
 		local content: { Astrux.Element } = if page == "collaborate" and collaborate
 			then HomeView.collaboratePage(collaborate)
-			else HomePages.Learn(props.page, width)
+			else HomePages.Learn(props.props, width)
 		local column: { Astrux.Element } = {
 			UI.stack({ flow = "column", gap = 0, align = "stretch" }),
 		}
-		local said = notice(props.view)
+		local said = notice(props.feedback)
 		if said then
 			column[#column + 1] = said
 			column[#column + 1] = gap("notice-gap", 0, t.space.lg)
@@ -509,16 +540,16 @@ local Scrolling = Astrux.component<<MainProps>>("HomeView.Scrolling", function(s
 	end
 end)
 
-local Main = Astrux.view<<MainProps>>("HomeView.Main", function(props: MainProps)
-	local page = props.view.page
+local function drawMain(props: MainProps): Astrux.Child
+	local page = props.page
 	local body: Astrux.Element
 	if page == "learn" or page == "collaborate" then
 		body = Scrolling(props)
 	else
 		body = HomePages.ProjectsPage({
 			key = "projects",
-			props = props.page,
-			notice = notice(props.view),
+			props = props.props,
+			notice = notice(props.feedback),
 		})
 	end
 	return UI.PageCard({
@@ -534,11 +565,34 @@ local Main = Astrux.view<<MainProps>>("HomeView.Main", function(props: MainProps
 				Size = UDim2.fromScale(1, 1),
 				rise = 0,
 				time = 0.24,
+				enters = props.props.enters,
 				content = body,
 			}),
 		},
 	})
-end)
+end
+
+local Main = Astrux.component<<MainProps>>("HomeView.Main", function()
+	return drawMain
+end, { equal = CoreUI.alike })
+
+local Cards = Astrux.component<<CardsProps>>("HomeView.Cards", function()
+	return function(props: CardsProps): Astrux.Child
+		return UI.Frame({
+			Size = UDim2.fromScale(1, 1),
+			children = if props.hidden then {} else {
+				if props.still then UI.effect({ key = "still", shader = "setup.still" }) else nil,
+				Rail(props.rail),
+				Main(props.main),
+			},
+		})
+	end
+end, {
+	-- Setup covers the cards, so they are made once it ends.
+	equal = function(before: CardsProps, after: CardsProps): boolean
+		return before.hidden and after.hidden
+	end,
+})
 
 local Leaving = Astrux.component<<LeavingProps>>("HomeView.Leaving", function(self)
 	local ref = Astrux.ref<<GuiObject>>()
@@ -626,12 +680,44 @@ end
 
 HomeView.HomeView = Astrux.component<<Props>>("HomeView.HomeView", function(self)
 	local hostRef = Astrux.ref<<GuiObject>>()
-	local readHint, report = CoreUI.tooltipTracking(self, hostRef)
+	local hintSink: { current: CoreUI.Report? } = {}
+	local report = CoreUI.tooltipRelay(hintSink)
+	-- Under the setup's finale the page is already there when the light opens onto it.
+	local function enters(): boolean
+		return self.props().setup == nil
+	end
+	local function openVersion(anchor: Instance?)
+		if not anchor then
+			return
+		end
+		local props = self.props()
+		UI.openPopover(HomeView.LAYER, {
+			anchor = anchor,
+			size = if props.updates then HomeDialogs.VERSION_UPDATES_SIZE else HomeDialogs.VERSION_SIZE,
+			placement = "above",
+			gap = 6,
+			render = function()
+				return HomeDialogs.Version({
+					data = props.data,
+					updates = props.updates,
+					onDone = function()
+						UI.closePopover(HomeView.LAYER)
+					end,
+					onCopy = props.onCopyVersion,
+					onSetup = function()
+						UI.closePopover(HomeView.LAYER)
+						props.onSetup()
+					end,
+				})
+			end,
+		})
+	end
 
 	return function(props: Props)
 		local chrome = props.chrome
-		local hint = readHint()
 		local drawn: HomePages.PageProps = {
+			looks = props.looks,
+			enters = enters,
 			data = props.data,
 			onHint = report,
 			onNew = props.onNew,
@@ -657,32 +743,6 @@ HomeView.HomeView = Astrux.component<<Props>>("HomeView.HomeView", function(self
 			onOpen = props.onOpen,
 			onScan = props.onScan,
 		}
-
-		local function openVersion(anchor: Instance?)
-			if not anchor then
-				return
-			end
-			UI.openPopover(HomeView.LAYER, {
-				anchor = anchor,
-				size = if props.updates then HomeDialogs.VERSION_UPDATES_SIZE else HomeDialogs.VERSION_SIZE,
-				placement = "above",
-				gap = 6,
-				render = function()
-					return HomeDialogs.Version({
-						data = props.data,
-						updates = props.updates,
-						onDone = function()
-							UI.closePopover(HomeView.LAYER)
-						end,
-						onCopy = props.onCopyVersion,
-						onSetup = function()
-							UI.closePopover(HomeView.LAYER)
-							props.onSetup()
-						end,
-					})
-				end,
-			})
-		end
 
 		local pageLabel = UI.mark("home.pages.projects")
 		for _, page in PAGES do
@@ -767,24 +827,32 @@ HomeView.HomeView = Astrux.component<<Props>>("HomeView.HomeView", function(self
 						bottom = dock.margin,
 						top = math.max(dock.gap - dock.margin, 0),
 					}),
-					UI.Frame({
-						key = "cards", Size = UDim2.fromScale(1, 1),
-						children = {
-							Rail({
-								key = "rail",
-								data = props.data,
-								page = props.page,
-								onPage = props.onPage,
-								onLink = props.onLink,
-								onNew = props.onNew,
-								onOpen = props.onOpen,
-								onOpenRecent = props.onOpenRecent,
-								onRecentMenu = props.onRecentMenu,
-								onVersion = openVersion,
-								updates = props.updates,
-								onHint = report,
-							}),
-							Main({ view = props, page = drawn }),
+					Cards({
+						key = "cards",
+						hidden = props.setup ~= nil and not props.setup.finale,
+						still = props.setup ~= nil,
+						rail = {
+							key = "rail",
+							looks = props.looks,
+							data = props.data,
+							page = props.page,
+							onPage = props.onPage,
+							onLink = props.onLink,
+							onNew = props.onNew,
+							onOpen = props.onOpen,
+							onOpenRecent = props.onOpenRecent,
+							onRecentMenu = props.onRecentMenu,
+							onVersion = openVersion,
+							updates = props.updates,
+							onHint = report,
+						},
+						main = {
+							key = "main",
+							page = props.page,
+							props = drawn,
+							feedback = { notice = props.notice, job = props.job, onDismissNotice = props.onDismissNotice },
+							collaborate = props.collaborate,
+							collaborateState = if props.page == "collaborate" and props.collaborate then props.collaborate.state() else nil,
 						},
 					}),
 				},
@@ -798,6 +866,7 @@ HomeView.HomeView = Astrux.component<<Props>>("HomeView.HomeView", function(self
 			local draft = table.clone(props.newProject)
 			draft.key = "create-dialog"
 			draft.onHint = report
+			draft.looks = props.looks
 			children[#children + 1] = UI.Frame({
 				key = "create",
 				Name = "HomeCreateLayer",
@@ -857,7 +926,9 @@ HomeView.HomeView = Astrux.component<<Props>>("HomeView.HomeView", function(self
 		elseif leaving.kind ~= "staying" then
 			Runtime.absurd(leaving)
 		end
-		children[#children + 1] = UI.Tooltip({ key = "hint", Name = "HomeHint", state = hint, ZIndex = UI.layer.popover - 1 })
+		children[#children + 1] = CoreUI.RelayedTooltip({
+			key = "hint", Name = "HomeHint", host = hostRef, sink = hintSink, ZIndex = UI.layer.popover - 1,
+		})
 		children[#children + 1] = UI.PopoverHost({ key = "popovers", name = HomeView.LAYER, ZIndex = UI.layer.popover })
 		return UI.WindowFrame({
 			maximized = chrome.maximized, fullscreen = chrome.fullscreen,

@@ -69,7 +69,11 @@ fn time() -> f32 {
     if (reduced_motion()) {
         return 0.0;
     }
-    return viewport.clock.x * params.speed;
+    var now = viewport.clock.x;
+    if (REDRAW_RATE > 0.0) {
+        now = floor(now * REDRAW_RATE) / REDRAW_RATE;
+    }
+    return now * params.speed;
 }
 
 fn duration() -> f32 {

@@ -6,8 +6,9 @@ use bytemuck::Pod;
 use wgpu::util::DeviceExt;
 
 use crate::render::gfx::pipeline_cache;
-use crate::render::glyph::GlyphAtlas;
+use crate::render::glyph::{GlyphAtlas, WHITE_UV_RECT};
 use crate::render::gui::backdrop::{self, GuiBackdrop};
+use crate::render::gui::damage::{Area, Drawing, Item, Region, cut, mix, mix_bytes};
 use crate::render::gui::effects::{self, EFFECT_ROWS, EffectPipeline, EffectPipelines};
 use crate::render::gui::expand::{
     EffectPlan, GuiInstanceData, LayerPlan, TextQuadCache, expand_render_data_cached,
@@ -15,8 +16,10 @@ use crate::render::gui::expand::{
 };
 use crate::render::gui::ramps::GradientRamps;
 use crate::render::gui::types::{
-    GUI_SHADER_SOURCE, GuiClipEntry, GuiEffectDraw, GuiInstance, GuiPaintEntry, GuiQuad,
-    GuiRenderData, GuiVertex, GuiViewportUniform, INITIAL_INSTANCE_CAPACITY, INITIAL_TABLE_ROWS,
+    GUI_SHADER_SOURCE, GuiClipEntry, GuiEffectDraw, GuiGradient, GuiInstance, GuiPaintEntry,
+    GuiQuad, GuiRenderData, GuiVertex, GuiViewportUniform, INITIAL_INSTANCE_CAPACITY,
+    INITIAL_TABLE_ROWS, MODE_GLYPH, MODE_INNER_SHADOW, MODE_PATH, MODE_PATH_FILL, MODE_SCENE,
+    MODE_SHAPE, inside_rounded,
 };
 use crate::render::gui_images::GuiImageSlot;
 use crate::render::layout::{self, Shape};
@@ -81,12 +84,69 @@ const MAX_LAYERS: usize = 256;
 const VIEWPORT_STRIDE: u64 = 256;
 
 struct LayerTarget {
+    element: u64,
+    /// What the texture holds, if anything.
+    drawn: Option<Drawn>,
     size: (u32, u32),
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     capture_binding: wgpu::BindGroup,
     share: wgpu::Buffer,
 }
+
+#[derive(Default)]
+struct Drawn {
+    drawing: Drawing,
+    area: Area,
+    epoch: u64,
+}
+
+impl Drawn {
+    fn changes(&self, next: &Drawn) -> Region {
+        if self.area != next.area || self.epoch != next.epoch {
+            return Region::whole(next.area);
+        }
+        next.drawing.changes_from(&self.drawing)
+    }
+}
+
+/// A list of batches about to be drawn.
+#[derive(Default)]
+struct ListPlan {
+    next: Drawn,
+    region: Region,
+    /// Where each batch's items start.
+    starts: Vec<usize>,
+    captures: usize,
+}
+
+/// A window's picture, kept so that a frame draws only what changed.
+struct Canvas {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+#[derive(Clone, Copy)]
+enum Begin {
+    Keep,
+    Clear([f32; 4]),
+    Erase([f32; 4]),
+}
+
+impl Begin {
+    fn over(region: &Region, area: Area, color: [f32; 4]) -> Self {
+        if region.pixels() == area.pixels() {
+            Self::Clear(color)
+        } else {
+            Self::Erase(color)
+        }
+    }
+}
+
+/// Above this share of the window, keeping a copy of it costs more than it saves.
+const MOST_KEPT: f32 = 0.85;
+
+const LEAST_SPLIT: i64 = 64 * 64;
 
 #[derive(Clone, Copy, Debug)]
 struct Timeline {
@@ -95,13 +155,22 @@ struct Timeline {
     reads: effects::Reads,
 }
 
+impl Timeline {
+    /// Whether the effect is part way through its own time.
+    fn moves_at(&self, now: f32) -> bool {
+        let running = effects::since(now, self.start) < self.duration;
+        (self.reads.elapsed && (running || self.duration <= 0.0))
+            || (self.reads.progress && running)
+    }
+}
+
 pub(super) fn gui_render_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     (vertex, fragment): (&str, &str),
     format: wgpu::TextureFormat,
-    blend: wgpu::BlendState,
+    blend: Option<wgpu::BlendState>,
     label: &str,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -135,7 +204,7 @@ pub(super) fn gui_render_pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(blend),
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -155,6 +224,10 @@ pub(crate) struct GuiPipeline {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     layer_pipeline: wgpu::RenderPipeline,
+    opaque_pipeline: wgpu::RenderPipeline,
+    flat_pipeline: wgpu::RenderPipeline,
+    flat_layer_pipeline: wgpu::RenderPipeline,
+    erase_pipeline: wgpu::RenderPipeline,
     glyph_atlas: GlyphAtlas,
     ramps: GradientRamps,
     texture_layout: wgpu::BindGroupLayout,
@@ -184,6 +257,7 @@ pub(crate) struct GuiPipeline {
     uploaded_effect_table: Vec<[f32; 4]>,
     pub(super) effect_pipelines: EffectPipelines,
     frame_pipelines: Vec<Arc<EffectPipeline>>,
+    frame_shaders: Vec<u64>,
     layer_layout: wgpu::BindGroupLayout,
     no_layer: wgpu::BindGroup,
     layer_targets: Vec<LayerTarget>,
@@ -200,6 +274,19 @@ pub(crate) struct GuiPipeline {
     text_layout_cache: rustc_hash::FxHashMap<TextLayoutKey, TextLayout>,
     pub(super) text_quads: TextQuadCache,
     prepared_frame: Option<((u32, u32), GuiRenderData)>,
+    /// Goes up when pixels change under items that do not.
+    epoch: u64,
+    atlas_generation: u64,
+    image_rewrites: u64,
+    gradient_keys: Vec<u64>,
+    instance_keys: Vec<u64>,
+    screen: ListPlan,
+    layer_plans: Vec<ListPlan>,
+    /// An effect was still running when the last frame was drawn.
+    unfinished: bool,
+    shown: Option<(Drawn, [f32; 4])>,
+    canvas: Option<Canvas>,
+    canvas_current: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) preparations: usize,
     #[cfg(any(test, feature = "test-support"))]
@@ -304,7 +391,7 @@ impl GuiPipeline {
             &shader,
             ("vs_main", "fs_main"),
             format,
-            wgpu::BlendState::ALPHA_BLENDING,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
             "gui_pipeline",
         );
         let layer_pipeline = gui_render_pipeline(
@@ -313,8 +400,39 @@ impl GuiPipeline {
             &shader,
             ("vs_main", "fs_main"),
             format,
-            LAYER_BLENDING,
+            Some(LAYER_BLENDING),
             "gui_layer_pipeline",
+        );
+        let flat = |blend, label| {
+            gui_render_pipeline(
+                device,
+                &pipeline_layout,
+                &shader,
+                ("vs_flat", "fs_flat"),
+                format,
+                blend,
+                label,
+            )
+        };
+        let opaque_pipeline = flat(None, "gui_opaque_pipeline");
+        let flat_pipeline = flat(Some(wgpu::BlendState::ALPHA_BLENDING), "gui_flat_pipeline");
+        let flat_layer_pipeline = flat(Some(LAYER_BLENDING), "gui_flat_layer_pipeline");
+        let erase = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::Zero,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let erase_pipeline = gui_render_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            ("vs_erase", "fs_erase"),
+            format,
+            Some(wgpu::BlendState {
+                color: erase,
+                alpha: erase,
+            }),
+            "gui_erase_pipeline",
         );
 
         let glyph_atlas = GlyphAtlas::new(device, queue)?;
@@ -427,6 +545,10 @@ impl GuiPipeline {
             format,
             pipeline,
             layer_pipeline,
+            opaque_pipeline,
+            flat_pipeline,
+            flat_layer_pipeline,
+            erase_pipeline,
             glyph_atlas,
             ramps,
             texture_layout,
@@ -456,6 +578,7 @@ impl GuiPipeline {
             uploaded_effect_table: Vec::new(),
             effect_pipelines: EffectPipelines::new(effect_layout, format),
             frame_pipelines: Vec::new(),
+            frame_shaders: Vec::new(),
             layer_layout,
             no_layer,
             layer_targets: Vec::new(),
@@ -472,6 +595,17 @@ impl GuiPipeline {
             text_layout_cache: Default::default(),
             text_quads: TextQuadCache::default(),
             prepared_frame: None,
+            epoch: 0,
+            atlas_generation: 0,
+            image_rewrites: 0,
+            gradient_keys: Vec::new(),
+            instance_keys: Vec::new(),
+            screen: ListPlan::default(),
+            layer_plans: Vec::new(),
+            unfinished: false,
+            shown: None,
+            canvas: None,
+            canvas_current: false,
             #[cfg(any(test, feature = "test-support"))]
             preparations: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -482,12 +616,21 @@ impl GuiPipeline {
 
     pub(crate) fn set_scene_atlas(&mut self, device: &wgpu::Device, atlas: &wgpu::TextureView) {
         self.scene_view = atlas.clone();
+        self.epoch += 1;
         self.rebind_textures(device);
     }
 
     pub(crate) fn set_image_atlas(&mut self, device: &wgpu::Device, atlas: &wgpu::TextureView) {
         self.image_view = atlas.clone();
+        self.epoch += 1;
         self.rebind_textures(device);
+    }
+
+    pub(crate) fn note_image_rewrites(&mut self, rewrites: u64) {
+        if self.image_rewrites != rewrites {
+            self.image_rewrites = rewrites;
+            self.epoch += 1;
+        }
     }
 
     pub(crate) fn set_pointer(&mut self, pointer: Option<[f32; 2]>) {
@@ -498,6 +641,14 @@ impl GuiPipeline {
         self.software = software;
     }
 
+    /// Tests compare the shortcuts with a picture drawn without any.
+    fn optimizes(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        return !self.conservative_clipping;
+        #[cfg(not(any(test, feature = "test-support")))]
+        true
+    }
+
     fn held_still(&self) -> bool {
         effects::reduced_motion() || self.software
     }
@@ -506,17 +657,16 @@ impl GuiPipeline {
         if self.effect_pipelines.building() {
             return true;
         }
+        if self.unfinished {
+            return true;
+        }
         if self.held_still() {
             return false;
         }
         let now = effects::clock();
-        self.timelines.iter().any(|timeline| {
-            let running = effects::since(now, timeline.start) < timeline.duration;
-            let counting = timeline.duration <= 0.0 || running;
-            timeline.reads.time
-                || (timeline.reads.elapsed && counting)
-                || (timeline.reads.progress && running)
-        })
+        self.timelines
+            .iter()
+            .any(|timeline| timeline.reads.time || timeline.moves_at(now))
     }
 
     pub(crate) fn follows_pointer(&self) -> bool {
@@ -571,16 +721,7 @@ impl GuiPipeline {
             self.write_viewports(queue, viewport);
             return Ok(());
         }
-        let optimize_clips = {
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                !self.conservative_clipping
-            }
-            #[cfg(not(any(test, feature = "test-support")))]
-            {
-                true
-            }
-        };
+        let optimize_clips = self.optimizes();
         if let Some((prev_size, prev_data)) = self.prepared_frame.as_mut()
             && *prev_size == viewport
             && self.text_quads.fallbacks_current()
@@ -605,9 +746,11 @@ impl GuiPipeline {
             {
                 self.preparations += 1;
             }
+            self.instance_keys.clear();
             self.write_viewports(queue, viewport);
             return Ok(());
         }
+        self.instance_keys.clear();
         self.scene_uvs.clear();
         self.scene_uvs.extend_from_slice(scene_uvs);
         self.image_slots.clear();
@@ -641,22 +784,16 @@ impl GuiPipeline {
             image_slots,
             &plans,
             &mut self.prepared,
-            {
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    !self.conservative_clipping
-                }
-                #[cfg(not(any(test, feature = "test-support")))]
-                {
-                    true
-                }
-            },
+            optimize_clips,
         );
         self.fit_layers(device);
         self.write_layer_rows();
         for (layer, target) in self.prepared.layers.iter().zip(&self.layer_targets) {
             GuiBackdrop::place_layer(queue, &target.share, layer.bounds, target.size);
         }
+        self.gradient_keys.clear();
+        self.gradient_keys
+            .extend(data.gradients.iter().map(GuiGradient::key));
         let prepared = &self.prepared;
         let mut regroup = false;
         if prepared.paints.len() > self.paint_rows {
@@ -741,16 +878,7 @@ impl GuiPipeline {
             self.instance_capacity = instances.len().next_power_of_two();
             self.instance_buffer = create_instance_buffer(device, self.instance_capacity);
         }
-        let force_full = grew || {
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                self.conservative_clipping
-            }
-            #[cfg(not(any(test, feature = "test-support")))]
-            {
-                false
-            }
-        };
+        let force_full = grew || !optimize_clips;
         write_instance_pages(
             queue,
             &self.instance_buffer,
@@ -769,6 +897,7 @@ impl GuiPipeline {
         viewport: (u32, u32),
     ) -> Vec<EffectPlan> {
         self.frame_pipelines.clear();
+        self.frame_shaders.clear();
         self.effect_table.clear();
         self.timelines.clear();
         self.effect_pipelines.next_frame();
@@ -803,7 +932,11 @@ impl GuiPipeline {
             let layer = effect.layer.and_then(|span| {
                 let content = expanded(span.start)..expanded(span.end);
                 let bounds = layer_bounds(effect, viewport)?;
-                (!content.is_empty()).then_some(LayerPlan { content, bounds })
+                (!content.is_empty()).then_some(LayerPlan {
+                    element: effect.element,
+                    content,
+                    bounds,
+                })
             });
             let layer = layer.filter(|_| {
                 layers += 1;
@@ -813,6 +946,7 @@ impl GuiPipeline {
             let slot = drawn.as_ref().map(|pipeline| {
                 *slots.entry(effect.shader.hash).or_insert_with(|| {
                     self.frame_pipelines.push(pipeline.clone());
+                    self.frame_shaders.push(effect.shader.hash);
                     (self.frame_pipelines.len() - 1) as u16
                 })
             });
@@ -856,53 +990,65 @@ impl GuiPipeline {
 
     fn fit_layers(&mut self, device: &wgpu::Device) {
         let layers = &self.prepared.layers;
-        for (index, layer) in layers.iter().enumerate() {
-            let need = (layer.bounds[2].max(1), layer.bounds[3].max(1));
-            let fits = self
-                .layer_targets
-                .get(index)
-                .is_some_and(|target| target.size.0 >= need.0 && target.size.1 >= need.1);
-            if fits {
-                continue;
-            }
-            let size = (need.0.next_multiple_of(64), need.1.next_multiple_of(64));
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("gui_layer"),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&Default::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gui_layer_bind_group"),
-                layout: &self.layer_layout,
-                entries: &[bind::view(0, &view)],
-            });
-            let (share, capture_binding) = self.backdrop.layer_binding(device, &view);
-            let target = LayerTarget {
-                size,
-                view,
-                bind_group,
-                capture_binding,
-                share,
-            };
-            if index < self.layer_targets.len() {
-                self.layer_targets[index] = target;
-            } else {
-                self.layer_targets.push(target);
-            }
+        let mut spare = std::mem::take(&mut self.layer_targets);
+        let need = |bounds: [u32; 4]| (bounds[2].max(1), bounds[3].max(1));
+        let mut take = |bounds: [u32; 4], element: Option<u64>| {
+            let (width, height) = need(bounds);
+            let at = spare.iter().position(|target| {
+                target.size.0 >= width
+                    && target.size.1 >= height
+                    && element.is_none_or(|element| target.element == element)
+            })?;
+            Some(spare.remove(at))
+        };
+        let own: Vec<Option<LayerTarget>> = layers
+            .iter()
+            .map(|layer| take(layer.bounds, Some(layer.element)))
+            .collect();
+        for (layer, own) in layers.iter().zip(own) {
+            let mut target = own
+                .or_else(|| take(layer.bounds, None))
+                .unwrap_or_else(|| self.make_layer(device, need(layer.bounds)));
+            target.element = layer.element;
+            self.layer_targets.push(target);
         }
-        self.layer_targets.truncate(layers.len().max(2));
+        let kept = 2usize.saturating_sub(self.layer_targets.len());
+        self.layer_targets.extend(spare.into_iter().take(kept));
+    }
+
+    fn make_layer(&self, device: &wgpu::Device, need: (u32, u32)) -> LayerTarget {
+        let size = (need.0.next_multiple_of(64), need.1.next_multiple_of(64));
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gui_layer"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gui_layer_bind_group"),
+            layout: &self.layer_layout,
+            entries: &[bind::view(0, &view)],
+        });
+        let (share, capture_binding) = self.backdrop.layer_binding(device, &view);
+        LayerTarget {
+            element: 0,
+            drawn: None,
+            size,
+            view,
+            bind_group,
+            capture_binding,
+            share,
+        }
     }
 
     fn write_layer_rows(&mut self) {
@@ -971,8 +1117,14 @@ impl GuiPipeline {
         self.prepared_frame = Some((viewport, retained));
     }
 
-    pub(super) fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
-        self.draw_list(encoder, None, target, None, &mut 0, &mut Vec::new());
+    /// Draws the whole interface over what `target` holds.
+    pub(super) fn draw(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let Some(size) = self.viewport() else {
+            return;
+        };
+        self.plan_lists(size);
+        self.screen.region = Region::whole(self.screen.next.area);
+        self.draw_screen(encoder, target, Begin::Keep, None);
     }
 
     pub(crate) fn draw_over(
@@ -983,40 +1135,460 @@ impl GuiPipeline {
         target: &wgpu::TextureView,
         texture: &wgpu::Texture,
     ) {
-        let captures = self.prepared.batches.iter().any(|batch| batch.backdrop > 0)
-            || self
-                .prepared
-                .layers
-                .iter()
-                .any(|layer| layer.batches.iter().any(|batch| batch.backdrop > 0));
+        let Some(size) = self.viewport() else {
+            return;
+        };
+        self.plan_lists(size);
+        self.screen.region = Region::whole(self.screen.next.area);
+        self.draw_captured(device, queue, encoder, target, texture, Begin::Keep);
+    }
+
+    /// Works out what a window showing only the interface must draw again.
+    /// Returns whether anything must.
+    pub(crate) fn plan_window(&mut self, background: [f32; 4]) -> bool {
+        let Some(size) = self.viewport() else {
+            return false;
+        };
+        self.plan_lists(size);
+        self.screen.region = match &self.shown {
+            Some((shown, behind)) if *behind == background => shown.changes(&self.screen.next),
+            _ => Region::whole(self.screen.next.area),
+        };
+        !self.screen.region.is_empty()
+    }
+
+    /// Draws what [`Self::plan_window`] found. `target` must take copies if `keeps` is set.
+    pub(crate) fn draw_window(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        background: [f32; 4],
+        keeps: bool,
+    ) {
+        let area = self.screen.next.area;
+        let share = self.screen.region.pixels() as f32 / area.pixels().max(1) as f32;
+        let view = |texture: &wgpu::Texture| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("gui_window_view"),
+                format: Some(self.format),
+                ..Default::default()
+            })
+        };
+        if !keeps || share > MOST_KEPT {
+            self.canvas_current = false;
+            self.screen.region = Region::whole(area);
+            let view = view(target);
+            self.draw_captured(
+                device,
+                queue,
+                encoder,
+                &view,
+                target,
+                Begin::Clear(background),
+            );
+        } else {
+            let fits = self.canvas.as_ref().is_some_and(|canvas| {
+                canvas.texture.size() == target.size() && canvas.texture.format() == target.format()
+            });
+            if !fits {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("gui_canvas"),
+                    size: target.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: target.format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[self.format],
+                    texture_binding_view_dimension: None,
+                });
+                let view = view(&texture);
+                self.canvas = Some(Canvas { texture, view });
+                self.canvas_current = false;
+            }
+            if !self.canvas_current {
+                self.screen.region = Region::whole(area);
+            }
+            let canvas = self.canvas.take().expect("made above");
+            self.draw_captured(
+                device,
+                queue,
+                encoder,
+                &canvas.view,
+                &canvas.texture,
+                Begin::over(&self.screen.region, area, background),
+            );
+            encoder.copy_texture_to_texture(
+                canvas.texture.as_image_copy(),
+                target.as_image_copy(),
+                target.size(),
+            );
+            self.canvas = Some(canvas);
+            self.canvas_current = true;
+        }
+        self.shown = Some((std::mem::take(&mut self.screen.next), background));
+    }
+
+    /// The window lost its picture.
+    pub(crate) fn forget_window(&mut self) {
+        self.shown = None;
+    }
+
+    fn viewport(&self) -> Option<(u32, u32)> {
+        let [width, height] = self.uploaded_viewports.first()?.screen;
+        Some((width as u32, height as u32))
+    }
+
+    fn draw_captured(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        texture: &wgpu::Texture,
+        begin: Begin,
+    ) {
+        let captures = self.screen.captures > 0;
         let screen = (captures && GuiBackdrop::can_capture(texture)).then_some((queue, texture));
         if screen.is_some() && self.backdrop.fit(device, texture) {
             self.rebind_textures(device);
         }
-        self.draw_list(encoder, None, target, screen, &mut 0, &mut Vec::new());
+        self.draw_screen(encoder, target, begin, screen);
     }
 
+    fn draw_screen(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        begin: Begin,
+        screen: Option<(&wgpu::Queue, &wgpu::Texture)>,
+    ) {
+        let mut redrawn = Vec::new();
+        self.draw_list(
+            encoder,
+            None,
+            target,
+            begin,
+            screen,
+            &mut 0,
+            &mut Vec::new(),
+            &mut redrawn,
+        );
+        for layer in redrawn {
+            self.layer_targets[layer].drawn =
+                Some(std::mem::take(&mut self.layer_plans[layer].next));
+        }
+    }
+
+    fn plan_lists(&mut self, viewport: (u32, u32)) {
+        let generation = self.glyph_atlas.generation();
+        if self.atlas_generation != generation {
+            self.atlas_generation = generation;
+            self.epoch += 1;
+        }
+        if self.instance_keys.len() != self.prepared.instances.len() {
+            self.write_instance_keys();
+        }
+        let now = self
+            .uploaded_viewports
+            .first()
+            .map_or(0.0, |uniform| uniform.clock[0]);
+        self.unfinished = !self.held_still()
+            && self.timelines.iter().any(|timeline| {
+                effects::since(now, timeline.start) < timeline.duration && timeline.moves_at(now)
+            });
+        let whole = Area::sized(viewport.0, viewport.1);
+        let mut plans = std::mem::take(&mut self.layer_plans);
+        plans.resize_with(self.prepared.layers.len(), ListPlan::default);
+        for index in (0..plans.len()).rev() {
+            let (before, after) = plans.split_at_mut(index + 1);
+            let plan = &mut before[index];
+            let layer = &self.prepared.layers[index];
+            self.plan_list(
+                plan,
+                &layer.batches,
+                Area::of(layer.bounds),
+                whole,
+                index + 1,
+                after,
+                now,
+            );
+            let held = self
+                .layer_targets
+                .get(index)
+                .and_then(|target| target.drawn.as_ref());
+            plan.region = match held {
+                Some(drawn) if !plan.next.drawing.reads_behind() => drawn.changes(&plan.next),
+                _ => Region::whole(plan.next.area),
+            };
+        }
+        let mut screen = std::mem::take(&mut self.screen);
+        self.plan_list(
+            &mut screen,
+            &self.prepared.batches,
+            whole,
+            whole,
+            0,
+            &plans,
+            now,
+        );
+        self.screen = screen;
+        self.layer_plans = plans;
+    }
+
+    /// `inner` holds the plans of the layers from `first` on.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_list(
+        &self,
+        plan: &mut ListPlan,
+        batches: &[GuiBatch],
+        area: Area,
+        screen: Area,
+        first: usize,
+        inner: &[ListPlan],
+        now: f32,
+    ) {
+        plan.starts.clear();
+        plan.captures = 0;
+        plan.next.area = area;
+        plan.next.epoch = self.epoch;
+        let drawing = &mut plan.next.drawing;
+        drawing.clear();
+        for batch in batches {
+            plan.starts.push(drawing.items.len());
+            plan.captures += usize::from(batch.backdrop > 0);
+            let shown = Area::from(batch.scissor).meet(area);
+            let layer = usize::from(batch.layer)
+                .checked_sub(1 + first)
+                .and_then(|layer| inner.get(layer));
+            if let Some(layer) = layer {
+                plan.captures += layer.captures;
+            }
+            let effect = usize::from(batch.pipeline).checked_sub(1);
+            let reads = effect
+                .and_then(|slot| self.frame_pipelines.get(slot))
+                .map(|pipeline| pipeline.reads);
+            for at in batch.first_instance..batch.first_instance + batch.instance_count {
+                let at = at as usize;
+                let instance = &self.prepared.instances[at];
+                let mut item = self.describe(at, instance, batch, shown, screen);
+                item.key = mix(
+                    item.key,
+                    mix_bytes(
+                        0,
+                        &[
+                            batch.scissor.x,
+                            batch.scissor.y,
+                            batch.scissor.w,
+                            batch.scissor.h,
+                        ],
+                    ),
+                );
+                if let Some(reads) = reads {
+                    self.describe_effect(&mut item, instance, effect.unwrap_or(0), reads, now);
+                    if reads.behind {
+                        item.reads = area;
+                    }
+                }
+                if let Some(layer) = layer {
+                    item.key = mix(item.key, layer.next.drawing.key());
+                    item.live |= layer.next.drawing.live();
+                    if layer.next.drawing.reads_behind() {
+                        item.reads = area;
+                    }
+                }
+                drawing.push(item);
+            }
+        }
+        if plan.captures >= backdrop::MAX_CAPTURES {
+            drawing.read_everything(area);
+        }
+    }
+
+    fn describe(
+        &self,
+        at: usize,
+        instance: &GuiInstance,
+        batch: &GuiBatch,
+        shown: Area,
+        screen: Area,
+    ) -> Item {
+        let (low, high) = instance.corners();
+        let bounds = Area::around(low, high).meet(shown);
+        let mode = instance.shape[0];
+        let mut item = Item {
+            key: self.instance_keys[at],
+            bounds,
+            live: mode == MODE_SCENE,
+            ..Item::default()
+        };
+        if batch.backdrop > 0 && batch.pipeline == 0 {
+            let [across, down] = backdrop::support(
+                (screen.right as u32, screen.bottom as u32),
+                f32::from(batch.backdrop),
+            );
+            item.reads = if instance.upright() {
+                bounds.grown(across, down)
+            } else {
+                screen
+            }
+            .meet(screen);
+        }
+        if batch.pipeline > 0
+            || bounds.pixels() < LEAST_SPLIT
+            || !instance.upright()
+            || !self.optimizes()
+        {
+            return item;
+        }
+        let clip = instance.slots[2] as usize;
+        let clipped = |area: Area| match clip {
+            0 => area.meet(bounds),
+            row => area.meet(bounds).meet(self.prepared.clips[row].inside()),
+        };
+        let inside = |inset: f32| inside_rounded(instance.screen_rect, instance.radii, inset);
+        let plain = instance.slots[0] == 0.0;
+        if mode == MODE_SHAPE {
+            let [_, thickness, center, _] = instance.shape;
+            let within = if thickness > 0.0 {
+                inside((thickness * 0.5 - center).max(0.0))
+            } else {
+                inside(0.0)
+            };
+            if instance.color[3] <= 0.0 {
+                item.hollow = within;
+            } else if plain {
+                item.flat = clipped(within);
+            }
+        } else if mode == MODE_GLYPH {
+            if plain && instance.uv_rect == WHITE_UV_RECT && instance.effect[0] == 0.0 {
+                item.flat = clipped(inside(0.0));
+            }
+        } else if mode == MODE_INNER_SHADOW {
+            let [blur, spread, x, y] = instance.effect;
+            let [left, top, width, height] = instance.screen_rect;
+            item.hollow = inside_rounded(
+                [left + x, top + y, width, height],
+                instance.radii,
+                (blur.max(0.5) + spread).max(0.0),
+            );
+        }
+        if item.flat.pixels() < LEAST_SPLIT {
+            item.flat = Area::default();
+        }
+        item.opaque = instance.color[3] >= 1.0;
+        item
+    }
+
+    fn describe_effect(
+        &self,
+        item: &mut Item,
+        instance: &GuiInstance,
+        slot: usize,
+        reads: effects::Reads,
+        now: f32,
+    ) {
+        let row = instance.effect_row[0] as usize;
+        let rows = &self.effect_table[row..row + EFFECT_ROWS];
+        let timeline = Timeline {
+            start: rows[3][0],
+            duration: rows[3][1],
+            reads,
+        };
+        let moves = !self.held_still() && timeline.moves_at(now);
+        item.live |= moves;
+        if reads.time && !self.held_still() {
+            if reads.rate > 0.0 {
+                item.key = mix(item.key, (now * reads.rate).floor() as u64);
+            } else {
+                item.live = true;
+            }
+        }
+        item.key = mix(item.key, self.frame_shaders[slot]);
+        item.key = mix_bytes(item.key, &rows[..LAYER_ROW]);
+        item.key = mix(item.key, u64::from(moves));
+        if reads.pointer {
+            let pointer = self.uploaded_viewports[0].pointer;
+            item.key = mix_bytes(item.key, &pointer);
+        }
+    }
+
+    fn write_instance_keys(&mut self) {
+        self.instance_keys.clear();
+        let prepared = &self.prepared;
+        let paint = |slot: f32| match slot as usize {
+            0 => 0,
+            row => self.gradient_keys.get(row - 1).copied().unwrap_or(0),
+        };
+        let mut path = (usize::MAX, 0);
+        for instance in &prepared.instances {
+            let mut bare = *instance;
+            let [fill, stroke, clip, image] = bare.slots;
+            bare.slots = [0.0, 0.0, 0.0, image];
+            bare.effect_row = [0.0; 4];
+            if matches!(bare.shape[0], MODE_PATH | MODE_PATH_FILL) {
+                let first = bare.radii[0] as usize;
+                if path.0 != first {
+                    let last = (first + bare.radii[1] as usize + 1).min(prepared.points.len());
+                    path = (first, mix_bytes(0, &prepared.points[first.min(last)..last]));
+                }
+                bare.radii[0] = 0.0;
+                bare.uv_rect[0] -= first as f32;
+            } else {
+                path.1 = 0;
+                path.0 = usize::MAX;
+            }
+            let mut key = mix_bytes(path.1, &[bare]);
+            key = mix(key, paint(fill));
+            key = mix(key, paint(stroke).rotate_left(1));
+            if clip > 0.0 {
+                key = mix_bytes(key, &[prepared.clips[clip as usize]]);
+            }
+            self.instance_keys.push(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_list(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         list: Option<usize>,
         target: &wgpu::TextureView,
+        mut begin: Begin,
         screen: Option<(&wgpu::Queue, &wgpu::Texture)>,
         captures: &mut usize,
         open: &mut Vec<usize>,
+        redrawn: &mut Vec<usize>,
     ) {
-        let batches = match list {
-            Some(layer) => &self.prepared.layers[layer].batches[..],
-            None => &self.prepared.batches[..],
+        let (batches, plan) = match list {
+            Some(layer) => (
+                &self.prepared.layers[layer].batches[..],
+                &self.layer_plans[layer],
+            ),
+            None => (&self.prepared.batches[..], &self.screen),
         };
         let mut start = 0;
+        let mut parts = Vec::new();
         for (index, batch) in batches.iter().enumerate() {
-            let capture =
-                screen.filter(|_| batch.backdrop > 0 && *captures < backdrop::MAX_CAPTURES);
+            let takes = batch.backdrop > 0 && *captures < backdrop::MAX_CAPTURES;
+            let capture = screen.filter(|_| takes);
             if batch.layer == 0 && capture.is_none() {
                 continue;
             }
-            self.draw_batches(encoder, target, list, &batches[start..index]);
+            *captures += usize::from(takes);
+            let item = plan.starts[index];
+            plan.next
+                .drawing
+                .visible(item, plan.next.drawing.items[item].bounds, &mut parts);
+            if !parts.iter().any(|part| plan.region.touches(*part)) {
+                if batch.layer > 0 {
+                    *captures += self.layer_plans[usize::from(batch.layer - 1)].captures;
+                }
+                continue;
+            }
+            self.draw_batches(encoder, target, list, start..index, &mut begin);
             start = index;
             if batch.layer > 0 {
                 self.draw_layer(
@@ -1025,6 +1597,7 @@ impl GuiPipeline {
                     screen,
                     captures,
                     open,
+                    redrawn,
                 );
             }
             if let Some((queue, screen)) = capture {
@@ -1037,7 +1610,7 @@ impl GuiPipeline {
                         })
                     })
                     .collect();
-                let region = self.backdrop_region(batch, *captures, screen);
+                let region = self.backdrop_region(batch, *captures - 1, screen);
                 self.backdrop.capture(
                     queue,
                     encoder,
@@ -1046,10 +1619,9 @@ impl GuiPipeline {
                     &layers,
                     region,
                 );
-                *captures += 1;
             }
         }
-        self.draw_batches(encoder, target, list, &batches[start..]);
+        self.draw_batches(encoder, target, list, start..batches.len(), &mut begin);
     }
 
     fn backdrop_region(
@@ -1062,11 +1634,7 @@ impl GuiPipeline {
             return None;
         }
         let instance = self.prepared.instances.get(batch.first_instance as usize)?;
-        let upright = (instance.rotation[0] - 1.0).abs() < 1e-4
-            && instance.rotation[1].abs() < 1e-4
-            && instance.transform == GuiInstance::UPRIGHT[0]
-            && instance.transform_offset == GuiInstance::UPRIGHT[1];
-        if !upright {
+        if !instance.upright() {
             return None;
         }
         let [rx, ry, rw, rh] = instance.screen_rect;
@@ -1095,28 +1663,29 @@ impl GuiPipeline {
         screen: Option<(&wgpu::Queue, &wgpu::Texture)>,
         captures: &mut usize,
         open: &mut Vec<usize>,
+        redrawn: &mut Vec<usize>,
     ) {
         let Some(target) = self.layer_targets.get(layer) else {
             return;
         };
-        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("gui_layer_clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                depth_slice: None,
-                view: &target.view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: crate::render::gpu_scopes::render("gui_layer_clear"),
-            ..Default::default()
-        }));
+        let plan = &self.layer_plans[layer];
+        if plan.region.is_empty() {
+            *captures += plan.captures;
+            return;
+        }
         open.push(layer);
-        self.draw_list(encoder, Some(layer), &target.view, screen, captures, open);
+        self.draw_list(
+            encoder,
+            Some(layer),
+            &target.view,
+            Begin::over(&plan.region, plan.next.area, [0.0; 4]),
+            screen,
+            captures,
+            open,
+            redrawn,
+        );
         open.pop();
+        redrawn.push(layer);
     }
 
     fn draw_batches(
@@ -1124,20 +1693,30 @@ impl GuiPipeline {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         list: Option<usize>,
-        batches: &[GuiBatch],
+        range: std::ops::Range<usize>,
+        begin: &mut Begin,
     ) {
-        if batches.is_empty() {
+        if range.is_empty() && matches!(begin, Begin::Keep) {
             return;
         }
-        let (frame, slot) = match list {
+        let (batches, plan, origin, slot) = match list {
             Some(layer) => {
-                let Some(target) = self.layer_targets.get(layer) else {
-                    return;
-                };
-                let bounds = self.prepared.layers[layer].bounds;
-                (Some(((bounds[0], bounds[1]), target.size)), layer + 1)
+                let held = &self.prepared.layers[layer];
+                (
+                    &held.batches,
+                    &self.layer_plans[layer],
+                    (held.bounds[0], held.bounds[1]),
+                    layer + 1,
+                )
             }
-            None => (None, 0),
+            None => (&self.prepared.batches, &self.screen, (0, 0), 0),
+        };
+        let begin = std::mem::replace(begin, Begin::Keep);
+        let color = |[r, g, b, a]: [f32; 4]| wgpu::Color {
+            r: f64::from(r),
+            g: f64::from(g),
+            b: f64::from(b),
+            a: f64::from(a),
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gui_pass"),
@@ -1146,7 +1725,10 @@ impl GuiPipeline {
                 view: target,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: match begin {
+                        Begin::Clear(with) => wgpu::LoadOp::Clear(color(with)),
+                        Begin::Keep | Begin::Erase(_) => wgpu::LoadOp::Load,
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -1163,67 +1745,144 @@ impl GuiPipeline {
         pass.set_bind_group(2, &self.table_bind_group, &[]);
         pass.set_vertex_buffer(0, Some(self.vertex_buffer.slice(..)));
         pass.set_vertex_buffer(1, Some(self.instance_buffer.slice(..)));
-        let mut bound = None;
-        for batch in batches {
-            let scissor = match frame {
-                Some((origin, size)) => match layer_scissor(batch.scissor, origin, size) {
-                    Some(scissor) => scissor,
-                    None => continue,
-                },
-                None => batch.scissor,
-            };
-            if bound != Some((batch.pipeline, batch.layer)) {
-                let effect = usize::from(batch.pipeline)
-                    .checked_sub(1)
-                    .and_then(|slot| self.frame_pipelines.get(slot));
-                match effect {
-                    Some(effect) => {
-                        pass.set_pipeline(if frame.is_some() {
-                            &effect.layer
-                        } else {
-                            &effect.screen
-                        });
-                        let picture = usize::from(batch.layer)
-                            .checked_sub(1)
-                            .and_then(|layer| self.layer_targets.get(layer));
-                        pass.set_bind_group(
-                            3,
-                            picture.map_or(&self.no_layer, |picture| &picture.bind_group),
-                            &[],
+        if let Begin::Erase(with) = begin {
+            pass.set_pipeline(&self.erase_pipeline);
+            pass.set_blend_constant(color(with));
+            for area in &plan.region.areas {
+                set_scissor(&mut pass, area.scissor(origin));
+                pass.draw(0..3, 0..1);
+            }
+        }
+        let mut brush = Brush {
+            gui: self,
+            pass,
+            origin,
+            in_layer: list.is_some(),
+            pipeline: None,
+            scissor: None,
+        };
+        let drawing = &plan.next.drawing;
+        let mut parts = Vec::new();
+        for area in &plan.region.areas {
+            for (batch, &start) in batches[range.clone()]
+                .iter()
+                .zip(&plan.starts[range.clone()])
+            {
+                let clip = Area::from(batch.scissor).meet(*area);
+                if clip.is_empty() {
+                    continue;
+                }
+                let look = Look::Batch(batch.pipeline, batch.layer);
+                let mut run = batch.first_instance..batch.first_instance;
+                for (offset, item) in drawing.items[start..start + batch.instance_count as usize]
+                    .iter()
+                    .enumerate()
+                {
+                    let instance = batch.first_instance + offset as u32;
+                    if !item.bounds.touches(clip) {
+                        continue;
+                    }
+                    if item.bounds.pixels() < LEAST_SPLIT {
+                        if run.end != instance {
+                            brush.draw(look, clip, run);
+                            run = instance..instance;
+                        }
+                        run.end = instance + 1;
+                        continue;
+                    }
+                    brush.draw(look, clip, run);
+                    run = instance + 1..instance + 1;
+                    drawing.visible(start + offset, item.bounds.meet(clip), &mut parts);
+                    for part in &parts {
+                        brush.draw(
+                            Look::Flat(item.opaque),
+                            part.meet(item.flat),
+                            instance..instance + 1,
                         );
                     }
-                    None if frame.is_some() => pass.set_pipeline(&self.layer_pipeline),
-                    None => pass.set_pipeline(&self.pipeline),
+                    cut(&mut parts, item.flat);
+                    for part in &parts {
+                        brush.draw(look, *part, instance..instance + 1);
+                    }
                 }
-                bound = Some((batch.pipeline, batch.layer));
+                brush.draw(look, clip, run);
             }
-            pass.set_scissor_rect(scissor.x, scissor.y, scissor.w, scissor.h);
-            pass.draw(
-                0..6,
-                batch.first_instance..batch.first_instance + batch.instance_count,
-            );
         }
     }
 }
 
-const LAYER_ROW: usize = 10;
-
-fn layer_scissor(
-    scissor: ScissorRect,
-    origin: (u32, u32),
-    size: (u32, u32),
-) -> Option<ScissorRect> {
-    let x0 = scissor.x.max(origin.0);
-    let y0 = scissor.y.max(origin.1);
-    let x1 = (scissor.x + scissor.w).min(origin.0 + size.0);
-    let y1 = (scissor.y + scissor.h).min(origin.1 + size.1);
-    (x1 > x0 && y1 > y0).then(|| ScissorRect {
-        x: x0 - origin.0,
-        y: y0 - origin.1,
-        w: x1 - x0,
-        h: y1 - y0,
-    })
+fn set_scissor(pass: &mut wgpu::RenderPass<'_>, rect: ScissorRect) {
+    pass.set_scissor_rect(rect.x, rect.y, rect.w, rect.h);
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Look {
+    Flat(bool),
+    /// A batch's pipeline and layer.
+    Batch(u16, u16),
+}
+
+struct Brush<'a> {
+    gui: &'a GuiPipeline,
+    pass: wgpu::RenderPass<'a>,
+    origin: (u32, u32),
+    in_layer: bool,
+    pipeline: Option<Look>,
+    scissor: Option<Area>,
+}
+
+impl Brush<'_> {
+    fn draw(&mut self, look: Look, area: Area, instances: std::ops::Range<u32>) {
+        if area.is_empty() || instances.is_empty() {
+            return;
+        }
+        if self.pipeline != Some(look) {
+            self.pipeline = Some(look);
+            self.take_up(look);
+        }
+        if self.scissor != Some(area) {
+            self.scissor = Some(area);
+            set_scissor(&mut self.pass, area.scissor(self.origin));
+        }
+        self.pass.draw(0..6, instances);
+    }
+
+    fn take_up(&mut self, look: Look) {
+        let gui = self.gui;
+        let pipeline = match look {
+            Look::Flat(true) => &gui.opaque_pipeline,
+            Look::Flat(false) if self.in_layer => &gui.flat_layer_pipeline,
+            Look::Flat(false) => &gui.flat_pipeline,
+            Look::Batch(slot, layer) => {
+                let effect = usize::from(slot)
+                    .checked_sub(1)
+                    .and_then(|slot| gui.frame_pipelines.get(slot));
+                match effect {
+                    Some(effect) => {
+                        let picture = usize::from(layer)
+                            .checked_sub(1)
+                            .and_then(|layer| gui.layer_targets.get(layer));
+                        self.pass.set_bind_group(
+                            3,
+                            picture.map_or(&gui.no_layer, |picture| &picture.bind_group),
+                            &[],
+                        );
+                        if self.in_layer {
+                            &effect.layer
+                        } else {
+                            &effect.screen
+                        }
+                    }
+                    None if self.in_layer => &gui.layer_pipeline,
+                    None => &gui.pipeline,
+                }
+            }
+        };
+        self.pass.set_pipeline(pipeline);
+    }
+}
+
+const LAYER_ROW: usize = 10;
 
 fn layer_bounds(effect: &GuiEffectDraw, viewport: (u32, u32)) -> Option<[u32; 4]> {
     let reach = effect.settings.overflow.max(0.0);

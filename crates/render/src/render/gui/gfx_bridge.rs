@@ -162,6 +162,7 @@ impl Gfx {
                 self.gui.set_image_atlas(&self.device, images.view());
                 self.gui_image_atlas_unbound = false;
             }
+            self.gui.note_image_rewrites(images.rewrites());
             slots
         };
         self.gui.prepare(

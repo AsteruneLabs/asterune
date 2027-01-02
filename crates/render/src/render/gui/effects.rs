@@ -123,11 +123,34 @@ fn prelude() -> String {
 }
 
 pub(super) fn module_source(source: &str) -> String {
-    format!("{}{source}\n", prelude())
+    format!("{}{source}\n{}", prelude(), missing_rate(source))
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+const REDRAW_RATE: &str = "REDRAW_RATE";
+
+/// The prelude reads the rate, so a shader that names none gets "every frame".
+fn missing_rate(source: &str) -> &'static str {
+    if surface_shaders::declared_names(source).contains(REDRAW_RATE) {
+        ""
+    } else {
+        "const REDRAW_RATE: f32 = 0.0;\n"
+    }
+}
+
+/// How many times a second `time()` moves on, 0 for every frame.
+fn redraw_rate(source: &str) -> f32 {
+    let code = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""));
+    code.filter_map(|line| line.split_once(REDRAW_RATE)?.1.split_once('='))
+        .find_map(|(_, value)| value.split(';').next()?.trim().parse().ok())
+        .filter(|rate: &f32| rate.is_finite() && *rate > 0.0)
+        .unwrap_or(0.0)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Reads {
+    pub(super) rate: f32,
     pub(super) time: bool,
     pub(super) elapsed: bool,
     pub(super) progress: bool,
@@ -136,7 +159,10 @@ pub(super) struct Reads {
 }
 
 pub(super) fn reads(source: &str) -> Reads {
-    let mut reads = Reads::default();
+    let mut reads = Reads {
+        rate: redraw_rate(source),
+        ..Reads::default()
+    };
     let mut previous = "";
     for word in source
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -163,7 +189,7 @@ pub(crate) fn validate(source: &str) -> Result<(), String> {
         return Err(SHADE.into());
     }
     let prelude = prelude();
-    let full = format!("{prelude}{source}\n");
+    let full = module_source(source);
     let offset = prelude.lines().count();
     let module = naga::front::wgsl::parse_str(&full)
         .map_err(|error| explained(own_lines(&error.emit_to_string(&full), offset)))?;
@@ -408,7 +434,7 @@ fn build(
             &module,
             ("vs_effect", "fs_effect"),
             format,
-            blend,
+            Some(blend),
             "gui_effect_pipeline",
         )
     };

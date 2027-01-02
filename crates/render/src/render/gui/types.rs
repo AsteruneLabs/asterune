@@ -4,6 +4,7 @@ use asterune_text::{FaceSpec, GuiFontFace, TextStyle};
 use bytemuck::{Pod, Zeroable};
 
 use super::super::glyph::WHITE_UV_RECT;
+use crate::render::gui::damage::{Area, mix_bytes};
 use crate::render::shaders::Wgsl;
 
 pub(super) const GUI_SHADER_SOURCE: Wgsl =
@@ -43,6 +44,39 @@ impl GuiInstance {
             Some(GuiAffine { linear, offset }) => [linear, [offset[0], offset[1], 0.0, 0.0]],
             None => Self::UPRIGHT,
         }
+    }
+
+    pub(super) fn upright(&self) -> bool {
+        (self.rotation[0] - 1.0).abs() < 1e-4
+            && self.rotation[1].abs() < 1e-4
+            && self.transform == Self::UPRIGHT[0]
+            && self.transform_offset == Self::UPRIGHT[1]
+    }
+
+    /// The box around the drawn quad, as `gui_vertex` places it.
+    pub(super) fn corners(&self) -> ([f32; 2], [f32; 2]) {
+        let [x, y, w, h] = self.screen_rect;
+        let pad = self.shape[3];
+        let (low, high) = ([x - pad, y - pad], [x + w + pad, y + h + pad]);
+        if self.upright() {
+            return (low, high);
+        }
+        let [cos, sin, about_x, about_y] = self.rotation;
+        let [a, b, c, d] = self.transform;
+        let mut around = ([f32::MAX; 2], [f32::MIN; 2]);
+        for [x, y] in [low, high, [low[0], high[1]], [high[0], low[1]]] {
+            let (dx, dy) = (x - about_x, y - about_y);
+            let (x, y) = (dx * cos - dy * sin + about_x, dx * sin + dy * cos + about_y);
+            let moved = [
+                a * x + b * y + self.transform_offset[0],
+                c * x + d * y + self.transform_offset[1],
+            ];
+            for axis in 0..2 {
+                around.0[axis] = around.0[axis].min(moved[axis]);
+                around.1[axis] = around.1[axis].max(moved[axis]);
+            }
+        }
+        around
     }
 }
 
@@ -87,6 +121,34 @@ impl GuiClipEntry {
             back_offset: back[1],
         }
     }
+
+    /// The pixels this clip leaves untouched.
+    pub(super) fn inside(&self) -> Area {
+        let still = self.rotation[..2] == [1.0, 0.0]
+            && self.back == GuiInstance::UPRIGHT[0]
+            && self.back_offset == GuiInstance::UPRIGHT[1];
+        if !still {
+            return Area::default();
+        }
+        let [x, y, half_w, half_h] = self.bounds;
+        inside_rounded(
+            [x - half_w, y - half_h, half_w * 2.0, half_h * 2.0],
+            self.radii,
+            0.0,
+        )
+    }
+}
+
+/// The largest area of whole pixels at least `inset` inside a rounded box.
+pub(super) fn inside_rounded([x, y, w, h]: [f32; 4], radii: [f32; 4], inset: f32) -> Area {
+    let radius = radii
+        .iter()
+        .copied()
+        .fold(0.0, f32::max)
+        .min(w.min(h) * 0.5);
+    let corner = (radius - inset).max(0.0) * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+    let edge = inset + corner + 0.5;
+    Area::within([x + edge, y + edge], [x + w - edge, y + h - edge])
 }
 
 pub(super) const INITIAL_TABLE_ROWS: usize = 64;
@@ -128,6 +190,29 @@ pub struct GuiGradientStop {
 pub struct GuiGradient {
     pub kind: GuiGradientKind,
     pub stops: Vec<GuiGradientStop>,
+}
+
+impl GuiGradient {
+    pub(super) fn key(&self) -> u64 {
+        let (kind, values) = match self.kind {
+            GuiGradientKind::Linear { direction } => (0, [direction[0], direction[1], 0.0, 0.0]),
+            GuiGradientKind::Radial {
+                center,
+                radius,
+                aspect,
+            } => (1, [center[0], center[1], radius, aspect]),
+            GuiGradientKind::Angular {
+                center,
+                start_turns,
+            } => (2, [center[0], center[1], start_turns, 0.0]),
+        };
+        self.stops
+            .iter()
+            .fold(mix_bytes(kind, &values), |key, stop| {
+                let [r, g, b] = stop.color;
+                mix_bytes(key, &[stop.at, r, g, b, stop.opacity])
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -209,6 +294,13 @@ pub struct GuiSlice {
     pub scale: f32,
 }
 
+pub(super) const MODE_SHAPE: f32 = 0.0;
+pub(super) const MODE_GLYPH: f32 = 1.0;
+pub(super) const MODE_INNER_SHADOW: f32 = 3.0;
+pub(super) const MODE_SCENE: f32 = 4.0;
+pub(super) const MODE_PATH: f32 = 7.0;
+pub(super) const MODE_PATH_FILL: f32 = 8.0;
+
 impl GuiSurface {
     pub(super) fn padding(&self) -> f32 {
         match self {
@@ -233,14 +325,14 @@ impl GuiSurface {
 
     pub(super) fn mode(&self) -> f32 {
         match self {
-            Self::Shape { .. } => 0.0,
-            Self::Glyph { .. } | Self::Vector { .. } => 1.0,
+            Self::Shape { .. } => MODE_SHAPE,
+            Self::Glyph { .. } | Self::Vector { .. } => MODE_GLYPH,
             Self::Shadow { inner: false, .. } => 2.0,
-            Self::Shadow { inner: true, .. } => 3.0,
-            Self::Scene { .. } => 4.0,
+            Self::Shadow { inner: true, .. } => MODE_INNER_SHADOW,
+            Self::Scene { .. } => MODE_SCENE,
             Self::Image { .. } => 5.0,
             Self::Backdrop { .. } => 6.0,
-            Self::Path { .. } => 7.0,
+            Self::Path { .. } => MODE_PATH,
         }
     }
 }

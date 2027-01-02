@@ -79,11 +79,11 @@ const BUNDLED: &[Bundled] = &[
         )],
     },
     Bundled {
-        with: "asterune-studio",
-        on: "windows",
+        with: "asterune-text",
+        on: "",
         title: "Funnel Display font (https://github.com/Dicotype/Funnel)",
         texts: &[include_str!(
-            "../../../engine/platform/installer/fonts/FunnelDisplay-OFL.txt"
+            "../../text/assets/fonts/FunnelDisplay-OFL.txt"
         )],
     },
     Bundled {

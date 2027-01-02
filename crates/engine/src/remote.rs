@@ -1,7 +1,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-pub use asterune_render::screenshots::{Pixels, encode_png, request_screenshot};
+pub use asterune_render::screenshots::{
+    Pixels, encode_png, request_screenshot, request_view_picture,
+};
 
 static EXIT: AtomicBool = AtomicBool::new(false);
 static FPS: AtomicU32 = AtomicU32::new(0);

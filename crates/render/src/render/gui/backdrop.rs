@@ -39,17 +39,29 @@ struct Chain {
     up: Vec<wgpu::BindGroup>,
 }
 
-impl Chain {
-    fn support(&self, levels: usize) -> [u32; 2] {
-        let axis = |of: fn((u32, u32)) -> u32| {
-            let pitch = |level: usize| of(self.size) as f32 / of(self.levels[level].size) as f32;
-            let halved = 1.0 + (1..levels).map(|level| pitch(level - 1)).sum::<f32>();
-            let doubled = (1..levels).map(pitch).sum::<f32>();
-            (2.0 * halved + 3.0 * doubled + pitch(0)).ceil() as u32
-        };
-        [axis(|size| size.0), axis(|size| size.1)]
-    }
+fn level_size(size: (u32, u32), level: usize) -> (u32, u32) {
+    (
+        (size.0 >> (level + 1)).max(1),
+        (size.1 >> (level + 1)).max(1),
+    )
+}
 
+/// How far from a pixel a blur reaching `reach` over a picture of `size` looks.
+pub(super) fn support(size: (u32, u32), reach: f32) -> [u32; 2] {
+    let levels = levels_for(reach);
+    if levels == 0 {
+        return [0; 2];
+    }
+    let axis = |of: fn((u32, u32)) -> u32| {
+        let pitch = |level: usize| of(size) as f32 / of(level_size(size, level)) as f32;
+        let halved = 1.0 + (1..levels).map(|level| pitch(level - 1)).sum::<f32>();
+        let doubled = (1..levels).map(pitch).sum::<f32>();
+        (2.0 * halved + 3.0 * doubled + pitch(0)).ceil() as u32
+    };
+    [axis(|size| size.0), axis(|size| size.1)]
+}
+
+impl Chain {
     fn level_region(&self, level: usize, [x, y, w, h]: [u32; 4]) -> [u32; 4] {
         let size = self.levels[level].size;
         let axis = |start: u32, length: u32, full: u32, texels: u32| {
@@ -283,7 +295,7 @@ impl GuiBackdrop {
             None => whole,
             Some([_, _, 0, _] | [_, _, _, 0]) => return,
             Some([x, y, w, h]) => {
-                let [across, down] = chain.support(levels);
+                let [across, down] = support(chain.size, reach);
                 let (left, top) = (x.saturating_sub(across), y.saturating_sub(down));
                 let right = (x + w + across).min(chain.size.0);
                 let bottom = (y + h + down).min(chain.size.1);
@@ -414,10 +426,7 @@ impl GuiBackdrop {
         });
         let levels: Vec<Level> = (0..MAX_LEVELS)
             .map(|index| {
-                let size = (
-                    (size.0 >> (index + 1)).max(1),
-                    (size.1 >> (index + 1)).max(1),
-                );
+                let size = level_size(size, index);
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("gui_backdrop_level"),
                     size: wgpu::Extent3d {

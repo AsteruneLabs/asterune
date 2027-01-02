@@ -32,6 +32,7 @@ mod surface_shader;
 mod temporal;
 #[cfg(feature = "render-terrain")]
 mod terrain;
+mod view_picture;
 #[cfg(feature = "render-atmosphere")]
 mod volumetric_fog;
 

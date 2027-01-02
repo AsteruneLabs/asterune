@@ -57,6 +57,7 @@ impl Worker {
             .name("luau-native".into())
             .spawn(move || {
                 pin_worker();
+                asterune_platform::thread::lower_priority();
                 while let Ok(job) = job_rx.recv() {
                     let result = tr.compile(&job.source);
                     if done_tx

@@ -5,14 +5,14 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::render::gfx::Gfx;
 #[cfg(not(target_family = "wasm"))]
 use crate::render::gfx::device::backend_choices;
 use crate::render::gfx::device::{
-    configure_surface, frame_latency_for, instance_flags, note_adapter, on_first_backend,
-    open_device, present_mode_for, surface_configuration,
+    configuration, configure_surface, create_offscreen_target, frame_latency_for, instance_flags,
+    note_adapter, on_first_backend, open_device, present_mode_for, surface_configuration,
 };
 use crate::render::gfx::device_health::DeviceHealth;
+use crate::render::gfx::{Gfx, RenderTarget};
 use crate::render::gpu_lease;
 use crate::render::gui::GuiPipeline;
 use crate::render::gui::GuiRenderData;
@@ -168,7 +168,7 @@ pub struct FullRenderer {
 }
 
 pub struct UiGfx {
-    pub(super) surface: wgpu::Surface<'static>,
+    pub(super) target: RenderTarget,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub(super) config: wgpu::SurfaceConfiguration,
@@ -314,15 +314,67 @@ impl UiGfx {
             adapter_info.backend,
             adapter_info.device_type,
         );
-        let (config, present_modes) = surface_configuration(&surface, adapter, size);
+        let (mut config, present_modes) = surface_configuration(&surface, adapter, size);
+        config.usage |= surface.get_capabilities(adapter).usages & wgpu::TextureUsages::COPY_DST;
+        configure_surface(&surface, &device, &config);
+        Self::new_drawing_to(
+            lease,
+            &adapter_info,
+            device,
+            queue,
+            device_health,
+            RenderTarget::Surface(surface),
+            config,
+            present_modes,
+        )
+    }
+
+    /// Draws to a texture instead of a window.
+    pub fn new_offscreen(size: (u32, u32)) -> Result<Self> {
+        let lease = gpu_lease::GpuLease::acquire_if_enforced();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            flags: instance_flags(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            apply_limit_buckets: false,
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .context("no compatible GPU adapter found")?;
+        let (device, queue) = open_device(&adapter)?;
+        let mut config = configuration(wgpu::TextureFormat::Bgra8UnormSrgb, None, size);
+        config.usage |= wgpu::TextureUsages::COPY_DST;
+        let target = RenderTarget::Offscreen(create_offscreen_target(&device, &config));
+        Self::new_drawing_to(
+            lease,
+            &adapter.get_info(),
+            device.clone(),
+            queue,
+            DeviceHealth::watch(&device),
+            target,
+            config,
+            Vec::new(),
+        )
+    }
+
+    fn new_drawing_to(
+        lease: Option<gpu_lease::GpuLease>,
+        adapter_info: &wgpu::AdapterInfo,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        device_health: DeviceHealth,
+        target: RenderTarget,
+        config: wgpu::SurfaceConfiguration,
+        present_modes: Vec<wgpu::PresentMode>,
+    ) -> Result<Self> {
         let gui_surface_format = config.format.remove_srgb_suffix();
         let alpha_mode = config.alpha_mode;
-        configure_surface(&surface, &device, &config);
-
         let mut gui = GuiPipeline::new(&device, &queue, gui_surface_format)?;
         gui.set_software(adapter_info.device_type == wgpu::DeviceType::Cpu);
         Ok(Self {
-            surface,
+            target,
             device,
             queue,
             config,
@@ -346,7 +398,20 @@ impl UiGfx {
         }
         self.config.width = width;
         self.config.height = height;
-        configure_surface(&self.surface, &self.device, &self.config);
+        self.configure();
+    }
+
+    fn configure(&mut self) {
+        match &mut self.target {
+            RenderTarget::Surface(surface) => {
+                configure_surface(surface, &self.device, &self.config);
+            }
+            RenderTarget::Offscreen(texture) => {
+                *texture = create_offscreen_target(&self.device, &self.config);
+            }
+            RenderTarget::Detached => {}
+        }
+        self.gui.forget_window();
     }
 
     pub fn set_vsync(&mut self, vsync: bool) {
@@ -359,7 +424,7 @@ impl UiGfx {
         }
         self.config.present_mode = wanted;
         self.config.desired_maximum_frame_latency = frame_latency_for(wanted);
-        configure_surface(&self.surface, &self.device, &self.config);
+        self.configure();
     }
 
     pub fn set_gui_scale(&mut self, scale: f32) {
@@ -438,75 +503,90 @@ impl UiGfx {
         });
     }
 
-    pub fn render_gui(&mut self, data: &GuiRenderData, background: [f32; 4]) -> Result<()> {
+    /// Returns whether the window got a new frame: one that would look the same
+    /// as the last is drawn only if `force` is set.
+    pub fn render_gui(
+        &mut self,
+        data: &GuiRenderData,
+        background: [f32; 4],
+        force: bool,
+    ) -> Result<bool> {
         self.device_health.check()?;
-        let started = Instant::now();
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                configure_surface(&self.surface, &self.device, &self.config);
-                match self.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(frame)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                    wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded => {
-                        self.surface_frames_skipped
-                            .set(self.surface_frames_skipped.get() + 1);
-                        self.last_acquire_ms
-                            .set(started.elapsed().as_secs_f64() * 1000.0);
-                        return Ok(());
-                    }
-                    status => anyhow::bail!("failed to reacquire UI surface frame: {status:?}"),
-                }
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                self.surface_frames_skipped
-                    .set(self.surface_frames_skipped.get() + 1);
-                self.last_acquire_ms
-                    .set(started.elapsed().as_secs_f64() * 1000.0);
-                return Ok(());
-            }
-            status => anyhow::bail!("failed to acquire UI surface frame: {status:?}"),
-        };
-        self.last_acquire_ms
-            .set(started.elapsed().as_secs_f64() * 1000.0);
-
-        let clear_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("ui_frame_view"),
-            format: Some(self.config.format),
-            ..Default::default()
-        });
-        let gui_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("ui_frame_gui_view"),
-            format: Some(self.gui_surface_format),
-            ..Default::default()
-        });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ui_frame_encoder"),
             });
-        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ui_clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &clear_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(background[0]),
-                        g: f64::from(background[1]),
-                        b: f64::from(background[2]),
-                        a: f64::from(background[3]),
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        }));
+        self.prepare(&mut encoder, data)?;
+        let changed = self.gui.plan_window(encoded(background));
+        if !(changed || force || self.window_edge.take_changed()) {
+            self.queue.submit(std::iter::once(encoder.finish()));
+            return Ok(false);
+        }
 
-        let viewport = (self.config.width, self.config.height);
+        let started = Instant::now();
+        let acquired = self.acquire();
+        self.last_acquire_ms
+            .set(started.elapsed().as_secs_f64() * 1000.0);
+        let Some((texture, frame)) = acquired? else {
+            self.queue.submit(std::iter::once(encoder.finish()));
+            return Ok(false);
+        };
+        self.gui.draw_window(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &texture,
+            encoded(background),
+            texture.usage().contains(wgpu::TextureUsages::COPY_DST),
+        );
+        self.window_edge.draw(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &texture,
+            (self.config.width, self.config.height),
+            self.gui_surface_format,
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(frame) = frame {
+            self.queue.present(frame);
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+        Ok(true)
+    }
+
+    /// The texture to draw to, and the surface frame it belongs to. `None` when
+    /// the window cannot show one now.
+    fn acquire(&self) -> Result<Option<(wgpu::Texture, Option<wgpu::SurfaceTexture>)>> {
+        let surface = match &self.target {
+            RenderTarget::Surface(surface) => surface,
+            RenderTarget::Offscreen(texture) => return Ok(Some((texture.clone(), None))),
+            RenderTarget::Detached => return Ok(None),
+        };
+        let mut frame = surface.get_current_texture();
+        if matches!(
+            frame,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated
+        ) {
+            configure_surface(surface, &self.device, &self.config);
+            frame = surface.get_current_texture();
+        }
+        match frame {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                Ok(Some((frame.texture.clone(), Some(frame))))
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                self.surface_frames_skipped
+                    .set(self.surface_frames_skipped.get() + 1);
+                Ok(None)
+            }
+            status => anyhow::bail!("failed to acquire UI surface frame: {status:?}"),
+        }
+    }
+
+    fn prepare(&mut self, encoder: &mut wgpu::CommandEncoder, data: &GuiRenderData) -> Result<()> {
         let scaled;
         let data = if self.gui_scale == 1.0 {
             data
@@ -521,41 +601,30 @@ impl UiGfx {
                 .gui_images
                 .get_or_insert_with(|| GuiImages::new(&self.device));
             let boxes = image_boxes(data);
-            let slots = images.resolve(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &data.images,
-                &boxes,
-            );
+            let slots = images.resolve(&self.device, &self.queue, encoder, &data.images, &boxes);
             if images.take_replaced() || self.gui_image_atlas_unbound {
                 self.gui.set_image_atlas(&self.device, images.view());
                 self.gui_image_atlas_unbound = false;
             }
+            self.gui.note_image_rewrites(images.rewrites());
             slots
         };
+        let viewport = (self.config.width, self.config.height);
         self.gui
-            .prepare(&self.device, &self.queue, viewport, data, &[], &image_slots)?;
-        self.gui.draw_over(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &gui_view,
-            &frame.texture,
-        );
-        self.window_edge.draw(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &frame.texture,
-            viewport,
-            self.gui_surface_format,
-        );
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(frame);
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        Ok(())
+            .prepare(&self.device, &self.queue, viewport, data, &[], &image_slots)
     }
+}
+
+/// The background as the interface's format stores it.
+fn encoded([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    let encode = |value: f32| {
+        if value <= 0.003_130_8 {
+            value * 12.92
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    [encode(r), encode(g), encode(b), a]
 }
 
 #[cfg(test)]

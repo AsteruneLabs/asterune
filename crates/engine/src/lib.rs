@@ -186,7 +186,8 @@ pub use render::compressed::{Effort as TextureEffort, set_encoder as set_texture
 pub use render::gpu_lease::GpuLease;
 pub use render::graph as render_graph;
 pub use render::gui_images::{
-    GENERATED_SCHEME, generated_image, publish_generated_image, retire_generated_image,
+    GENERATED_SCHEME, generated_image, publish_encoded_image, publish_generated_image,
+    retire_generated_image,
 };
 pub use render::schedule::{FramePass, frame_passes};
 pub use render::shader_reports::compile_result as shader_compile_result;

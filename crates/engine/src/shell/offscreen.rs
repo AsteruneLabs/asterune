@@ -9,8 +9,8 @@ use super::{
     DocumentView, Hole, ShellBridge, ShellConfig, ShellWindowService, VIEWPORT_FRAME,
     install_interface_tree,
 };
-use crate::render::Gfx;
 use crate::render::gui_input::{collect_gui_layout_layers, collect_gui_layouts};
+use crate::render::{Gfx, UiGfx};
 
 const ZERO_INSET: (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0);
 const PROBE_STEP: f32 = 1.0 / 60.0;
@@ -45,6 +45,26 @@ pub struct ShellProbe {
     clipboard: ProbeClipboard,
     lighting: super::lighting::LightingBaker,
     hole_cache: Option<((u64, u64, (u32, u32)), Option<Hole>)>,
+    window_gfx: Option<UiGfx>,
+    drawn_layouts: u64,
+}
+
+/// What one frame of an interface-only window cost, in milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowFrame {
+    pub script: f32,
+    pub layout: f32,
+    pub build: f32,
+    pub paint: f32,
+    /// From the submission until the graphics device had nothing left to do.
+    pub gpu: f32,
+    pub drew: bool,
+}
+
+impl WindowFrame {
+    pub fn cpu(&self) -> f32 {
+        self.script + self.layout + self.build + self.paint
+    }
 }
 
 #[derive(Default)]
@@ -1115,6 +1135,70 @@ impl ShellProbe {
         result
     }
 
+    /// Draws the frames of [`Self::window_frame`] the way a window that shows only
+    /// the interface does, to a texture of the viewport's size.
+    pub fn open_window(&mut self) -> Result<()> {
+        self.window_gfx = Some(UiGfx::new_offscreen(self.viewport)?);
+        Ok(())
+    }
+
+    pub fn move_pointer(&mut self, at: (f32, f32)) {
+        self.router.note_pointer_moved(at);
+        self.pointer = at;
+        if let Some(gfx) = &mut self.window_gfx {
+            gfx.set_gui_pointer(Some([at.0, at.1]));
+        }
+    }
+
+    pub fn activate(&mut self, name: &str) -> bool {
+        let target = self.named(name);
+        if let Some(target) = target {
+            self.script.fire_gui_signal(target, "Activated");
+        }
+        target.is_some()
+    }
+
+    /// One frame as `ShellState::frame` runs it for a window without a world.
+    pub fn window_frame(&mut self, dt: f32) -> Result<WindowFrame> {
+        use asterune_platform::time::Instant;
+        let mut cost = WindowFrame::default();
+        let mut last = Instant::now();
+        let mut lap = || {
+            let now = Instant::now();
+            let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            last = now;
+            ms
+        };
+        self.script.step(dt);
+        self.script.compile_deferred_native(super::NATIVE_BUDGET);
+        cost.script = lap();
+        {
+            let frame = probe_frame!(&self.world, &self.script, self.viewport, &self.clipboard);
+            self.router.flush_pending_pointer(&frame);
+            self.router.service_focus_requests(&frame);
+            self.router.refresh_layouts(&frame);
+        }
+        cost.layout = lap();
+        let Some(gfx) = &mut self.window_gfx else {
+            return Ok(cost);
+        };
+        let layouts = self.router.layout_generation();
+        if layouts == self.drawn_layouts && !gfx.gui_animating() {
+            return Ok(cost);
+        }
+        self.drawn_layouts = layouts;
+        let data = {
+            let world = self.world.borrow();
+            super::interface_picture(&world, &self.router, self.viewport, true)
+        };
+        cost.build = lap();
+        cost.drew = gfx.render_gui(&data, self.window.background(), false)?;
+        cost.paint = lap();
+        gfx.wait_for_gpu(asterune_platform::time::Duration::from_secs(5));
+        cost.gpu = lap();
+        Ok(cost)
+    }
+
     fn hole(&mut self) -> Option<Hole> {
         let world = self.world.borrow();
         let arena = world.instances();
@@ -1249,6 +1333,8 @@ pub fn probe(
         clipboard: ProbeClipboard::default(),
         lighting: Default::default(),
         hole_cache: None,
+        window_gfx: None,
+        drawn_layouts: 0,
     };
     probe.step(frames);
     if capture {

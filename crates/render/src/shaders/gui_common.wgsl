@@ -146,6 +146,15 @@ fn gui_upright(input: VertexInput) -> vec2<f32> {
     return padded_origin + input.position * padded_size;
 }
 
+fn gui_clip_position(at: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        (at.x - viewport.origin.x) / viewport.size.x * 2.0 - 1.0,
+        1.0 - (at.y - viewport.origin.y) / viewport.size.y * 2.0,
+        0.0,
+        1.0,
+    );
+}
+
 fn gui_vertex(input: VertexInput) -> VertexOutput {
     let pad = input.shape.w;
     let padded_size = input.screen_rect.zw + vec2<f32>(pad, pad) * 2.0;
@@ -159,12 +168,7 @@ fn gui_vertex(input: VertexInput) -> VertexOutput {
     let rotated = affine(input.moved, input.moved_offset.xy, turned);
 
     var output: VertexOutput;
-    output.position = vec4<f32>(
-        (rotated.x - viewport.origin.x) / viewport.size.x * 2.0 - 1.0,
-        1.0 - (rotated.y - viewport.origin.y) / viewport.size.y * 2.0,
-        0.0,
-        1.0,
-    );
+    output.position = gui_clip_position(rotated);
     let uv = input.uv_rect.xy + input.uv * input.uv_rect.zw;
     let local = (input.position - vec2<f32>(0.5, 0.5)) * padded_size;
     output.uv_local = vec4<f32>(uv, local);

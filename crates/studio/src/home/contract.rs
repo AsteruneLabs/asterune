@@ -130,6 +130,13 @@ pub(super) struct Setup {
 }
 
 #[derive(Serialize, Deserialize, AstraType)]
+pub(super) struct SetupPictures {
+    pub sky: String,
+    pub home: String,
+    pub project: String,
+}
+
+#[derive(Serialize, Deserialize, AstraType)]
 struct SetupChoice {
     edit: SetupEdit,
 }
@@ -396,6 +403,8 @@ pub(super) static HOME: Domain<HomeHost, HostFailure> = Domain {
             |host: &HomeHost, request: Path| host.home_answer("home.scan", &request), HostFailure::malformed),
         operation!("home.setPreference" => "setPreference", "Writes one of the first-run setup's choices.", SetupChoice => State,
             |host: &HomeHost, choice: SetupChoice| host.set_preference(choice.edit), HostFailure::malformed),
+        operation!("home.setupPictures" => "setupPictures", "Loads the first-run setup's pictures.", () => SetupPictures,
+            |_host: &HomeHost, (): ()| Ok::<_, HostFailure>(super::thumbnails::setup_pictures()), HostFailure::malformed),
         operation!("home.finishSetup" => "finishSetup", "Marks the first-run setup gone through.", () => State,
             |host: &HomeHost, (): ()| host.finish_setup(), HostFailure::malformed),
         operation!("home.setDirectory" => "setDirectory", "Remembers the default projects folder.", Path => State,

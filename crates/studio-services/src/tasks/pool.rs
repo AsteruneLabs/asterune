@@ -28,7 +28,7 @@ fn pool() -> Result<&'static rayon::ThreadPool, String> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers())
             .thread_name(|index| format!("studio-task-{index}"))
-            .start_handler(|_| lower_priority())
+            .start_handler(|_| asterune_platform::thread::lower_priority())
             .build()
             .map_err(|error| error.to_string())
     })
@@ -61,32 +61,10 @@ pub(super) fn run(
         }
         Mode::Blocking => {
             asterune_platform::thread::start(format!("studio-task-{name}"), move || {
-                lower_priority();
+                asterune_platform::thread::lower_priority();
                 job();
             })
             .map_err(|error| error.to_string())
         }
-    }
-}
-
-fn lower_priority() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: setpriority on this thread's own id; a refusal is ignored.
-    unsafe {
-        let thread = libc::syscall(libc::SYS_gettid) as libc::id_t;
-        libc::setpriority(libc::PRIO_PROCESS, thread, 10);
-    }
-    #[cfg(target_os = "macos")]
-    // SAFETY: sets this thread's own quality of service; a refusal is ignored.
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-    }
-    #[cfg(target_os = "windows")]
-    // SAFETY: lowers the calling thread's own priority; a refusal is ignored.
-    unsafe {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-        };
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }

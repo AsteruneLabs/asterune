@@ -191,7 +191,7 @@ async function packageWindows() {
     `/DIconPng=${path.join(iconDir, "icon-1024.png")}`,
     `/DLook=${app.icon}`,
     `/DArt=${installerArt}`,
-    `/DPlexFonts=${path.join(repo, "crates", "text", "assets", "fonts")}`,
+    `/DFonts=${path.join(repo, "crates", "text", "assets", "fonts")}`,
     `/DOutDir=${outDir}`,
     `/DOutName=${stem}-setup`,
     "/Q",

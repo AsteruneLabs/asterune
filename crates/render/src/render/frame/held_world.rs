@@ -186,7 +186,7 @@ impl Gfx {
         }
     }
 
-    fn under_interface(&self, frame: &super::passes::FrameContext<'_>) -> wgpu::Texture {
+    pub(super) fn under_interface(&self, frame: &super::passes::FrameContext<'_>) -> wgpu::Texture {
         if frame.display.wants_filter() {
             self.post.texture(frame.display.current).clone()
         } else {
