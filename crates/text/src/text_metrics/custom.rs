@@ -143,6 +143,10 @@ const BUILTIN_FONTS: &[(&str, &[u8])] = &[
         "BricolageGrotesque-Bold.ttf",
         include_bytes!("../../assets/fonts/BricolageGrotesque-Bold.ttf"),
     ),
+    (
+        "FunnelDisplay-SemiBold.ttf",
+        include_bytes!("../../assets/fonts/FunnelDisplay-SemiBold.ttf"),
+    ),
 ];
 
 pub fn builtin_fonts() -> impl Iterator<Item = String> {

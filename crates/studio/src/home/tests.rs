@@ -84,10 +84,11 @@ fn first_launch_opens_setup() {
         probe.holds("SetupSheet"),
         "the setup opens on a first start"
     );
+    assert!(probe.press("SetupNext", 3));
     assert!(probe.press("SetupTheme_paper", 3));
     assert_eq!(setting("appearance.theme"), Some(json!("paper")));
     assert!(probe.press("SetupNext", 3));
-    assert!(probe.holds("SetupStartup"), "how you work, second");
+    assert!(probe.holds("SetupStartup"), "how you work, after the look");
     assert!(probe.press("SetupNext", 3));
     assert!(
         probe.press("SetupTelemetry_3", 3),
@@ -110,10 +111,35 @@ fn first_launch_opens_setup() {
 }
 
 #[test]
-fn setup_sidebar_opens_any_step() {
+fn setup_lists_reports_sent_at_level() {
+    let scratch = Scratch::new("setup-parts");
+    crate::settings::pin_for_test(Some(scratch.state.join("studio.json")));
+    let (_host, mut probe) = mount(HomeHost::new(false), false);
+    assert!(probe.press("SetupNext", 3));
+    assert!(probe.press("SetupStep_privacy", 3));
+    let sent = |probe: &ShellProbe| {
+        ["count", "crashes", "performance"].map(|part| {
+            probe
+                .text_under(&format!("SetupPart_{part}"))
+                .iter()
+                .any(|text| text == "Sent")
+        })
+    };
+    assert_eq!(sent(&probe), [false; 3]);
+    assert!(probe.press("SetupTelemetry_3", 3));
+    assert_eq!(sent(&probe), [true, true, false]);
+    assert!(probe.press("SetupTelemetry_1", 3));
+    assert_eq!(sent(&probe), [false; 3]);
+    crate::settings::pin_for_test(None);
+}
+
+#[test]
+fn setup_step_bar_opens_any_step() {
     let scratch = Scratch::new("setup-jump");
     crate::settings::pin_for_test(Some(scratch.state.join("studio.json")));
     let (_host, mut probe) = mount(HomeHost::new(false), false);
+    assert!(!probe.holds("SetupSteps"), "the welcome has no step bar");
+    assert!(probe.press("SetupNext", 3));
     assert!(probe.holds("SetupTheme_ink"));
     assert!(probe.press("SetupStep_privacy", 3));
     assert!(
@@ -124,6 +150,9 @@ fn setup_sidebar_opens_any_step() {
     assert!(!probe.holds("SetupTheme_ink"));
     assert!(probe.press("SetupStep_workflow", 3));
     assert!(probe.holds("SetupStartup_last"), "and back to workflow");
+    assert!(probe.press("SetupBack", 3));
+    assert!(probe.press("SetupBack", 3));
+    assert!(!probe.holds("SetupOptions"), "back at the welcome");
     crate::settings::pin_for_test(None);
 }
 
@@ -132,11 +161,14 @@ fn setup_blocks_clicks_on_home() {
     let scratch = Scratch::new("setup-modal");
     crate::settings::pin_for_test(Some(scratch.state.join("studio.json")));
     let (_host, mut probe) = mount(HomeHost::new(false), false);
+    assert!(probe.press("SetupSkip", 3));
     let [x, y, w, h] = probe.rect("RailNewProject").expect("Home's rail is drawn");
     let click = |probe: &mut ShellProbe| {
         probe.mouse_down((x + w / 2.0, y + h / 2.0), 2);
         probe.mouse_up(3);
     };
+    assert!(probe.press("RailVersion", 3));
+    assert!(probe.press("VersionSetup", 3));
     click(&mut probe);
     assert!(
         !probe.holds("HomeCreateLayer"),
@@ -148,6 +180,22 @@ fn setup_blocks_clicks_on_home() {
         probe.holds("HomeCreateLayer"),
         "once it is gone, Home takes it"
     );
+    crate::settings::pin_for_test(None);
+}
+
+#[test]
+fn setup_hides_home_until_finale() {
+    let scratch = Scratch::new("setup-cover");
+    crate::settings::pin_for_test(Some(scratch.state.join("studio.json")));
+    let (_host, mut probe) = mount(HomeHost::new(false), false);
+    assert!(!probe.shown("RailNewProject"));
+    for _ in 0..3 {
+        assert!(probe.press("SetupNext", 3));
+        assert!(!probe.shown("RailNewProject"));
+    }
+    assert!(probe.press("SetupFinish", 3));
+    assert!(probe.holds("SetupFinale"));
+    assert!(probe.shown("RailNewProject"));
     crate::settings::pin_for_test(None);
 }
 
@@ -178,28 +226,46 @@ fn setup_capture() {
         crate::settings::pin_for_test(None);
         return;
     }
-    let shot = |probe: &mut ShellProbe, name: &str| {
+    let shot = |probe: &mut ShellProbe, (width, height): (u32, u32), name: &str| {
         probe.capture();
         if let Some(rgba) = probe.rgba.take() {
-            let image = image::RgbaImage::from_raw(1280, 800, rgba).expect("rgba");
+            let image = image::RgbaImage::from_raw(width, height, rgba).expect("rgba");
             image.save(dir.join(name)).expect("save the capture");
         }
     };
-    let settled = |probe: &mut ShellProbe, at: f32, name: &str| {
+    let usual = (1280, 800);
+    let settled = |probe: &mut ShellProbe, size: (u32, u32), at: f32, name: &str| {
         probe.hold_gui_clock(Some(at));
         probe.capture();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        probe.step(3);
+        probe.capture();
         probe.hold_gui_clock(Some(at + 1.0));
-        shot(probe, name);
+        shot(probe, size, name);
     };
-    settled(&mut probe, 10.0, "setup-look.png");
-    assert!(probe.press("SetupTheme_paper", 3));
-    settled(&mut probe, 15.0, "setup-look-paper.png");
+    settled(&mut probe, usual, 10.0, "setup-welcome.png");
+    assert!(probe.press("SetupNext", 120));
+    settled(&mut probe, usual, 15.0, "setup-look.png");
+    assert!(probe.press("SetupTheme_paper", 120));
+    settled(&mut probe, usual, 20.0, "setup-look-paper.png");
     assert!(probe.press("SetupTheme_ink", 3));
+    assert!(probe.press("SetupNext", 120));
+    settled(&mut probe, usual, 25.0, "setup-workflow.png");
     assert!(probe.press("SetupNext", 3));
-    settled(&mut probe, 20.0, "setup-workflow.png");
-    assert!(probe.press("SetupNext", 3));
-    assert!(probe.press("SetupTelemetry_3", 60));
-    settled(&mut probe, 30.0, "setup-privacy.png");
+    assert!(probe.press("SetupTelemetry_3", 120));
+    settled(&mut probe, usual, 30.0, "setup-privacy.png");
+    for (size, name) in [((1920, 1080), "wide"), ((900, 720), "narrow")] {
+        probe.resize(size.0, size.1, 3);
+        for step in ["privacy", "workflow", "look"] {
+            probe.press(&format!("SetupStep_{step}"), 120);
+            settled(&mut probe, size, 32.0, &format!("setup-{step}-{name}.png"));
+        }
+        assert!(probe.press("SetupBack", 120));
+        settled(&mut probe, size, 34.0, &format!("setup-welcome-{name}.png"));
+        assert!(probe.press("SetupNext", 3));
+    }
+    probe.resize(usual.0, usual.1, 3);
+    assert!(probe.press("SetupStep_privacy", 120));
     assert!(probe.press("SetupFinish", 2));
     probe.hold_gui_clock(Some(40.0));
     probe.capture();
@@ -207,7 +273,7 @@ fn setup_capture() {
         150, 350, 550, 750, 950, 1100, 1300, 1600, 1850, 1950, 2100, 2300, 2500, 2700,
     ] {
         probe.hold_gui_clock(Some(40.0 + ms as f32 / 1000.0));
-        shot(&mut probe, &format!("setup-finale-{ms:04}.png"));
+        shot(&mut probe, usual, &format!("setup-finale-{ms:04}.png"));
     }
     probe.hold_gui_clock(None);
     crate::settings::pin_for_test(None);
@@ -1045,17 +1111,6 @@ fn home_capture() {
         let (_host, mut probe) = mount(HomeHost::new(false), true);
         shot(&mut probe, "home-whats-new.png");
         crate::updates::pin_startup_for_test(None);
-    }
-    {
-        let scratch = Scratch::new("capture-setup");
-        crate::settings::pin_for_test(Some(scratch.state.join("studio.json")));
-        let (_host, mut probe) = mount(HomeHost::new(false), true);
-        shot(&mut probe, "setup-look.png");
-        probe.press("SetupNext", 3);
-        shot(&mut probe, "setup-workflow.png");
-        probe.press("SetupNext", 3);
-        shot(&mut probe, "setup-privacy.png");
-        crate::settings::pin_for_test(None);
     }
     let scratch = Scratch::new("capture-returning");
     for name in [

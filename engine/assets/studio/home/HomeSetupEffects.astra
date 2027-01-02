@@ -6,28 +6,206 @@ local HomeSetupEffects = {}
 
 HomeSetupEffects.FINALE = 2.8
 
-local CONTOURS = UI.Effects.CONTOURS
+-- Width over height of the whole scene: the picture down to the waterline, then the water.
+HomeSetupEffects.ASPECT = 1.3905
+HomeSetupEffects.SHORE = 0.7
 
-local CARD = [==[
-fn setup_card(input: EffectInput, p: vec2<f32>, half: vec2<f32>, radius: f32, fold: f32, kindle: f32) -> vec4<f32> {
-    let dist = sd_rounded_box(p, half, radius);
-    let own = input.color.rgb;
-    let dark = 1.0 - smoothstep(0.3, 0.6, luminance(own));
-    var rgb = mix(sample_behind_blurred(input.screen_uv).rgb, own, input.color.a);
-    let top = clamp(0.5 - p.y / max(half.y * 2.0, 1.0), 0.0, 1.0);
-    rgb += vec3<f32>(top * top * 0.03 * dark);
-    let lit = mix_oklab(params.color, vec3<f32>(1.0), mix(0.15 + 0.3 * kindle, 0.3 + 0.6 * kindle, dark));
-    let rim = 1.0 - smoothstep(0.0, 1.0 + fold * 1.5, abs(dist + 0.5));
-    rgb = mix(rgb, mix(vec3<f32>(1.0), lit, fold), clamp(rim * (mix(0.04, 0.14, top * top) * mix(0.5, 1.0, dark) + fold * 0.8), 0.0, 1.0));
-    let inner = exp(-length(p) / max(min(half.x, half.y), 1.0));
-    rgb = mix(rgb, lit, clamp(kindle * (0.55 + 0.45 * inner) + fold * inner * 0.2, 0.0, 1.0));
-    let card = vec4<f32>(rgb, fill(dist));
+local DUSK = [==[
+const SHORE: f32 = 0.7;
+const WIDE: f32 = 1.9864;
+const SUN: vec2<f32> = vec2<f32>(0.088, 0.965);
 
-    let fall = sd_rounded_box(p - vec2<f32>(0.0, 18.0), half, radius);
-    let shadow = (1.0 - smoothstep(-24.0, 54.0, fall)) * mix(0.12, 0.38, dark) * (1.0 - fold);
-    let halo = glow(dist, 8.0 + 30.0 * kindle) * (fold * 0.25 + kindle * 0.45);
-    let under = over(vec4<f32>(lit, clamp(halo, 0.0, 1.0)), vec4<f32>(0.0, 0.0, 0.0, clamp(shadow, 0.0, 1.0)));
-    return over(card, under);
+struct Hour { night: f32, dawn: f32 }
+
+fn dusk_hour(at: f32) -> Hour {
+    let dawn = smoothstep(0.7, 1.0, at);
+    return Hour(smoothstep(0.0, 0.45, at) * (1.0 - dawn), dawn);
+}
+
+fn dusk_screen(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return 1.0 - (1.0 - clamp(a, vec3<f32>(0.0), vec3<f32>(1.0))) * (1.0 - clamp(b, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+// `at` runs 0 to 1 across the picture, 1 down at the waterline.
+fn dusk_picture(at: vec2<f32>) -> vec4<f32> {
+    let box = effect_rows(0u);
+    let held = effect_rows(10u);
+    let pixel = box.xy + vec2<f32>(at.x, min(at.y, 0.998) * SHORE) * box.zw;
+    let taken = sample_layer_px(clamp(pixel, held.xy + 1.0, held.xy + held.zw - 1.0));
+    if (taken.a <= 0.0) {
+        return vec4<f32>(mix(vec3<f32>(0.3, 0.26, 0.62), vec3<f32>(0.56, 0.48, 0.82), at.y), 1.0);
+    }
+    return taken;
+}
+
+fn dusk_wave(x: f32, seed: f32) -> f32 {
+    return (sin(x * 2.1 + seed) + 0.7 * sin(x * 3.7 - seed * 1.9) + 0.45 * sin(x * 6.3 + seed * 3.1)) / 2.15;
+}
+
+// The picture's alpha is 0.5 on land, then rises from 0.6 with the distance to it.
+fn dusk_land(alpha: f32) -> f32 {
+    return clamp((0.6 - alpha) * 10.0, 0.0, 1.0);
+}
+
+// The clouds slide as one, held still where they meet the ridge and the edges of what is drawn.
+fn dusk_drift(at: vec2<f32>, here: vec4<f32>, t: f32) -> vec3<f32> {
+    let box = effect_rows(0u);
+    let held = effect_rows(10u);
+    let x = box.x + at.x * box.z;
+    let edge = min(x - held.x, held.x + held.z - x) / box.z;
+    let room = clamp((here.a - 0.6) * 2.5, 0.0, 1.0) * smoothstep(0.0, 0.12, edge);
+    let slide = sin(t * TAU / 130.0) * mix(0.045, 0.03, at.y);
+    return dusk_picture(vec2<f32>(at.x + slide * room, at.y)).rgb;
+}
+
+fn dusk_aurora(at: vec2<f32>, t: f32) -> vec3<f32> {
+    let x = at.x * WIDE;
+    var light = vec3<f32>(0.0);
+    for (var layer = 0; layer < 3; layer += 1) {
+        let k = f32(layer);
+        let drift = t * (0.022 + 0.011 * k);
+        let bend = dusk_wave(x * 1.1 + drift + k * 3.7, k * 5.1 + t * 0.03) * 0.5
+            + dusk_wave(x * 2.9 - drift * 1.6, k * 9.3) * 0.16;
+        let foot = 0.66 - 0.13 * k + bend * 0.2;
+        let up = (foot - at.y) / (0.34 + 0.1 * k);
+        if (up < -0.03 || up > 1.7) {
+            continue;
+        }
+        let fold = x * 9.0 + bend * 7.0 + k * 11.0;
+        let rays = 0.3 + 0.75 * value_noise(vec2<f32>(fold * 2.6, t * 0.16 + k))
+            + 0.45 * pow(value_noise(vec2<f32>(fold * 7.0 - t * 0.2, k * 4.0)), 2.0);
+        let body = smoothstep(-0.03, 0.12, up) * exp(-max(up, 0.0) * 1.9) * smoothstep(1.7, 0.5, up);
+        let gaps = smoothstep(-0.35, 0.5, dusk_wave(x * 0.9 - drift * 2.0, k * 2.3 + 4.0 + t * 0.05));
+        let power = body * rays * gaps * (1.0 - 0.22 * k);
+        let tint = mix(mix(params.color, params.color2, smoothstep(0.0, 0.45, up)), params.color3, smoothstep(0.35, 1.0, up));
+        let hem = exp(-pow((up - 0.09) / 0.09, 2.0)) * 0.3;
+        light += mix(tint, vec3<f32>(1.0), hem) * (1.0 + hem) * power;
+    }
+    return light;
+}
+
+fn dusk_star(p: vec2<f32>, cell: f32, t: f32, density: f32) -> f32 {
+    let grid = p / cell;
+    let id = floor(grid);
+    let random = hash33(vec3<f32>(id, cell));
+    if (random.z > density) {
+        return 0.0;
+    }
+    let d = length(fract(grid) - 0.2 - random.xy * 0.6) * cell;
+    let twinkle = 0.65 + 0.35 * sin(t * (0.8 + random.x * 2.2) + random.y * TAU);
+    let size = 0.5 + 0.8 * random.y * random.y;
+    return (1.0 - smoothstep(size * 0.5, size + 0.9, d)) * twinkle * (0.35 + 0.65 * random.y);
+}
+
+fn dusk_meteor(at: vec2<f32>, t: f32) -> f32 {
+    let turn = floor(t / 9.0);
+    let since = t - turn * 9.0;
+    let random = hash22(vec2<f32>(turn, 3.0));
+    let start = vec2<f32>(mix(0.15, 0.8, random.x) * WIDE, mix(0.24, 0.42, random.y));
+    let heading = normalize(vec2<f32>(-0.9, 0.36 + 0.2 * random.y));
+    let head = start + heading * since * 0.95;
+    let p = vec2<f32>(at.x * WIDE, at.y) - head;
+    let behind = -dot(p, heading);
+    let off = abs(dot(p, vec2<f32>(-heading.y, heading.x)));
+    let tail = smoothstep(0.0, 0.004, behind) * exp(-behind * 9.0);
+    return tail * exp(-pow(off / 0.0016, 2.0)) * smoothstep(0.0, 0.1, since) * (1.0 - smoothstep(0.35, 0.75, since));
+}
+
+// Everything above the water, and its reflection below.
+fn dusk_sky(at: vec2<f32>, size: vec2<f32>, hour: Hour, spot: f32, t: f32) -> vec3<f32> {
+    let here = dusk_picture(at);
+    let land = dusk_land(here.a);
+    let sky = 1.0 - land;
+    var rgb = here.rgb;
+    if (sky > 0.0 && !reduced_motion()) {
+        rgb = dusk_drift(at, here, t);
+    }
+    let clear = smoothstep(0.1, 0.3, rgb.b - rgb.r) * sky;
+    let low = clamp(1.0 - at.y, 0.0, 1.0);
+
+    rgb = mix(rgb, rgb * vec3<f32>(0.92, 0.9, 1.0), land);
+    let dark = rgb * mix(vec3<f32>(0.25, 0.22, 0.46), vec3<f32>(0.2, 0.19, 0.38), land)
+        + vec3<f32>(0.018, 0.014, 0.05) * (1.0 + 2.0 * (1.0 - low));
+    rgb = mix(rgb, dark, hour.night);
+
+    if (clear > 0.0 && hour.dawn < 1.0) {
+        let pixel = at * vec2<f32>(size.x, size.y * SHORE);
+        let high = smoothstep(0.0, 0.45, low);
+        let stars = dusk_star(pixel, 26.0, t, 0.3) * 0.7 + dusk_star(pixel + 400.0, 61.0, t, 0.35) * 1.2;
+        rgb += vec3<f32>(0.9, 0.9, 1.0) * stars * clear * high * (0.12 + hour.night * (0.85 + spot)) * (1.0 - hour.dawn);
+        rgb += vec3<f32>(1.0, 0.95, 1.0) * dusk_meteor(at, t) * clear * hour.night;
+    }
+    if (sky > 0.0 && hour.dawn < 1.0) {
+        let shine = (0.14 + 0.86 * hour.night) * (1.0 - hour.dawn) * params.intensity * (1.0 + spot * 0.6);
+        rgb = dusk_screen(rgb, dusk_aurora(at, t) * shine * 0.62 * sky * mix(0.3, 1.0, clear));
+    }
+    rgb += mix(params.color, params.color2, 0.5) * hour.night * params.intensity * 0.035 * land * low;
+
+    if (hour.dawn > 0.0) {
+        let away = (at - SUN) * vec2<f32>(WIDE, 1.0);
+        let far = length(away);
+        let band = exp(-low * 2.6);
+        let cloud = sky * (1.0 - clear);
+        var lit = mix(rgb, rgb * vec3<f32>(1.04, 0.9, 1.0), sky);
+        lit = dusk_screen(lit, vec3<f32>(1.0, 0.5, 0.28) * band * (0.42 * sky + 0.3 * cloud + 0.1 * land));
+        lit = dusk_screen(lit, vec3<f32>(1.0, 0.66, 0.4) * exp(-far * 2.3) * (0.3 + 0.55 * sky));
+        let angle = atan2(-away.y, away.x);
+        let rays = smoothstep(0.35, 0.85, value_noise(vec2<f32>(angle * 9.0 + t * 0.08, t * 0.11)))
+            + 0.5 * value_noise(vec2<f32>(angle * 23.0 - t * 0.12, 7.0));
+        lit = dusk_screen(lit, vec3<f32>(1.0, 0.76, 0.52) * rays * exp(-far * 1.5) * smoothstep(0.02, 0.2, far) * (0.34 * sky + 0.16 * land));
+        lit = dusk_screen(lit, vec3<f32>(1.0, 0.9, 0.74) * (exp(-far * 11.0) * (0.45 + 0.55 * sky)));
+        rgb = mix(rgb, lit, hour.dawn);
+    }
+
+    var mist = 0.0;
+    if (low < 0.6) {
+        let roll = fbm(vec2<f32>(at.x * 4.0 - t * 0.02, at.y * 9.0 + t * 0.008), 2);
+        let wisps = fbm(vec2<f32>(at.x * 7.0 + t * 0.03, at.y * 26.0), 2);
+        mist = clamp(exp(-low * 13.0) * (0.85 + 0.5 * roll) + exp(-low * 5.5) * max(wisps, 0.0) * 0.5, 0.0, 0.94) * smoothstep(0.6, 0.45, low);
+    }
+    let haze = mix(mix(vec3<f32>(0.47, 0.4, 0.7), vec3<f32>(0.14, 0.12, 0.29) + params.color * 0.1, hour.night), vec3<f32>(1.0, 0.72, 0.58), hour.dawn);
+    let disc = smoothstep(0.05, 0.046, length((at - SUN) * vec2<f32>(WIDE, 1.0))) * sky * hour.dawn;
+    return mix(mix(rgb, haze, mist), mix(vec3<f32>(1.0, 0.8, 0.55), vec3<f32>(1.0, 0.95, 0.82), smoothstep(0.0, 0.07, low)), disc);
+}
+
+fn dusk_water(at: vec2<f32>, size: vec2<f32>, hour: Hour, spot: f32, ring: f32, t: f32) -> vec3<f32> {
+    let depth = (at.y - SHORE) / (1.0 - SHORE);
+    let far = 1.0 / (depth + 0.05);
+    let across = (at.x - 0.5) * WIDE * far;
+    let calm = smoothstep(0.0, 0.16, depth);
+    let swell = simplex(vec2<f32>(across * 1.3 + t * 0.06, far * 2.4 + t * 0.32));
+    let chop = simplex(vec2<f32>(across * 4.1 - t * 0.11, far * 6.3 + t * 0.55)) * calm;
+    let slope = swell * 0.65 + chop * 0.35 + ring;
+    let mirrored = vec2<f32>(
+        at.x + (swell * 0.5 + chop * 0.5 + ring) * (0.0015 + 0.008 * depth),
+        1.0 - (at.y - SHORE) / SHORE * 1.35 + slope * (0.006 + 0.055 * depth) - 0.006 * calm,
+    );
+    let sky = dusk_sky(vec2<f32>(mirrored.x, min(mirrored.y, 0.999)), size, hour, spot, t);
+    let deep = mix(mix(vec3<f32>(0.1, 0.075, 0.26), vec3<f32>(0.03, 0.025, 0.085), hour.night), vec3<f32>(0.34, 0.2, 0.34), hour.dawn);
+    let facing = mix(0.96, 0.5, smoothstep(0.0, 0.75, depth));
+    var rgb = mix(deep, sky * vec3<f32>(0.9, 0.88, 0.99), facing);
+    let glint = pow(max(chop * 0.5 + swell * 0.5, 0.0), 4.0) * calm;
+    rgb += sky * glint * (0.7 + hour.dawn);
+    return rgb + mix(params.color, vec3<f32>(1.0), 0.3) * max(ring, 0.0) * 0.12;
+}
+
+fn dusk_scene(input: EffectInput, at: Hour) -> vec3<f32> {
+    let t = time() + 40.0;
+    var spot = 0.0;
+    var ring = 0.0;
+    if (input.pointer.x < 1e5) {
+        let away = (input.pointer - input.local) / max(input.size.y, 1.0);
+        let d = length(away * vec2<f32>(1.0, 1.0 + 1.6 * step(SHORE, input.uv.y)));
+        spot = exp(-d * d * 22.0);
+        ring = sin(d * 110.0 - t * 5.0) * exp(-d * 13.0) * 0.5;
+    }
+    var rgb: vec3<f32>;
+    if (input.uv.y < SHORE) {
+        rgb = dusk_sky(vec2<f32>(input.uv.x, input.uv.y / SHORE), input.size, at, spot, t);
+    } else {
+        rgb = dusk_water(input.uv, input.size, at, spot, ring, t);
+    }
+    return rgb + vec3<f32>((hash12(input.pixel) - 0.5) * (1.5 / 255.0));
 }
 ]==]
 
@@ -45,116 +223,88 @@ fn setup_soft(at: vec2<f32>, blur: f32) -> vec4<f32> {
 }
 ]==]
 
-local WAVE = [==[
-fn setup_wave(t: f32, size: vec2<f32>) -> vec2<f32> {
-    let w = clamp((t - 0.92) / 1.35, 0.0, 1.0);
-    let reach = length(size * 0.5) + size.y * 0.3;
-    return vec2<f32>(ease_out(w) * reach, (1.0 - w) * step(0.92, t));
-}
-]==]
-
 local DEFINITIONS: { [string]: UI.EffectRecipe } = {
-	["setup.sky_finale"] = {
-		about = "The setup's sky in its finale.",
-		target = "fill",
-		duration = HomeSetupEffects.FINALE,
-		source = CONTOURS .. WAVE .. [==[
-fn shade(input: EffectInput) -> vec4<f32> {
-    let t = elapsed();
-    let d = length(input.local);
-    let wave = setup_wave(t, input.size);
-    let front = (d - wave.x) / 110.0;
-    let lit = exp(-front * front) * wave.y;
-    let r = clamp((t - 1.8) / 1.0, 0.0, 1.0);
-    let feather = input.size.y * 0.22;
-    let edge = smoothstep(0.0, 1.0, r) * (length(input.size * 0.5) + feather * 1.6) - feather;
-    let shown = smoothstep(edge - feather * 0.5, edge + feather * 0.5, d);
-    let rim = exp(-pow((d - edge - feather * 0.3) / (feather * 0.45), 2.0)) * step(0.001, r);
-    let zoom = 1.0 + 0.16 * ease_in(r);
-    let rgb = contour_sky(input.base.rgb, input.local / zoom, input.size, time(), input.pointer, wave, lit * 0.45 + rim * 0.5);
-    return vec4<f32>(rgb, input.base.a * shown);
-}
-]==],
-	},
-	["setup.finale"] = {
-		about = "The setup's finale: the point of light and its release.",
-		target = "fill",
-		duration = HomeSetupEffects.FINALE,
-		source = WAVE .. [==[
-fn shade(input: EffectInput) -> vec4<f32> {
-    let t = elapsed();
-    let p = input.local;
-    let d = length(p);
-    let dark = clamp(params.intensity, 0.0, 1.0);
-    let white = mix(mix_oklab(params.color, vec3<f32>(0.0), 0.15), vec3<f32>(1.0), dark);
-    let soft = mix(mix_oklab(params.color, vec3<f32>(1.0), 0.5), white, dark);
-    let reach_alpha = mix(0.5, 1.0, dark);
-    let held = smoothstep(0.55, 0.7, t);
-    let drawn = 1.0 - 0.45 * smoothstep(0.68, 0.9, t);
-    let flash = exp(-pow((t - 0.93) / 0.08, 2.0));
-    let gone = 1.0 - smoothstep(0.93, 1.45, t);
-    let core = fill(d - 7.0 * drawn - flash * 5.0) * held * (1.0 - smoothstep(0.93, 1.12, t));
-    let halo = exp(-d / (16.0 + 70.0 * flash)) * (0.6 + 0.8 * flash) * held * gone;
-    let bloom = exp(-d / (input.size.y * 0.35)) * flash * mix(0.3, 0.4, dark);
-
-    let k = clamp((t - 0.9) / 0.8, 0.0, 1.0);
-    let dir = p / max(d, 1.0);
-    let streak = pow(value_noise(dir * 6.0 + params.seed + 11.0), 3.0) + 0.7 * pow(value_noise(dir * 15.0 + params.seed + 3.0), 4.0);
-    let reach = mix(30.0, input.size.y * 0.7, ease_out(k));
-    let rays = streak * exp(-d / reach) * pow(1.0 - k, 1.5) * step(0.001, k) * smoothstep(6.0, 40.0, d) * 0.4;
-
-    let wave = setup_wave(t, input.size);
-    let front = (d - wave.x) / 70.0;
-    let band = exp(-front * front) * wave.y * wave.y * mix(0.1, 0.14, dark);
-
-    var out = vec4<f32>(mix_oklab(params.color2, soft, 0.45), clamp(band, 0.0, 1.0));
-    out = over(vec4<f32>(mix_oklab(params.color, soft, 0.55), clamp((rays + bloom) * reach_alpha, 0.0, 1.0)), out);
-    out = over(vec4<f32>(mix_oklab(params.color, soft, 0.35), clamp(halo * reach_alpha, 0.0, 1.0)), out);
-    out = over(vec4<f32>(white, clamp(core, 0.0, 1.0)), out);
-    return out;
-}
-]==],
-	},
-	["setup.glass"] = {
-		about = "The setup card's frosted glass and shadow.",
-		target = "fill",
-		overflow = 80,
-		source = CARD .. [==[
-fn shade(input: EffectInput) -> vec4<f32> {
-    return setup_card(input, input.local, input.size * 0.5, input.radii.x, 0.0, 0.0);
-}
-]==],
-	},
-	["setup.glass_out"] = {
-		about = "The setup sheet folding into a point of light.",
-		target = "fill",
-		overflow = 80,
-		duration = 0.72,
-		source = CARD .. [==[
-fn shade(input: EffectInput) -> vec4<f32> {
-    let p = progress();
-    let fold = ease_in_out(p);
-    let half = mix(input.size * 0.5, vec2<f32>(7.0), fold);
-    let radius = mix(input.radii.x, min(half.x, half.y), fold * fold);
-    let centre = input.pixel.x - input.local.x;
-    let shift = vec2<f32>((resolution().x * 0.5 - centre) * fold, 0.0);
-    var out = setup_card(input, input.local - shift, half, radius, fold, smoothstep(0.45, 0.9, p));
-    out.a *= 1.0 - smoothstep(0.85, 1.0, p);
-    return out;
-}
-]==],
-	},
-	["setup.content_out"] = {
-		about = "The setup card's content leaving (a layer).",
+	["setup.dusk"] = {
+		about = "The setup's sky, ridge and water (a layer over its picture). Progress is the hour: 0 dusk, 0.5 night, 1 sunrise.",
 		target = "layer",
-		duration = 0.32,
+		duration = 0,
+		source = DUSK .. [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    return vec4<f32>(dusk_scene(input, dusk_hour(progress())), 1.0);
+}
+]==],
+	},
+	["setup.sunrise"] = {
+		about = "The setup's finale: the sun comes up and its light opens onto Home.",
+		target = "layer",
+		duration = HomeSetupEffects.FINALE,
+		source = DUSK .. [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let t = elapsed();
+    let risen = ease_in_out(clamp(t / 1.5, 0.0, 1.0));
+    var rgb = dusk_scene(input, dusk_hour(mix(params.progress, 1.0, risen)));
+    let away = (input.uv - vec2<f32>(SUN.x, SUN.y * SHORE)) * vec2<f32>(input.size.x / max(input.size.y, 1.0), 1.0);
+    let d = length(away) + 0.05 * fbm(away * 3.0 + t * 0.2, 3);
+    let open = clamp((t - 2.0) / 0.8, 0.0, 1.0);
+    let edge = open * open * (1.6 + 0.9 * open) - 0.35;
+    let shown = smoothstep(edge - 0.1, edge + 0.4, d);
+    let rim = exp(-max(d - edge - 0.15, 0.0) * 2.6) * smoothstep(0.0, 0.25, open);
+    rgb = dusk_screen(rgb, vec3<f32>(1.0, 0.8, 0.6) * rim * 0.75);
+    return vec4<f32>(rgb, shown);
+}
+]==],
+	},
+	["setup.panel"] = {
+		about = "The setup panel's shadow and lit edge.",
+		target = "fill",
+		overflow = 70,
+		source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let dark = 1.0 - smoothstep(0.3, 0.6, luminance(input.color.rgb));
+    let top = clamp(1.0 - input.uv.y, 0.0, 1.0);
+    let rim = 1.0 - smoothstep(0.0, 1.2, abs(input.distance + 0.6));
+    let rgb = mix(input.color.rgb, vec3<f32>(1.0), rim * mix(0.3, mix(0.06, 0.2, top * top), dark));
+    let fall = rounded_box_sdf(input.local - vec2<f32>(0.0, 16.0), input.size * 0.5, input.radii);
+    let shadow = (1.0 - smoothstep(-20.0, 50.0, fall)) * 0.42;
+    return over(vec4<f32>(rgb, fill(input.distance)), vec4<f32>(0.03, 0.02, 0.09, shadow));
+}
+]==],
+	},
+	["setup.arrive"] = {
+		about = "The setup panel drawn in from the right behind an edge of light (a layer).",
+		target = "layer",
+		overflow = 70,
+		duration = 0.75,
+		source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let k = progress();
+    if (k >= 1.0) {
+        return input.base;
+    }
+    let taken = sample_layer_px(input.pixel - vec2<f32>((1.0 - ease_out(k)) * 46.0, 0.0));
+    let wave = simplex(vec2<f32>(input.uv.y * 2.2, elapsed() * 1.4)) * 0.05 + simplex(vec2<f32>(input.uv.y * 7.0, 3.0)) * 0.015;
+    let front = 1.25 - ease_in_out(k) * 1.55 + wave;
+    let d = input.uv.x - front;
+    let shown = smoothstep(0.0, 0.16, d);
+    let edge = exp(-pow((d - 0.05) / 0.045, 2.0)) * (1.0 - k);
+    let light = mix(params.color, vec3<f32>(1.0), 0.45 * edge);
+    let rgb = mix(taken.rgb, light, clamp(edge * 1.1, 0.0, 1.0));
+    return vec4<f32>(rgb, clamp(taken.a * shown + edge * 0.75 * taken.a, 0.0, 1.0));
+}
+]==],
+	},
+	["setup.leave"] = {
+		about = "The setup panel and words leaving for the finale (a layer).",
+		target = "layer",
+		overflow = 70,
+		duration = 0.5,
 		source = SOFT .. [==[
 fn shade(input: EffectInput) -> vec4<f32> {
-    let k = ease_out(progress());
+    let k = ease_in_out(progress());
     if (k >= 1.0) {
         return vec4<f32>(0.0);
     }
-    let taken = setup_soft(input.pixel + input.local * 0.06 * k, 4.0 * k);
+    let taken = setup_soft(input.pixel - params.direction * 60.0 * k, 5.0 * k);
     return vec4<f32>(taken.rgb, taken.a * (1.0 - k));
 }
 ]==],
@@ -162,15 +312,28 @@ fn shade(input: EffectInput) -> vec4<f32> {
 	["setup.enter"] = {
 		about = "A setup step's content settling in (a layer).",
 		target = "layer",
-		duration = 0.38,
+		overflow = 16,
+		duration = 0.42,
 		source = SOFT .. [==[
 fn shade(input: EffectInput) -> vec4<f32> {
     let k = ease_out(progress());
     if (k >= 1.0) {
         return input.base;
     }
-    let taken = setup_soft(input.pixel + vec2<f32>(0.0, (1.0 - k) * 10.0), (1.0 - k) * 3.0);
+    let taken = setup_soft(input.pixel + vec2<f32>(0.0, (1.0 - k) * 12.0), (1.0 - k) * 4.0);
     return vec4<f32>(taken.rgb, taken.a * k);
+}
+]==],
+	},
+	["setup.bar"] = {
+		about = "Light running along the bar of the step Setup is on.",
+		target = "fill",
+		source = [==[
+fn shade(input: EffectInput) -> vec4<f32> {
+    let at = fract(time() * 0.22) * 2.0 - 0.5;
+    let run = exp(-pow((input.uv.x - at) / 0.16, 2.0));
+    let rgb = mix(mix(params.color, params.color2, input.uv.x), vec3<f32>(1.0), run * 0.55);
+    return vec4<f32>(rgb, input.base.a);
 }
 ]==],
 	},
@@ -181,19 +344,16 @@ fn shade(input: EffectInput) -> vec4<f32> {
 		source = SOFT .. [==[
 fn shade(input: EffectInput) -> vec4<f32> {
     let t = elapsed();
-    let enter = ease_out(clamp((t - 1.0) / 0.5, 0.0, 1.0));
-    let leave = clamp((t - 1.75) / 0.3, 0.0, 1.0);
+    let enter = ease_out(clamp((t - 0.55) / 0.6, 0.0, 1.0));
+    let leave = clamp((t - 2.0) / 0.4, 0.0, 1.0);
     let shown = enter * (1.0 - ease_in_out(leave));
     if (shown <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let grow = 1.0 + 0.12 * ease_in(leave);
-    let at = input.pixel - input.local * (1.0 - 1.0 / grow) + vec2<f32>(0.0, (1.0 - enter) * 14.0);
-    let taken = setup_soft(at, (1.0 - enter) * 6.0 + leave * 5.0);
-    let sweep = (t - 1.15) / 0.6 * 1.6 - 0.3;
-    let sheen = exp(-pow((input.uv.x - sweep - (input.uv.y - 0.5) * 0.25) / 0.08, 2.0)) * step(1.15, t) * step(t, 1.75);
-    let rgb = mix(taken.rgb, mix_oklab(params.color, vec3<f32>(1.0), 0.7), clamp(sheen * 0.6, 0.0, 1.0));
-    return vec4<f32>(rgb, taken.a * shown);
+    let grow = 1.0 + 0.1 * ease_in(leave);
+    let at = input.pixel - input.local * (1.0 - 1.0 / grow) + vec2<f32>(0.0, (1.0 - enter) * 18.0);
+    let taken = setup_soft(at, (1.0 - enter) * 7.0 + leave * 5.0);
+    return vec4<f32>(taken.rgb, taken.a * shown);
 }
 ]==],
 	},
@@ -204,19 +364,13 @@ for name, recipe in DEFINITIONS do
 end
 
 function HomeSetupEffects.prepare()
-	UI.Effects.shader("contours")
 	for name in DEFINITIONS do
 		UI.Effects.shader(name)
 	end
 end
 
 function HomeSetupEffects.colors(hue: number): (Color, Color, Color)
-	return UI.accentAt(hue), UI.accentAt((hue + 40) % 360), UI.accentAt((hue + 320) % 360)
-end
-
-function HomeSetupEffects.darkness(ground: Color): number
-	local light = 0.2126 * ground.R + 0.7152 * ground.G + 0.0722 * ground.B
-	return if light < 0.5 then 1 else 0
+	return UI.accentAt(hue), UI.accentAt((hue + 34) % 360), UI.accentAt((hue + 318) % 360)
 end
 
 return table.freeze(HomeSetupEffects)

@@ -722,14 +722,15 @@ fn catalogue_shaders_validate() {
         "shimmer",
         "chromatic",
         "contours",
-        "setup.sky_finale",
+        "setup.dusk",
+        "setup.sunrise",
         "setup.title",
         "home.scene",
         "home.contours",
     ] {
         assert!(names.contains(&name), "{name} is read: {names:?}");
     }
-    assert_eq!(names.len(), 19 + 7 + 2, "{names:?}");
+    assert_eq!(names.len(), 19 + 8 + 2, "{names:?}");
     for (name, _, source) in &catalogue {
         if let Err(error) = validate(source) {
             panic!("{name}: {error}");

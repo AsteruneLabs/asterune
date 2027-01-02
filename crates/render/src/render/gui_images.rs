@@ -69,6 +69,20 @@ fn generated() -> &'static Mutex<Generated> {
     GENERATED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn encoded() -> &'static Mutex<HashMap<String, &'static [u8]>> {
+    static ENCODED: std::sync::OnceLock<Mutex<HashMap<String, &'static [u8]>>> =
+        std::sync::OnceLock::new();
+    ENCODED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `bytes` is an image file; the loader decodes it when it is first drawn.
+pub fn publish_encoded_image(id: &str, bytes: &'static [u8]) {
+    debug_assert!(id.starts_with(GENERATED_SCHEME));
+    if let Ok(mut pictures) = encoded().lock() {
+        pictures.insert(id.to_owned(), bytes);
+    }
+}
+
 pub fn publish_generated_image(id: &str, width: u32, height: u32, rgba: Vec<u8>) {
     debug_assert!(id.starts_with(GENERATED_SCHEME));
     debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
@@ -240,7 +254,11 @@ fn create_atlas(
 
 fn load(content: &str, max_edge: u32, wanted: ImageBox) -> Result<Loaded, Unloaded> {
     let content = content.trim();
-    if content.starts_with(GENERATED_SCHEME) {
+    let encoded = encoded()
+        .lock()
+        .ok()
+        .and_then(|pictures| pictures.get(content).copied());
+    if encoded.is_none() && content.starts_with(GENERATED_SCHEME) {
         let picture = generated()
             .lock()
             .ok()
@@ -263,7 +281,9 @@ fn load(content: &str, max_edge: u32, wanted: ImageBox) -> Result<Loaded, Unload
         let source = pixels.dimensions();
         return Ok(Loaded { pixels, source });
     }
-    let bytes = if content.starts_with(assets::SCHEME) {
+    let bytes = if let Some(bytes) = encoded {
+        bytes.to_vec()
+    } else if content.starts_with(assets::SCHEME) {
         let seen = assets::made_count();
         assets::read_content(content, AssetKind::Image).map_err(|error| match error {
             assets::AssetError::StillMaking => Unloaded::Later { seen },
@@ -1251,6 +1271,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn encoded_image_decodes_at_drawn_size() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(256, 128, image::Rgba([10, 200, 30, 128]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let id = format!("{GENERATED_SCHEME}encoded");
+        publish_encoded_image(&id, png.into_inner().leak());
+        let Ok(loaded) = load(&id, MAX_IMAGE_EDGE, [64.0, 32.0]) else {
+            panic!("decoded");
+        };
+        assert_eq!(loaded.source, (256, 128));
+        assert_eq!(loaded.pixels.dimensions(), (64, 32));
+        assert_eq!(loaded.pixels.get_pixel(8, 8).0, [10, 200, 30, 128]);
     }
 
     static LATE: Mutex<Option<Vec<u8>>> = Mutex::new(None);

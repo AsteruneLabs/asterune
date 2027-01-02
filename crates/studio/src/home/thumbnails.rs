@@ -72,6 +72,29 @@ pub fn published(file: &Path, tag: &str) -> Option<String> {
     Some(id)
 }
 
+/// The sky's alpha is 0.5 on land and rises from 0.6 with the distance to it.
+pub(super) fn setup_pictures() -> super::contract::SetupPictures {
+    macro_rules! picture {
+        ($name:literal) => {{
+            let id = format!("{}setup/{}", asterune_engine::GENERATED_SCHEME, $name);
+            asterune_engine::publish_encoded_image(
+                &id,
+                include_bytes!(concat!(
+                    "../../../../engine/assets/branding/setup/",
+                    $name,
+                    ".webp"
+                )),
+            );
+            id
+        }};
+    }
+    super::contract::SetupPictures {
+        sky: picture!("sky"),
+        home: picture!("home"),
+        project: picture!("project"),
+    }
+}
+
 pub fn crop((width, height): (u32, u32)) -> Option<[u32; 4]> {
     if width < SMALLEST || height < SMALLEST * HEIGHT / WIDTH {
         return None;

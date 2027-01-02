@@ -40,9 +40,9 @@ RestartApplications=no
 SetupWindowTitle=%1
 
 [Files]
-Source: "{#Art}\fonts\FunnelDisplay-SemiBold.ttf"; Flags: dontcopy
-Source: "{#PlexFonts}\IBMPlexSans-Regular.ttf"; Flags: dontcopy
-Source: "{#PlexFonts}\IBMPlexSans-SemiBold.ttf"; Flags: dontcopy
+Source: "{#Fonts}\FunnelDisplay-SemiBold.ttf"; Flags: dontcopy
+Source: "{#Fonts}\IBMPlexSans-Regular.ttf"; Flags: dontcopy
+Source: "{#Fonts}\IBMPlexSans-SemiBold.ttf"; Flags: dontcopy
 Source: "{#Art}\button-*.png"; Flags: dontcopy
 Source: "{#Art}\progress-*.png"; Flags: dontcopy
 Source: "{#IconPng}"; DestName: "icon.png"; Flags: dontcopy
