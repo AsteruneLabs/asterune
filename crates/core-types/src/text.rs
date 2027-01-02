@@ -5,7 +5,7 @@ mod headless;
 mod properties;
 pub mod rich_text;
 
-pub use face::GuiFontFace;
+pub use face::{GuiFontFace, SystemFace};
 pub use properties::{
     MAX_TEXT_CHARS, TextBoxProperties, TextContent, TextProperties, TextXAlignment, TextYAlignment,
     limit_text,
@@ -46,25 +46,31 @@ pub struct FaceSpec {
     pub italic: bool,
     pub mono: bool,
     pub custom: Option<CustomFont>,
+    /// Take the operating system's fonts in place of the bundled ones.
+    pub system: bool,
 }
 
 impl FaceSpec {
     pub fn face(self) -> GuiFontFace {
         match self.custom {
             Some(font) if !self.mono => GuiFontFace::Custom(font),
-            _ => GuiFontFace::resolve(self.weight, self.italic, self.mono),
+            _ => self.family(GuiFontFace::resolve(self.weight, self.italic, self.mono)),
         }
+    }
+
+    fn family(self, face: GuiFontFace) -> GuiFontFace {
+        if self.system { face.on_system() } else { face }
     }
 
     pub fn with(self, style: &RichStyle) -> GuiFontFace {
         let mono = style.mono.unwrap_or(self.mono);
         match self.custom {
             Some(font) if !mono => GuiFontFace::Custom(font),
-            _ => GuiFontFace::resolve(
+            _ => self.family(GuiFontFace::resolve(
                 style.weight.unwrap_or(self.weight),
                 style.italic.unwrap_or(self.italic),
                 mono,
-            ),
+            )),
         }
     }
 }
@@ -77,6 +83,7 @@ pub struct TextBackend {
     pub previous_grapheme_boundary: fn(&str, usize) -> usize,
     pub next_grapheme_boundary: fn(&str, usize) -> usize,
     pub custom_font: fn(&str) -> Option<CustomFont>,
+    pub system_font_start: usize,
     pub custom_font_start: usize,
     pub custom_font_source: fn(CustomFont) -> String,
     pub custom_font_weight: fn(CustomFont) -> u32,
@@ -92,7 +99,8 @@ static HEADLESS: TextBackend = TextBackend {
     previous_grapheme_boundary: headless::previous_grapheme_boundary,
     next_grapheme_boundary: headless::next_grapheme_boundary,
     custom_font: |_| None,
-    custom_font_start: GuiFontFace::ALL.len(),
+    system_font_start: GuiFontFace::ALL.len(),
+    custom_font_start: GuiFontFace::ALL.len() * 2,
     custom_font_source: |_| String::new(),
     custom_font_weight: |_| 400,
     font_bytes: |_| &[],

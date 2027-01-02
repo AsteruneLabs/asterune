@@ -3,6 +3,7 @@ mod faces;
 mod fallback;
 mod layout;
 mod shape;
+mod system;
 
 pub use custom::{
     BUILTIN_SCHEME as BUILTIN_FONT_SCHEME, MAX_CUSTOM_FONTS, builtin_fonts,
@@ -20,6 +21,7 @@ pub use layout::{
     layout_rich_text, layout_text, layout_with_faces, line_ranges, round_font_size,
     selection_between,
 };
+pub use system::{FontFile, use_system_fonts};
 
 use crate::{GUI_LINE_SPACING, GuiFontFace, TextProperties};
 
@@ -36,6 +38,7 @@ pub(super) fn font_bytes(face: GuiFontFace) -> &'static [u8] {
             include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf")
         }
         GuiFontFace::MonoItalic => include_bytes!("../assets/fonts/IBMPlexMono-Italic.ttf"),
+        GuiFontFace::System(face) => font_bytes(face.bundled()),
         GuiFontFace::Custom(font) => custom::bytes(font),
     }
 }
@@ -104,12 +107,7 @@ pub fn measure_text_tracked(
     letter_spacing: f32,
     line_height: f32,
 ) -> [f32; 2] {
-    let style = TextStyle {
-        face,
-        font_size: round_font_size(font_size),
-        letter_spacing,
-        line_height,
-    };
+    let style = TextStyle::from_face(face, font_size).with_tracking(letter_spacing, line_height);
     measure_style(text, style, max_width)
 }
 
@@ -122,12 +120,7 @@ pub fn line_advance_width(
     let characters: Vec<char> = text.chars().collect();
     layout::measure_characters(
         &characters,
-        TextStyle {
-            face,
-            font_size: round_font_size(font_size),
-            letter_spacing,
-            line_height: 1.0,
-        },
+        TextStyle::from_face(face, font_size).with_tracking(letter_spacing, 1.0),
     )
 }
 
@@ -196,12 +189,8 @@ pub fn scaled_text_size(
 }
 
 pub fn measure_properties(text: &TextProperties, max_width: f32) -> [f32; 2] {
-    let style = TextStyle {
-        face: text.face(),
-        font_size: round_font_size(text.text_size),
-        letter_spacing: text.letter_spacing,
-        line_height: text.line_height,
-    };
+    let style = TextStyle::from_face(text.face(), text.text_size)
+        .with_tracking(text.letter_spacing, text.line_height);
     let limit = usize::try_from(text.max_visible_graphemes).ok();
     let visible =
         |content: &str| limit.map_or(content.len(), |count| grapheme_prefix(content, count));
@@ -425,6 +414,7 @@ mod mono_tests {
             italic: false,
             mono: false,
             custom: None,
+            system: false,
         };
         let style = TextStyle::from_face(GuiFontFace::Regular, 20.0);
         let layout = layout_rich_text(&rich, spec, style, None);
@@ -544,6 +534,7 @@ inventory::submit! {
         previous_grapheme_boundary,
         next_grapheme_boundary,
         custom_font,
+        system_font_start: FontId::SYSTEM_START,
         custom_font_start: FontId::COUNT,
         custom_font_source: custom::source,
         custom_font_weight: custom::weight,

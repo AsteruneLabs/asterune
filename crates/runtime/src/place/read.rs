@@ -308,6 +308,7 @@ pub(crate) fn component_from_record(record: &Record) -> InstanceComponent {
                     font_weight: text.font_weight.clamp(100, 900),
                     font_italic: text.font_italic,
                     font_mono: text.font_mono,
+                    system_font: false,
                     font_size: text.font_size.clamp(1, 512),
                     text_color: text.text_color,
                     text_transparency: text.text_transparency,

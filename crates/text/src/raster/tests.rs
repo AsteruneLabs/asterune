@@ -1,5 +1,5 @@
 use super::{GlyphMask, GlyphRasterizer, GlyphRequest};
-use crate::{GuiFontFace, TextStyle, layout_text};
+use crate::{GuiFontFace, TextStyle, layout_text, use_system_fonts};
 
 fn request(text: &str, face: GuiFontFace, font_size: u16) -> GlyphRequest {
     let glyph = &layout_text(text, TextStyle::new(face, font_size), None).lines[0].glyphs[0];
@@ -66,6 +66,7 @@ fn system() -> super::system::Rasterizer {
 }
 
 fn samples() -> impl Iterator<Item = (String, GlyphRequest)> {
+    use_system_fonts();
     [
         GuiFontFace::Regular,
         GuiFontFace::SemiBold,
@@ -73,6 +74,7 @@ fn samples() -> impl Iterator<Item = (String, GlyphRequest)> {
         GuiFontFace::Mono,
     ]
     .into_iter()
+    .flat_map(|face| [face, face.on_system()])
     .flat_map(|face| [11, 13, 26, 64, 220].map(|size| (face, size)))
     .flat_map(|(face, size)| {
         ["H", "g", "j", "W", "É", "語", "م"]
@@ -82,13 +84,15 @@ fn samples() -> impl Iterator<Item = (String, GlyphRequest)> {
 
 fn assert_follows_outlines(mut rasterize: impl FnMut(GlyphRequest) -> Option<GlyphMask>) {
     use skrifa::MetadataProvider;
-    use skrifa::instance::{LocationRef, Size};
+    use skrifa::instance::Size;
 
     let mut wrong = Vec::new();
     for (name, at) in samples() {
-        let outline = skrifa::FontRef::new(at.font.bytes())
-            .unwrap()
-            .glyph_metrics(Size::new(f32::from(at.font_size)), LocationRef::default())
+        let file = at.font.file();
+        let font = skrifa::FontRef::from_index(file.bytes, file.index).unwrap();
+        let location = font.axes().location(file.axes.iter().copied());
+        let outline = font
+            .glyph_metrics(Size::new(f32::from(at.font_size)), &location)
             .bounds(skrifa::GlyphId::from(at.glyph_id))
             .unwrap();
         let Some(mask) = rasterize(at) else {
@@ -187,4 +191,105 @@ fn font_smoothing_thickens_light_ink_most() {
         plain[0] < smooth[0] && smooth[0] < smooth[1],
         "{plain:?} {smooth:?}"
     );
+}
+
+/// The interface's own faces, then words that kern, track and carry no ligatures.
+#[cfg(any(windows, target_os = "macos"))]
+fn assert_lines_as_wide_as(theirs: impl Fn(GuiFontFace, f32, &str) -> Option<f32>) {
+    use_system_fonts();
+    let mut wrong = Vec::new();
+    for face in GuiFontFace::ALL {
+        assert_ne!(
+            crate::FontId::from(face.on_system()),
+            crate::FontId::from(face),
+            "the system has no {face:?}"
+        );
+        for size in [11.0, 13.0, 16.0] {
+            for text in ["Explorer", "Tool AVATAR To. Yes", "Cast shadows: 0.125"] {
+                let Some(theirs) = theirs(face, size, text) else {
+                    continue;
+                };
+                let style = TextStyle::from_face(face.on_system(), size);
+                let ours = layout_text(text, style, None).bounds[0];
+                if (ours - theirs).abs() > theirs * 0.01 {
+                    wrong.push(format!("{face:?} {size} {text:?}: {ours}, not {theirs}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(windows)]
+#[test]
+fn system_lines_match_directwrite_widths() {
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows::core::{HSTRING, w};
+
+    let fonts = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("Fonts");
+    let modern = fonts.join("SegUIVar.ttf").is_file();
+    println!("Segoe UI Variable: {modern}");
+    let factory: IDWriteFactory5 =
+        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap() };
+    assert_lines_as_wide_as(|face, size, text| unsafe {
+        let italic = matches!(face, GuiFontFace::Italic | GuiFontFace::MonoItalic);
+        let (family, weight) = match face {
+            _ if face.monospaced() => ("Consolas", face.weight()),
+            GuiFontFace::Italic => ("Segoe UI", 400),
+            _ if modern => ("Segoe UI Variable Text", face.weight()),
+            GuiFontFace::Medium => ("Segoe UI", 400),
+            _ => ("Segoe UI", face.weight()),
+        };
+        let format = factory
+            .CreateTextFormat(
+                &HSTRING::from(family),
+                None,
+                DWRITE_FONT_WEIGHT(weight as i32),
+                if italic {
+                    DWRITE_FONT_STYLE_ITALIC
+                } else {
+                    DWRITE_FONT_STYLE_NORMAL
+                },
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )
+            .unwrap();
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let layout = factory
+            .CreateTextLayout(&text, &format, 10_000.0, 1_000.0)
+            .unwrap();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics).unwrap();
+        Some(metrics.widthIncludingTrailingWhitespace)
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn system_lines_match_core_text_widths() {
+    use objc2_core_foundation::{CFAttributedString, CFDictionary, CFString};
+    use objc2_core_text::{CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName};
+
+    assert_lines_as_wide_as(|face, size, text| unsafe {
+        let kind = match face {
+            GuiFontFace::Regular => CTFontUIFontType::System,
+            GuiFontFace::Bold => CTFontUIFontType::EmphasizedSystem,
+            _ => return None,
+        };
+        let font = CTFont::new_ui_font_for_language(kind, f64::from(size), None).unwrap();
+        let attributes = CFDictionary::from_slices(&[kCTFontAttributeName], &[&*font]);
+        let text = CFAttributedString::new(
+            None,
+            Some(&CFString::from_str(text)),
+            Some(attributes.as_opaque()),
+        )
+        .unwrap();
+        let line = CTLine::with_attributed_string(&text);
+        Some(line.typographic_bounds(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) as f32)
+    });
 }

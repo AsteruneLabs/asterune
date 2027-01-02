@@ -22,12 +22,15 @@ impl TextStyle {
         }
     }
 
+    /// Spaced as the font asks for at this size, so `font_size` must be before display scaling.
     pub fn from_face(face: GuiFontFace, font_size: f32) -> Self {
-        Self::new(face, round_font_size(font_size))
+        let mut style = Self::new(face, round_font_size(font_size));
+        style.letter_spacing = face_data(face).tracking(style.size());
+        style
     }
 
     pub fn with_tracking(mut self, letter_spacing: f32, line_height: f32) -> Self {
-        self.letter_spacing = letter_spacing;
+        self.letter_spacing += letter_spacing;
         self.line_height = line_height;
         self
     }
@@ -243,7 +246,7 @@ struct Laid {
 #[derive(Clone, Copy, Default)]
 struct Pen {
     width: f32,
-    previous: Option<(GuiFontFace, u16)>,
+    previous: Option<(GuiFontFace, char, u16)>,
     after_picture: bool,
 }
 
@@ -263,9 +266,9 @@ impl Pen {
             return None;
         }
         let glyph = data.glyph_id(character);
-        if let Some((left_face, left)) = self.previous {
+        if let Some((left_face, left_character, left)) = self.previous {
             if left_face == face {
-                self.width += data.kerning(left, glyph, size);
+                self.width += data.kerning([left_character, character], [left, glyph], size);
             }
             self.width += style.letter_spacing;
         } else if self.after_picture {
@@ -274,7 +277,7 @@ impl Pen {
         let x = self.width;
         let advance = data.advance(glyph, size);
         self.width += advance;
-        self.previous = Some((face, glyph));
+        self.previous = Some((face, character, glyph));
         self.after_picture = false;
         Some((glyph, x, advance))
     }

@@ -81,6 +81,8 @@ pub struct TextProperties {
     pub font_weight: u32,
     pub font_italic: bool,
     pub font_mono: bool,
+    /// Set for a program's own interface, never for a game's.
+    pub system_font: bool,
     pub font_size: u16,
     pub text_color: [f32; 3],
     pub text_transparency: f32,
@@ -114,6 +116,7 @@ impl TextProperties {
             italic: self.font_italic,
             mono: self.font_mono,
             custom: custom_font(&self.font_face),
+            system: self.system_font,
         }
     }
 
@@ -177,6 +180,7 @@ impl TextProperties {
             font_weight: 400,
             font_italic: false,
             font_mono: false,
+            system_font: false,
             font_size: 8,
             text_color: [0.0; 3],
             text_transparency: 0.0,

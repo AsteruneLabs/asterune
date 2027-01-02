@@ -1390,6 +1390,7 @@ fn missing_dependencies(packages: &[&BundledPackage]) -> Vec<String> {
 }
 
 fn install_interface_tree(world: &mut World, config: &ShellConfig) -> Result<()> {
+    world.instances_mut().use_system_fonts();
     let engine_ui = world
         .data_model
         .get_service(ClassId::EngineUI)

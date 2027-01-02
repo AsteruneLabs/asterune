@@ -625,22 +625,15 @@ impl TextRef<'_> {
         } else {
             f32::MAX
         };
-        let bounds = if mono.unwrap_or(false) {
-            crate::text_metrics::measure_text_face(
-                &text,
-                size,
-                max_width,
-                crate::text_metrics::GuiFontFace::Mono,
-            )
+        let mut face = if mono.unwrap_or(false) {
+            crate::text_metrics::GuiFontFace::Mono
         } else {
-            crate::text_metrics::measure_text_weight(
-                &text,
-                size,
-                max_width,
-                weight.value(),
-                italic.unwrap_or(false),
-            )
+            crate::text_metrics::GuiFontFace::from_weight(weight.value(), italic.unwrap_or(false))
         };
+        if self.world.instances().uses_system_fonts() {
+            face = face.on_system();
+        }
+        let bounds = crate::text_metrics::measure_text_face(&text, size, max_width, face);
         Ok(glam::Vec2::from_array(bounds))
     }
 
@@ -673,6 +666,7 @@ impl TextRef<'_> {
         properties.font_weight = weight.value();
         properties.font_mono = mono.unwrap_or(false);
         properties.rich_text = true;
+        properties.system_font = self.world.instances().uses_system_fonts();
         properties.text_wrapped = max_width.is_finite();
         let bounds = crate::text_metrics::measure_properties(&properties, max_width);
         Ok(glam::Vec2::from_array(bounds))

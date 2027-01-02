@@ -11,7 +11,22 @@ pub enum GuiFontFace {
     Mono,
     MonoSemiBold,
     MonoItalic,
+    System(SystemFace),
     Custom(CustomFont),
+}
+
+/// The operating system's counterpart of a bundled face.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SystemFace(u8);
+
+impl SystemFace {
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+
+    pub fn bundled(self) -> GuiFontFace {
+        GuiFontFace::ALL[self.index()]
+    }
 }
 
 impl GuiFontFace {
@@ -26,6 +41,7 @@ impl GuiFontFace {
             GuiFontFace::Mono => 6,
             GuiFontFace::MonoSemiBold => 7,
             GuiFontFace::MonoItalic => 8,
+            GuiFontFace::System(face) => super::backend().system_font_start + face.index(),
             GuiFontFace::Custom(font) => super::backend().custom_font_start + font.index(),
         }
     }
@@ -49,10 +65,20 @@ impl GuiFontFace {
     pub const DEFAULT: GuiFontFace = GuiFontFace::Regular;
 
     pub fn monospaced(self) -> bool {
-        matches!(
-            self,
-            GuiFontFace::Mono | GuiFontFace::MonoSemiBold | GuiFontFace::MonoItalic
-        )
+        match self {
+            GuiFontFace::System(face) => face.bundled().monospaced(),
+            _ => matches!(
+                self,
+                GuiFontFace::Mono | GuiFontFace::MonoSemiBold | GuiFontFace::MonoItalic
+            ),
+        }
+    }
+
+    pub fn on_system(self) -> GuiFontFace {
+        match self {
+            GuiFontFace::System(_) | GuiFontFace::Custom(_) => self,
+            bundled => GuiFontFace::System(SystemFace(bundled.index() as u8)),
+        }
     }
 
     pub fn resolve(weight: u32, italic: bool, mono: bool) -> GuiFontFace {
@@ -78,6 +104,7 @@ impl GuiFontFace {
             | GuiFontFace::Italic
             | GuiFontFace::Mono
             | GuiFontFace::MonoItalic => 400,
+            GuiFontFace::System(face) => face.bundled().weight(),
             GuiFontFace::Custom(font) => font.weight(),
         }
     }
