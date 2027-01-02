@@ -67,6 +67,15 @@ pub(crate) struct ViewPassState {
     frame: RefCell<Option<ViewPassFrame>>,
 }
 
+check_on_demand!(|gfx| {
+    Pipelines::new(
+        &gfx.device,
+        gfx.config.format,
+        crate::render::scene_sample_count(),
+        false,
+    );
+});
+
 impl Pipelines {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, lines: bool) -> Self {
         let shader = crate::render::builtin_shaders::module(

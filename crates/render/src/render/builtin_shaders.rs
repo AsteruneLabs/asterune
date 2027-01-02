@@ -65,6 +65,8 @@ pub(crate) fn create_module(
 pub(crate) fn for_browsers(
     mut descriptor: wgpu::ShaderModuleDescriptor<'_>,
 ) -> wgpu::ShaderModuleDescriptor<'_> {
+    #[cfg(all(test, feature = "shader-check"))]
+    crate::render::tests::shader_check::record(&descriptor);
     if cfg!(target_family = "wasm")
         && let wgpu::ShaderSource::Wgsl(source) = &mut descriptor.source
     {

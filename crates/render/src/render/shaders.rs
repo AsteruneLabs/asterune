@@ -21,6 +21,14 @@ macro_rules! wgsl_join {
     }};
 }
 
+/// Lets the shader check build pipelines the renderer makes only on first use.
+macro_rules! check_on_demand {
+    ($build:expr) => {
+        #[cfg(all(test, feature = "shader-check"))]
+        ::inventory::submit! { crate::render::tests::shader_check::OnDemand($build) }
+    };
+}
+
 #[derive(Clone, Copy)]
 pub struct Wgsl(fn() -> &'static str);
 

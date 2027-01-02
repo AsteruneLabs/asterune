@@ -27,6 +27,8 @@ struct Pipeline {
     capacity: usize,
 }
 
+check_on_demand!(|gfx| drop(Pipeline::new(&gfx.device, gfx.config.format, 1)));
+
 impl Pipeline {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat, capacity: usize) -> Self {
         let shader =

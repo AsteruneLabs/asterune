@@ -19,6 +19,8 @@ pub(super) mod render_graph;
 mod screen_occlusion;
 #[cfg(all(feature = "render-water", feature = "render-atmosphere"))]
 mod seen_through;
+#[cfg(feature = "shader-check")]
+pub(super) mod shader_check;
 mod shader_overrides;
 #[cfg(feature = "render-shadows")]
 mod shadows;

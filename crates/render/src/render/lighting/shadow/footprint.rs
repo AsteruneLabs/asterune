@@ -17,6 +17,8 @@ pub(super) struct FootprintPipelines {
     restore: wgpu::RenderPipeline,
 }
 
+check_on_demand!(|gfx| drop(FootprintPipelines::new(&gfx.device)));
+
 impl FootprintPipelines {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let save_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

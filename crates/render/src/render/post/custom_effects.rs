@@ -143,6 +143,12 @@ pub(crate) struct CustomEffects {
     started: asterune_platform::time::Instant,
 }
 
+check_on_demand!(|gfx| {
+    let source =
+        "fn effect(uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> { return color * param(0u); }";
+    CustomEffects::new(&gfx.device, gfx.config.format).build(&gfx.device, source);
+});
+
 impl CustomEffects {
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

@@ -108,6 +108,8 @@ struct SmaaPipelines {
     search: wgpu::TextureView,
 }
 
+check_on_demand!(|gfx| drop(SmaaPipelines::new(&gfx.device, &gfx.queue)));
+
 impl SmaaPipelines {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let fragment = wgpu::ShaderStages::FRAGMENT;

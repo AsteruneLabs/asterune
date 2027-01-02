@@ -68,6 +68,8 @@ pub struct SkinnedMesh {
     fresh: std::cell::Cell<bool>,
 }
 
+check_on_demand!(|gfx| drop(GpuSkinning::new(&gfx.device)));
+
 impl GpuSkinning {
     pub fn supported(device: &wgpu::Device) -> bool {
         if asterune_env::GPU_SKINNING.toggle() == Some(false) {

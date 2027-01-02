@@ -34,6 +34,8 @@ pub(crate) struct ViewmodelDepth {
     bind_group: RefCell<Option<(wgpu::TextureView, wgpu::BindGroup)>>,
 }
 
+check_on_demand!(|gfx| drop(pipeline(&gfx.device)));
+
 fn pipeline(device: &wgpu::Device) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
     let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("viewmodel_depth_bgl"),
