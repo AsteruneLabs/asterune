@@ -91,10 +91,16 @@ pub(crate) struct CachedTexture {
 }
 
 pub fn run(config: EngineConfig) -> Result<()> {
-    run_on(
-        EventLoop::new().context("failed to create event loop")?,
-        config,
-    )
+    run_on(event_loop()?, config)
+}
+
+pub(crate) fn event_loop() -> Result<EventLoop<()>> {
+    if asterune_env::HEADLESS.flag() || asterune_env::EMBED.is_set() {
+        window_chrome::event_loop_outside_dock(false)
+    } else {
+        EventLoop::new()
+    }
+    .context("failed to create event loop")
 }
 
 #[cfg(target_os = "windows")]

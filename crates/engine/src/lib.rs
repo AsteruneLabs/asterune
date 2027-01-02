@@ -225,13 +225,7 @@ pub fn run_session(
 ) -> anyhow::Result<Option<asterune_game_core::SessionSwitch>> {
     configure_allocator();
     prepare(&config);
-    app::run_switching(
-        winit::event_loop::EventLoop::new()
-            .map_err(|error| anyhow::anyhow!("failed to create event loop: {error}"))?,
-        config,
-        switching,
-        next,
-    )
+    app::run_switching(app::event_loop()?, config, switching, next)
 }
 
 #[cfg(target_os = "android")]

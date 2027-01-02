@@ -107,6 +107,7 @@ impl EngineState {
         };
         let headless = asterune_env::HEADLESS.flag()
             || (embedded.is_some() && crate::app::embedded::Embedded::OFFSCREEN);
+        window_chrome::set_in_dock(!headless);
         let (width, height) = match &embedded {
             Some((embedded, config, _)) => embedded.fit(config.width, config.height),
             None => benchmark_resolution(),
