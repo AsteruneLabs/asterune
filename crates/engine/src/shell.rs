@@ -295,8 +295,7 @@ fn run_windows(
     window_chrome::name_unbundled_app(asterune_version::BUILD.app_name());
     let event_loop = match kind {
         WindowKind::Splash => window_chrome::event_loop_outside_dock(true),
-        WindowKind::Hidden | WindowKind::UiHidden => window_chrome::event_loop_outside_dock(false),
-        WindowKind::Studio | WindowKind::Ui | WindowKind::Dialog => EventLoop::new(),
+        _ => EventLoop::new(),
     }
     .context("failed to create the Studio event loop")?;
     mark("event loop made");
