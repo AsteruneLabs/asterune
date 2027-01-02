@@ -13,7 +13,6 @@ use crate::{home, session};
 
 pub(super) struct ThumbnailShot {
     answer: std::sync::mpsc::Receiver<Result<Pixels, String>>,
-    rect: [f32; 4],
     scene: Option<String>,
 }
 
@@ -136,21 +135,21 @@ impl StudioHost {
         };
         let playing = self.playtest.borrow_mut().is_running();
         if let Some(answer) = answered {
-            let (rect, scene) = self
+            let scene = self
                 .thumbnail_shot
                 .borrow_mut()
                 .take()
-                .map(|shot| (shot.rect, shot.scene))
-                .unwrap_or_default();
-            if let Some(Ok(pixels)) = answer {
-                if playing || thumbnails::crop((pixels.0, pixels.1), rect).is_none() {
-                    self.thumbnails.borrow_mut().saved();
-                    return;
-                }
+                .and_then(|shot| shot.scene);
+            let moved_on = self.project.borrow().scene_key() != scene.as_deref();
+            if let Some(Ok(pixels)) = answer
+                && !playing
+                && !moved_on
+                && thumbnails::crop((pixels.0, pixels.1)).is_some()
+            {
                 let root = self.project.borrow().root().to_path_buf();
                 let written = self.scene_pictures.written.0.clone();
                 let _ = asterune_platform::thread::start("project-thumbnail", move || {
-                    match thumbnails::write(&root, &pixels, rect, scene.as_deref()) {
+                    match thumbnails::write(&root, pixels, scene.as_deref()) {
                         Ok(()) => {
                             if let Some(scene) = scene {
                                 let _ = written.send(scene);
@@ -170,9 +169,9 @@ impl StudioHost {
             self.scene_pictures.known.borrow_mut().remove(&key);
             self.push(serde_json::json!({ "kind": "scenesChanged", "key": key }));
         }
-        let Some(rect) = self.viewport_rect() else {
+        if self.viewport_rect().is_none() {
             return;
-        };
+        }
         let ready = self.loading.borrow().is_none()
             && self.in_context.get().is_none()
             && self
@@ -191,15 +190,11 @@ impl StudioHost {
             return;
         }
         let (sender, answer) = std::sync::mpsc::channel();
-        remote::request_screenshot(move |result| {
+        remote::request_view_picture(move |result| {
             let _ = sender.send(result);
         });
         let scene = self.project.borrow().scene_key().map(str::to_owned);
-        *self.thumbnail_shot.borrow_mut() = Some(ThumbnailShot {
-            answer,
-            rect,
-            scene,
-        });
+        *self.thumbnail_shot.borrow_mut() = Some(ThumbnailShot { answer, scene });
     }
 }
 
@@ -309,8 +304,7 @@ mod tests {
             sender.send(result).unwrap();
             *host.thumbnail_shot.borrow_mut() = Some(ThumbnailShot {
                 answer,
-                rect: [0.0, 0.0, 800.0, 600.0],
-                scene: None,
+                scene: host.project.borrow().scene_key().map(str::to_owned),
             });
             host.pump_thumbnail();
             assert!(host.thumbnail_shot.borrow().is_none());

@@ -30,6 +30,46 @@ struct FrameReadback {
 }
 
 impl FrameReadback {
+    fn copy(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        [x, y, width, height]: [u32; 4],
+    ) -> Self {
+        let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = buffers::readback(
+            device,
+            "frame_capture",
+            u64::from(padded) * u64::from(height),
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..texture.as_image_copy()
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Self {
+            buffer,
+            width,
+            height,
+            padded,
+            format: texture.format(),
+        }
+    }
+
     fn pixels(&self) -> Result<screenshots::Pixels, String> {
         let mapped = self
             .buffer
@@ -439,6 +479,35 @@ impl Gfx {
             }
             mesh.draw_whole(pass);
         }
+    }
+
+    fn copy_view_picture(
+        &self,
+        frame: &mut FrameContext<'_>,
+    ) -> Option<(FrameReadback, screenshots::ScreenshotReply)> {
+        let [x, y, width, height] = self
+            .world_viewport
+            .get()
+            .filter(|_| !self.secondary_view.get())?;
+        let reply = screenshots::take_view()?;
+        let source = self.under_interface(frame);
+        if !source.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            reply(Err("this device's screen cannot be read back".to_owned()));
+            return None;
+        }
+        let inside = |from: f32, length: f32, whole: u32| {
+            let start = (from.ceil().max(0.0) as u32).min(whole);
+            (start, ((from + length).floor().max(0.0) as u32).min(whole))
+        };
+        let (left, right) = inside(x, width, source.width());
+        let (top, bottom) = inside(y, height, source.height());
+        if right <= left || bottom <= top {
+            reply(Err("the 3D view is out of sight".to_owned()));
+            return None;
+        }
+        let rect = [left, top, right - left, bottom - top];
+        let picture = FrameReadback::copy(&self.device, &mut frame.encoder, &source, rect);
+        Some((picture, reply))
     }
 
     pub(crate) fn apply_world_viewport(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -868,6 +937,7 @@ impl Gfx {
                 + frame.draws.shadow_caster_count())
                 >= 128;
         let has_gui_work = frame.gui.has_text_runs() || frame.gui.quads.len() >= 64;
+        let mut view_picture = None;
         for step in plan {
             let pass = match step {
                 PlanStep::Builtin(pass) => pass,
@@ -887,6 +957,9 @@ impl Gfx {
                 }
             } else if pass == Pass::Interface {
                 self.hold_world_picture(&mut frame);
+            }
+            if pass == Pass::Interface && !interface_only {
+                view_picture = self.copy_view_picture(&mut frame);
             }
             let split_here = if split_encoders {
                 pass.starts_encoder()
@@ -961,36 +1034,12 @@ impl Gfx {
                 None
             } else {
                 self.capture.frame.set(self.capture.frame.get() + 1);
-                let bytes_per_row = self.config.width * 4;
-                let padded = (bytes_per_row + 255) & !255;
-                let buffer = buffers::readback(
+                Some(FrameReadback::copy(
                     &self.device,
-                    "frame_capture",
-                    u64::from(padded) * u64::from(self.config.height),
-                );
-                encoder.copy_texture_to_buffer(
-                    target.texture().as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(padded),
-                            rows_per_image: Some(self.config.height),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: self.config.width,
-                        height: self.config.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                Some(FrameReadback {
-                    buffer,
-                    padded,
-                    width: self.config.width,
-                    height: self.config.height,
-                    format: self.config.format,
-                })
+                    &mut encoder,
+                    target.texture(),
+                    [0, 0, self.config.width, self.config.height],
+                ))
             }
         } else {
             None
@@ -1004,6 +1053,7 @@ impl Gfx {
         encoders.push(crate::render::frame::submitter::start_finishing(encoder));
         let mut target = Some(target);
         let handed_over = if capture.is_none()
+            && view_picture.is_none()
             && (!self.secondary_view.get() || self.drawing_world_view.get())
             && self.threaded_submit.get()
             && let Some(submitter) = &self.submitter
@@ -1056,6 +1106,9 @@ impl Gfx {
             if let Some(particles) = &self.gpu_particles {
                 particles.after_submit();
             }
+        }
+        if let Some((picture, reply)) = view_picture {
+            picture.screenshot(reply);
         }
         let mut rendered_pixels = None;
         if let Some(capture) = capture {
