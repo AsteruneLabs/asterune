@@ -9,7 +9,8 @@ use std::sync::mpsc::SyncSender;
     target_family = "wasm"
 )))]
 use desktop_settings::{gsettings_color_scheme, portal_color_scheme};
-use winit::event_loop::ActiveEventLoop;
+use winit::error::EventLoopError;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Icon, Theme, Window, WindowAttributes};
 
 #[cfg(not(any(
@@ -639,6 +640,47 @@ pub(crate) fn seat_traffic_lights(window: &Window) {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn seat_traffic_lights(_window: &Window) {}
+
+/// Every process started from Studio's bundle gets a Dock icon of its own unless it declines one.
+#[cfg(target_os = "macos")]
+pub(crate) fn event_loop_outside_dock(activate: bool) -> Result<EventLoop<()>, EventLoopError> {
+    use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+
+    let event_loop = EventLoop::builder()
+        .with_activation_policy(ActivationPolicy::Accessory)
+        .with_activate_ignoring_other_apps(activate)
+        .build()?;
+    // Winit applies its policy only after launching, when the icon has already shown.
+    set_in_dock(false);
+    Ok(event_loop)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn event_loop_outside_dock(_activate: bool) -> Result<EventLoop<()>, EventLoopError> {
+    EventLoop::new()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_in_dock(shown: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+    let Some(main) = objc2_foundation::MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(main);
+    let policy = if shown {
+        NSApplicationActivationPolicy::Regular
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    };
+    // SAFETY: reads and sets the application's policy on the main thread.
+    if unsafe { app.activationPolicy() } != policy {
+        app.setActivationPolicy(policy);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn set_in_dock(_shown: bool) {}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn name_unbundled_app(name: &str) {

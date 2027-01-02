@@ -293,7 +293,12 @@ fn run_windows(
     crate::return_freed_memory();
     diagnostics::termination::install();
     window_chrome::name_unbundled_app(asterune_version::BUILD.app_name());
-    let event_loop = EventLoop::new().context("failed to create the Studio event loop")?;
+    let event_loop = match kind {
+        WindowKind::Splash => window_chrome::event_loop_outside_dock(true),
+        WindowKind::Hidden | WindowKind::UiHidden => window_chrome::event_loop_outside_dock(false),
+        WindowKind::Studio | WindowKind::Ui | WindowKind::Dialog => EventLoop::new(),
+    }
+    .context("failed to create the Studio event loop")?;
     mark("event loop made");
     let app = ShellApplication {
         kind,

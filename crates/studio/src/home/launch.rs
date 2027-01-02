@@ -141,12 +141,13 @@ fn start(launch: &Launch) -> Result<()> {
     command
         .args(launch.arguments())
         .env(asterune_env::STUDIO_CONTINUED.name(), "1");
-    #[cfg(unix)]
+    // macOS keeps the Dock icon of a program that replaces itself, so there it starts a new one.
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::process::CommandExt;
         Err(command.exec().into())
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_os = "macos"))]
     {
         command.spawn()?;
         Ok(())
