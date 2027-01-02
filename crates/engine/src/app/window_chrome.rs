@@ -676,6 +676,10 @@ pub(crate) fn set_in_dock(shown: bool) {
     // SAFETY: reads and sets the application's policy on the main thread.
     if unsafe { app.activationPolicy() } != policy {
         app.setActivationPolicy(policy);
+        if shown {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
     }
 }
 
