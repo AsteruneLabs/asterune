@@ -163,8 +163,7 @@ fn crop(mask: GlyphMask) -> Option<GlyphMask> {
     })
 }
 
-/// Off unless the user asked for it: macOS smooths when this is unset, which makes light text on a
-/// dark panel look a weight bolder.
+/// On when unset, as in macOS.
 fn smoothing_preference() -> bool {
     let mut set = 0;
     let strength = unsafe {
@@ -174,5 +173,5 @@ fn smoothing_preference() -> bool {
             &mut set,
         )
     };
-    set != 0 && strength != 0
+    set == 0 || strength != 0
 }

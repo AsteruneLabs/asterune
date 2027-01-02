@@ -49,7 +49,7 @@ Pipelines the renderer creates only on first use are registered next to their co
 
 ## Interface text
 
-Studio draws text with DirectWrite on Windows and Core Text on macOS, following the user's ClearType contrast and gamma, or the Mac's `AppleFontSmoothing` setting. Without that setting, Studio leaves smoothing off on a Mac, because it makes light text on dark panels look bold. Linux, the web, and exported games use the engine's own rasterizer, so a game looks the same everywhere. Both live in `crates/text/src/raster`.
+Studio draws text with DirectWrite on Windows and Core Text on macOS, following the user's ClearType contrast and gamma, or the Mac's `AppleFontSmoothing` setting, which is on unless the user turned it off. Linux, the web, and exported games use the engine's own rasterizer, so a game looks the same everywhere. Both live in `crates/text/src/raster`.
 
 CI runs the rasterizer tests on Windows and macOS and attaches a picture to each run (`text-Windows` and `text-macOS`) with the engine's text on the left and the system's on the right. To draw it locally:
 
