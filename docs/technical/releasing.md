@@ -7,7 +7,7 @@ The release workflows publish Asterune builds, release notes, and crates. Mainta
 - Release versions use `YY.R.P` (`26.1.0`), betas use `26.2.0-beta.N`, nightlies use `26.2.0-nightly.YYYYMMDD+<commit>`, and local development builds use `26.2.0-dev`.
 - `YY` is the calendar year in which the release branch is cut. A `26.4` branch that ships in January remains `26.4`. Avoid cutting a release branch in late December.
 - The canonical version is `[workspace.package] version` in the root `Cargo.toml`, inherited by every workspace crate. `asterune_version` reads it (or `ASTERUNE_VERSION`) to derive the SDK version, display labels, application IDs, and Android `versionCode`.
-- `node engine/scripts/set-version.mjs <version>` updates the version across all tracked files: Cargo manifests, internal crate dependency versions, the built-in packages' versions, Rust test project (`tests/projects`) `asterune` dependencies and lockfiles, when the SDK version changes, each checked-in project's `runtime.sdk`, and, when the year changes, the engine ranges in checked-in packages. The smoke projects in `.github/workflows/player-templates.yml` name their SDK by hand. Run SDK migrations on checked-in content before bumping the SDK version.
+- `node engine/scripts/set-version.mjs <version>` updates the version across all tracked files: Cargo manifests, internal crate dependency versions, the built-in packages' versions, Rust test project (`tests/projects`) `asterune` dependencies and lockfiles, when the SDK version changes, each checked-in project's `runtime.sdk`, and, when the year changes, the engine ranges in checked-in packages. The smoke projects in `.github/actions/test-exports/action.yml` name their SDK by hand. Run SDK migrations on checked-in content before bumping the SDK version.
 - Release tags follow `v26.1.0` and `v26.2.0-beta.1` on the release branch. Nightlies are GitHub prereleases tagged `nightly-YYYYMMDD`, never `v…`.
 - Historical `0.x.y` tags live under `legacy/` (`legacy/0.12.0`, `legacy/components-base`).
 
@@ -15,16 +15,15 @@ The release workflows publish Asterune builds, release notes, and crates. Mainta
 
 1. Trigger **Release branch** (`release-branch.yml`) with the target release (for example, `26.2`). It branches `release/26.2` from `main` at `26.2.0-beta.1` and opens a pull request advancing `main` to `26.3.0-dev`. Merge that pull request. Release numbering matches the year the branch is cut: `main` at `26.4.0-dev` cut in January 2027 must be cut as `27.1` (the workflow rejects mismatches).
 2. Land fixes on `main` first, then cherry-pick them onto `release/26.2`.
-3. Before each tag, start **Build Player Templates** (`player-templates.yml`) by hand on the release branch and wait for it to pass. Only runs started by hand test exported games on the fully optimized player; the release build compiles that player without running it.
-4. For each beta, add `releases/notes/26.2.0-beta.1.md` on the release branch (see [Release notes](#release-notes)) and push the tag:
+3. For each beta, add `releases/notes/26.2.0-beta.1.md` on the release branch (see [Release notes](#release-notes)) and push the tag:
 
    ```sh
    git tag v26.2.0-beta.1 && git push origin v26.2.0-beta.1
    ```
 
-   **Release** (`release.yml`) verifies that the tag matches the branch version and that the release notes file exists (`asterune-release check-tag`), builds every target, publishes a GitHub prerelease, and updates the Beta channel manifest. For subsequent betas, bump the branch version with `node engine/scripts/set-version.mjs 26.2.0-beta.2` and commit.
-5. For the stable release, set the version to `26.2.0`, add `releases/notes/26.2.0.md`, commit, and push tag `v26.2.0`. The workflow creates a **draft** GitHub release. Inspect it on GitHub and publish it; publishing triggers **Manifest** (`manifest.yml`), which updates the Stable channel.
-6. Patch releases (`26.2.1`) follow steps 3 and 5 on the same release branch.
+   **Release** (`release.yml`) verifies that the tag matches the branch version and that the release notes file exists (`asterune-release check-tag`), builds every target, exports and runs games with the built Studio and players, publishes a GitHub prerelease, and updates the Beta channel manifest. For subsequent betas, bump the branch version with `node engine/scripts/set-version.mjs 26.2.0-beta.2` and commit.
+4. For the stable release, set the version to `26.2.0`, add `releases/notes/26.2.0.md`, commit, and push tag `v26.2.0`. The workflow creates a **draft** GitHub release. Inspect it on GitHub and publish it; publishing triggers **Manifest** (`manifest.yml`), which updates the Stable channel.
+5. Patch releases (`26.2.1`) follow step 4 on the same release branch.
 
 ### Release notes
 
@@ -49,7 +48,7 @@ Nightly notes are generated automatically by the workflow from commits since the
 
 | Workflow | Trigger | Behavior |
 | --- | --- | --- |
-| `build.yml` | Called by `release.yml` and `nightly.yml` | Builds the players, the servers, the web player, and the programs (Studio, the CLI, and the launcher) in parallel jobs on each native OS with `ASTERUNE_OFFICIAL=1`, then splits debug info and packages artifacts via `engine/scripts/package.mjs`. Linux builds also produce a Flatpak bundle. |
+| `build.yml` | Called by `release.yml` and `nightly.yml` | Builds the players, the servers, the web player, and the programs (Studio, the CLI, and the launcher) in parallel jobs on each native OS with `ASTERUNE_OFFICIAL=1`. It then exports and runs games on each OS (and in a browser) with those programs, splits debug info, and packages artifacts via `engine/scripts/package.mjs`. A failed test stops the release. Linux builds also produce a Flatpak bundle. |
 | `publish.yml` | Called by `release.yml` and `nightly.yml` | Generates binary deltas from the last 3 channel builds, creates `SHA256SUMS` and `.minisig`, attaches build-provenance attestations, uploads debug symbols to the telemetry server, creates the GitHub release (prerelease for beta/nightly, draft for stable), and updates the manifest for beta/nightly. |
 | `manifest.yml` | Release published, or manual dispatch | Adds the release to `channels/<channel>.json` in `AsteruneLabs/asterune-updates`, signs and pushes it, and requests a reload from `updates.asterune.com`. Manual dispatch accepts a starting `rollout` percentage. |
 | `channels.yml` | Weekly (Monday), or manual dispatch | Runs `yank`, `rollout`, or `refresh` against a channel. Every Monday it re-signs all manifests so none expire. |
