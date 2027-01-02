@@ -188,6 +188,10 @@ async function packageWindows() {
     `/DSource=${folder}`,
     `/DLauncher=${app.name}.exe`,
     `/DIcon=${path.join(iconDir, "icon.ico")}`,
+    `/DIconPng=${path.join(iconDir, "icon-1024.png")}`,
+    `/DLook=${app.icon}`,
+    `/DArt=${installerArt}`,
+    `/DPlexFonts=${path.join(repo, "crates", "text", "assets", "fonts")}`,
     `/DOutDir=${outDir}`,
     `/DOutName=${stem}-setup`,
     "/Q",
@@ -248,11 +252,21 @@ async function packageMac() {
   await run("iconutil", ["-c", "icns", iconset, "-o", path.join(resources, "icon.icns")]);
   await run("codesign", ["--force", "--deep", "--sign", "-", bundle]);
   await tarZst(work, bundleName, out(`${stem}.app.tar.zst`));
-  const staging = path.join(work, "dmg");
-  await fs.mkdir(staging, { recursive: true });
-  await fs.cp(bundle, path.join(staging, bundleName), { recursive: true, verbatimSymlinks: true });
-  await fs.symlink("/Applications", path.join(staging, "Applications"));
-  await run("hdiutil", ["create", "-volname", app.name, "-srcfolder", staging, "-ov", "-format", "UDZO", out(`${stem}.dmg`)]);
+  const dmgbuild = await which("dmgbuild");
+  if (!dmgbuild) {
+    console.warn("[package] dmgbuild is not installed: no disk image");
+    return;
+  }
+  const background = path.join(work, "disk.tiff");
+  const disk = path.join(installerArt, `disk-${app.icon}`);
+  await run("tiffutil", ["-cathidpicheck", `${disk}.png`, `${disk}@2x.png`, "-out", background]);
+  const defines = { app: bundle, icon: path.join(resources, "icon.icns"), background };
+  await run(dmgbuild, [
+    "-s", path.join(root, "platform", "macos", "dmg.py"),
+    ...Object.entries(defines).flatMap(([name, value]) => ["-D", `${name}=${value}`]),
+    app.name,
+    out(`${stem}.dmg`),
+  ]);
 }
 
 function desktopEntry(exec) {
