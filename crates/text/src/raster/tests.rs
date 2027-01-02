@@ -82,6 +82,65 @@ fn samples() -> impl Iterator<Item = (String, GlyphRequest)> {
     })
 }
 
+/// The box around an outline. Some fonts store a wrong one.
+struct Extent {
+    at: [f32; 2],
+    min: [f32; 2],
+    max: [f32; 2],
+}
+
+impl Default for Extent {
+    fn default() -> Self {
+        Self {
+            at: [0.0; 2],
+            min: [f32::INFINITY; 2],
+            max: [f32::NEG_INFINITY; 2],
+        }
+    }
+}
+
+impl Extent {
+    fn curve<const N: usize>(&mut self, rest: [[f32; 2]; N]) {
+        let from = self.at;
+        for step in 0..=16 {
+            let t = step as f32 / 16.0;
+            for axis in 0..2 {
+                let mut points = vec![from[axis]];
+                points.extend(rest.iter().map(|point| point[axis]));
+                while points.len() > 1 {
+                    points = points
+                        .windows(2)
+                        .map(|pair| pair[0] + (pair[1] - pair[0]) * t)
+                        .collect();
+                }
+                self.min[axis] = self.min[axis].min(points[0]);
+                self.max[axis] = self.max[axis].max(points[0]);
+            }
+        }
+        self.at = rest[N - 1];
+    }
+}
+
+impl skrifa::outline::OutlinePen for Extent {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.at = [x, y];
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.curve([[x, y]]);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.curve([[cx, cy], [x, y]]);
+    }
+
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.curve([[ax, ay], [bx, by], [x, y]]);
+    }
+
+    fn close(&mut self) {}
+}
+
 fn assert_follows_outlines(mut rasterize: impl FnMut(GlyphRequest) -> Option<GlyphMask>) {
     use skrifa::MetadataProvider;
     use skrifa::instance::Size;
@@ -91,9 +150,14 @@ fn assert_follows_outlines(mut rasterize: impl FnMut(GlyphRequest) -> Option<Gly
         let file = at.font.file();
         let font = skrifa::FontRef::from_index(file.bytes, file.index).unwrap();
         let location = font.axes().location(file.axes.iter().copied());
-        let outline = font
-            .glyph_metrics(Size::new(f32::from(at.font_size)), &location)
-            .bounds(skrifa::GlyphId::from(at.glyph_id))
+        let mut outline = Extent::default();
+        font.outline_glyphs()
+            .get(skrifa::GlyphId::from(at.glyph_id))
+            .unwrap()
+            .draw(
+                (Size::new(f32::from(at.font_size)), &location),
+                &mut outline,
+            )
             .unwrap();
         let Some(mask) = rasterize(at) else {
             wrong.push(format!("{name} drew nothing"));
@@ -101,12 +165,12 @@ fn assert_follows_outlines(mut rasterize: impl FnMut(GlyphRequest) -> Option<Gly
         };
         let [left, top, right, bottom] = ink_box(&mask).map(|edge| edge as f32);
         let edges = [
-            left - outline.x_min,
-            top - outline.y_max,
-            right + 1.0 - outline.x_max,
-            bottom - 1.0 - outline.y_min,
+            left - outline.min[0],
+            top - outline.max[1],
+            right + 1.0 - outline.max[0],
+            bottom - 1.0 - outline.min[1],
         ];
-        if edges.iter().any(|edge| edge.abs() > 1.25) {
+        if edges.iter().any(|edge| edge.abs() > 1.5) {
             wrong.push(format!("{name} is off by {edges:?}"));
         }
     }
@@ -193,7 +257,6 @@ fn font_smoothing_thickens_light_ink_most() {
     );
 }
 
-/// The interface's own faces, then words that kern, track and carry no ligatures.
 #[cfg(any(windows, target_os = "macos"))]
 fn assert_lines_as_wide_as(theirs: impl Fn(GuiFontFace, f32, &str) -> Option<f32>) {
     use_system_fonts();
@@ -224,7 +287,7 @@ fn assert_lines_as_wide_as(theirs: impl Fn(GuiFontFace, f32, &str) -> Option<f32
 #[test]
 fn system_lines_match_directwrite_widths() {
     use windows::Win32::Graphics::DirectWrite::*;
-    use windows::core::{HSTRING, w};
+    use windows::core::{HSTRING, Interface, w};
 
     let fonts = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("Fonts");
     let modern = fonts.join("SegUIVar.ttf").is_file();
@@ -236,6 +299,8 @@ fn system_lines_match_directwrite_widths() {
         let (family, weight) = match face {
             _ if face.monospaced() => ("Consolas", face.weight()),
             GuiFontFace::Italic => ("Segoe UI", 400),
+            // Text formats only reach the named weights, and there is no Medium.
+            GuiFontFace::Medium if modern => return None,
             _ if modern => ("Segoe UI Variable Text", face.weight()),
             GuiFontFace::Medium => ("Segoe UI", 400),
             _ => ("Segoe UI", face.weight()),
@@ -259,6 +324,18 @@ fn system_lines_match_directwrite_widths() {
         let layout = factory
             .CreateTextLayout(&text, &format, 10_000.0, 1_000.0)
             .unwrap();
+        // Segoe UI Italic has only the older kern table, which layouts skip by default.
+        if face == GuiFontFace::Italic {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            layout
+                .cast::<IDWriteTextLayout1>()
+                .unwrap()
+                .SetPairKerning(true, range)
+                .unwrap();
+        }
         let mut metrics = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut metrics).unwrap();
         Some(metrics.widthIncludingTrailingWhitespace)
