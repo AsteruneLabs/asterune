@@ -1,3 +1,5 @@
+#[cfg(feature = "raster")]
+pub mod raster;
 mod text_metrics;
 
 pub use asterune_core_types::text::{

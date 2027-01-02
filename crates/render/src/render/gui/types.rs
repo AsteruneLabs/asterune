@@ -99,6 +99,8 @@ pub(super) struct GuiViewportUniform {
     pub(super) screen: [f32; 2],
     pub(super) pointer: [f32; 2],
     pub(super) clock: [f32; 4],
+    pub(super) text_gamma: [f32; 4],
+    pub(super) text_tone: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -112,6 +112,15 @@ const BUNDLED: &[Bundled] = &[
         ],
     },
     Bundled {
+        with: "asterune-render",
+        on: "",
+        title: "Text contrast from Windows Terminal (https://github.com/microsoft/terminal)",
+        texts: &[
+            "Copyright (c) Microsoft Corporation. All rights reserved.\n",
+            MIT,
+        ],
+    },
+    Bundled {
         with: "asterune-project-assets",
         on: "",
         title: "Phosphor icons (https://phosphoricons.com)",

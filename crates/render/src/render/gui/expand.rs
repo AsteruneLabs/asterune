@@ -5,6 +5,9 @@ use asterune_text as text_metrics;
 use asterune_text::rich_text::{RichStyle, RichText};
 use asterune_text::{TextLayout, TextLine};
 
+#[cfg(any(test, feature = "test-support"))]
+use asterune_text::raster::TextTone;
+
 use crate::render::glyph::{GlyphAtlas, MAX_VECTOR_SIZE, VectorKey, quantize_position};
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::gui::pipeline::GuiPipeline;
@@ -40,6 +43,7 @@ pub(super) fn render_gui_sequence_to_rgba(
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static SEQUENCE_CLOCKS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static TEXT_TONE: std::cell::Cell<Option<TextTone>> = const { std::cell::Cell::new(None) };
     pub(super) static AS_SOFTWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -89,6 +93,9 @@ pub(super) fn render_gui_sequence_with_clipping(
     let mut gui = GuiPipeline::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm)
         .expect("GUI capture pipeline");
     gui.conservative_clipping = !optimize;
+    if let Some(tone) = TEXT_TONE.with(std::cell::Cell::get) {
+        gui.text_tone = tone;
+    }
     gui.set_software(
         adapter.get_info().device_type == wgpu::DeviceType::Cpu
             || AS_SOFTWARE.with(std::cell::Cell::get),
@@ -545,8 +552,19 @@ fn expand_text_run(
             } else {
                 quantize_position(pen, font_size)
             };
-            let (entry, used) =
-                atlas.get_glyph_with_usage(queue, glyph.font, glyph.glyph_id, font_size, phase)?;
+            let style = rich
+                .and_then(|rich| rich.text.runs.get(glyph.run as usize))
+                .map(|span| &span.style);
+            let color = glyph_color(run, style);
+            let ink = atlas.ink_level([color[0], color[1], color[2]]);
+            let (entry, used) = atlas.get_glyph_with_usage(
+                queue,
+                glyph.font,
+                glyph.glyph_id,
+                font_size,
+                phase,
+                ink,
+            )?;
             glyphs.push(used);
             if entry.size[0] <= 0.0 || entry.size[1] <= 0.0 {
                 continue;
@@ -557,13 +575,10 @@ fn expand_text_run(
                 entry.size[0],
                 entry.size[1],
             ];
-            let style = rich
-                .and_then(|rich| rich.text.runs.get(glyph.run as usize))
-                .map(|span| &span.style);
             quads.push(GuiQuad {
                 rect,
                 uv_rect: entry.uv_rect,
-                color: glyph_color(run, style),
+                color,
                 rotation_degrees: run.rotation_degrees,
                 rotation_origin: run.rotation_origin,
                 transform: run.transform,

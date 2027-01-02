@@ -4,6 +4,9 @@ struct ViewportUniform {
     screen: vec2<f32>,
     pointer: vec2<f32>,
     clock: vec4<f32>,
+    text_gamma: vec4<f32>,
+    // x: 1 to draw text as the system does, y: contrast.
+    text_tone: vec4<f32>,
 };
 
 struct VertexInput {
@@ -125,9 +128,22 @@ const TEXT_INK_GAMMA: f32 = 0.90;
 const TEXT_INK_FULL_PX: f32 = 14.0;
 const TEXT_INK_NONE_PX: f32 = 32.0;
 
+// From dwrite_helpers.hlsl in Windows Terminal (MIT, Copyright (c) Microsoft Corporation).
+fn system_text_coverage(coverage: f32, ink: vec3<f32>) -> f32 {
+    let lightness = dot(ink, vec3<f32>(0.30, 0.59, 0.11));
+    let contrast = viewport.text_tone.y * saturate(4.0 * (0.75 - lightness));
+    let a = coverage * (contrast + 1.0) / (coverage * contrast + 1.0);
+    let intensity = dot(ink, vec3<f32>(0.25, 0.5, 0.25));
+    let g = viewport.text_gamma;
+    return a + a * (1.0 - a) * ((g.x * intensity + g.y) * a + (g.z * intensity + g.w));
+}
+
 fn text_coverage(coverage: f32, text_px: f32, ink: vec3<f32>) -> f32 {
     if (text_px <= 0.0) {
         return coverage;
+    }
+    if (viewport.text_tone.x > 0.5) {
+        return system_text_coverage(coverage, ink);
     }
     let luma = dot(ink, vec3<f32>(0.2126, 0.7152, 0.0722));
     let polarity = smoothstep(0.35, 0.75, luma);

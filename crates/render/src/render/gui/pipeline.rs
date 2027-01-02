@@ -21,6 +21,7 @@ use crate::render::gui::types::{
 use crate::render::gui_images::GuiImageSlot;
 use crate::render::layout::{self, Shape};
 use crate::render::{bind, buffers};
+use asterune_text::raster::TextTone;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ScissorRect {
@@ -205,6 +206,7 @@ pub(crate) struct GuiPipeline {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) conservative_clipping: bool,
     software: bool,
+    pub(super) text_tone: TextTone,
 }
 
 fn placeholder(
@@ -427,6 +429,7 @@ impl GuiPipeline {
             format,
             pipeline,
             layer_pipeline,
+            text_tone: glyph_atlas.tone(),
             glyph_atlas,
             ramps,
             texture_layout,
@@ -931,6 +934,13 @@ impl GuiPipeline {
             0.0,
         ];
         let pointer = self.pointer.unwrap_or([-1.0e6; 2]);
+        let (text_gamma, text_tone) = match self.text_tone {
+            TextTone::Engine => ([0.0; 4], [0.0; 4]),
+            TextTone::System {
+                gamma_ratios,
+                contrast,
+            } => (gamma_ratios, [1.0, contrast, 0.0, 0.0]),
+        };
         let mut viewports = Vec::with_capacity(1 + self.prepared.layers.len());
         viewports.push(GuiViewportUniform {
             size: screen,
@@ -938,6 +948,8 @@ impl GuiPipeline {
             screen,
             pointer,
             clock,
+            text_gamma,
+            text_tone,
         });
         for (layer, target) in self.prepared.layers.iter().zip(&self.layer_targets) {
             viewports.push(GuiViewportUniform {
@@ -946,6 +958,8 @@ impl GuiPipeline {
                 screen,
                 pointer,
                 clock,
+                text_gamma,
+                text_tone,
             });
         }
         for (slot, uniform) in viewports.iter().enumerate() {
